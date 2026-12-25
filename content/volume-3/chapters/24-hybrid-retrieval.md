@@ -214,7 +214,7 @@ cache도 순서에 포함한다. cache key가 `query text`만 갖고 tenant, pri
 
 세 Qdrant v1.19.0 프로세스, 단일 shard, replica 3, write consistency factor 2인 localhost cluster를 실제로 구성했다. 한 프로세스를 종료한 동안 살아 있는 두 peer는 기존 point와 새 point를 읽었고, 종료 peer를 같은 저장소와 포트로 재시작한 뒤 세 peer의 visible ID 집합이 `[101,202,303]`으로 수렴했다. 이것은 한 번의 process outage 관측이지 임의 network partition에서의 선형화 가능성 증명이 아니다.
 
-별도 network namespace 실험에서는 한 peer를 나머지 둘과 양방향 격리했다. 격리 peer의 factor-1 read는 200이었지만 `consistency=all` read와 strong write는 500이었다. 연결된 majority의 `consistency=all` read도 실패했고 strong write는 성공했다. 복구 뒤에는 visible ID가 수렴했다. Qdrant의 [read resolve 경로](https://github.com/qdrant/qdrant/blob/af875b4bfd98103f7c0ee34fe4f25c5099893ca9/lib/collection/src/shards/replica_set/execute_read_operation.rs#L83-L108)는 consistency mode마다 필요한 성공 수와 결과 해소 조건을 달리한다. 따라서 “read 성공”만 기록하지 말고 mode와 peer 관측을 함께 남긴다.
+별도 network namespace 실험에서는 한 peer를 나머지 둘과 양방향 격리했다. 격리 peer의 factor-1 read는 200이었지만 `consistency=all` read와 strong write는 500이었다. 연결된 majority의 `consistency=all` read도 실패했고 strong write는 성공했다. 복구 뒤에는 visible ID가 수렴했다. Qdrant의 [read resolve 경로](https://github.com/qdrant/qdrant/blob/74f3e85b9473c62560006c043e13737ce6b48412/lib/collection/src/shards/replica_set/execute_read_operation.rs#L83-L108)는 consistency mode마다 필요한 성공 수와 결과 해소 조건을 달리한다. 따라서 “read 성공”만 기록하지 말고 mode와 peer 관측을 함께 남긴다.
 
 더 위험한 반례는 오래된 정책 투영이다. 격리 전에 generation `g1`에서 tenant를 allow하고, majority에서 `g2` deny로 바꿨다. 격리 peer에서 generation 조건 없는 native filter는 오래된 allow payload를 반환했다. `policy_generation=g2` 조건을 함께 넣은 query는 빈 결과로 실패 닫힘했고, client post-filter는 payload를 받은 다음 제거했으므로 candidate exposure를 막지 못했다.
 

@@ -106,13 +106,13 @@ authorization deny, index timeout, no candidate, stale source, incomplete invent
 
 ## 21.8 후보성의 수학: 거리 순서와 진실 조건을 분리한다
 
-정규화한 query (q)와 문서 벡터 (x_i)의 cosine score는 다음과 같다.
+정규화한 query $q$와 문서 벡터 $x_i$의 cosine score는 다음과 같다.
 
 \[
 s(q,x_i)=\frac{q^\top x_i}{\lVert q\rVert_2\lVert x_i\rVert_2}
 \]
 
-검색기가 계산하는 것은 (C_k(q)=\operatorname{TopK}_i s(q,x_i))다. 반면 답에 쓸 수 있는 집합은 보통 다음 교집합이다.
+검색기가 계산하는 것은 $C_k(q)=\operatorname{TopK}_i s(q,x_i)$다. 반면 답에 쓸 수 있는 집합은 보통 다음 교집합이다.
 
 \[
 A(q,u,t,g)=C_k(q)\cap E(q)\cap P(u,t)\cap F(g)\cap V
@@ -122,7 +122,7 @@ A(q,u,t,g)=C_k(q)\cap E(q)\cap P(u,t)\cap F(g)\cap V
 
 실제 Qdrant v1.19.0 실험에서는 서로 다른 두 레코드에 완전히 같은 16차원 벡터를 넣었다. 둘의 cosine은 모두 1.0이었지만 하나만 의미상 정답이었다. 이것은 희귀한 부동소수점 충돌이 아니다. encoder가 서로 다른 원문을 같은 표현으로 접은 순간 검색기는 원문 차이를 복원할 입력을 잃는다. 따라서 alias rate는 `(동일·근접 벡터, 상이한 label/source/policy)` 쌍으로 따로 측정해야 한다.
 
-Qdrant 소스도 threshold를 확률로 해석하지 않는다. [`Distance::check_threshold`](https://github.com/qdrant/qdrant/blob/af875b4bfd98103f7c0ee34fe4f25c5099893ca9/lib/segment/src/types.rs#L354-L370)는 cosine·dot에는 큰 쪽, Euclid·Manhattan에는 작은 쪽을 통과시킬 뿐이다. `0.9`를 “90% 확률”로 보여 주려면 label이 있는 별도 calibration set에서 (P(Y=1\mid s))를 추정하고, 도메인·언어·query 길이별 ECE와 reliability curve를 확인해야 한다.
+Qdrant 소스도 threshold를 확률로 해석하지 않는다. [`Distance::check_threshold`](https://github.com/qdrant/qdrant/blob/74f3e85b9473c62560006c043e13737ce6b48412/lib/segment/src/types.rs#L354-L370)는 cosine·dot에는 큰 쪽, Euclid·Manhattan에는 작은 쪽을 통과시킬 뿐이다. `0.9`를 “90% 확률”로 보여 주려면 label이 있는 별도 calibration set에서 $P(Y=1\mid s)$를 추정하고, 도메인·언어·query 길이별 ECE와 reliability curve를 확인해야 한다.
 
 ## 21.9 한 번의 검색을 해부하는 관측 경로
 

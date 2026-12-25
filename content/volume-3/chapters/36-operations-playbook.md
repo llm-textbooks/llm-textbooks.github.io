@@ -180,7 +180,7 @@ MCP timeout notification, A2A task `CANCELED`, OpenTelemetry span error, Prometh
 | receiver postcondition/receipt | 외부 효과가 존재하나 | caller가 응답을 받았나 |
 | trace/metric/log | 경로와 시간은 어땠나 | effect의 최종 진실 |
 
-partition이 의심되면 단순 ping보다 peer별 동일 query를 지정 consistency로 실행한다. Qdrant의 [read result 해소 코드](https://github.com/qdrant/qdrant/blob/af875b4bfd98103f7c0ee34fe4f25c5099893ca9/lib/collection/src/shards/replica_set/execute_read_operation.rs#L83-L108)처럼 mode에 따라 필요한 응답 수가 다르므로 status만 비교하지 않는다.
+partition이 의심되면 단순 ping보다 peer별 동일 query를 지정 consistency로 실행한다. Qdrant의 [read result 해소 코드](https://github.com/qdrant/qdrant/blob/74f3e85b9473c62560006c043e13737ce6b48412/lib/collection/src/shards/replica_set/execute_read_operation.rs#L83-L108)처럼 mode에 따라 필요한 응답 수가 다르므로 status만 비교하지 않는다.
 
 ### 15분 이후: typed recovery
 
@@ -227,7 +227,7 @@ flowchart TD
   G --> C[복구 후 peer별 수렴 확인]
 ```
 
-Qdrant v1.19.0의 [read result 해소 경로](https://github.com/qdrant/qdrant/blob/af875b4bfd98103f7c0ee34fe4f25c5099893ca9/lib/collection/src/shards/replica_set/execute_read_operation.rs#L83-L108)는 consistency에 따라 필요한 성공 수와 resolve 조건을 달리한다. 실제 격리 실험에서 factor-1 read와 `all` read가 다른 status를 낸 이유다. operator가 client 기본값을 모르면 같은 endpoint의 200/500 차이를 설명할 수 없다.
+Qdrant v1.19.0의 [read result 해소 경로](https://github.com/qdrant/qdrant/blob/74f3e85b9473c62560006c043e13737ce6b48412/lib/collection/src/shards/replica_set/execute_read_operation.rs#L83-L108)는 consistency에 따라 필요한 성공 수와 resolve 조건을 달리한다. 실제 격리 실험에서 factor-1 read와 `all` read가 다른 status를 낸 이유다. operator가 client 기본값을 모르면 같은 endpoint의 200/500 차이를 설명할 수 없다.
 
 ### 첫 10분에 캡처할 packet
 

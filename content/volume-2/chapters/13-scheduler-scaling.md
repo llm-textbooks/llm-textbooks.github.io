@@ -327,7 +327,7 @@ change RFC에는 old/new counter ratio, boundary table, expected validation chec
 
 **scheduler를 세 시계의 계약으로 읽는다**
 
-Transformers의 공개 factory는 [`optimization.py`](https://github.com/huggingface/transformers/blob/v4.56.0/src/transformers/optimization.py)와 [`trainer.py`](https://github.com/huggingface/transformers/blob/v4.56.0/src/transformers/trainer.py)를 함께 읽는다. PyTorch 기반 계약은 [`lr_scheduler.py`](https://github.com/pytorch/pytorch/blob/v2.8.0/torch/optim/lr_scheduler.py)와 [PyTorch optimizer 문서](https://pytorch.org/docs/stable/optim.html#how-to-adjust-learning-rate)에 고정한다. scaling-law 배경은 [Chinchilla 논문](https://arxiv.org/abs/2203.15556), gradient-noise 관점은 [An Empirical Model of Large-Batch Training](https://arxiv.org/abs/1812.06162)에 둔다.
+Transformers의 공개 factory는 [`optimization.py`](https://github.com/huggingface/transformers/blob/e7d351cebad5f6dcdd169b0c034fdee0a000e6a9/src/transformers/optimization.py)와 [`trainer.py`](https://github.com/huggingface/transformers/blob/e7d351cebad5f6dcdd169b0c034fdee0a000e6a9/src/transformers/trainer.py)를 함께 읽는다. PyTorch 기반 계약은 [`lr_scheduler.py`](https://github.com/pytorch/pytorch/blob/ba56102387ef21a3b04b357e5b183d48f0afefc7/torch/optim/lr_scheduler.py)와 [PyTorch optimizer 문서](https://pytorch.org/docs/stable/optim.html#how-to-adjust-learning-rate)에 고정한다. scaling-law 배경은 [Chinchilla 논문](https://arxiv.org/abs/2203.15556), gradient-noise 관점은 [An Empirical Model of Large-Batch Training](https://arxiv.org/abs/1812.06162)에 둔다.
 
 논문·API·채택 code commit은 서로 다른 증거다.
 
@@ -583,7 +583,7 @@ elastic dry-run은 작은 synthetic horizon으로 수행한다. resize 직전 ch
 
 **하나의 update를 여섯 개 시계로 재생한다**
 
-구체적인 사건을 놓고 보자. 네 rank가 각각 길이 2,048인 sequence 두 개를 받고, gradient accumulation을 네 번 수행한다. 겉으로 보이는 configured global batch는 (4\times2\times4=32) sequences다. 그러나 각 sequence에서 prompt와 padding을 제외한 loss token이 서로 다르면 optimization이 실제 평균한 분모는 32가 아니다. 첫 accumulation window의 rank별 valid token이 `(3100, 2980, 3250, 2670)`이라면 global valid-token batch는 12,000이다. 다음 window가 10,500이면 sequence batch는 같아도 gradient estimator의 통계적 무게가 달라진다.
+구체적인 사건을 놓고 보자. 네 rank가 각각 길이 2,048인 sequence 두 개를 받고, gradient accumulation을 네 번 수행한다. 겉으로 보이는 configured global batch는 $4\times2\times4=32$ sequences다. 그러나 각 sequence에서 prompt와 padding을 제외한 loss token이 서로 다르면 optimization이 실제 평균한 분모는 32가 아니다. 첫 accumulation window의 rank별 valid token이 `(3100, 2980, 3250, 2670)`이라면 global valid-token batch는 12,000이다. 다음 window가 10,500이면 sequence batch는 같아도 gradient estimator의 통계적 무게가 달라진다.
 
 이때 사건 원장을 여섯 열로 나눈다. `microbatch_id`는 forward를 호출할 때 증가한다. `backward_id`는 실제 backward가 끝났을 때 증가한다. `attempted_update`는 accumulation boundary에서 증가한다. `committed_update`는 nonfinite 검사, unscale, clipping과 optimizer step이 모두 성공했을 때만 증가한다. `consumed_token`은 data cursor가 영구 소비한 token을 센다. `scheduled_token`은 lr 곡선이 참조하는 token을 센다. 마지막 둘을 하나로 합칠 수 있는지는 overflow 때 data를 재사용하는 정책에 달렸다.
 
@@ -613,9 +613,9 @@ fixture의 첫 세 microbatch는 각각 2,900, 3,100, 2,700 valid token을 낸�
 
 학습률 곡선은 시간에 따른 scalar 장식이 아니다. gradient라는 noisy observation을 parameter 변화로 바꾸는 폐루프의 gain이다. optimizer moment, clipping, weight decay, loss scaling이 모두 effective gain을 바꾼다. 따라서 nominal lr만 비교하면 같은 제어 입력이라고 착각한다. layer별 update-to-weight ratio와 실제 parameter delta를 함께 보아야 한다.
 
-linear warmup의 단순식은 (\eta_t=\eta_{max}t/W)다. 하지만 (t=0)에서 첫 optimizer update가 0인지, scheduler를 먼저 advance해 (\eta_{max}/W)인지가 핵심이다. warmup 끝의 포함 관계도 구현마다 다르다. `t<W`와 `t\le W`는 한 step 차이지만 작은 run과 resume boundary에서는 분명한 차이를 만든다. 기대 수열을 `[0.0, .25, .5, .75, 1.0]`처럼 적고 “로그된 값”과 “적용된 값”을 구분한다.
+linear warmup의 단순식은 $\eta_t=\eta_{max}t/W$다. 하지만 $t=0$에서 첫 optimizer update가 0인지, scheduler를 먼저 advance해 $\eta_{max}/W$인지가 핵심이다. warmup 끝의 포함 관계도 구현마다 다르다. `t<W`와 `t\le W`는 한 step 차이지만 작은 run과 resume boundary에서는 분명한 차이를 만든다. 기대 수열을 `[0.0, .25, .5, .75, 1.0]`처럼 적고 “로그된 값”과 “적용된 값”을 구분한다.
 
-cosine decay는 흔히 (\eta(t)=\eta_{min}+\frac12(\eta_{max}-\eta_{min})(1+\cos(\pi p)))로 쓴다. 여기서 (p)의 분모가 전체 training step인지 warmup을 뺀 decay step인지 확인한다. endpoint를 포함하는지도 본다. restart가 있다면 cycle index와 현재 cycle 길이도 state다. WSD는 warmup-stable-decay 세 구간의 길이뿐 아니라 stable 구간에서 어떤 clock을 소비하는지가 중요하다.
+cosine decay는 흔히 $\eta(t)=\eta_{min}+\frac12(\eta_{max}-\eta_{min})(1+\cos(\pi p))$로 쓴다. 여기서 $p$의 분모가 전체 training step인지 warmup을 뺀 decay step인지 확인한다. endpoint를 포함하는지도 본다. restart가 있다면 cycle index와 현재 cycle 길이도 state다. WSD는 warmup-stable-decay 세 구간의 길이뿐 아니라 stable 구간에서 어떤 clock을 소비하는지가 중요하다.
 
 곡선의 면적은 누적 nominal lr의 근사다. horizon을 바꿀 때 현재 lr의 연속성만 보존하면 남은 면적이 크게 달라질 수 있다. 반대로 남은 면적을 보존하면 경계에서 lr jump가 생길 수 있다. migration에서는 연속 값, 연속 기울기, endpoint, 남은 면적 가운데 무엇을 우선했는지 적는다. 이것이 schedule 변경을 단순 config 수정이 아니라 수학적 계약 변경으로 보는 이유다.
 
@@ -631,7 +631,7 @@ curriculum이 sequence length를 2K에서 8K로 올리는 경계에서는 token/
 
 Adam의 bias correction은 초기 step에서 moment의 편향을 보정한다. warmup이 그와 겹치면 effective update는 nominal lr 곡선만으로 설명되지 않는다. beta를 바꾸면서 warmup을 유지하는 실험은 두 축을 동시에 바꾼다. Muon의 orthogonalization이나 matrix update가 일정 cadence로 일어나면 scheduler step과 algorithm-state step의 대응도 기록한다.
 
-decoupled weight decay의 한 step은 대략 (w\leftarrow(1-\eta_t\lambda)w-\eta_tu_t)다. lr schedule은 data gradient뿐 아니라 decay의 누적 세기도 바꾼다. 서로 다른 cosine horizon을 비교하면서 같은 weight decay coefficient를 사용해도 누적 shrinkage는 같지 않다. ​`sum(lr)`와 parameter-group별 `lambda`를 함께 원장에 넣고, no-decay group의 membership 변화도 checkpoint manifest에 기록한다.
+decoupled weight decay의 한 step은 대략 $w\leftarrow(1-\eta_t\lambda)w-\eta_tu_t$다. lr schedule은 data gradient뿐 아니라 decay의 누적 세기도 바꾼다. 서로 다른 cosine horizon을 비교하면서 같은 weight decay coefficient를 사용해도 누적 shrinkage는 같지 않다. ​`sum(lr)`와 parameter-group별 `lambda`를 함께 원장에 넣고, no-decay group의 membership 변화도 checkpoint manifest에 기록한다.
 
 clipping은 nonlinear gate다. batch를 키워 gradient distribution이 달라지면 clipping frequency가 변하고, nominal lr scaling이 실제 update scaling으로 이어지지 않을 수 있다. 각 실험에서 unclipped norm, clip coefficient, clipped update norm을 본다. clipping 임곗값을 batch와 함께 바꾸면 별 ablation이 필요하다.
 
@@ -645,7 +645,7 @@ critical batch는 config 표에 적힌 영구 상수가 아니다. 특정 checkp
 
 가장 먼저 비용 축을 고정한다. fixed-token 실험에서는 모든 후보가 같은 valid prediction token을 소비하고 validation loss 개선을 비교한다. 큰 batch는 update 수가 적다. fixed-update 실험에서는 update 수를 같게 하므로 큰 batch가 더 많은 compute를 쓴다. fixed-wall-time 실험에서는 hardware utilization과 통신이 결과에 들어온다. 이 세 실험은 서로 다른 질문에 답한다.
 
-동일 checkpoint에서 (M)개 microbatch gradient (g_i)를 얻으면 평균 gradient와 sample 간 변동을 추정할 수 있다. exact per-example gradient가 너무 비싸면 여러 독립 microbatch를 사용한다. layer별 (\|E[g]\|^2)와 (E[\|g-E[g]\|^2])를 구하고 estimator의 sample 수와 confidence interval을 남긴다. gradient clipping 전 값을 사용해야 clipping에 의해 noise가 숨지 않는다.
+동일 checkpoint에서 $M$개 microbatch gradient $g_i$를 얻으면 평균 gradient와 sample 간 변동을 추정할 수 있다. exact per-example gradient가 너무 비싸면 여러 독립 microbatch를 사용한다. layer별 $\|E[g]\|^2$와 $E[\|g-E[g]\|^2]$를 구하고 estimator의 sample 수와 confidence interval을 남긴다. gradient clipping 전 값을 사용해야 clipping에 의해 noise가 숨지 않는다.
 
 후보 batch는 local microbatch, accumulation, data-parallel degree의 조합으로 만든다. global batch가 같더라도 통신 빈도와 activation memory, dropout RNG, normalization이 달라질 수 있으므로 같은 통계 실험이라고 자동 간주하지 않는다. packing seed와 loss denominator를 고정하고 realized valid-token batch 분포를 보고한다.
 
@@ -867,7 +867,7 @@ schedule migration 후보는 세 가지다. 첫째, committed update curve를 �
 
 전환 전 global valid token이 update당 평균 48,000이고 100억 token이 남았다면 약 208,334 update가 필요하다. 전환 뒤 평균이 160,000이면 약 62,500 update다. 기존 update horizon을 유지하면 약 333억 token을 더 보게 된다. 반대로 token horizon을 보존하면 optimizer moment와 decay가 3분의 1 이하 update 안에 끝난다.
 
-현재 lr가 (2.0\times10^{-4}), 최소 lr가 (2.0\times10^{-5})이고 cosine progress가 0.4라고 하자. 새 token horizon에서 progress를 단순히 consumed/total로 다시 계산하면 현재 lr가 jump할 수 있다. 경계 lr를 고정한 새 cosine segment를 풀거나 phase offset을 구해야 한다. 값만 맞추면 derivative가 달라질 수 있으므로 첫 열 개 lr와 누적 면적을 비교한다.
+현재 lr가 $2.0\times10^{-4}$, 최소 lr가 $2.0\times10^{-5}$이고 cosine progress가 0.4라고 하자. 새 token horizon에서 progress를 단순히 consumed/total로 다시 계산하면 현재 lr가 jump할 수 있다. 경계 lr를 고정한 새 cosine segment를 풀거나 phase offset을 구해야 한다. 값만 맞추면 derivative가 달라질 수 있으므로 첫 열 개 lr와 누적 면적을 비교한다.
 
 global token을 유지하려고 accumulation을 줄이는 경우 committed update당 token은 비슷하지만 microbatch 수가 달라진다. optimizer/scheduler clock은 보존되기 쉽지만 gradient가 모이는 방식, pipeline bubble, communication frequency가 달라진다. dropout RNG와 sample grouping도 다르다. exact trajectory가 아니라 statistical continuation을 목표로 하고 고정 probe에서 tolerance를 정한다.
 

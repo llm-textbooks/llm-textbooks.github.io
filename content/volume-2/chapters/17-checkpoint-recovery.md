@@ -676,25 +676,25 @@ framework마다 state dict, planner, async finalize와 storage backend의 소유
 
 [`async_save`](https://github.com/pytorch/pytorch/blob/3691693263d2b66a68867e39b7449876844e06cf/torch/distributed/checkpoint/state_dict_saver.py#L221-L342)는 staging과 persistence를 분리한다. GPU tensor를 CPU 쪽 안정된 표현으로 옮기지 않은 채 background writer가 살아 있는 parameter를 읽으면 다음 optimizer step과 경합한다. 그 결과 하나의 shard 안에서도 일부 page는 step (t), 나머지는 (t+1)이 될 수 있다. checksum은 그렇게 만들어진 혼합 byte에 대해 정상일 수 있으므로 이 오류를 검출하지 못한다. 비동기화의 안전성은 hash가 아니라 snapshot ownership에서 나온다.
 
-실무에서는 세 시간을 따로 측정한다. (T_{stage})는 학습 stream과 동기화해 immutable host snapshot을 만드는 시간, (T_{persist})는 압축·직렬화·업로드 시간, (T_{finalize})는 모든 rank 결과를 확인하고 root manifest를 공개하는 시간이다. 학습이 숨길 수 있는 것은 주로 (T_{persist})다. (T_{stage})를 숨겼다고 주장하려면 copy-on-write나 별도 CUDA stream의 dependency가 실제로 다음 update와 충돌하지 않는다는 증거가 필요하다. host pinned-memory pool이 가득 차면 staging은 결국 학습을 막으므로 `bytes_in_flight`, queue depth, oldest snapshot age를 함께 관측한다.
+실무에서는 세 시간을 따로 측정한다. $T_{stage}$는 학습 stream과 동기화해 immutable host snapshot을 만드는 시간, $T_{persist}$는 압축·직렬화·업로드 시간, $T_{finalize}$는 모든 rank 결과를 확인하고 root manifest를 공개하는 시간이다. 학습이 숨길 수 있는 것은 주로 $T_{persist}$다. $T_{stage}$를 숨겼다고 주장하려면 copy-on-write나 별도 CUDA stream의 dependency가 실제로 다음 update와 충돌하지 않는다는 증거가 필요하다. host pinned-memory pool이 가득 차면 staging은 결국 학습을 막으므로 `bytes_in_flight`, queue depth, oldest snapshot age를 함께 관측한다.
 
 비동기 future의 성공도 commit 성공과 같지 않다. rank별 write future가 모두 성공한 뒤 coordinator metadata write가 실패할 수 있고, metadata는 써졌지만 catalog pointer 갱신이 실패할 수도 있다. 따라서 반환값은 적어도 `STAGED`, `SHARDS_DURABLE`, `ROOT_COMMITTED`, `CATALOG_VISIBLE`을 구분해야 한다. caller가 future 완료만 보고 이전 checkpoint를 삭제하면 root publish 실패 한 번으로 durable parent를 모두 잃는다.
 
 ### DCP fixture가 검증해야 할 불변식
 
-첫 fixture는 2-rank에서 저장한 (8\times8) tensor를 4-rank로 읽고, 각 rank의 local slice만 비교하는 데서 끝내지 않는다. 새 slice를 다시 모아 canonical FQN별 global tensor digest를 계산하고 원래 논리 digest와 비교한다. 둘째 fixture는 model parameter 순서를 바꾸되 FQN은 유지해 객체 순서에 의존하지 않는지 본다. 셋째는 같은 shape의 두 optimizer moment를 의도적으로 교환해 shape 검사만으로 의미 오류를 놓치는 negative control을 만든다.
+첫 fixture는 2-rank에서 저장한 $8\times8$ tensor를 4-rank로 읽고, 각 rank의 local slice만 비교하는 데서 끝내지 않는다. 새 slice를 다시 모아 canonical FQN별 global tensor digest를 계산하고 원래 논리 digest와 비교한다. 둘째 fixture는 model parameter 순서를 바꾸되 FQN은 유지해 객체 순서에 의존하지 않는지 본다. 셋째는 같은 shape의 두 optimizer moment를 의도적으로 교환해 shape 검사만으로 의미 오류를 놓치는 negative control을 만든다.
 
 이어 metadata가 참조하는 shard 하나를 삭제하고 load가 부분 초기화로 진행하지 않는지 확인한다. rank 하나가 write를 마친 뒤 finalize 전에 죽으면 root가 보이지 않아야 한다. 이전 root와 새 staging object가 함께 있을 때는 reader가 catalog가 가리킨 완전한 세대만 골라야 한다. 이 시험들은 정상 round trip보다 중요하다. 정상 경로는 serializer의 작동을 보이지만, 복구 시스템의 가치는 불완전 상태를 거부하는 데 있기 때문이다.
 
 ### DeepSpeed ZeRO checkpoint의 결합 지점을 찾는다
 
-DeepSpeed v0.19.5의 [`DeepSpeedEngine.save_checkpoint`](https://github.com/deepspeedai/DeepSpeed/blob/v0.19.5/deepspeed/runtime/engine.py#L4692-L4798)는 모든 process가 호출해야 한다. rank 0만 호출하면 다른 rank가 가진 ZeRO partition과 동기화 지점이 오지 않아 hang 또는 불완전 저장이 된다. 이 함수가 model state만 저장하는 단순 wrapper가 아닌 이유는 optimizer partition, lr scheduler, sparse 또는 frozen parameter 처리, client state와 tag publication을 한 checkpoint 세대로 맞춰야 하기 때문이다.
+DeepSpeed v0.19.5의 [`DeepSpeedEngine.save_checkpoint`](https://github.com/deepspeedai/DeepSpeed/blob/cf44300453eb0af79ed84ed8f1cb49d57478bd76/deepspeed/runtime/engine.py#L4692-L4798)는 모든 process가 호출해야 한다. rank 0만 호출하면 다른 rank가 가진 ZeRO partition과 동기화 지점이 오지 않아 hang 또는 불완전 저장이 된다. 이 함수가 model state만 저장하는 단순 wrapper가 아닌 이유는 optimizer partition, lr scheduler, sparse 또는 frozen parameter 처리, client state와 tag publication을 한 checkpoint 세대로 맞춰야 하기 때문이다.
 
 같은 tag를 쓴다는 것과 같은 generation을 완성했다는 것도 구분한다. DeepSpeed의 직접 테스트는 두 rank가 서로 다른 tag를 제시했을 때 `tag_validation=FAIL`이 `AssertionError`로 거부하는 경계를 닫는다. 그러나 같은 tag에 모든 rank가 도착했는지, 모든 shard가 durable한지, manifest와 object-store commit이 원자적으로 공개됐는지는 닫지 않는다. 이름 합의는 commit protocol의 필요조건일 뿐 충분조건이 아니다.
 
 ZeRO stage 2→3 또는 FSDP1→FSDP2 migration 시험은 source shard의 gap·overlap, optimizer moment와 master weight identity를 먼저 검사하고 target owner로 재분할한다. 이어 첫 update를 canonical reference와 비교한다. 저장 중 one-rank kill, missing/corrupt shard와 conditional commit race를 주입했을 때 reader는 last-good 또는 완전한 new generation 가운데 하나만 선택해야 한다. 정상 round-trip을 이 장애·migration 보장으로 확대하지 않는다.
 
-[`DeepSpeedEngine.load_checkpoint`](https://github.com/deepspeedai/DeepSpeed/blob/v0.19.5/deepspeed/runtime/engine.py#L4214-L4370)는 module·optimizer·scheduler·client state를 선택적으로 읽는 여러 분기를 가진다. `load_module_only`나 optimizer state 제외는 유용하지만, 이것을 resume이라 부르면 안 된다. weight만 이어받는 것은 warm start이고, scheduler와 sample cursor까지 복원하는 것은 continuation이다. API가 둘 다 load라는 이름을 쓰더라도 recovery report에서는 다른 등급으로 기록해야 한다.
+[`DeepSpeedEngine.load_checkpoint`](https://github.com/deepspeedai/DeepSpeed/blob/cf44300453eb0af79ed84ed8f1cb49d57478bd76/deepspeed/runtime/engine.py#L4214-L4370)는 module·optimizer·scheduler·client state를 선택적으로 읽는 여러 분기를 가진다. `load_module_only`나 optimizer state 제외는 유용하지만, 이것을 resume이라 부르면 안 된다. weight만 이어받는 것은 warm start이고, scheduler와 sample cursor까지 복원하는 것은 continuation이다. API가 둘 다 load라는 이름을 쓰더라도 recovery report에서는 다른 등급으로 기록해야 한다.
 
 ZeRO stage 3에서는 현재 engine의 parameter가 이미 partitioned 상태다. 저장 직후 같은 engine에 곧바로 full checkpoint를 읽는 경로가 성립하지 않는 경우가 생기는 까닭도 여기에 있다. load가 기대하는 pristine module과 실행 중 partition wrapper의 상태가 다르기 때문이다. 복구 fixture는 새 process group과 새 engine을 구성해 읽어야 하며, “저장한 process가 자기 파일을 다시 읽었다”는 시험으로 restart 가능성을 증명하지 않는다.
 
@@ -926,7 +926,7 @@ lazy load나 memory mapping은 startup을 줄여 보이지만 첫 training step�
 
 최소 실험 묶음은 정상 same-topology round trip, world-size 변화, TP·PP 변화, missing·truncated shard, finalize 전 kill, 두 writer race, catalog loss, 권한 오류, RNG·sampler 복구, optimizer moment swap과 schema migration을 포함한다. 각 실험은 예상 상태 전이와 예상 최초 오류를 실행 전에 선언한다. 단순히 “예외가 났다”가 아니라 올바른 계층이 올바른 checkpoint를 거부했는지 판정한다.
 
-성능 실험은 checkpoint byte 수와 (T_{stage}, T_{persist}, T_{finalize}), 학습 stall, restore read·reshard·apply·warmup 시간을 분리한다. 평균만 보지 않고 tail latency와 queue saturation을 본다. failure injection 중 마지막 committed checkpoint age가 어떻게 늘어나는지 측정하면 async queue가 처리율을 넘을 때의 실제 RPO를 알 수 있다.
+성능 실험은 checkpoint byte 수와 $T_{stage}, T_{persist}, T_{finalize}$, 학습 stall, restore read·reshard·apply·warmup 시간을 분리한다. 평균만 보지 않고 tail latency와 queue saturation을 본다. failure injection 중 마지막 committed checkpoint age가 어떻게 늘어나는지 측정하면 async queue가 처리율을 넘을 때의 실제 RPO를 알 수 있다.
 
 최종 제출물은 source revision과 함수 좌표, topology matrix, object-store semantics, failure event, manifest sample, first-step oracle과 recovery grade를 한 CheckpointID로 잇는다. upstream test는 구현 의도의 근거로 인용하고, 자신의 backend에서 실행한 실험 결과와 구분한다. 이 구분이 분명할 때 독자는 프레임워크 이름을 믿는 대신 어느 상태가 언제 durable해지고 어떤 실패에서 어떤 동일성까지 회복되는지를 스스로 검산할 수 있다.
 

@@ -202,7 +202,7 @@ telemetry exporter가 event를 잃었다고 효과가 사라진 것은 아니다
 
 ### 원전
 
-- [Temporal workflow execution timeouts](https://docs.temporal.io/workflow-execution/timeout)
+- [Temporal workflow execution timeouts](https://docs.temporal.io/encyclopedia/detecting-workflow-failures)
 - [Temporal workflow interface](https://github.com/temporalio/sdk-typescript/blob/1327f2d5ae77210555bbafc01fbdeaca3e9499eb/packages/workflow/src/workflow.ts#L254-L261)
 - [OpenTelemetry trace data model](https://opentelemetry.io/docs/specs/otel/trace/api/)
-- [Martin Kleppmann, event sourcing discussion](https://martin.kleppmann.com/2015/03/04/turning-the-database-inside-out-with-apache-samza.html)
+- [Martin Kleppmann, event sourcing discussion](https://martin.kleppmann.com/2015/03/04/turning-the-database-inside-out.html)

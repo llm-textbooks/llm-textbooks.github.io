@@ -48,6 +48,16 @@ Kubernetes Deployment controller도 객체를 채택하기 전에 cache가 아�
 
 공정성은 평균 지연이 아니라 tail과 거절 사유에서 드러난다. tenant A의 fan-out이 공유 verifier를 포화시켜 tenant B의 짧은 요청을 막는다면, B의 오류율이 낮아도 서비스는 격리되지 않았다. queue wait를 tenant·priority·stage별로 분해하고, provider 429와 local admission rejection을 같은 `error` 계열로 합치지 않는다.
 
+### tenant마다 모델의 성향이 다르면
+
+모델을 직접 서빙하면서 tenant별로 조향 프로필(요청마다 모델 내부의 값에 방향 벡터를 더하는 설정)을 두면, 위 표의 인증·데이터·효과 세 층에 새 항목이 생긴다. 프로필은 답의 성향을 바꾸는 **권한**이면서, 서버의 prefix cache에 흔적을 남기는 **데이터**다.
+
+- **고르는 권한.** 어느 프로필을 쓸지는 gateway가 인증된 tenant에서 정한다. 공개 도구 livectl은 요청 본문의 `lc_profile`로 프로필을 고르게 한다([README L217-L219](https://github.com/ziozzang/livectl/blob/e695b735c178cfb699b22fac8f5daeb0923b6641/README.md#L217-L219)). gateway가 이 필드를 지우거나 덮어쓰지 않으면 tenant A가 B의 프로필 이름을 적어 보낼 수 있다.
+- **바꾸는 권한.** 프로필을 등록·교체·삭제하고 생성 중인 요청을 조종하는 `/livectl/*` 주소에는 인증이 없다([README L442](https://github.com/ziozzang/livectl/blob/e695b735c178cfb699b22fac8f5daeb0923b6641/README.md#L442)). 추론 주소와 같은 port에 붙으므로 port 단위 NetworkPolicy로는 둘을 가르지 못한다. 앞단에서 경로별로 막고, 관리자 인증을 거친 호출만 통과시키며, 누가 어떤 내용 요약의 프로필로 바꿨는지 audit ledger에 남긴다.
+- **섞이지 않을 데이터.** 프로필마다 KV 이름공간을 나누면 조향된 상태가 다른 프로필로 새지 않는다. 이것은 correctness의 경계이지 tenant의 경계가 아니다. 같은 프로필을 쓰는 두 tenant는 여전히 prefix를 나눠 쓰고, 응답 시간의 차이로 상대의 prompt를 짐작할 수 있다. 공유를 금하려면 tenant별 salt를 gateway가 함께 붙인다.
+
+프로필 교체는 배포와 같은 변경이다. 실행 중인 Run이 어느 내용으로 답했는지 나중에 가릴 수 있도록, 이름이 아니라 내용 요약을 정책 revision과 나란히 기록한다. 이름공간의 유도와 시험은 [1권의 prefix sharing 장](/books/volume-1/chapters/35-prefix-sharing-hash-partial-block/) 마지막 절에 있다.
+
 ## 35.3 배포 전 계약: identity, budget, cancellation
 
 새 release를 올릴 때 다음의 세 질문에 답할 수 있어야 한다.

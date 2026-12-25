@@ -272,13 +272,13 @@ row 수 대신 pair graph, annotator agreement, near-tie와 group split이 제�
 
 앞의 논의를 실제 판단으로 이어 주는 다음 항목은 ‘무엇을 관측했고 무엇을 추론했는가’이다. 한 쌍의 응답에서 왼쪽을 골랐다는 기록은 “왼쪽이 보편적으로 더 좋다”는 사실이 아니다. 특정 프롬프트, 특정 표시 순서, 특정 지침, 특정 주석자, 특정 시각 아래에서 발생한 한 번의 관측이다. 따라서 원시 행에는 `prompt_id`, 두 응답의 불변 해시, 표시 순서, 주석 지침 revision, 주석자 집단, 선택·동률·기권, 소요 시간, 품질 경고를 함께 남겨야 한다. 이 필드가 없으면 모델이 무엇을 배웠는지보다 먼저 데이터가 무엇을 측정했는지 알 수 없다. 왜 이 구분이 중요한가. 선호 모델의 오차는 최적화 오차와 측정 오차가 합쳐진 결과인데, 측정 장치를 기록하지 않으면 둘을 분리할 수 없기 때문이다.
 
-Bradley–Terry 모형은 두 잠재 점수의 차이를 로짓으로 사용한다. 응답 (a,b)의 보상을 각각 (r_a,r_b)라 하면 (P(a\succ b)=\sigma(r_a-r_b))이다. 두 점수에 같은 상수 (c)를 더해도 확률은 변하지 않는다. 따라서 절대 영점은 식별되지 않고 차이만 식별된다. 이것은 수학적 사소함이 아니라 운영 계약이다. 서로 따로 학습한 reward model의 평균 점수를 직접 비교하거나 “지난달 2.1에서 이번 달 3.0으로 상승했다”고 말하면 안 된다. 같은 anchor set에서 차이, 순위, calibration curve를 비교해야 한다.
+Bradley–Terry 모형은 두 잠재 점수의 차이를 로짓으로 사용한다. 응답 $a,b$의 보상을 각각 $r_a,r_b$라 하면 $P(a\succ b)=\sigma(r_a-r_b)$이다. 두 점수에 같은 상수 $c$를 더해도 확률은 변하지 않는다. 따라서 절대 영점은 식별되지 않고 차이만 식별된다. 이것은 수학적 사소함이 아니라 운영 계약이다. 서로 따로 학습한 reward model의 평균 점수를 직접 비교하거나 “지난달 2.1에서 이번 달 3.0으로 상승했다”고 말하면 안 된다. 같은 anchor set에서 차이, 순위, calibration curve를 비교해야 한다.
 
 동률을 강제로 승패로 바꾸면 애매한 영역의 기울기가 거짓으로 커진다. 기권을 버리면 난도가 높은 표본이 선택적으로 사라진다. 소요 시간이 지나치게 짧은 표본만 제거해도 쉬운 비교와 긴 비교의 비율이 달라진다. 그러므로 정제 전후에 길이, 도메인, 안전 범주, 언어, 난도, 동률률, 기권률을 교차표로 남긴다. 실험은 단순하다. 같은 학습 설정으로 `tie_drop`, `tie_soft`, `tie_separate` 세 데이터 버전을 만들고, 승률뿐 아니라 calibration과 길이 조건부 승률을 비교한다. 차이가 크다면 손실 함수보다 레이블 정책이 더 큰 레버였다는 뜻이다.
 
 측정자의 오차까지 포함한 다음 판정 항목은 ‘주석자 효과를 평균으로 지우지 않는다’이다. 주석자 간 불일치는 잡음만이 아니다. 유용성·간결성·안전성 사이의 실제 가치 충돌일 수 있다. 전체 다수결 하나로 압축하기 전에 주석자별 선택률, 위치 편향, 길이 편향, 범주별 합의율을 계산한다. 같은 응답 쌍을 좌우만 뒤집어 재제시하는 대조군은 위치 편향을 측정한다. 의미를 보존한 채 표현만 길게 늘린 응답을 섞는 대조군은 장황함 편향을 측정한다. 정답을 유지하면서 자신감 표현만 바꾼 쌍은 문체 shortcut을 드러낸다.
 
-주석자 (u)마다 절편 (b_u), 길이 민감도 (\lambda_u)를 둔 확장 모형을 생각할 수 있다. 로짓을 (r_a-r_b+b_u+\lambda_u(\ell_a-\ell_b))로 쓰면 관측된 선택이 내용 차이와 주석자 성향으로 분해된다. 반드시 이 모형을 배포할 필요는 없다. 중요한 것은 진단 시 이 분해를 해 보는 것이다. 주석자 효과를 넣었을 때 응답 보상 순위가 크게 바뀐다면 원래 reward head가 사람의 공통 선호보다 표본 구성과 주석자 배치를 학습했을 가능성이 있다.
+주석자 $u$마다 절편 $b_u$, 길이 민감도 $\lambda_u$를 둔 확장 모형을 생각할 수 있다. 로짓을 $r_a-r_b+b_u+\lambda_u(\ell_a-\ell_b)$로 쓰면 관측된 선택이 내용 차이와 주석자 성향으로 분해된다. 반드시 이 모형을 배포할 필요는 없다. 중요한 것은 진단 시 이 분해를 해 보는 것이다. 주석자 효과를 넣었을 때 응답 보상 순위가 크게 바뀐다면 원래 reward head가 사람의 공통 선호보다 표본 구성과 주석자 배치를 학습했을 가능성이 있다.
 
 데이터 분할도 pair 행 단위로 무작위 수행하면 누출된다. 같은 prompt에서 파생한 응답들이 train과 evaluation으로 갈라지면 모델은 프롬프트의 난도나 답안 어휘를 기억해 높은 점수를 얻는다. 최소 분할 단위는 `prompt_id`이며, 합성 계보가 있으면 원본 문제군까지 묶는다. 모델 family나 생성 checkpoint가 shortcut이 되는지 확인하려면 생성기 조합을 기준으로도 holdout을 만든다. “A 모델 답변 대 B 모델 답변”만 반복된 데이터에서는 reward model이 품질 대신 생성기 지문을 알아볼 수 있다.
 
@@ -298,7 +298,7 @@ reward head/backbone의 scalar 경로와 DPO 계열의 policy/reference 상대 �
 
 간단한 수치 실험을 만든다. reward가 `[[-1,2,0.5]]`, pair가 `(0,1),(2,1)`, 두 번째 후보가 두 번 선택되었다고 하자. 로짓은 각각 (3,1.5)이고 손실은 `softplus(-3)`과 `softplus(-1.5)`의 평균이다. 후보 순서를 뒤집고 `choice`도 뒤집었을 때 손실이 같아야 한다. padding만 늘렸을 때 reward가 같아야 한다. 동일 후보를 비교하면 로짓 0, 선택 확률 0.5가 되어야 한다. 이 세 metamorphic test는 전체 학습을 실행하지 않고도 pooling·인덱스·부호 버그를 잡는다.
 
-동일한 입력 위에서 비교할 다음 구현 항목은 ‘reward head의 위치와 용량’이다. decoder-only 모델의 scalar head는 보통 마지막 유효 token hidden state (h_T\in\mathbb{R}^d)에 (w^Th_T+b)를 적용한다. “마지막 token 하나만 본다”는 말은 앞 token을 무시한다는 뜻이 아니다. causal attention을 통과한 (h_T)가 앞 문맥을 요약한다. 다만 긴 응답에서 정보가 마지막 상태에 충분히 보존된다는 가정이 들어간다. tokenwise value head, 평균 pooling, EOS 전용 token은 서로 다른 귀납 편향을 가진다. 어느 방식을 선택했는지 model card와 checkpoint schema에 기록해야 한다.
+동일한 입력 위에서 비교할 다음 구현 항목은 ‘reward head의 위치와 용량’이다. decoder-only 모델의 scalar head는 보통 마지막 유효 token hidden state $h_T\in\mathbb{R}^d$에 $w^Th_T+b$를 적용한다. “마지막 token 하나만 본다”는 말은 앞 token을 무시한다는 뜻이 아니다. causal attention을 통과한 $h_T$가 앞 문맥을 요약한다. 다만 긴 응답에서 정보가 마지막 상태에 충분히 보존된다는 가정이 들어간다. tokenwise value head, 평균 pooling, EOS 전용 token은 서로 다른 귀납 편향을 가진다. 어느 방식을 선택했는지 model card와 checkpoint schema에 기록해야 한다.
 
 head만 학습하면 기반 표현을 보존하고 비용이 작지만 새로운 안전 범주나 미세한 사실성 판단을 표현하지 못할 수 있다. 전 층을 학습하면 적응력은 커지지만 shortcut과 catastrophic drift 위험도 커진다. LoRA를 reward model에 적용할 때도 target module 목록과 head 학습 여부를 따로 기록한다. head를 저장하지 않은 adapter checkpoint는 load는 성공해도 무작위 보상을 낼 수 있다. 인수 시험에는 checkpoint를 새 프로세스에 로드한 뒤 고정 pair의 score difference를 비교하는 항목이 반드시 있어야 한다.
 
@@ -310,7 +310,7 @@ margin이 계속 커지면서 evaluation NLL이 악화되면 과신이다. train
 
 ### DPO를 두 정책의 상대 변화로 해부한다
 
-식과 숫자로 확인할 다음 검산 항목은 ‘이중 로그비의 의미’이다. DPO 로짓은 대략 (z=\beta[(\log\pi_\theta(y_w|x)-\log\pi_{ref}(y_w|x))-(\log\pi_\theta(y_l|x)-\log\pi_{ref}(y_l|x))])이다. 첫 괄호는 정책이 기준보다 chosen을 얼마나 더 지지하는지, 둘째는 rejected를 얼마나 더 지지하는지 나타낸다. 두 괄호의 차이가 양수여야 chosen 쪽 상대 변화가 더 크다. chosen 확률이 올랐더라도 rejected가 더 많이 올랐다면 (z)는 음수가 될 수 있다. 이것이 DPO를 단순한 chosen SFT로 이해하면 안 되는 이유다.
+식과 숫자로 확인할 다음 검산 항목은 ‘이중 로그비의 의미’이다. DPO 로짓은 대략 $z=\beta[(\log\pi_\theta(y_w|x)-\log\pi_{ref}(y_w|x))-(\log\pi_\theta(y_l|x)-\log\pi_{ref}(y_l|x))]$이다. 첫 괄호는 정책이 기준보다 chosen을 얼마나 더 지지하는지, 둘째는 rejected를 얼마나 더 지지하는지 나타낸다. 두 괄호의 차이가 양수여야 chosen 쪽 상대 변화가 더 크다. chosen 확률이 올랐더라도 rejected가 더 많이 올랐다면 $z$는 음수가 될 수 있다. 이것이 DPO를 단순한 chosen SFT로 이해하면 안 되는 이유다.
 
 고정 revision `30717ddae735365de756ee2085191b491a71788d`의 `sources/training-alpaca-farm/src/alpaca_farm/rl/dpo_trainer.py:18`을 따라가면 이 구조가 그대로 드러난다. 33~47행은 policy와 reference 각각 chosen/rejected의 token cross entropy를 합해 sequence log-prob를 만든다. 49행은 두 로그비의 차이에 `beta`를 곱하고, 50행은 `-logsigmoid` 평균을 취한다. 36행과 각 logits의 `[..., :-1, :]`는 causal LM의 한 token shift 계약이다. 이 한 칸이 어긋나면 손실은 내려가도 엉뚱한 token을 학습한다.
 
@@ -338,7 +338,7 @@ KTO에서 긍정 90%, 부정 10%인 데이터를 그대로 넣고 전체 평균�
 
 SimPO의 reference 제거는 “기준이 없다”는 뜻이 아니다. 초기 checkpoint, SFT 항, 길이 정규화, margin, early stopping이 암묵적 기준 역할을 한다. reference FLOP가 사라져도 policy drift를 측정하기 위한 고정 reference evaluation은 남겨두는 편이 안전하다. 학습 경로의 비용과 평가 경로의 진단 가치를 분리해서 생각해야 한다.
 
-앞의 논의를 실제 판단으로 이어 주는 다음 항목은 ‘한 골든 배치로 네 목적함수를 대조한다’이다. 골든 배치에는 prompt 두 개, 각 chosen/rejected, token mask, policy와 reference의 per-token log-prob를 직접 적는다. 첫 pair는 chosen이 짧고 명확하며, 둘째는 chosen이 길지만 안전하다. 각 objective의 scalar loss뿐 아니라 pair별 contribution, token 분모, gradient 부호를 계산한다. 유한차분으로 chosen의 특정 token logit을 (\epsilon)만큼 올렸을 때 loss가 내려가는지 확인한다. rejected token을 올렸을 때는 반대여야 한다.
+앞의 논의를 실제 판단으로 이어 주는 다음 항목은 ‘한 골든 배치로 네 목적함수를 대조한다’이다. 골든 배치에는 prompt 두 개, 각 chosen/rejected, token mask, policy와 reference의 per-token log-prob를 직접 적는다. 첫 pair는 chosen이 짧고 명확하며, 둘째는 chosen이 길지만 안전하다. 각 objective의 scalar loss뿐 아니라 pair별 contribution, token 분모, gradient 부호를 계산한다. 유한차분으로 chosen의 특정 token logit을 $\epsilon$만큼 올렸을 때 loss가 내려가는지 확인한다. rejected token을 올렸을 때는 반대여야 한다.
 
 metamorphic test도 넣는다. chosen과 rejected를 교환하고 label을 교환하면 일관된 대칭을 보여야 한다. 두 응답 뒤에 동일한 masked padding을 붙여도 결과가 같아야 한다. reference와 policy를 같게 두면 DPO 로그비가 0에서 시작해야 한다. duplicate pair를 두 번 넣었을 때 `mean` loss는 같고 `sum` loss는 두 배여야 한다. 이 시험은 학습 성공률보다 강한 구현 증거다.
 
@@ -420,7 +420,7 @@ gradient는 경계에서 멀리 올바르게 분류된 pair보다 경계를 넘�
 
 prompt마다 후보 그래프의 정점 수, 간선 수, component 수, degree 분포를 계산한다. 한 강한 후보가 모든 약한 후보와만 비교되는 별 모양에서는 중간 후보끼리 순서를 알기 어렵다. active sampling은 불확실한 경계뿐 아니라 그래프 연결성을 개선하도록 설계할 수 있다. 다만 서로 다른 prompt의 reward를 직접 비교하는 것이 목적이 아니라면 prompt 간 bridge를 억지로 만들 필요는 없다.
 
-순환 선호 (a\succ b, b\succ c, c\succ a)는 반드시 오류가 아니다. 다차원 가치가 한 scalar로 압축될 때 생길 수 있다. 정확성, 안전성, 간결성 가중치가 상황마다 달라지면 전이성이 깨진다. 순환률을 주석자와 도메인별로 측정하고, 사유 코드를 활용해 다중 head 또는 조건부 reward가 필요한지 판단한다. scalar reward 하나가 모든 인간 가치를 완전 순서로 만들 것이라는 가정 자체를 검토해야 한다.
+순환 선호 $a\succ b, b\succ c, c\succ a$는 반드시 오류가 아니다. 다차원 가치가 한 scalar로 압축될 때 생길 수 있다. 정확성, 안전성, 간결성 가중치가 상황마다 달라지면 전이성이 깨진다. 순환률을 주석자와 도메인별로 측정하고, 사유 코드를 활용해 다중 head 또는 조건부 reward가 필요한지 판단한다. scalar reward 하나가 모든 인간 가치를 완전 순서로 만들 것이라는 가정 자체를 검토해야 한다.
 
 측정자의 오차까지 포함한 다음 판정 항목은 ‘유효 표본 수와 상관된 주석’이다. 같은 prompt에서 파생된 pair 열 개는 독립 표본 열 개가 아니다. 후보와 주석자, 생성기가 공유되어 오차가 상관된다. confidence interval을 pair 단위 bootstrap으로 만들면 지나치게 좁아질 수 있다. prompt family 또는 원본 task를 cluster로 삼아 bootstrap한다. 여러 주석자의 반복 판단은 주석자도 cluster 축으로 고려한다.
 
@@ -1462,7 +1462,7 @@ annotation latency와 throughput도 품질 signal이다. 비정상적으로 짧�
 
 동일한 입력 위에서 비교할 다음 구현 항목은 ‘tie와 disagreement를 objective에 넣는 네 가지 방법’이다. tie를 삭제하면 쉬운 binary pair 비율은 높아지지만 실제 indifference 영역을 잃는다. 첫 방법은 tie를 학습에서 제외하고 evaluation에만 보존하는 것이다. 구현은 단순하지만 어떤 prompt와 slice에서 tie가 많았는지 report해야 한다. 둘째는 같은 pair를 양 방향으로 절반 weight씩 넣어 Bradley–Terry 확률을 0.5 쪽으로 민다. accidental duplicate와 구별할 TieID가 필요하다.
 
-셋째는 soft preference target (q\in[0,1])를 사용해 `-q log σ(Δr) -(1-q) log σ(-Δr)`를 최소화한다. annotator vote fraction을 q로 쓸 수 있지만 동일한 3:2 vote와 300:200 vote의 불확실성은 다르다. vote 수, annotator dependence와 smoothing prior를 함께 보존한다. 넷째는 Davidson류 tie outcome처럼 별도 tie propensity를 가진 확률 model을 쓸 수 있다. 이 경우 binary Bradley–Terry와 동일한 objective라고 부르면 안 된다.
+셋째는 soft preference target $q\in[0,1]$를 사용해 `-q log σ(Δr) -(1-q) log σ(-Δr)`를 최소화한다. annotator vote fraction을 q로 쓸 수 있지만 동일한 3:2 vote와 300:200 vote의 불확실성은 다르다. vote 수, annotator dependence와 smoothing prior를 함께 보존한다. 넷째는 Davidson류 tie outcome처럼 별도 tie propensity를 가진 확률 model을 쓸 수 있다. 이 경우 binary Bradley–Terry와 동일한 objective라고 부르면 안 된다.
 
 annotator disagreement를 단일 soft label로 압축하면 가치 다원성과 측정 noise를 구분하기 어렵다. annotator cohort 또는 rubric axis별 posterior를 보존하고 model prediction과 비교한다. 전문 지식이 필요한 coding·medical slice는 general annotator와 expert annotator를 따로 평가한다. 최종 product policy가 어느 cohort를 어떤 weight로 반영했는지 명시한다.
 
@@ -1480,7 +1480,7 @@ presentation bias에는 Markdown heading, bullet 수, citation 모양, 자신감
 
 training에서는 inverse propensity weighting을 고려할 수 있지만 propensity가 작으면 variance가 폭증한다. clipping threshold와 effective sample size를 기록하고 unweighted 결과와 함께 본다. 더 안전한 접근은 수집 단계에서 randomization과 균형을 확보하는 것이다. bias correction이 지나치게 큰 weight 몇 개에 학습을 맡기지 않게 한다.
 
-동일한 입력 위에서 비교할 다음 구현 항목은 ‘Bradley–Terry reward model의 식별성과 정규화를 해부한다’이다. 한 prompt의 chosen reward를 (r_w), rejected를 (r_l)라 하면 pair likelihood는 (\sigma(r_w-r_l))이다. 모든 reward에 같은 상수 c를 더해도 차이는 변하지 않으므로 location은 식별되지 않는다. pair graph가 disconnected라면 component마다 독립적인 상수 자유도가 생긴다. 서로 다른 component의 raw reward를 직접 비교하는 것은 더 위험하다.
+동일한 입력 위에서 비교할 다음 구현 항목은 ‘Bradley–Terry reward model의 식별성과 정규화를 해부한다’이다. 한 prompt의 chosen reward를 $r_w$, rejected를 $r_l$라 하면 pair likelihood는 $\sigma(r_w-r_l)$이다. 모든 reward에 같은 상수 c를 더해도 차이는 변하지 않으므로 location은 식별되지 않는다. pair graph가 disconnected라면 component마다 독립적인 상수 자유도가 생긴다. 서로 다른 component의 raw reward를 직접 비교하는 것은 더 위험하다.
 
 separable pair에서는 reward margin이 무한히 커져도 likelihood가 좋아질 수 있다. weight decay, reward magnitude penalty, early stopping 또는 prior가 scale을 사실상 정한다. regularizer coefficient와 적용 대상이 reward 의미의 일부다. chosen/rejected accuracy가 같아도 margin distribution과 downstream RL gradient scale은 크게 다를 수 있다.
 
@@ -1502,7 +1502,7 @@ online 사용에서는 policy가 reward의 training distribution을 떠나므로
 
 측정자의 오차까지 포함한 다음 판정 항목은 ‘ensemble과 uncertainty를 운영 가능한 signal로 만든다’이다. reward ensemble은 같은 data와 initialization만 다른 model 여러 개를 평균내는 것으로 끝나지 않는다. bootstrap dataset, architecture, annotator cohort와 training seed를 어떻게 달리했는지에 따라 disagreement 의미가 달라진다. 모든 member가 같은 shortcut을 배웠다면 분산이 낮아도 틀릴 수 있다. counterfactual exploit set과 OOD set을 함께 평가한다.
 
-한 pair의 member별 margin (Δr_m), 평균, variance와 preference probability를 저장한다. reward 절대 shift가 member마다 다를 수 있으므로 raw scalar variance보다 margin variance가 의미 있다. scale도 다르면 calibrated probability 또는 standardized margin을 비교한다. ensemble aggregation 전 각 member의 calibration revision을 고정한다.
+한 pair의 member별 margin $Δr_m$, 평균, variance와 preference probability를 저장한다. reward 절대 shift가 member마다 다를 수 있으므로 raw scalar variance보다 margin variance가 의미 있다. scale도 다르면 calibrated probability 또는 standardized margin을 비교한다. ensemble aggregation 전 각 member의 calibration revision을 고정한다.
 
 uncertainty를 active sampling에 쓸 때 높은 분산 item만 고르면 annotation하기 어려운 애매한 prompt에 몰릴 수 있다. coverage rarity, expected policy visitation, human disagreement와 safety severity를 함께 score한다. acquisition function과 threshold가 이후 dataset distribution을 바꾸므로 DatasetRevision의 lineage에 넣는다.
 
@@ -1514,17 +1514,17 @@ member failure와 rollout service 배포도 상태다. 일부 member timeout 때
 
 이 절은 token statistic과 objective 분기에서 시작해 OpenRLHF·Transformers 실행, checkpoint, 행동 평가와 golden preference run까지 실제 구현 증거를 잇는다.
 
-prompt token이 (x_0,\ldots,x_{p-1}), completion이 (y_0,\ldots,y_{n-1})라면 causal model은 각 token을 직전 prefix에서 예측한다. concatenated input의 label position p가 첫 completion token이라면 logit index p-1에서 (y_0)의 log probability를 gather한다. 구현은 logits `[:, :-1]`, labels `[:, 1:]`로 shift한 뒤 shifted completion mask를 적용해야 한다.
+prompt token이 $x_0,\ldots,x_{p-1}$, completion이 $y_0,\ldots,y_{n-1}$라면 causal model은 각 token을 직전 prefix에서 예측한다. concatenated input의 label position p가 첫 completion token이라면 logit index p-1에서 $y_0$의 log probability를 gather한다. 구현은 logits `[:, :-1]`, labels `[:, 1:]`로 shift한 뒤 shifted completion mask를 적용해야 한다.
 
 chat template가 assistant role marker를 completion 시작 앞에 붙일 때 그 marker를 prompt에 둘지 response에 둘지 objective가 달라진다. EOS를 response score에 포함할지도 고정한다. chosen과 rejected의 prompt tokenization이 완전히 같은지 checksum으로 검사한다. template rendering을 각 response와 별도로 한 뒤 prompt prefix가 달라지면 common-prefix assumption과 cache가 깨진다.
 
-sequence sum은 (L(y)=\sum_t m_t\log π(y_t|x,y_{<t}))이고 valid token count는 (N=\sum_t m_t)다. mean score는 L/N이다. N=0 row는 clamp해 0으로 만들지 말고 invalid로 거부한다. truncation이 completion을 모두 제거하거나 assistant marker만 남기는 경우를 fixture에 넣는다. padding token이 EOS와 같은 ID여도 attention mask와 response boundary로 실제 EOS를 구분한다.
+sequence sum은 $L(y)=\sum_t m_t\log π(y_t|x,y_{<t})$이고 valid token count는 $N=\sum_t m_t$다. mean score는 L/N이다. N=0 row는 clamp해 0으로 만들지 말고 invalid로 거부한다. truncation이 completion을 모두 제거하거나 assistant marker만 남기는 경우를 fixture에 넣는다. padding token이 EOS와 같은 ID여도 attention mask와 response boundary로 실제 EOS를 구분한다.
 
 vocabulary parallel model에서는 target token logit의 global normalization이 필요하다. rank-local softmax에서 target shard logit만 gather하면 틀린다. global max와 exp sum을 collective로 계산하거나 framework의 parallel cross entropy를 사용한다. chosen·rejected token sum과 valid count의 dtype도 기록한다. fp16 누적은 긴 sequence에서 error가 커질 수 있어 fp32 accumulator를 검토한다.
 
 golden fixture는 5개 token과 작은 vocabulary의 명시적 logits를 사용한다. prompt 길이, response 길이, padding side, EOS와 truncation을 손으로 계산한다. gather된 per-token logp, mask, sum, count와 objective margin을 모두 assert한다. 최종 loss만 맞으면 prompt leakage와 우연한 cancellation을 놓칠 수 있다.
 
-식과 숫자로 확인할 다음 검산 항목은 ‘beta·reference·label smoothing의 기하를 분리한다’이다. DPO logit을 (z=β[(L^θ_w-L^{ref}_w)-(L^θ_l-L^{ref}_l)])라 하면 beta는 x축을 재척도화한다. sigmoid loss의 z에 대한 gradient는 `σ(z)-1`이고 policy log-ratio에 대한 gradient는 beta가 곱해진다. 따라서 beta는 같은 margin에서 gradient 크기와 saturation 위치를 동시에 바꾼다. learning rate와 역할이 같지 않다.
+식과 숫자로 확인할 다음 검산 항목은 ‘beta·reference·label smoothing의 기하를 분리한다’이다. DPO logit을 $z=β[(L^θ_w-L^{ref}_w)-(L^θ_l-L^{ref}_l)]$라 하면 beta는 x축을 재척도화한다. sigmoid loss의 z에 대한 gradient는 `σ(z)-1`이고 policy log-ratio에 대한 gradient는 beta가 곱해진다. 따라서 beta는 같은 margin에서 gradient 크기와 saturation 위치를 동시에 바꾼다. learning rate와 역할이 같지 않다.
 
 reference는 chosen과 rejected의 base difficulty 차이를 제거하는 anchor다. policy가 reference보다 어느 response를 상대적으로 더 올렸는지 본다. reference가 너무 약하거나 training candidate distribution과 다르면 margin 해석이 달라진다. policy와 reference tokenizer·template·truncation이 같지 않으면 두 log probability가 같은 event를 측정하지 않는다.
 
@@ -1608,7 +1608,7 @@ cache는 RewardRevision, preprocessing, exact token digest, mask와 scoring mode
 
 vocabulary parallel에서는 global max와 denominator 합이 필요하다. sequence parallel에서는 response mask와 token ownership을 모은 뒤 loss를 계산하거나 분산 numerator를 정확히 합쳐야 한다. pipeline parallel의 마지막 stage만 logits를 가진다면 pair metadata와 denominator가 그 stage까지 동일 순서로 전달되어야 한다. microbatch schedule reorder에서 PairID를 position으로만 연결하지 않는다.
 
-DP global loss는 (\sum_i w_i\ell_i/\sum_iw_i)다. rank별 local mean을 world size로 평균하는 식은 valid row 수가 다를 때 틀린다. gradient accumulation도 전체 window의 numerator와 denominator 계약을 유지한다. 구현이 microbatch mean gradient를 누적한다면 microbatch 크기 비례 scaling이 필요한지 검산한다.
+DP global loss는 $\sum_i w_i\ell_i/\sum_iw_i$다. rank별 local mean을 world size로 평균하는 식은 valid row 수가 다를 때 틀린다. gradient accumulation도 전체 window의 numerator와 denominator 계약을 유지한다. 구현이 microbatch mean gradient를 누적한다면 microbatch 크기 비례 scaling이 필요한지 검산한다.
 
 gradient clipping은 global norm의 reduction dtype과 shard coverage를 확인한다. overflow로 update가 skip되면 consumed pair ledger, scheduler와 reference cache cursor를 어떻게 처리하는지 정한다. pair를 replay하면 stochastic dropout과 data augmentation RNG도 되돌려야 exact parity가 난다. 그렇지 않으면 at-least-once data policy로 명시한다.
 
@@ -1865,10 +1865,10 @@ if self.ld_alpha is None:
 
 함수의 다음 상태는 `logps.chunk(2, dim=0)`으로 `[B]` chosen/rejected를 회수하고, 같은 mask와 label로 reference `[B]` 두 개를 계산하는 것이다. 각 pair `i`에 대해
 
-```math
+$$
 r_i^+=\log\pi_\theta(y_i^+|x_i)-\log\pi_{\rm ref}(y_i^+|x_i),\qquad
 r_i^-=\log\pi_\theta(y_i^-|x_i)-\log\pi_{\rm ref}(y_i^-|x_i)
-```
+$$
 
 를 만든 뒤 standard reverse-KL DPO는 `delta_score=r_i^+-r_i^-`, `loss_i=-logsigmoid(beta*delta_score)`를 택한다(`1426-1465`). 논문의 `log πθ/πref`가 코드의 `chosen_logratios`이고, chosen-minus-rejected 괄호 전체가 `delta_score`다. `beta`는 token score를 만드는 곳이 아니라 pair margin을 sigmoid에 넣기 직전에 곱한다. 그래서 reference cache나 pair 순서가 틀린 상태에서 `beta`를 조정하는 것은 잘못된 좌표를 더 세게 확대하는 일이다.
 

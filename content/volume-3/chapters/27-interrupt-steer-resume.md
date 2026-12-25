@@ -56,7 +56,7 @@ node():
 
 이 네 정책은 모두 구현 가능하지만 결과가 다르다. `steer_seq`를 단조 증가시키고, tool proposal에는 자신이 읽은 `context_revision`을 붙인다. scheduler는 proposal을 dispatch하기 직전 현재 revision과 비교한다. mismatch이면 old proposal을 실행하지 않고 `superseded`로 남긴다. 이 한 줄의 compare가 없으면 새 제약은 transcript에만 있고 old action은 여전히 queue에서 출발한다.
 
-pi의 공개 extension surface는 stream 중 `steer`와 `followUp`, abort 뒤 idle 대기를 구분해 보여 준다. [pi mono repository](https://github.com/badlogic/pi-mono/blob/2e3ca0d67d321a71e51d11655ee1c6a04c6ce31f/packages/coding-agent/src/core/agent.ts#L1-L280)는 입력 lifecycle을 읽을 수 있는 출발점이다. example extension의 command gate를 host 전체의 permission guarantee로 일반화해서는 안 된다.
+pi의 공개 extension surface는 stream 중 `steer`와 `followUp`, abort 뒤 idle 대기를 구분해 보여 준다. [pi mono repository](https://github.com/badlogic/pi-mono/blob/853a80d26c90a14c1886f0ebb8ffaae133ca2185/packages/agent/src/agent.ts#L283-L332)는 입력 lifecycle을 읽을 수 있는 출발점이다. example extension의 command gate를 host 전체의 permission guarantee로 일반화해서는 안 된다.
 
 ## 27.4 cancellation은 신호이고 receipt는 사실이다
 
@@ -153,7 +153,7 @@ R_{work}=\sum_i w_i\,\mathbf{1}[start_i>t_c],\qquad
 R_{effect}=\sum_j cost_j\,\mathbf{1}[commit_j>t_c].
 $$
 
-(R_{work})는 낭비된 compute·tool call, (R_{effect})는 취소 뒤 실제로 적용된 외부 변화다. 이미 receiver가 commit한 일을 늦게 관측했다면 `commit_j`는 receiver 시각 또는 sequence로 판정한다. local span 종료 시각을 쓰면 clock skew와 exporter 지연을 late effect로 오인한다. 사용자가 체감하는 `time-to-ack`, scheduler가 새 admission을 막는 `time-to-quiesce`, 모든 child가 terminal이 되는 `time-to-drain`, receipt가 수렴하는 `time-to-reconcile`도 따로 측정한다.
+$R_{work}$는 낭비된 compute·tool call, $R_{effect}$는 취소 뒤 실제로 적용된 외부 변화다. 이미 receiver가 commit한 일을 늦게 관측했다면 `commit_j`는 receiver 시각 또는 sequence로 판정한다. local span 종료 시각을 쓰면 clock skew와 exporter 지연을 late effect로 오인한다. 사용자가 체감하는 `time-to-ack`, scheduler가 새 admission을 막는 `time-to-quiesce`, 모든 child가 terminal이 되는 `time-to-drain`, receipt가 수렴하는 `time-to-reconcile`도 따로 측정한다.
 
 race 실험은 barrier를 두고 순서를 강제로 만든다. (1) effect send 직전 cancel, (2) send 직후 response 전 cancel, (3) receipt persist 뒤 response 전 cancel, (4) checkpoint persist 전 steer, (5) old worker lease 만료 뒤 resume을 실행한다. oracle은 단일 `cancelled` 값이 아니라 `accepted ordinal`, `proposal revision`, `attempt phase`, `fencing epoch`, `receiver receipt`의 튜플이다. 특히 2와 3은 겉으로 같은 timeout이어도 receiver 사실이 다르다.
 
@@ -251,6 +251,6 @@ python3 labs/volume-3/runtime-cancellation-observability/verify_recorded_wave78.
 
 - [LangGraph interrupts](https://langchain-ai.github.io/langgraph/concepts/human_in_the_loop/)
 - [Codex parallel cancellation tests](https://github.com/openai/codex/blob/0344625ccf4ae0ab6472c6c1e7b4ace6af14661e/codex-rs/core/src/tools/parallel.rs#L419-L675)
-- [pi agent core](https://github.com/badlogic/pi-mono/blob/2e3ca0d67d321a71e51d11655ee1c6a04c6ce31f/packages/coding-agent/src/core/agent.ts#L1-L280)
-- [Temporal failure detection](https://docs.temporal.io/workflow-execution/timeout)
+- [pi agent core](https://github.com/badlogic/pi-mono/blob/853a80d26c90a14c1886f0ebb8ffaae133ca2185/packages/agent/src/agent.ts#L283-L332)
+- [Temporal failure detection](https://docs.temporal.io/encyclopedia/detecting-workflow-failures)
 - [MCP cancellation의 race 규칙](https://github.com/modelcontextprotocol/modelcontextprotocol/blob/3ff697dcbea0804f3f397b864cfbbaaa10cba71a/docs/specification/2025-06-18/basic/utilities/cancellation.mdx#L7-L49)

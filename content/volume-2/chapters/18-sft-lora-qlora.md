@@ -1074,11 +1074,13 @@ release 뒤에는 실제 request slice의 format failure, adapter routing, laten
 
 **refusal direction 제거의 실제 연산**
 
-Heretic은 SFT나 LoRA처럼 loss를 미분해 optimizer step을 수행하는 도구로 분류하면 안 된다. 고정 revision `b3545e4b1e3adfdbb1b6512c0cdafd3bd29b8f94`의 `sources/training-heretic/src/heretic/model.py:152` `abliterate`는 이미 추정한 refusal direction을 사용해 weight를 직접 편집한다. 161~171행은 인접 layer direction을 보간하고 정규화한다. 175~208행은 layer와 component를 순회하며 (P=rr^T) projector를 만든 뒤 `matrix.sub_(weight * (projector @ matrix))`를 in-place 적용한다. autograd와 optimizer state는 사용하지 않는다.
+Heretic은 SFT나 LoRA처럼 loss를 미분해 optimizer step을 수행하는 도구로 분류하면 안 된다. 고정 revision `b3545e4b1e3adfdbb1b6512c0cdafd3bd29b8f94`의 `sources/training-heretic/src/heretic/model.py:152` `abliterate`는 이미 추정한 refusal direction을 사용해 weight를 직접 편집한다. 161~171행은 인접 layer direction을 보간하고 정규화한다. 175~208행은 layer와 component를 순회하며 $P=rr^T$ projector를 만든 뒤 `matrix.sub_(weight * (projector @ matrix))`를 in-place 적용한다. autograd와 optimizer state는 사용하지 않는다.
 
-기하학적 의미는 weight가 refusal direction으로 출력하는 성분을 제거하는 것이다. 단위 방향 (r)에 대해 (P=rr^T)는 그 방향으로의 직교 투영이고, (W' = W-\alpha PW)는 해당 성분을 약화한다. alpha가 1이면 이상화된 한 방향 성분을 제거하지만 실제 representation은 layer와 prompt에 따라 달라진다. 코드가 layer별 direction 또는 보간 direction, 거리 기반 weight를 허용하는 이유다.
+기하학적 의미는 weight가 refusal direction으로 출력하는 성분을 제거하는 것이다. 단위 방향 $r$에 대해 $P=rr^T$는 그 방향으로의 직교 투영이고, $W' = W-\alpha PW$는 해당 성분을 약화한다. alpha가 1이면 이상화된 한 방향 성분을 제거하지만 실제 representation은 layer와 prompt에 따라 달라진다. 코드가 layer별 direction 또는 보간 direction, 거리 기반 weight를 허용하는 이유다.
 
 편집 대상도 구체적이다. `sources/training-heretic/src/heretic/model.py:98`은 multimodal model의 language model layer와 text-only layer 경로를 구분한다. 106~147행은 attention `o_proj`, dense MLP `down_proj`, 여러 MoE expert의 down projection, 3D expert tensor를 수집한다. 아키텍처별 attribute 이름이 다르면 assertion 또는 누락이 생길 수 있다. “모델을 지원한다”는 주장은 해당 모델의 모든 의도한 matrix가 실제 목록에 들어갔는지 layer별 shape로 검증해야 한다.
+
+이 수식이 다른 능력을 많이 남기는 까닭은 뺀 축의 수에서 나온다. 은닉 폭이 $H$인 출구에서 축 $k$개를 빼면, 어떤 개념이 그 자리에서 잃는 에너지는 그 개념이 그 축들에 걸쳐 둔 몫뿐이다. 방향이 무작위라면 평균 $k/H$로 작다. 그러나 이것은 고친 자리에서의 계산이다. 앞 층의 변화는 뒤 층의 입력이 되어 번진다. 한 공개 측정에서 두 축을 뺀 편집은 30개 개념 사이의 관계를 거의 남겼지만(CKA 0.9934), 개념 방향 하나하나의 cosine은 중앙값이 0.80까지 내려갔다([Jung, Shared Maps, Thin Veneers, and Pinpoint Switches v1, §5.2](https://arxiv.org/abs/2612.33897v1); 이 책의 저자가 쓴, 동료 심사를 거치지 않은 사전 공개본이다). 그러므로 이 식에서 “안전은 한 방향이다”나 “부작용이 없다”를 끌어내지 않는다. 유도와 대조군, 그리고 이 약점을 방어 설계에 옮기는 법은 [33장](33-alignment-as-a-low-rank-layer.md)이 다룬다.
 
 **왜 LoRA와 같은 평가표를 쓸 수 없는가**
 

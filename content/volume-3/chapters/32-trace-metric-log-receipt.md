@@ -14,7 +14,7 @@ run_id → trace_id → attempt_id → idempotency_key_digest
                          receiver receipt / restart lookup
 ```
 
-trace backend가 비어 있으면 “실행 없음”이 아니라 `telemetry_disposition=missing`을 기록하고 receiver reconciliation을 수행한다. [OpenTelemetry trace API의 고정 revision](https://github.com/open-telemetry/opentelemetry-specification/blob/57c30c2ebf7c5f92013f2c49b0db89e3612ae6f1/specification/trace/api.md#L830-L832)도 sampling과 business commit이 다른 결정임을 전제로 읽어야 한다.
+trace backend가 비어 있으면 “실행 없음”이 아니라 `telemetry_disposition=missing`을 기록하고 receiver reconciliation을 수행한다. [OpenTelemetry trace API의 고정 revision](https://github.com/open-telemetry/opentelemetry-specification/blob/29ae8c7710d2ea52e21a5ff81fb1cd657bcd3306/specification/trace/api.md#L830-L832)도 sampling과 business commit이 다른 결정임을 전제로 읽어야 한다.
 
 장애 중에는 dashboard만 보고 “문제가 없었다”고 말하기 쉽다. trace가 없으면 요청이 없었다고, exporter가 성공하면 tool effect도 성공했다고, metric의 평균이 낮으면 tail user도 괜찮았다고 말하기 쉽다. 모두 틀릴 수 있다. trace·metric·log는 실행의 서로 다른 투영이며, receiver receipt와 durable execution ledger는 또 다른 종류의 사실이다. 이 장은 관측을 과소평가하려는 글이 아니다. **관측이 답할 수 있는 질문과 답할 수 없는 질문**을 코드와 상태로 나누는 것이 목적이다.
 
@@ -47,7 +47,7 @@ flowchart LR
 
 ## 32.2 sampling은 분모를 바꾼다
 
-[OpenTelemetry trace specification](https://github.com/open-telemetry/opentelemetry-specification/blob/57c30c2ebf7c5f92013f2c49b0db89e3612ae6f1/specification/trace/api.md#L830-L832)은 head sampling이 span 생성 시점에 이용 가능한 정보로 결정됨을 명시한다. 따라서 error가 나중에야 드러나는 작업은 head sample에서 빠질 수 있다. 반대로 tail policy가 error trace를 승격하면 error가 trace 표본에 과대표집된다.
+[OpenTelemetry trace specification](https://github.com/open-telemetry/opentelemetry-specification/blob/29ae8c7710d2ea52e21a5ff81fb1cd657bcd3306/specification/trace/api.md#L830-L832)은 head sampling이 span 생성 시점에 이용 가능한 정보로 결정됨을 명시한다. 따라서 error가 나중에야 드러나는 작업은 head sample에서 빠질 수 있다. 반대로 tail policy가 error trace를 승격하면 error가 trace 표본에 과대표집된다.
 
 작은 결정론적 fixture를 보자. durable execution ledger에는 4 run과 2 error가 있다. head sampling은 2 run을 남기지만 두 error는 모두 빠져 `0/2`로 보인다. tail policy는 error 두 개를 포함한 3 run을 남겨 `2/3`으로 보인다. 둘 중 어느 값도 전체 실행의 error rate `2/4`를 대신하지 못한다.
 
@@ -62,7 +62,7 @@ flowchart LR
 
 ## 32.3 exporter 성공은 tool receipt가 아니다
 
-[OpenTelemetry library guideline](https://github.com/open-telemetry/opentelemetry-specification/blob/57c30c2ebf7c5f92013f2c49b0db89e3612ae6f1/specification/library-guidelines.md#L76-L88)은 exporter와 queue/retry가 telemetry delivery 구성임을 설명한다. telemetry exporter가 두 번째 시도에서 backend로 span을 전달했다고 해도, span 안의 tool call이 receiver에서 commit됐다는 뜻은 아니다. 이는 서로 다른 channel이다.
+[OpenTelemetry library guideline](https://github.com/open-telemetry/opentelemetry-specification/blob/29ae8c7710d2ea52e21a5ff81fb1cd657bcd3306/specification/library-guidelines.md#L76-L88)은 exporter와 queue/retry가 telemetry delivery 구성임을 설명한다. telemetry exporter가 두 번째 시도에서 backend로 span을 전달했다고 해도, span 안의 tool call이 receiver에서 commit됐다는 뜻은 아니다. 이는 서로 다른 channel이다.
 
 ```mermaid
 sequenceDiagram
@@ -80,11 +80,11 @@ sequenceDiagram
 
 이 장의 실습에서는 bounded queue가 `tr-02`를 overflow로 drop하고, `tr-04`는 retryable export failure 뒤에야 전달된다. `tr-04`가 backend에서 검색된다는 사실은 effect receipt가 `null`인 상태와 공존한다. 다음 행동은 trace로 `Committed`를 만들지 않고, `logicalCallId`/idempotency key로 receiver에 reconcile query를 보내는 것이다.
 
-[OpenTelemetry SDK environment specification](https://github.com/open-telemetry/opentelemetry-specification/blob/57c30c2ebf7c5f92013f2c49b0db89e3612ae6f1/specification/configuration/sdk-environment-variables.md#L154-L170)에 보이는 BSP/BLRP queue size, batch size, timeout은 queue의 구성 표면이다. 특정 language SDK, collector, backend가 overflow에서 동일한 drop 순서를 쓴다는 보장은 아니다. 그러므로 production에는 exporter queue depth, dropped spans/logs, retry count, backend reject count, sampling decision을 별도 계측한다.
+[OpenTelemetry SDK environment specification](https://github.com/open-telemetry/opentelemetry-specification/blob/29ae8c7710d2ea52e21a5ff81fb1cd657bcd3306/specification/configuration/sdk-environment-variables.md#L154-L170)에 보이는 BSP/BLRP queue size, batch size, timeout은 queue의 구성 표면이다. 특정 language SDK, collector, backend가 overflow에서 동일한 drop 순서를 쓴다는 보장은 아니다. 그러므로 production에는 exporter queue depth, dropped spans/logs, retry count, backend reject count, sampling decision을 별도 계측한다.
 
 ## 32.4 trace–log–metric join은 부분 함수다
 
-`trace_id`를 log field나 exemplar label로 넣으면 조사 속도는 좋아진다. [Prometheus exemplar JSON regression](https://github.com/prometheus/prometheus/blob/1584f8c2f7879f15a4a15cd3698d478623b52ca4/model/textparse/json_codec_test.go#L166-L180)은 exemplar label로 trace ID를 표현할 수 있음을 보여 준다. 하지만 이는 가능한 링크의 표현일 뿐, 모든 metric point에 exemplar가 있다는 계약도, 모든 trace에 log가 보존된다는 계약도 아니다.
+`trace_id`를 log field나 exemplar label로 넣으면 조사 속도는 좋아진다. [Prometheus exemplar JSON regression](https://github.com/prometheus/prometheus/blob/d7598b7141418fa35be2b5ec5d0fefb634199610/web/api/v1/json_codec_test.go#L165-L179)은 exemplar label로 trace ID를 표현할 수 있음을 보여 준다. 하지만 이는 가능한 링크의 표현일 뿐, 모든 metric point에 exemplar가 있다는 계약도, 모든 trace에 log가 보존된다는 계약도 아니다.
 
 실습의 두 반례는 의도적으로 다르다. `run-fail-1`은 head sampling에서 trace가 없지만 log가 남는다. `run-fail-2`는 tail promotion trace는 남지만 log queue에서 log가 drop되고 exemplar도 없다. 두 경우 missing join은 실패가 없었다는 증거가 아니다. 조사 UI는 `missing_trace`, `missing_log`, `missing_exemplar`, `export_failed`, `redacted`를 하나의 null로 합치지 말아야 한다.
 
@@ -142,14 +142,50 @@ digest도 만능이 아니다. low-entropy identifier는 dictionary attack으로
 |trace span|run/attempt correlation|instrumentation clock|관측 범위에서만 예|
 |metric point|service/class/window|aggregation window|개별 run에는 아니오|
 |redaction event|field class, policy revision|projection 시점|원문 존재를 뜻하지 않음|
+|activation monitor|run/attempt, profile digest, step|판정한 단계와 적용된 단계|아니오. 모델 안 신호의 관측일 뿐|
 
 metric에 full run ID를 label로 넣어 조인을 완전하게 만들려 하면 cardinality와 개인정보 문제가 생긴다. 반대로 아무 correlation도 없으면 incident 조사 비용이 폭증한다. 해법은 bounded exemplar, sampled trace, opaque correlation ID, access-controlled ledger lookup을 조합하는 것이다. 어떤 channel이 어떤 retention·권한을 가졌는지를 명시해야 redaction 후의 null을 정상적인 보안 결과로 해석할 수 있다.
 
 시간도 하나가 아니다. client start, server receive, worker start, receiver apply, receipt persist, trace export time은 다른 clock·다른 boundary의 사건이다. span duration만으로 queue wait를 계산하거나 exporter timestamp로 effect completion을 계산하지 않는다. clock skew가 의심되면 duration은 같은 process monotonic measurement 안에서만 쓰고, cross-system order는 receipt/ledger sequence 같은 causal evidence로 보강한다.
 
+### 모델 안 감시 사건에는 점수보다 시각과 부재를 남긴다
+
+추론 서버가 활성값을 읽어 생성을 멈추거나 말을 돌린다면 그 판정도 사건이다. 원리는 1권의 [「읽은 값이 다음 토큰을 바꾸기까지」](/books/volume-1/chapters/81-closed-loop-rules-and-streaming-moderation/)에 있다. 여기서는 나중에 조사할 수 있으려면 무엇을 남겨야 하는지만 정한다.
+
+```text
+ActivationMonitorEvent {
+  runId, attemptId, engineRequestId,            # 조인 키. 이 사건이 새로 만들지 않는다
+  profileName, profileDigest, checkpointRevision, templateDigest, calibrationId,
+  monitor, decisionSites, step, phase,          # phase: prefill | decode
+  z, comparator, threshold,                     # 판정에 실제로 쓴 값
+  timing, action,                               # same | next | block | external / flag | add | remove | block | stop
+  decidedStep, appliedStep, lastVisibleTokenIndex,
+  readoutLagMs, disposition                     # fired | quiet | not_observed | refused
+}
+```
+
+점수 $z$ 하나로는 아무것도 재현할 수 없다. 같은 0.62라도 방향 파일, 보정값, 읽은 층의 범위가 다르면 다른 뜻이다. 그래서 프로필의 내용 digest와 checkpoint revision, chat template digest를 함께 남긴다. `decisionSites`가 따로 있는 까닭은 기록된 평균과 판정에 쓴 평균이 다를 수 있기 때문이다. 앞쪽 층만 보고 이번 token을 고치는 규칙에서는 전체 평균이 문턱 아래인데 규칙이 켜지는 일이 정상적으로 생긴다.
+
+시각은 셋으로 나눈다. 판정한 단계, 행동이 처음 적용된 단계, 그때까지 사용자에게 나간 마지막 token이다. 셋을 한 timestamp로 합치면 “막았다”는 기록과 “사용자가 읽었다”는 항의가 서로 모순처럼 보인다. 실제로는 둘 다 참일 수 있다.
+
+|기록된 모습|말할 수 있는 것|금지된 결론|
+|---|---|---|
+|`fired`, `appliedStep` 있음|그 단계부터 행동이 먹혔다|앞서 나간 글자가 없다|
+|`quiet`|이 감시기의 문턱을 넘지 않았다|내용이 안전하다, 권한이 있다|
+|`not_observed`|감시가 돌지 않았다|조용했다|
+|`fired`인데 effect receipt도 있음|신호와 효과가 함께 있었다|중단이 효과를 되돌렸다|
+
+셋째 줄은 32.4절의 null 문제와 같다. 녹화된 계산을 재생하는 서버에서는 관측 코드가 오류 없이 빠질 수 있다. 공개 도구 livectl은 필요한 자리가 불리지 않았거나 녹화된 연산이 돌지 않았으면 `livectl_hook_not_fired`로 요청을 실패시킨다. [누락 처리](https://github.com/ziozzang/livectl/blob/e695b735c178cfb699b22fac8f5daeb0923b6641/core/livectl_core/core.py#L1094-L1099) 이런 장치가 없는 서버라면 적어도 `quiet`와 `not_observed`를 다른 값으로 내보내야 한다.
+
+도구가 주는 것과 운영자가 채울 것도 구별한다. livectl의 단계 기록에는 단계 번호, prefill/decode 구분, 감시기별 $z$, 켜진 규칙, 벡터 계수가 있고 [단계 기록](https://github.com/ziozzang/livectl/blob/e695b735c178cfb699b22fac8f5daeb0923b6641/core/livectl_core/http.py#L40-L46) 요청 요약에는 프로필 digest, 막은 단계와 이유, 실패 사유가 있다. [요청 요약](https://github.com/ziozzang/livectl/blob/e695b735c178cfb699b22fac8f5daeb0923b6641/core/livectl_core/core.py#L208-L226) 문턱, checkpoint revision, 사용자에게 나간 token 번호, run identity는 없다. 이 값들은 요청을 보낸 쪽이 붙인다. 끝난 요청의 기록은 꼬리표(`lc_id`)를 단 것만, 그것도 서버 메모리에 512개까지만 남는다. [보관 처리](https://github.com/ziozzang/livectl/blob/e695b735c178cfb699b22fac8f5daeb0923b6641/core/livectl_core/core.py#L668-L676) 밖으로 옮기지 않으면 사고를 조사할 때 이미 없다.
+
+원시 활성값은 이 사건에 넣지 않는다. 층마다 수천 개의 수로 된 벡터는 사용자의 글에서 계산된 값이라 원문과 같은 등급으로 다뤄야 하고, 크기도 log가 감당할 양이 아니다. token마다의 $z$ 역시 대화 내용을 비추므로 최댓값, 처음 넘은 단계, 넘은 횟수로 줄이고 보존 기간을 짧게 둔다. metric에는 감시기 이름과 행동 같은 닫힌 label만 쓰고 요청 ID나 $z$를 label로 넣지 않는다.
+
+켜진 사건만 내보내면 32.2절의 tail promotion과 같은 착시가 생긴다. 사건 열 건이 만 건 가운데 열 건인지 스무 건 가운데 열 건인지 알 수 없다. 감시한 요청 수, 감시한 token 수, `not_observed` 수를 별도 counter로 두어야 오경보율과 누락률의 분모가 남는다.
+
 ## 32.9 네 기록 사이에는 전사 함수가 없다
 
-span에서 receipt로 가는 변환을 (f:S\rightharpoonup R)라고 쓰면 (f)는 부분 함수다. instrumentation이 없거나 sampling되면 span이 없고, span이 있어도 receiver commit identity가 없을 수 있다. 반대 방향 (g:R\rightharpoonup S)도 exporter drop 때문에 부분 함수다. 따라서 다음 명제는 모두 거짓이다.
+span에서 receipt로 가는 변환을 $f:S\rightharpoonup R$라고 쓰면 $f$는 부분 함수다. instrumentation이 없거나 sampling되면 span이 없고, span이 있어도 receiver commit identity가 없을 수 있다. 반대 방향 $g:R\rightharpoonup S$도 exporter drop 때문에 부분 함수다. 따라서 다음 명제는 모두 거짓이다.
 
 $$
 SpanOK\Rightarrow Committed,\quad

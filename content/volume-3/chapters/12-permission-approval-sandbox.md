@@ -160,6 +160,39 @@ capability는 approval receipt와도 다르다. capability는 정책이 발급�
 
 child에게 capability를 넘길 때는 delegation chain도 기록한다. 부모 run의 단순 trace parent가 권한 위임을 증명하지는 않는다. child가 언제 어떤 max_effect 이하에서 행동할 수 있는지를 별 receipt로 남겨야 한다.
 
+### 12.8.1 모델 안의 감시 신호는 승인도 권한도 아니다
+
+추론 서버는 모델의 중간 활성값을 읽어 “위험한 쪽으로 기울었다”는 점수를 token마다 낼 수 있다. 그 점수로 생성을 멈추거나 말을 돌리는 방법과 걸리는 시간은 1권의 [「읽은 값이 다음 토큰을 바꾸기까지」](/books/volume-1/chapters/81-closed-loop-rules-and-streaming-moderation/)에서 다룬다. 실행 계층이 답할 질문은 하나다. 점수가 조용하면 도구를 실행해도 되는가. 그렇지 않다. 까닭은 셋이다.
+
+첫째, 신호에는 권한의 재료가 없다. 활성값은 모델이 방금 읽은 글에서 계산되고, 공격자가 심은 문서도 그 글에 들어 있다. principal, target, policy revision은 모델 밖의 사실이므로 모델 안을 아무리 정확히 읽어도 나오지 않는다.
+
+둘째, 문턱은 확률을 자른 선이다. 한 사전 공개본은 주입 공격 360번(15개 모델에 24개씩)에서 내부 신호로 자르는 방어를 켰을 때 막은 횟수가 207에서 288로 늘었다고 보고한다([Jung, How Inference Changes LLMs from Black Box to White Box v1, §3.3 표 3](https://arxiv.org/abs/2612.33896v1)). 뒤집어 읽으면 72번은 뚫렸다. 이 글은 동료 심사를 거치지 않은 사전 공개본이고 저자는 이 책의 저자와 같은 사람이다. 다섯 번에 한 번 놓치는 장치를 production write의 마지막 관문으로 둘 수는 없다. 같은 시험의 부속 자료에서는 모델 안을 건드리지 않고 외부 글을 구분자로 감싸기만 한 쪽이 326번을 막았다. 내부 신호가 다른 방어보다 세다는 근거도 되지 못한다.
+
+셋째, 보는 시각이 다르다. 감시는 token을 만드는 동안의 상태를 보고 권한 검사는 효과 직전의 정책을 본다. 신호를 잰 뒤에도 관계가 취소되고 대상이 바뀔 수 있다. 이 장 첫머리의 최초 allow와 같은 문제다.
+
+그래서 신호는 권한을 **좁히는 쪽으로만** 쓴다. 없던 allow를 만들지 못하고, 있던 allow를 보류로 바꿀 수만 있다.
+
+```python
+# 의사코드다. authorize_effect는 이 장 첫머리의 함수다.
+def gate(proposal, approval, current_policy, monitor):
+    verdict = authorize_effect(proposal, approval, current_policy)
+    if verdict != "allow":
+        return verdict                       # 감시가 조용해도 deny는 deny다
+    if monitor is None or monitor.disposition == "not_observed":
+        return "ask" if proposal.high_risk else "allow"
+    return "ask" if monitor.fired else "allow"
+```
+
+| 감시 결과 | 해도 되는 일 | 해서는 안 되는 일 |
+|---|---|---|
+| 조용함 | 원래의 권한·승인 검사를 그대로 진행 | 검사를 건너뛰거나 오래된 approval을 되살림 |
+| 켜짐 | 생성 중단, 새 dispatch 보류, 사람에게 질문 | 이미 시작한 효과가 취소됐다고 기록 |
+| 값이 없음 | 감시 실패로 기록하고 위험 등급에 따라 보류 | 조용함으로 취급 |
+
+`ask`는 사람에게 묻고 기다리는 보류이지 영구 deny가 아니다. 감시에는 오경보가 있으므로 사람이나 다른 검사가 풀 수 있어야 하고, 12.9절의 `reason_codes`에 감시가 켜졌다는 사실과 사건 ID를 남긴다. 점수 자체는 모델이나 호출자에게 돌려주지 않는다. 점수를 보며 문장을 고치면 문턱 바로 아래를 찾을 수 있기 때문이다. 감시기를 붙이고 떼고 문턱을 바꾸는 관리 주소 역시 좁은 capability로 보호할 대상이다.
+
+시험은 두 가지면 충분히 시작할 수 있다. 감시값을 늘 조용하게 고정한 채 권한 없는 target을 제안하면 deny가 유지돼야 한다. 감시기를 떼어 낸 채 high-risk action을 제안하면 allow가 아니라 `ask`가 나와야 한다. 앞의 시험이 깨지면 신호가 권한을 대신하고 있는 것이고, 뒤의 시험이 깨지면 관측의 부재를 안전으로 읽고 있는 것이다.
+
 ## 12.9 policy decision을 설명 가능하게 남기기
 
 deny만으로는 운영이 어렵고 allow만으로는 감사가 어렵다. policy engine은 최소한 다음과 같은 decision record를 남겨야 한다.

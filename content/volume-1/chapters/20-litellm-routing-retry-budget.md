@@ -146,7 +146,7 @@ stream error는 표준 error event를 보낼 수 있는 protocol인지, 단순 c
 
 logical ledger는 client contract와 final chosen attempt를, attempt ledger는 provider별 reservation/usage/terminal을, budget ledger는 reserved·reported·estimated·released를 가진다. 하나의 `cost` 필드로 접지 않는다.
 
-예상 input/output 비용이 A $0.02, B $0.03이면 A0 admission에서 $0.02를 reserve한다. timeout 후 A cancel completion이 확인되지 않은 상태에서 B0를 시작하려면 worst-case reserved는 $0.05다. logical budget $0.04라면 B fallback을 시작하면 ceiling을 넘을 수 있다.
+예상 input/output 비용이 A 0.02달러, B 0.03달러면 A0 admission에서 0.02달러를 reserve한다. timeout 후 A cancel completion이 확인되지 않은 상태에서 B0를 시작하려면 worst-case reserved는 0.05달러다. logical budget 0.04달러라면 B fallback을 시작하면 ceiling을 넘을 수 있다.
 
 cancel intent만으로 A reservation을 즉시 release하면 A가 실제 완료/청구될 때 overspend가 생긴다. provider terminal/usage confidence에 따라 `pending_cancel` reservation을 유지한다. hard ceiling과 availability tradeoff를 정책으로 명시한다.
 
@@ -700,7 +700,7 @@ known-good config rollback은 provider tasks/cancel callbacks와 budget reservat
 
 routing terminal은 capability를 만족하는 candidate 선택 또는 명시적 no-route다. attempt terminal은 provider task/connection/generation과 usage confidence가 닫힌 상태다. response terminal은 exactly-one external result와 commit state다. budget terminal은 모든 attempt reservation이 report/estimate/release로 reconcile된 상태다. idempotency terminal은 application side effect key와 logical request가 연결된 상태다.
 
-incident 종료 문장은 “A timeout cancel intent에서 $0.02 reserve를 release해 B $0.03 fallback이 $0.04 ceiling을 통과했으나 A late usage로 $0.05가 됐다. pending-cancel reservation과 atomic check-reserve를 도입하고 commit-aware fallback, two-request race와 delayed usage fixture를 통과했다”처럼 쓴다.
+incident 종료 문장은 “A timeout cancel intent에서 0.02달러 reserve를 release해 B 0.03달러 fallback이 0.04달러 ceiling을 통과했으나 A late usage로 0.05달러가 됐다. pending-cancel reservation과 atomic check-reserve를 도입하고 commit-aware fallback, two-request race와 delayed usage fixture를 통과했다”처럼 쓴다.
 
 이제 LiteLLM 장은 option catalogue가 아니다. 독자는 config 한 값이 candidate/attempt/deadline/budget/commit state 중 무엇을 바꾸는지, 성공이 왜 중복 비용과 orphan을 숨길 수 있는지, 어떤 source consumer와 ledger를 확인할지 알 수 있다. 21장에는 선택된 vLLM attempt ID와 cancel/commit/budget 상관관계를 넘긴다.
 
@@ -708,7 +708,7 @@ incident 종료 문장은 “A timeout cancel intent에서 $0.02 reserve를 rele
 
 logical request 10,000개, base attempt success 90%, 실패 10% 중 절반이 retryable이라고 하자. retry 한 번의 success가 60%라면 추가 attempts는 500개, 추가 successes는 300개다. logical success는 9,300, attempt 수는 10,500이다. success rate는 90%→93%지만 attempt amplification은 1.05다.
 
-평균 base cost $0.01, retry cost도 $0.01이면 추가 $5, 성공 한 건당 전체 cost는 $105/9300≈$0.01129다. retry 전 $100/9000≈$0.01111보다 높다. latency deadline 내 성공이 retry successes 중 150개뿐이면 SLO goodput은 9,150이고 비용 효율은 더 나쁘다. 성공률 하나로 정책을 승인하지 않는다.
+평균 base cost 0.01달러, retry cost도 0.01달러면 추가 5달러, 성공 한 건당 전체 cost는 105달러/9300≈0.01129달러다. retry 전 100달러/9000≈0.01111달러보다 높다. latency deadline 내 성공이 retry successes 중 150개뿐이면 SLO goodput은 9,150이고 비용 효율은 더 나쁘다. 성공률 하나로 정책을 승인하지 않는다.
 
 provider outage에서 retryable 실패가 50%로 늘면 같은 one-retry 정책은 5,000 extra attempts를 만든다. failing provider capacity를 더 압박한다. circuit breaker와 global retry budget이 없으면 각 request의 합리적 retry가 fleet에서는 폭주가 된다. 시간 window별 attempt amplification을 alert한다.
 
@@ -790,7 +790,7 @@ incident fix 뒤에는 success뿐 아니라 attempts/logical, cost/logical, dead
 
 **Concurrency race를 더 작은 수치로 재현한다.**
 
-tenant remaining budget $0.04에서 logical L1과 L2가 각각 $0.03 reserve를 시도한다. 둘 다 read 단계에서 0.04를 보고 check를 통과한 뒤 write하면 reserved total0.06이다. atomic compare-and-reserve라면 하나만 성공하고 다른 하나는 budget rejection 또는 cheaper route를 선택한다.
+tenant remaining budget 0.04달러에서 logical L1과 L2가 각각 0.03달러 reserve를 시도한다. 둘 다 read 단계에서 0.04달러를 보고 check를 통과한 뒤 write하면 reserved total은 0.06달러다. atomic compare-and-reserve라면 하나만 성공하고 다른 하나는 budget rejection 또는 cheaper route를 선택한다.
 
 release race도 있다. attempt A가 cancel callback과 late usage callback을 동시에 받는다. cancel handler가 reserve0.02를 release하고 usage handler가 actual0.018을 charge한다면 최종 net이 맞을 수 있지만 두 callback 순서/중복에 안전해야 한다. idempotent transition ID와 compare state를 둔다.
 
@@ -842,7 +842,7 @@ LiteLLM upstream revision이 바뀌면 router option default, retry classifier, 
 
 **최종 인계 문장.**
 
-“Logical L0는 policy G3에서 A0을 선택했고 700ms read timeout 후 external commit 없이 cancel intent가 났다. A0 reserve $0.02는 cancel confirmation 전 유지됐으므로 remaining ceiling $0.02에서 B0 $0.03 fallback을 거절했다. A late usage $0.018이 reconcile됐고 cleanup terminal 뒤 reserve가 닫혔다.”처럼 쓴다.
+“Logical L0는 policy G3에서 A0을 선택했고 700ms read timeout 후 external commit 없이 cancel intent가 났다. A0 reserve 0.02달러는 cancel confirmation 전 유지됐으므로 remaining ceiling 0.02달러에서 B0 0.03달러 fallback을 거절했다. A late usage 0.018달러가 reconcile됐고 cleanup terminal 뒤 reserve가 닫혔다.”처럼 쓴다.
 
 또는 “첫 tool delta가 client에 commit된 뒤 provider error가 발생했으므로 transparent fallback을 금지하고 partial terminal error를 반환했다. application idempotency key로 이미 실행된 tool side effect를 조회했다.”처럼 commit과 side effect를 연결한다.
 

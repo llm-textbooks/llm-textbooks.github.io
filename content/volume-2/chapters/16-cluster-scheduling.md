@@ -664,7 +664,7 @@ GPU peak FLOP에 GPU 수를 곱한 값은 학습 처리량이 아니다. model F
 
 완료 시간 모델은 총 유효 token을 steady-state token/s로 나누는 것에서 시작하되 startup, evaluation, checkpoint, 예상 장애와 복구, queue를 더한다. 장애율은 node 수가 커질수록 job-level로 증가할 수 있다. 단일 node MTBF를 단순 곱셈으로 적용하지 말고 상관 장애와 유지보수 event를 별도로 모델링한다. 실제 incident ledger로 prior를 갱신한다.
 
-scale-out 효율은 (T_1/(pT_p)) 같은 정의의 기준을 명시한다. 기준 GPU 수에서 이미 memory 때문에 다른 algorithm을 썼다면 비교가 공정하지 않을 수 있다. strong scaling은 global workload 고정, weak scaling은 rank당 workload 고정이다. 둘을 섞어 “90% scaling”이라고 쓰지 않는다. sequence와 batch, precision, activation checkpoint, optimizer, topology를 표에 고정한다.
+scale-out 효율은 $T_1/(pT_p)$ 같은 정의의 기준을 명시한다. 기준 GPU 수에서 이미 memory 때문에 다른 algorithm을 썼다면 비교가 공정하지 않을 수 있다. strong scaling은 global workload 고정, weak scaling은 rank당 workload 고정이다. 둘을 섞어 “90% scaling”이라고 쓰지 않는다. sequence와 batch, precision, activation checkpoint, optimizer, topology를 표에 고정한다.
 
 **비용과 신뢰성의 공동 최적화**
 
@@ -1116,7 +1116,7 @@ backfill은 큰 gang을 기다리는 빈 공간에 작은 job을 넣지만, 예�
 
 **straggler는 느린 rank가 아니라 동기화 잔차로 정의한다**
 
-step time이 rank별 compute (c_i), communication (n_i), overlap (o_i)로 구성된다면 단순 모델은 (T\approx\max_i(c_i+n_i-o_i))다. 평균 GPU utilization이 높아도 한 rank의 tail이 collective를 붙잡으면 전체 처리량은 그 최대값으로 정해진다. 따라서 straggler 판정은 절대 kernel 시간이 아니라 동일 collective sequence에서 peer 대비 도착 잔차를 본다.
+step time이 rank별 compute $c_i$, communication $n_i$, overlap $o_i$로 구성된다면 단순 모델은 $T\approx\max_i(c_i+n_i-o_i)$다. 평균 GPU utilization이 높아도 한 rank의 tail이 collective를 붙잡으면 전체 처리량은 그 최대값으로 정해진다. 따라서 straggler 판정은 절대 kernel 시간이 아니라 동일 collective sequence에서 peer 대비 도착 잔차를 본다.
 
 iteration마다 rank별 `collective_enter`, `collective_exit`, dataloader ready, forward·backward 경계를 기록한다. clock sync 오차가 tail보다 크면 분산 timestamp 비교가 무의미하므로 local duration과 coordinator barrier를 함께 사용한다. p50 대비 느린 rank를 찾은 뒤 GPU clock, ECC/Xid, PCIe replay, NIC retransmit, NUMA remote access, dataloader queue를 같은 window에서 대조한다.
 

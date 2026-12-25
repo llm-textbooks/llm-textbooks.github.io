@@ -36,6 +36,8 @@ loop는 local wait를 중단했고 그 사실을 정직하게 기록했다. 그�
 
 ## 42.1 loop는 세 겹의 feedback이다
 
+이 장의 loop는 실행을 되풀이하는 고리다. 추론 서버에서 말하는 층 반복은 다른 것이다. 층 반복은 token 하나를 계산하는 동안 모델의 층 몇 개를 여러 번 지나는 일이라 도구를 부르지도, 바깥에 효과를 내지도 않는다. 다만 token당 시간은 늘린다. turn과 tool 호출의 수가 그대로인데 응답만 느려졌다면 서버에서 층 반복이 켜졌는지도 확인한다. 회차마다 K/V를 따로 두어야 하는 까닭과 그 비용은 1권의 [같은 층을 두 번 지나는 요청의 KV](/books/volume-1/chapters/82-layer-loops-and-visit-kv/)에서 다룬다.
+
 단일 loop를 설명할 때 흔히 `think → act → observe`만 그린다. 운영 가능한 실행은 적어도 세 시간척도를 분리한다.
 
 |고리|한 번의 입력|출력|멈추는 조건|잘못 섞으면 생기는 일|
@@ -86,7 +88,7 @@ Effect = (logical_call_id, receiver_key, receipt?, status)
 
 ## 42.2 Codex에서 읽는 한 바퀴: snapshot에서 postflight까지
 
-이 절은 공개 Codex revision [`0344625ccf4ae0ab6472c6c1e7b4ace6af14661e`](https://github.com/openai/codex/tree/0344625ccf4ae0ab6472c6c1e7b4ace6af14661e)의 Rust 경로만 말한다. revision이 다르면 함수·행·행동도 달라질 수 있다. 특히 이 코드가 일반 원격 receiver의 exactly-once나 rollback을 보장한다고 확대하지 않는다.
+이 절은 공개 Codex revision [`0344625ccf4ae0ab6472c6c1e7b4ace6af14661e`](https://github.com/openai/codex/tree/0344625ccf4ae0ab6472c6c1e7b4ace6af14661e/)의 Rust 경로만 말한다. revision이 다르면 함수·행·행동도 달라질 수 있다. 특히 이 코드가 일반 원격 receiver의 exactly-once나 rollback을 보장한다고 확대하지 않는다.
 
 ### turn admission과 model-visible snapshot
 
@@ -171,7 +173,7 @@ postflight는 특히 오해하기 쉽다. registry의 [post-tool hook 경로](ht
 
 ## 42.3 pi-agent가 보여 주는 loop의 두 가지 절제: fence와 순서
 
-공개 pi-mono revision [`853a80d26c90a14c1886f0ebb8ffaae133ca2185`](https://github.com/badlogic/pi-mono/tree/853a80d26c90a14c1886f0ebb8ffaae133ca2185)의 [`agent-loop.ts`의 `runLoop`](https://github.com/badlogic/pi-mono/blob/853a80d26c90a14c1886f0ebb8ffaae133ca2185/packages/agent/src/agent-loop.ts#L156-L278)는 loop의 의도를 읽기 좋은 TypeScript 사례다. 여기서 얻을 수 있는 관찰은 active run, context assembly, abort propagation, tool result reduction의 local 동작이다. host persistence나 외부 receiver의 recovery까지 보장한다고 말하지 않는다.
+공개 pi-mono revision [`853a80d26c90a14c1886f0ebb8ffaae133ca2185`](https://github.com/badlogic/pi-mono/tree/853a80d26c90a14c1886f0ebb8ffaae133ca2185/)의 [`agent-loop.ts`의 `runLoop`](https://github.com/badlogic/pi-mono/blob/853a80d26c90a14c1886f0ebb8ffaae133ca2185/packages/agent/src/agent-loop.ts#L156-L278)는 loop의 의도를 읽기 좋은 TypeScript 사례다. 여기서 얻을 수 있는 관찰은 active run, context assembly, abort propagation, tool result reduction의 local 동작이다. host persistence나 외부 receiver의 recovery까지 보장한다고 말하지 않는다.
 
 ### truncated-call fence: parse 가능함과 실행 가능함은 다르다
 
@@ -226,7 +228,7 @@ for (const finalized of orderedFinalizedCalls) {
 
 ## 42.4 Ralph와 Claude Code: 공개 계약의 범위에서만 읽기
 
-Claude Code 공개 저장소의 고정 revision [`a1e64dc407dd57dfb4ea283b0f8049adf3eabee5`](https://github.com/anthropics/claude-code/tree/a1e64dc407dd57dfb4ea283b0f8049adf3eabee5)는 settings, hooks, plugins와 command surface를 제공하지만 product core loop 구현을 공개하지 않는다. 그러므로 “Claude Code 내부 scheduler가 이렇게 동작한다”는 문장은 이 자료로 쓸 수 없다.
+Claude Code 공개 저장소의 고정 revision [`a1e64dc407dd57dfb4ea283b0f8049adf3eabee5`](https://github.com/anthropics/claude-code/tree/a1e64dc407dd57dfb4ea283b0f8049adf3eabee5/)는 settings, hooks, plugins와 command surface를 제공하지만 product core loop 구현을 공개하지 않는다. 그러므로 “Claude Code 내부 scheduler가 이렇게 동작한다”는 문장은 이 자료로 쓸 수 없다.
 
 그 대신 [Ralph loop command](https://github.com/anthropics/claude-code/blob/a1e64dc407dd57dfb4ea283b0f8049adf3eabee5/plugins/ralph-wiggum/commands/ralph-loop.md#L1-L18), [cancel command](https://github.com/anthropics/claude-code/blob/a1e64dc407dd57dfb4ea283b0f8049adf3eabee5/plugins/ralph-wiggum/commands/cancel-ralph.md#L1-L18), [hook configuration](https://github.com/anthropics/claude-code/blob/a1e64dc407dd57dfb4ea283b0f8049adf3eabee5/plugins/ralph-wiggum/hooks/hooks.json#L1-L15)은 반복 command와 취소 surface라는 **공개 계약**을 보여 준다. 이 자료에서 안전하게 얻는 설계 통찰은 두 가지다.
 

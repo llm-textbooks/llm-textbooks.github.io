@@ -168,6 +168,8 @@ Page table을 다른 stream에서 async copy했다면 copy enqueue와 replay enq
 
 Falsifier는 세 가지다. 첫째, failing replay에서 모든 buffer generation이 e17이고 producer event도 complete라면 stale-buffer 가설이 약해진다. 둘째, e16 metadata를 일부러 넣어도 reference backend graph가 정상이라면 해당 field가 실제 consumer input인지 다시 본다. 셋째, eager new가 동일 page table과 specialization에서 실패하면 graph-only lifetime보다 kernel predicate가 가깝다.
 
+Generation 검사로 잡히지 않는 silent wrong answer도 있다. 기대한 연산이 graph에 아예 녹화되지 않은 경우다. 관측이나 조향을 끼워 넣은 확장이 capture보다 늦게 붙었거나, 확장 없이 만든 compile 산출물을 다시 읽었다면 모든 buffer가 e17이어도 답은 확장이 없는 답이다. 이때는 graph 안에 심박 계수기를 둔다. 끼워 넣은 첫 연산과 마지막 연산이 정수 텐서를 1씩 올리게 하고, replay 앞에서 0으로 두었다가 뒤에서 읽어 둘 다 올랐는지 본다. 오르지 않았으면 결과를 내보내지 않고 그 요청을 오류로 끝낸다. 계수기는 반드시 device 텐서여야 한다. Python 변수는 replay에서 갱신되지 않거나 엉뚱하게 갱신된다. 심박과 generation은 서로를 대신하지 못한다. 심박은 연산이 **돌았다**는 것만, generation은 읽은 내용이 **현재 것**이라는 것만 말한다. 심박의 구현과 잡지 못하는 고장은 [80장](80-in-graph-fixed-buffer-instrumentation.md) 80.8절에 있다.
+
 Safe fallback은 generation mismatch를 발견한 replay를 eager/reference로 보내고 해당 graph artifact를 quarantine한다. Stale content를 0으로 덮어 우연히 정상 token을 만드는 것은 fix가 아니다. Terminal은 buffer producer edge, generation assertion, boundary matrix와 performance budget이 모두 닫힌 상태다.
 
 ```mermaid

@@ -464,7 +464,7 @@ release 이후 새 matrix role이 추가되면 allowlist에 자동 포함하지 
 |---|---|---|---|---|
 | 같은 logical parameter와 gradient replay | FP64 소형 행렬과 독립 residual | moment·preconditioner·cadence·workspace | stable ID, collective owner, resume 첫 delta | correctness·memory·time을 따로 승인 |
 
-Muon의 정의와 실험 범위는 [원 논문](https://arxiv.org/abs/2502.16982), 공개 구현 절차는 [PyTorch 공식 recipe](https://docs.pytorch.org/tutorials/recipes/recipes/muon_optimizer.html), 고정 구현은 [NeMo-Run commit `83537ba…`](https://github.com/NVIDIA/NeMo-Run/tree/83537ba67cb4c998251567f78a534776fecb1965)에서 확인한다. 논문·recipe·채택 구현의 scaling convention을 자동으로 같다고 두지 않는다.
+Muon의 정의와 실험 범위는 [원 논문](https://arxiv.org/abs/2502.16982), 공개 구현 절차는 [PyTorch 공식 문서](https://docs.pytorch.org/docs/2.9/generated/torch.optim.Muon.html), 고정 구현은 [NVIDIA Emerging-Optimizers commit `83537ba…`](https://github.com/NVIDIA-NeMo/Emerging-Optimizers/tree/83537ba67cb4c998251567f78a534776fecb1965/)에서 확인한다. 논문·공식 문서·채택 구현의 scaling convention을 자동으로 같다고 두지 않는다.
 
 ## 12.11 optimizer family를 state machine과 결정 트리로 비교한다
 
@@ -1052,9 +1052,9 @@ seed는 data order, initialization과 dropout을 가능한 한 짝지어 분산�
 
 저정밀 안정성은 최종 loss가 NaN이 아닌지만으로 판정하지 않는다. 입력 cast, norm reduction, polynomial matmul, accumulator, coefficient 저장, output cast와 parameter 적용을 각각 분리한다. BF16 입력과 FP32 accumulation이라는 문구도 fused kernel 내부 reduction이 실제 FP32인지 보장하지 않는다. profiler trace와 작은 값 probe로 실행 dtype을 확인한다.
 
-Newton–Schulz 입력 (X_0=M/(\|M\|_F+\epsilon))에서 norm이 underflow하면 zero가 아닌 matrix가 zero 경로로 들어간다. 반대로 몇 개 outlier가 norm을 독점하면 대부분 singular direction이 BF16 해상도 아래로 내려간다. 테스트는 전체 scale만 바꾸는 경우, 한 singular value만 작게 하는 경우와 원소 상쇄가 큰 경우를 나눈다. scale equivariance, finite, residual과 update cosine을 각각 측정한다.
+Newton–Schulz 입력 $X_0=M/(\|M\|_F+\epsilon)$에서 norm이 underflow하면 zero가 아닌 matrix가 zero 경로로 들어간다. 반대로 몇 개 outlier가 norm을 독점하면 대부분 singular direction이 BF16 해상도 아래로 내려간다. 테스트는 전체 scale만 바꾸는 경우, 한 singular value만 작게 하는 경우와 원소 상쇄가 큰 경우를 나눈다. scale equivariance, finite, residual과 update cosine을 각각 측정한다.
 
-반복 다항식은 중간 (XX^T)와 고차 항을 만든다. intermediate가 overflow한 뒤 마지막 계수 조합에서 우연히 finite가 되는 경우도 있으므로 반복별 maximum, minimum nonzero, Frobenius norm과 residual을 남긴다. residual 하나가 단조 감소해야 한다고 가정하지 않는다. 채택 coefficient는 유한 반복에서 원하는 근사를 만들 수 있고 고전적 수렴식과 다른 transient를 보일 수 있다. 허용 반복 범위와 입력 norm 범위를 함께 고정한다.
+반복 다항식은 중간 $XX^T$와 고차 항을 만든다. intermediate가 overflow한 뒤 마지막 계수 조합에서 우연히 finite가 되는 경우도 있으므로 반복별 maximum, minimum nonzero, Frobenius norm과 residual을 남긴다. residual 하나가 단조 감소해야 한다고 가정하지 않는다. 채택 coefficient는 유한 반복에서 원하는 근사를 만들 수 있고 고전적 수렴식과 다른 transient를 보일 수 있다. 허용 반복 범위와 입력 norm 범위를 함께 고정한다.
 
 tall matrix를 transpose해 wide 경로로 처리하면 어떤 축의 Gram을 만드는지가 바뀐다. transpose 전후 scale factor와 output inverse transpose를 assertion한다. shape가 `[1,n]`이거나 `[m,1]`이면 polar 방향이 사실상 정규화된 vector가 되며 일반 matrix residual이 부적절할 수 있다. 매우 작은 matrix는 AdamW fallback을 쓰는 정책도 가능하지만 silent fallback 비율을 parameter inventory에 기록한다.
 
@@ -2356,20 +2356,20 @@ update = zeropower_via_newtonschulz5(update, steps=ns_steps)
 update *= max(1, update.size(-2) / update.size(-1))**0.5
 ```
 
-첫 줄은 (M_t=\beta M_{t-1}+(1-\beta)G_t)다. 둘째 줄의 PyTorch `grad.lerp_(momentum, beta)`는 (U_t=(1-\beta)G_t+\beta M_t)를 `grad` storage에 제자리 기록한다. 따라서 “Nesterov를 켰다”는 말에는 raw gradient tensor가 이 시점부터 덮어써진다는 aliasing 계약도 들어 있다. gradient를 뒤에서 logging하거나 다른 optimizer가 공유한다면 함수 진입 전 snapshot이 필요하다. `nesterov=False`에서는 `U_t=M_t`이므로 직교화 입력부터 달라진다.
+첫 줄은 $M_t=\beta M_{t-1}+(1-\beta)G_t$다. 둘째 줄의 PyTorch `grad.lerp_(momentum, beta)`는 $U_t=(1-\beta)G_t+\beta M_t$를 `grad` storage에 제자리 기록한다. 따라서 “Nesterov를 켰다”는 말에는 raw gradient tensor가 이 시점부터 덮어써진다는 aliasing 계약도 들어 있다. gradient를 뒤에서 logging하거나 다른 optimizer가 공유한다면 함수 진입 전 snapshot이 필요하다. `nesterov=False`에서는 `U_t=M_t`이므로 직교화 입력부터 달라진다.
 
-4차원 convolution weight `[out,in,kh,kw]`는 `[out,in·kh·kw]`로 펴지만 3차원 expert stack은 이 함수에서 같은 방식으로 펴지지 않는다. 그 다음 `zeropower_via_newtonschulz5`는 tall matrix이면 transpose하고, BF16으로 cast한 뒤 Frobenius norm과 `1e-7`로 정규화한다. 반복 안에서는 (A=XX^\top), (B=bA+cA^2), (X\leftarrow aX+BX)를 다섯 번 수행한다. 즉
+4차원 convolution weight `[out,in,kh,kw]`는 `[out,in·kh·kw]`로 펴지만 3차원 expert stack은 이 함수에서 같은 방식으로 펴지지 않는다. 그 다음 `zeropower_via_newtonschulz5`는 tall matrix이면 transpose하고, BF16으로 cast한 뒤 Frobenius norm과 `1e-7`로 정규화한다. 반복 안에서는 $A=XX^\top$, $B=bA+cA^2$, $X\leftarrow aX+BX$를 다섯 번 수행한다. 즉
 
 \[
 X_{k+1}=aX_k+bX_kX_k^\top X_k+c(X_kX_k^\top)^2X_k,
 \qquad(a,b,c)=(3.4445,-4.7750,2.0315).
 \]
 
-SVD가 (U\Sigma V^\top)라면 이상적인 polar oracle은 (UV^\top)지만, 원본 주석은 이 aggressive quintic이 모든 singular value를 정확히 1로 수렴시키는 반복은 아니라고 선을 긋는다. 따라서 `ns_steps=5` 결과를 `UVᵀ`와 원소별 동일하다고 검사하면 구현 의도를 잘못 시험한다. 마지막 aspect-ratio factor (sqrt{\max(1,m/n)})도 polar 수학 자체가 아니라 layer shape 사이의 update scale을 보정하는 별 단계다.
+SVD가 $U\Sigma V^\top$라면 이상적인 polar oracle은 $UV^\top$지만, 원본 주석은 이 aggressive quintic이 모든 singular value를 정확히 1로 수렴시키는 반복은 아니라고 선을 긋는다. 따라서 `ns_steps=5` 결과를 `UVᵀ`와 원소별 동일하다고 검사하면 구현 의도를 잘못 시험한다. 마지막 aspect-ratio factor $\sqrt{\max(1,m/n)}$도 polar 수학 자체가 아니라 layer shape 사이의 update scale을 보정하는 별 단계다.
 
 ### FP64 2×2 fixture로 최초 분기를 고정한다
 
-실제 함수는 BF16을 사용하지만, 먼저 rounding을 제거한 FP64 대수 oracle을 만든다. 초기 momentum은 0, (G=\operatorname{diag}(3,1)), `beta=0.95`, `nesterov=True`, `ns_steps=5`, learning rate는 0.02로 둔다. 아래 코드는 구현의 행렬식과 같은 계산을 독립적인 scalar polynomial로 쓴 fixture다. 학습을 실행하는 코드가 아니라 한 스텝 산술 검산이다.
+실제 함수는 BF16을 사용하지만, 먼저 rounding을 제거한 FP64 대수 oracle을 만든다. 초기 momentum은 0, $G=\operatorname{diag}(3,1)$, `beta=0.95`, `nesterov=True`, `ns_steps=5`, learning rate는 0.02로 둔다. 아래 코드는 구현의 행렬식과 같은 계산을 독립적인 scalar polynomial로 쓴 fixture다. 학습을 실행하는 코드가 아니라 한 스텝 산술 검산이다.
 
 ```python
 g = [3.0, 1.0]                       # diagonal entries of G[2,2]
@@ -2381,21 +2381,21 @@ for _ in range(5):
 delta = [-0.02*z for z in x]
 ```
 
-상태 열은 `M₁=(0.15,0.05)`, Nesterov 입력 열은 `U₁=(0.2925,0.0975)`, 정규화 열은 `X₀=(0.9486830,0.3162277)`이다. 다섯 번 뒤 diagonal은 `(0.7530334,1.1337062)`, 작은 차원 Gram residual (\lVert X^\top X-I\rVert_F)은 약 `0.5184861`, parameter delta는 `(-0.0150607,-0.0226741)`다. 첫 축이 더 큰 raw gradient였는데 최종 보폭은 둘째 축이 더 크다. 이것이 singular direction의 크기를 다시 배분한다는 말의 구체적인 뜻이며, residual이 0이 아니라는 사실도 aggressive coefficient의 의도와 맞는다.
+상태 열은 `M₁=(0.15,0.05)`, Nesterov 입력 열은 `U₁=(0.2925,0.0975)`, 정규화 열은 `X₀=(0.9486830,0.3162277)`이다. 다섯 번 뒤 diagonal은 `(0.7530334,1.1337062)`, 작은 차원 Gram residual $\lVert X^\top X-I\rVert_F$은 약 `0.5184861`, parameter delta는 `(-0.0150607,-0.0226741)`다. 첫 축이 더 큰 raw gradient였는데 최종 보폭은 둘째 축이 더 크다. 이것이 singular direction의 크기를 다시 배분한다는 말의 구체적인 뜻이며, residual이 0이 아니라는 사실도 aggressive coefficient의 의도와 맞는다.
 
-같은 (G)에 초기 상태 AdamW, `beta1=0.9`, `beta2=0.95`, `eps=1e-8`, `lr=0.02`를 쓰면 bias correction 뒤 두 diagonal delta는 거의 `(-0.02,-0.02)`다. 두 결과가 다르다는 사실보다 중요한 것은 **왜** 다른가다. AdamW는 각 좌표의 (g/\sqrt{g^2})를 만들고, Muon은 행렬 singular basis에서 polynomial을 적용한다. 행렬을 회전시키면 AdamW의 elementwise 좌표와 Muon의 singular direction 관계가 달라진다. 따라서 learning rate 숫자를 같게 한 이 fixture는 동등 성능 비교가 아니라 식별용 대조군이다.
+같은 $G$에 초기 상태 AdamW, `beta1=0.9`, `beta2=0.95`, `eps=1e-8`, `lr=0.02`를 쓰면 bias correction 뒤 두 diagonal delta는 거의 `(-0.02,-0.02)`다. 두 결과가 다르다는 사실보다 중요한 것은 **왜** 다른가다. AdamW는 각 좌표의 $g/\sqrt{g^2}$를 만들고, Muon은 행렬 singular basis에서 polynomial을 적용한다. 행렬을 회전시키면 AdamW의 elementwise 좌표와 Muon의 singular direction 관계가 달라진다. 따라서 learning rate 숫자를 같게 한 이 fixture는 동등 성능 비교가 아니라 식별용 대조군이다.
 
 변형은 한 축씩만 바꾼다. `nesterov=False`면 최초 불일치는 `U₁`이다. `ns_steps`나 coefficient가 다르면 `X₁`이 처음 갈라진다. tall matrix의 transpose guard가 뒤집히면 정규화 전 shape와 최종 복원 shape에서 잡힌다. aspect scale을 빼면 직교화 출력은 같고 `delta`에서 처음 갈라진다. AdamW와 비교할 때는 state manifest가 이미 `exp_avg_sq` 존재 여부에서 갈라지므로, 결과 delta만 보고 “커널 오차”라고 부르지 않는다.
 
 ### epsilon·dtype·직교화 실패를 순서대로 진단한다
 
-같은 diagonal fixture를 (10^{-8})배하고 Keller의 `1e-7`을 유지한 FP64 모사에서는 다섯 번 뒤 `(0.7401648,1.0603685)`가 된다. scale 1의 `(0.7530334,1.1337062)`와 방향이 달라진다. `eps`는 단순한 zero-division 보험이 아니라 `norm ≲ eps` 영역에서 effective input scale을 바꾸는 알고리즘 상태다. 반대로 NVIDIA Emerging-Optimizers의 고정 revision은 `newton_schulz` 입력을 FP32 2D/3D로 제한하고 기본 `eps=1e-15`를 쓰며, `normalize_in_double=True`에서는 exact zero를 일부러 guard하지 않는다. 두 구현을 같은 “Muon”으로 묶으면 zero·tiny-norm terminal부터 다르다.
+같은 diagonal fixture를 $10^{-8}$배하고 Keller의 `1e-7`을 유지한 FP64 모사에서는 다섯 번 뒤 `(0.7401648,1.0603685)`가 된다. scale 1의 `(0.7530334,1.1337062)`와 방향이 달라진다. `eps`는 단순한 zero-division 보험이 아니라 `norm ≲ eps` 영역에서 effective input scale을 바꾸는 알고리즘 상태다. 반대로 NVIDIA Emerging-Optimizers의 고정 revision은 `newton_schulz` 입력을 FP32 2D/3D로 제한하고 기본 `eps=1e-15`를 쓰며, `normalize_in_double=True`에서는 exact zero를 일부러 guard하지 않는다. 두 구현을 같은 “Muon”으로 묶으면 zero·tiny-norm terminal부터 다르다.
 
 진단은 다음 열을 순서대로 비교한다. `(1)` 함수 진입 `G`의 logical parameter ID·shape·dtype·digest, `(2)` 갱신 뒤 `M`, `(3)` Nesterov 뒤 `U`, `(4)` transpose flag와 정규화 norm·eps, `(5)` 매 반복 `X_k`의 finite·Gram residual·digest, `(6)` shape scale 뒤 update RMS, `(7)` decay와 learning rate를 적용한 parameter delta다.
 
 FP64 oracle과 FP32 구현이 `X₀`부터 다르면 norm·epsilon·transpose 문제다. FP32끼리는 같고 BF16만 `X₁`부터 다르면 cast와 matmul precision 경로를 본다. 모든 `X_k`가 같은데 parameter만 다르면 shape scale, decay 순서, learning-rate owner 또는 stale parameter snapshot 문제다.
 
-NVIDIA의 upstream test `test_muon_utils.py:212–262`는 condition number (10^{12})인 SVD 구성에서 Polar Express와 quintic을 비교하고, 16-step 결과의 작은 차원 Gram이 identity에 가까운지 확인한다. `:322–348`은 1D·4D 입력, FP64 입력, custom coefficient 누락과 잘못된 coefficient 이름이 오류가 되는지 검사한다. 이 근거는 coefficient dispatch·shape·dtype guard를 지지하지만 Keller의 BF16 다섯-step 장기 수렴, `muon_update`의 momentum 순서, distributed all-gather, optimizer checkpoint resume를 증명하지 않는다. 그 네 항목은 별 fixture와 통합 시험이 필요하다.
+NVIDIA의 upstream test `test_muon_utils.py:212–262`는 condition number $10^{12}$인 SVD 구성에서 Polar Express와 quintic을 비교하고, 16-step 결과의 작은 차원 Gram이 identity에 가까운지 확인한다. `:322–348`은 1D·4D 입력, FP64 입력, custom coefficient 누락과 잘못된 coefficient 이름이 오류가 되는지 검사한다. 이 근거는 coefficient dispatch·shape·dtype guard를 지지하지만 Keller의 BF16 다섯-step 장기 수렴, `muon_update`의 momentum 순서, distributed all-gather, optimizer checkpoint resume를 증명하지 않는다. 그 네 항목은 별 fixture와 통합 시험이 필요하다.
 
 이 walkthrough는 11장의 AdamW state 전이, 13장의 learning-rate clock, 14장의 BF16 matmul·정밀도 정책, 16장의 optimizer-state checkpoint, 24장의 collective 관측성과 이어진다. 30books의 실제 `paper:cs231n`과 `term:cs231n--gradient-descent`는 gradient descent의 좌표를 제공하지만 Muon이나 Newton–Schulz를 다루지 않는다. 그러므로 그 연결은 기초 개념으로 내려가는 다리이지, 현대 matrix optimizer 구현의 근거를 대신하지 않는다.
 

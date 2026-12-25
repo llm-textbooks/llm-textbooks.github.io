@@ -5,7 +5,7 @@ volume: 3
 subjects: ["LLM 에이전트 런타임", "멀티 에이전트 조정", "권한·관측·장애 복구"]
 lang: ko-KR
 edition: draft-0.2
-date: 2026-09-01
+date: 2026-12-24
 rights: "Draft — 장별 원전 링크와 고정 revision으로 근거를 관리"
 description: "에이전트를 대화 UI가 아니라 상태·권한·외부 효과를 가진 실행 시스템으로 해부하는 기술서"
 include_ontology_catalog: false

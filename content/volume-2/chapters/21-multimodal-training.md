@@ -471,7 +471,7 @@ node image에 설치된 ffmpeg codec, hardware decode 여부, color conversion�
 
 ### 21.7.1 patch와 merge가 sequence length를 결정한다
 
-높이 (H), 너비 (W), patch 크기 (P)라면 기본 patch 수는 (lceil H/P\rceil\lceil W/P\rceil)다. spatial merge가 (m\times m)이면 decoder에 들어갈 시각 token은 대략 그 수를 (m^2)로 나눈다. 영상은 여기에 temporal patch 또는 sampled frame 수가 곱해진다. 이미지 장수만으로 batch 비용을 예측할 수 없는 이유다.
+높이 $H$, 너비 $W$, patch 크기 $P$라면 기본 patch 수는 $\lceil H/P\rceil\lceil W/P\rceil$다. spatial merge가 $m\times m$이면 decoder에 들어갈 시각 token은 대략 그 수를 $m^2$로 나눈다. 영상은 여기에 temporal patch 또는 sampled frame 수가 곱해진다. 이미지 장수만으로 batch 비용을 예측할 수 없는 이유다.
 
 Transformers commit `550d7b3834670483a4df436541272c055dc364bf`의 [`Qwen2VLImageProcessor`](https://github.com/huggingface/transformers/blob/550d7b3834670483a4df436541272c055dc364bf/src/transformers/models/qwen2_vl/image_processing_qwen2_vl.py)는 flattened patch와 `image_grid_thw`를 함께 만든다.
 
@@ -507,7 +507,7 @@ CTC와 encoder-decoder loss도 다르다. CTC는 가능한 alignment 경로를 �
 
 EnCodec commit `0e2d0aed29362c8e8f52494baf3e6f99056b214f`의 [`model.py`](https://github.com/facebookresearch/encodec/blob/0e2d0aed29362c8e8f52494baf3e6f99056b214f/encodec/model.py)는 encoder ratio로 frame rate를 구하고 bandwidth에 맞춰 RVQ code 수를 선택한다. code tensor `[B,K,T]`에서 (K)는 시간축이 아니라 residual codebook 축이다.
 
-첫 codebook은 큰 구조를, 뒤 codebook은 앞의 양자화 잔차를 근사한다. (z\approx e_{1,k_1}+\cdots+e_{K,k_K})이므로 codebook을 독립 categorical channel처럼 취급해도 decode에서는 합성된다. bandwidth dropout은 단순 augmentation이 아니라 뒤 codebook supervision 빈도를 바꾼다.
+첫 codebook은 큰 구조를, 뒤 codebook은 앞의 양자화 잔차를 근사한다. $z\approx e_{1,k_1}+\cdots+e_{K,k_K}$이므로 codebook을 독립 categorical channel처럼 취급해도 decode에서는 합성된다. bandwidth dropout은 단순 augmentation이 아니라 뒤 codebook supervision 빈도를 바꾼다.
 
 같은 repository의 [`core_vq.py`](https://github.com/facebookresearch/encodec/blob/0e2d0aed29362c8e8f52494baf3e6f99056b214f/encodec/quantization/core_vq.py)는 EMA cluster size가 작은 entry를 sampled vector로 만료·교체한다. dead-code replacement가 rank마다 독립적으로 일어나면 code ID 의미가 갈라질 수 있다. codebook state와 EMA count도 checkpoint 대상이다.
 
@@ -521,7 +521,7 @@ waveform reconstruction, multi-scale STFT, adversarial, feature matching, code p
 
 ### 21.9.1 projector는 압축과 basis 변환을 함께 한다
 
-vision encoder feature (v\in\mathbb R^{d_v})를 language hidden (h\in\mathbb R^{d_l})로 보내는 선형 projector (h=Wv+b)는 차원만 맞추는 adapter가 아니다. decoder가 이미 학습한 embedding manifold에서 의미 있는 방향으로 feature를 회전·스케일한다. (d_v>d_l)이면 null space로 정보가 사라지고, (d_v<d_l)이면 image feature는 초기에는 낮은 차원 부분공간에 놓인다.
+vision encoder feature $v\in\mathbb R^{d_v}$를 language hidden $h\in\mathbb R^{d_l}$로 보내는 선형 projector $h=Wv+b$는 차원만 맞추는 adapter가 아니다. decoder가 이미 학습한 embedding manifold에서 의미 있는 방향으로 feature를 회전·스케일한다. $d_v>d_l$이면 null space로 정보가 사라지고, $d_v<d_l$이면 image feature는 초기에는 낮은 차원 부분공간에 놓인다.
 
 projector-only warmup은 decoder 좌표계를 고정한 채 이 사상을 먼저 맞추려는 선택이다. 그러나 encoder와 decoder를 완전히 동결하면 connector 용량이 부족할 수 있다. projector→상위 vision block→language block 순으로 unfreeze하는 curriculum을 비교한다. 각 phase의 trainable parameter manifest와 optimizer state를 분리한다.
 

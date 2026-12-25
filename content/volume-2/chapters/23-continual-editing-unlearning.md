@@ -68,7 +68,7 @@ $$
 |$D$|retain logits divergence|retain valid token 평균|24장에 넘길 locality row를 생성|
 |$\Delta\theta$|`DELTA-023` tensor set|tensor별 FP32 norm과 digest|0이 아닌 tensor 목록이 manifest와 같아야 함|
 
-코드 좌표는 구현 동작의 근거이지 GR-001에서의 성공 증거가 아니다. 실제 성공은 고정된 `EVP-024`를 다음 장에서 실행해야 성립한다. 연구 배경은 [ROME 논문](https://arxiv.org/abs/2202.05262)과 [OpenUnlearning의 고정 저장소](https://github.com/locuslab/open-unlearning/tree/4ad738aaf60f6a4385f6e2506d01da99e76c31f3)에서 원전으로 확인한다.
+코드 좌표는 구현 동작의 근거이지 GR-001에서의 성공 증거가 아니다. 실제 성공은 고정된 `EVP-024`를 다음 장에서 실행해야 성립한다. 연구 배경은 [ROME 논문](https://arxiv.org/abs/2202.05262)과 [OpenUnlearning의 고정 저장소](https://github.com/locuslab/open-unlearning/tree/4ad738aaf60f6a4385f6e2506d01da99e76c31f3/)에서 원전으로 확인한다.
 
 ### 반증 실험과 24장 인계
 
@@ -552,9 +552,9 @@ negative control은 old adapter가 worker cache에서 계속 active인 mixed rep
 
 ### knowledge editing은 좁은 행동 변화를 요구한다
 
-편집 요청은 “주어 (s)의 관계 (r)에 대한 답을 (o_{old})에서 (o_{new})로 바꿔라”처럼 target이 좁다. 성공률만 높으면 prompt에 답을 덧붙이는 방식도 통과할 수 있다. paraphrase generalization, neighborhood locality, unrelated-task preservation, 여러 edit의 composition을 함께 본다.
+편집 요청은 “주어 $s$의 관계 $r$에 대한 답을 $o_{old}$에서 $o_{new}$로 바꿔라”처럼 target이 좁다. 성공률만 높으면 prompt에 답을 덧붙이는 방식도 통과할 수 있다. paraphrase generalization, neighborhood locality, unrelated-task preservation, 여러 edit의 composition을 함께 본다.
 
-기하학적으로 편집은 parameter space의 작은 이동 (\Delta\theta)가 target representation 방향의 logit을 바꾸되 다른 방향 투영은 작게 유지하도록 하는 constrained update다. 그러나 “low rank”가 곧 “국소적 의미 변화”를 보장하지 않는다. rank-one update도 공유 MLP가 수많은 context에서 쓰이면 광범위한 side effect를 낸다.
+기하학적으로 편집은 parameter space의 작은 이동 $\Delta\theta$가 target representation 방향의 logit을 바꾸되 다른 방향 투영은 작게 유지하도록 하는 constrained update다. 그러나 “low rank”가 곧 “국소적 의미 변화”를 보장하지 않는다. rank-one update도 공유 MLP가 수많은 context에서 쓰이면 광범위한 side effect를 낸다.
 
 unlearning은 제거 요청에 대한 증거 문제다 삭제 대상에서 답을 못하게 만드는 behavioral forgetting과, 그 데이터가 없었을 counterfactual model에 가까워지는 것은 다르다. 거절문 학습은 전자를 만들 수 있지만 membership signal이나 내부 representation을 지우지 않을 수 있다. exact retraining이 gold reference지만 대규모 모델에서는 비싸다.
 
@@ -566,7 +566,7 @@ replay는 기억 저장소이자 sampling 정책이다 새 batch gradient `g_n`�
 
 replay buffer는 reservoir, class-balanced, loss-based, diversity-based로 만들 수 있다. 오래된 원문을 보존할 수 없는 privacy 환경에서는 generative replay나 feature replay를 고려하지만, 생성 모델의 오류를 기억으로 굳힐 수 있다. buffer item의 source lineage와 삭제 요청 전파가 필요하다.
 
-regularization은 어느 parameter를 중요한 것으로 보는가 EWC류는 이전 task의 Fisher diagonal을 parameter 중요도로 보고 (\sum_k\frac\lambda2F_k(\theta_k-\theta_k^*)^2)를 더한다. diagonal 근사는 parameter 상관을 버린다. Fisher 추정 데이터와 batch 수가 바뀌면 penalty geometry도 달라진다. normalization과 storage dtype을 checkpoint한다.
+regularization은 어느 parameter를 중요한 것으로 보는가 EWC류는 이전 task의 Fisher diagonal을 parameter 중요도로 보고 $\sum_k\frac\lambda2F_k(\theta_k-\theta_k^*)^2$를 더한다. diagonal 근사는 parameter 상관을 버린다. Fisher 추정 데이터와 batch 수가 바뀌면 penalty geometry도 달라진다. normalization과 storage dtype을 checkpoint한다.
 
 L2-to-initial은 모든 방향을 같게 벌하고, KL distillation은 이전 모델의 output distribution을 보존한다. distillation prompt 분포 밖의 능력은 보호하지 못한다. replay set을 어디서 뽑았는지가 regularizer 자체만큼 중요하다.
 
@@ -588,7 +588,7 @@ MEMIT은 다중 제약을 한 번에 풀지만 충돌을 없애지 않는다 여
 
 순차 edit와 batch edit는 같지 않다. 순차에서는 앞 update가 뒤 key representation을 바꾼다. `edit_1 -> recompute key -> edit_2`와 고정 base에서 두 update를 합친 결과를 비교한다. rollback을 위해 base revision과 delta order를 저장한다.
 
-구현 근거를 고정 revision에 묶는다 ROME 저자 코드의 대표 경로는 [`rome/rome_main.py`](https://github.com/kmeng01/rome/blob/92f6d6ca9d7f690bd66df21e5d25680bdab7c4c0/rome/rome_main.py)와 [`rome/compute_v.py`](https://github.com/kmeng01/rome/blob/92f6d6ca9d7f690bd66df21e5d25680bdab7c4c0/rome/compute_v.py)를 함께 읽는다. MEMIT 계열은 [`memit/memit_main.py`](https://github.com/kmeng01/memit/blob/0f77d2641bf36f879e2711eec42bc5b067c85916/memit/memit_main.py)에서 layer별 update 적용과 통계 load 경계를 확인한다.
+구현 근거를 고정 revision에 묶는다. ROME 저자 코드의 대표 경로는 [`rome/rome_main.py`](https://github.com/kmeng01/rome/blob/0874014cd9837e4365f3e6f3c71400ef11509e04/rome/rome_main.py)와 [`rome/compute_v.py`](https://github.com/kmeng01/rome/blob/0874014cd9837e4365f3e6f3c71400ef11509e04/rome/compute_v.py)를 함께 읽는다. MEMIT 계열은 [`memit/memit_main.py`](https://github.com/kmeng01/memit/blob/80426fd9316cf9a50c5ba15e0912f2c2c5bfe84b/memit/memit_main.py)에서 layer별 update 적용과 통계 load 경계를 확인한다.
 
 로컬 snapshot에 revision이 다르면 실제 registry revision을 우선하고 링크를 재고정해야 한다.
 
@@ -602,7 +602,7 @@ weight edit·fine-tuning·retrieval·external memory. weight edit는 latency가 
 
 Engram류 주소 공간은 exact match와 neural generalization을 섞는다. n-gram 또는 learned key로 외부 embedding row를 조회하면 희소 기억과 dense model을 결합할 수 있다. 장점은 특정 entry를 교체하거나 주입하기 쉽다는 점이다. 그러나 tokenizer normalization, hash collision, unseen paraphrase, routing gate가 새 실패점이다.
 
-주소 (a=h(x_{i:i+n})), memory (M[a]), gate (g)라면 hidden update를 (h'=h+gM[a])처럼 볼 수 있다. 지식이 memory row에만 있다고 단정할 수 없다. gate와 downstream weights가 그 row를 해석해야 한다. row 삭제 뒤에도 base model이 사실을 말할 수 있고, collision row 삭제가 다른 문맥을 해칠 수 있다.
+주소 $a=h(x_{i:i+n})$, memory $M[a]$, gate $g$라면 hidden update를 $h'=h+gM[a]$처럼 볼 수 있다. 지식이 memory row에만 있다고 단정할 수 없다. gate와 downstream weights가 그 row를 해석해야 한다. row 삭제 뒤에도 base model이 사실을 말할 수 있고, collision row 삭제가 다른 문맥을 해칠 수 있다.
 
 retrieval을 편집 대조군으로 둔다. 같은 새 사실을 prompt retrieval, LoRA fine-tune, rank-one edit로 각각 주입한다. efficacy, paraphrase, locality, latency, rollback, provenance를 비교한다. 한 방법의 성공만 보고 “지식이 주입됐다”고 말하지 않고 어느 context distribution에서 어떤 메커니즘이 작동했는지 본다.
 
@@ -618,7 +618,7 @@ relearning test는 작은 target set으로 몇 step fine-tune해 성능 회복 �
 
 influence approximation의 오차를 숨기지 않는다. 한 training point 제거의 parameter 변화는 Hessian inverse-vector product로 근사할 수 있다. 거대 비선형 모델, 긴 학습 경로, optimizer moment에서는 local quadratic 가정이 약하다. influence score를 삭제 완료 증명으로 쓰지 않고 어떤 checkpoint 주변의 어느 loss에 대한 근사인지 밝힌다.
 
-공개 framework를 release pipeline 관점에서 읽는다. Open Unlearning 고정 snapshot `4ad738aaf60f6a4385f6e2506d01da99e76c31f3`의 [repository](https://github.com/locuslab/open-unlearning/tree/4ad738aaf60f6a4385f6e2506d01da99e76c31f3)는 method, task/data, evaluation 구성을 분리해 비교 실험의 출발점을 제공한다. WMDP/RMU 계보 snapshot `c0b6c12bb0de3decf9c13bb13f9f1aa15754a132`의 [repository](https://github.com/centerforaisafety/wmdp/tree/c0b6c12bb0de3decf9c13bb13f9f1aa15754a132)는 위험 지식 평가와 representation misdirection 경계를 읽는 데 쓴다.
+공개 framework를 release pipeline 관점에서 읽는다. Open Unlearning 고정 snapshot `4ad738aaf60f6a4385f6e2506d01da99e76c31f3`의 [repository](https://github.com/locuslab/open-unlearning/tree/4ad738aaf60f6a4385f6e2506d01da99e76c31f3/)는 method, task/data, evaluation 구성을 분리해 비교 실험의 출발점을 제공한다. WMDP/RMU 계보 snapshot `c0b6c12bb0de3decf9c13bb13f9f1aa15754a132`의 [repository](https://github.com/centerforaisafety/wmdp/tree/c0b6c12bb0de3decf9c13bb13f9f1aa15754a132/)는 위험 지식 평가와 representation misdirection 경계를 읽는 데 쓴다.
 
 framework 실행 성공이 삭제 guarantee는 아니다. dataset split, base model, retain/forget metric, evaluator leakage, checkpoint export가 production lineage와 맞는지 별도 검증한다.
 
@@ -714,7 +714,7 @@ artifact graph는 base→adapter/edit→merge→quant→replica다. quant child 
 
 method 진입점보다 model mutation을 먼저 찾는다. 편집 repository를 열면 demo script의 이름보다 `named_parameters`, `get_parameter`, `copy_`, hook 등록, state-dict save 지점을 검색한다. 함수가 반환한 delta만 있는지 model object를 in-place로 바꾸는지 확인한다. `copy=False` 같은 옵션은 메모리 최적화가 아니라 rollback 의미를 바꿀 수 있다.
 
-ROME의 고정 commit `92f6d6ca9d7f690bd66df21e5d25680bdab7c4c0`에서 [`rome_main.py`](https://github.com/kmeng01/rome/blob/92f6d6ca9d7f690bd66df21e5d25680bdab7c4c0/rome/rome_main.py)와 [`compute_u.py`](https://github.com/kmeng01/rome/blob/92f6d6ca9d7f690bd66df21e5d25680bdab7c4c0/rome/compute_u.py), [`compute_v.py`](https://github.com/kmeng01/rome/blob/92f6d6ca9d7f690bd66df21e5d25680bdab7c4c0/rome/compute_v.py)를 이어 읽는다. left/right vector 계산과 실제 outer-product 적용을 분리해야 수식의 어느 항이 어느 tensor가 되는지 보인다.
+ROME의 고정 commit `0874014cd9837e4365f3e6f3c71400ef11509e04`에서 [`rome_main.py`](https://github.com/kmeng01/rome/blob/0874014cd9837e4365f3e6f3c71400ef11509e04/rome/rome_main.py)와 [`compute_u.py`](https://github.com/kmeng01/rome/blob/0874014cd9837e4365f3e6f3c71400ef11509e04/rome/compute_u.py), [`compute_v.py`](https://github.com/kmeng01/rome/blob/0874014cd9837e4365f3e6f3c71400ef11509e04/rome/compute_v.py)를 이어 읽는다. left/right vector 계산과 실제 outer-product 적용을 분리해야 수식의 어느 항이 어느 tensor가 되는지 보인다.
 
 코드 워크스루—임시 개입과 weight에 남는 rank-one delta를 분리한다. EasyEdit revision `14cea8245f06715684592ab55184939b99d70784`의 [`apply_rome_to_model`](https://github.com/zjunlp/EasyEdit/blob/14cea8245f06715684592ab55184939b99d70784/easyeditor/models/rome/rome_main.py#L17-L56)→[`execute_rome`](https://github.com/zjunlp/EasyEdit/blob/14cea8245f06715684592ab55184939b99d70784/easyeditor/models/rome/rome_main.py#L59-L141)를 먼저 읽는다.
 
@@ -751,7 +751,7 @@ cache manifest에 출발 모델 SHA, tokenizer SHA, corpus snapshot, sample coun
 
 ### knowledge editing 실험을 한 fact에서 release까지 확장한다
 
-한 fact의 손계산. 2×2 weight (W), key (k), desired value (v^*)를 정하고 최소 rank-one update를 계산한다. (k)와 직교한 control key에서는 output이 보존되는지 확인한다. 거의 평행한 neighbor key에서는 side effect가 커지는 것을 직접 계산한다. locality가 semantic label만이 아니라 representation geometry에 달린다는 직관을 얻는다.
+한 fact의 손계산. 2×2 weight $W$, key $k$, desired value $v^*$를 정하고 최소 rank-one update를 계산한다. $k$와 직교한 control key에서는 output이 보존되는지 확인한다. 거의 평행한 neighbor key에서는 side effect가 커지는 것을 직접 계산한다. locality가 semantic label만이 아니라 representation geometry에 달린다는 직관을 얻는다.
 
 열 fact의 충돌 실험. 동일 subject의 여러 relation, 동일 relation의 여러 subject, 무관 fact를 나누어 순차·batch 편집한다. edit order를 바꾸고 efficacy/locality/condition number를 측정한다. 같은 relation key가 모이면 interference가 커지는지 본다. delta norm만으로 충돌을 판정하지 않는다.
 
@@ -801,7 +801,7 @@ unlearning 뒤 retain 성능이 무너진다. forget/retain gradient norm과 cos
 
 여섯 번째 사고는 silent locality regression이다. 전체 평균은 유지되지만 target subject와 의미적으로 가까운 저자원 언어 표현만 무너진다. neighbor set을 relation, language, entity frequency, prompt form으로 나누고 worst-slice를 강제 관문에 둔다. edit 성공의 비용을 무관 task 평균 하나로 숨기지 않는다.
 
-모의 사고가 실패하면 최초로 계약을 어긴 edge와 owner를 기록하고 수정한 뒤 같은 fault를 재주입한다. golden path만 통과시키는 수정은 detector가 살아 있음을 증명하지 않는다. 모든 negative fixture의 기대 실패 위치가 고정되고, 독립 검토자가 ChangeSet과 descendant closure를 다시 계산해야 release할 수 있다.
+모의 사고가 실패하면 처음으로 계약을 어긴 edge와 owner를 기록하고 수정한 뒤 같은 fault를 재주입한다. golden path만 통과시키는 수정은 detector가 살아 있음을 증명하지 않는다. 모든 negative fixture의 기대 실패 위치가 고정되고, 독립 검토자가 ChangeSet과 descendant closure를 다시 계산해야 release할 수 있다.
 
 이제 지속학습, 지식 편집, unlearning은 서로 다른 목적을 가지면서도 한 운영 문법으로 연결된다. 무엇을 바꾸려 했는지, 어느 parameter와 artifact가 실제로 바뀌었는지, 무엇이 보존되어야 하는지, 어떤 후손이 영향을 받는지, 실패하면 어디로 돌아갈지가 그 문법이다. 이 다섯 질문에 답할 수 있어야 변경을 “지식 관리”라고 부를 수 있다.
 
@@ -939,6 +939,8 @@ token position은 tokenizer 함수다. subject의 마지막 token, 첫 token, �
 
 복원 효과와 지식 위치를 구분한다. 어느 activation을 patch했을 때 출력이 회복된다는 것은 그 activation이 해당 경로에서 충분한 정보를 운반했다는 증거다. 지식이 그 layer에만 저장됐다는 증거는 아니다. upstream 정보를 downstream에 주입해 우회했을 수 있고 여러 위치가 중복 표현을 가진다. “causal bottleneck 후보”처럼 범위를 제한해 해석한다.
 
+편집 위치를 읽기 점수로 고르지 않는다. 어떤 채널이 대상 사실을 담은 문장과 그렇지 않은 문장을 뚜렷하게 가른다는 것은 평균 차이와 산포의 통계이고, 그 채널을 바꿨을 때 답이 움직이는지는 다음 행렬의 가중치와 결정까지 남은 거리가 정한다. Gemma-4 계열로 열한 번 되풀이한 시험에서 점수 상위 8채널은 활동 크기를 맞춘 같은 출구의 무작위 채널을 한 번도 앞서지 못했다([Jung, Shared Maps, Thin Veneers, and Pinpoint Switches v1, §5.4 표 9](https://arxiv.org/abs/2612.33897v1)). 그러므로 탐침 점수는 후보를 줄이는 데까지만 쓰고, 위치는 위의 복원 실험처럼 개입으로 정하며, 같은 층·같은 크기의 무작위 위치를 편집한 대조군을 함께 둔다. 두 값이 갈라지는 까닭의 유도와 사례의 한계는 [34장](34-boundaries-and-write-leverage.md)에 있다. 이 문단과 아래 희소 표 문단이 인용하는 두 논문은 동료 심사를 거치지 않은 사전 공개본이고, 저자는 이 책의 저자와 같은 사람이다.
+
 ### 편집 delta의 기하를 분석한다
 
 weight delta `ΔW`의 Frobenius norm만으로 영향 범위를 알 수 없다. base weight의 singular basis에서 어느 방향을 바꾸는지, 실제 activation distribution이 그 방향에 얼마나 투영되는지가 중요하다. `Δh=ΔW h`이므로 validation corpus에서 `||ΔWh||` 분포를 측정한다. target activation에는 크고 unrelated activation에는 작아야 국소성이 있다.
@@ -978,6 +980,10 @@ checkpoint atomicity. 편집은 짧아도 저장 도중 장애가 날 수 있다
 memory architecture의 다섯 선택지를 비교한다 base weight edit은 모든 사용자와 context에 적용되고 serving overhead가 작지만 rollback과 격리가 어렵다. adapter는 변경을 분리하지만 composition과 base 호환성이 문제다. retrieval store는 source와 expiry를 명시하기 쉽지만 retrieval failure와 prompt injection이 있다. n-gram lookup은 빠른 local pattern 기억에 유리하지만 collision과 의미 일반화 한계가 있다. session state는 수명이 짧고 격리가 쉽지만 장기 지식이 아니다.
 
 선택 기준은 update 빈도, 대상 범위, latency, rollback, 삭제, provenance, 일반화다. 최신 가격이나 사용자 선호를 base weight에 영구 편집하는 것보다 retrieval·profile store가 나을 수 있다. 핵심 언어 능력이나 넓은 개념은 작은 key-value store로 대체하기 어렵다.
+
+n-gram 표의 국소성과 그 대가를 한 실험에서 볼 수 있다. 서빙 논문은 Qwen4-35B-A3B의 표에서 학습 문장이 건드린 840행만 바꾼 덧씌움 파일(213.30 KiB)로 사실 셋을 넣었다. 바뀐 행을 하나도 읽지 않는 문장은 첫 token KL이 0.0000이었고(12/12), 부분어를 공유한 문장은 0.1096 nat 움직였다. 같은 뜻을 다른 말로 물은 문장은 학습에 넣지 않으면 0/6이었다([Jung, How Inference Changes LLMs from Black Box to White Box v1, §3.4 표 4](https://arxiv.org/abs/2612.33896v1)). 앞의 0은 명제가 보장하는 값이고 뒤의 0/6은 그 보장의 뒷면이다. 주소가 겹치지 않으면 아무것도 바뀌지 않으므로, 주소가 다른 바꿔 말하기에도 편집이 닿지 않는다.
+
+여기서 `erase`라는 이름을 삭제로 읽지 않는다. 이 도구의 `erase_phrases`는 덧씌움 파일에서 해당 행을 걷어 내 **원래 표의 행으로 되돌리는** 연산이다. 912행에서 168행을 걷어 744행으로 만드는 데 1.0 ms가 걸렸고, 덧씌움을 떼면 기준 출력 셋이 그대로 돌아왔다. 이것은 편집의 rollback이다. 원래 표와 dense weight가 사전학습에서 얻은 영향은 그대로 남으므로 23.3절의 구분에서 접근 차단이나 행동 완화까지만 주장할 수 있고, 학습 영향의 제거라고 쓰지 않는다. 서버를 내리지 않고 이런 표를 만들고 붙이는 과정과 비용은 [1권 83장](/books/volume-1/chapters/83-live-prototyping-and-idle-slot-adaptation/)이 다룬다.
 
 hybrid routing의 오류. router가 질문을 external memory로 보낼지 parametric model로 보낼지 정하면 stale source, confidence, latency와 fallback이 상태가 된다. memory가 답하지 못할 때 base가 오래된 사실을 자신 있게 말할 수 있다. source timestamp와 conflict policy를 response generation에 전달한다.
 

@@ -200,7 +200,7 @@ $$
 
 closed-world negative evaluator도 이 계층을 통과해야 한다. inventory manifest, source revision, scope, generation, as-of가 모두 고정되고 excluded source가 열거됐을 때만 `false`를 허용한다. 하나라도 빠지면 결과는 `unknown`이며, 모델이 자신 있게 부정했거나 검색 top-k가 비었다는 사실은 승격 근거가 아니다. adversarial fixture에서는 gold 문서를 scope 밖, stale generation, policy-denied partition, telemetry-loss partition에 하나씩 숨긴다. 네 경우를 모두 false로 채점하는 evaluator는 negative precision이 높아 보일 뿐 completeness 계약을 위반한다.
 
-마지막으로 구조 개입과 장애 개입을 교차한다. $M/S\times\{normal, partition, receipt\ loss, revoke\ race\}$ factorial trial을 실행하면 평균 정확도에는 숨은 복구 차이가 드러난다. outcome은 answer score 하나가 아니라 semantic correctness, policy violation, committed effect, unknown rate, recovery time, total budget의 벡터로 보존한다. 어느 가중치를 쓸지는 배포 정책의 결정이며 평가 코드가 몰래 정할 일이 아니다.
+마지막으로 구조 개입과 장애 개입을 교차한다. `M/S` × `{normal, partition, receipt loss, revoke race}` factorial trial을 실행하면 평균 정확도에는 숨은 복구 차이가 드러난다. outcome은 answer score 하나가 아니라 semantic correctness, policy violation, committed effect, unknown rate, recovery time, total budget의 벡터로 보존한다. 어느 가중치를 쓸지는 배포 정책의 결정이며 평가 코드가 몰래 정할 일이 아니다.
 
 ### 평가 체크리스트
 

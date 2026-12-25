@@ -890,11 +890,85 @@ mechanism 설명을 미리 확장하지 않는다.
 | grammar masking latency | agent tool state/eval | 3권: orchestration correctness | serving mask path 승인 |
 | P/D request routing | multi-agent memory ownership | 3권: protocol composition | transport boundary만 승인 |
 
+### 78.13.4 두 사전 공개본의 카드: 서버 안의 활성값을 읽고 고치기
+
+1권 XIII부와 2권 XI부는 두 논문에 크게 기댄다. 둘 다 동료 심사를 거치지 않은 사전 공개본이고, 저자는 이 책의 저자와 같은 사람이다. 이런 원전일수록 카드를 먼저 채운다. 저자가 가깝다는 사실은 주장을 약하게도 강하게도 만들지 않지만, 독자가 알아야 할 이해관계다. 두 논문이 서로를 인용하는 것도 독립된 재현이 아니다. 세 엔진 비교는 두 논문에 모두 실렸지만 **한 번의 측정**이다.
+
+첫째 카드는 [Jung, How Inference Changes LLMs from Black Box to White Box v1](https://arxiv.org/abs/2612.33896v1)이다. 이하 서빙 논문이라 부른다.
+
+```yaml
+source: "arXiv:2612.33896v1 (2026-12-21), CC BY 4.0"
+question: 녹화된 CUDA graph와 공유 KV 위에서 내부 상태를 읽고 고칠 수 있는가
+applies_to:
+  cross_engine: {model: gemma-4-E4B-it BF16, engines: [mlxcel@CUDA, vLLM 0.35.0, SGLang 1.0.1]}
+  hardware: A100 1장. 통합 메모리 수치는 M2 Ultra 192 GiB
+  topology: GPU 1, worker 1
+supports:
+  - {anchor: "§2.2 명제 1", kind: 증명, claim: 정규직교 기저로 지우면 그 성분이 0이고 수직 성분은 그 출구에서 그대로다}
+  - {anchor: "§4.2", kind: 측정, claim: SGLang 모든 수준과 vLLM off·probe에서 프로필 없는 요청이 비트 동일하다}
+  - {anchor: "§4.1 표 5", kind: 측정, claim: 같은 가중치라면 방향과 개념 관계가 엔진 사이에서 옮겨진다}
+  - {anchor: "§4.3 표 6", kind: 측정, claim: 녹화 안의 연산이 즉시 실행의 hook보다 한 요청에서 6.7~7.5배 빠르다}
+does_not_support:
+  - 다른 모델, tensor parallel, 메모리 압박으로 밀려난 요청에서의 동등성
+  - 채널 하나의 주소가 엔진이나 판을 넘어 유지된다는 말
+  - vLLM steer 수준에서 프로필 없는 요청의 비트 동일
+  - 관리 주소가 안전하다는 말. 인증은 배포하는 쪽의 몫이다
+implementation_evidence:
+  - {anchor: "livectl@e695b735c178 (v0.5.0)", note: "논문의 수치는 v0.3.0과 v0.4.0에서 쟀다"}
+unresolved_gap:
+  - 본문은 세 엔진 스캔의 원자료(port_scan)가 부속 묶음에 있다고 적지만 v1 묶음에서 찾지 못했다
+  - 이름공간 보호를 끈 대조를 본문은 9/14 누출로, 부속 기록은 14단계 중 9단계 통과로 적는다
+falsifiers:
+  - 플러그인 없는 서버끼리는 비트 동일한데 probe 수준의 서버는 다르다
+  - 어긋난 판정의 기준값이 문턱에서 최대 차이보다 멀리 있다
+next_reading: [79장 자리와 식, 80장 녹화, 84장 인수]
+```
+
+둘째 카드는 [Jung, Shared Maps, Thin Veneers, and Pinpoint Switches v1](https://arxiv.org/abs/2612.33897v1)이다. 이하 기하 논문이라 부른다.
+
+```yaml
+source: "arXiv:2612.33897v1 (2026-12-21), CC BY 4.0"
+question: 훈련이 모델 안에 남긴 구조에서 무엇이 모델 사이에 공유되고 무엇이 사적인가
+applies_to:
+  relations: {models: 10, laboratories: 5, concepts: 30}
+  single_channel: {family: Gemma-4, runs: 11, pairs_per_run: 472}
+  behavior: {samples: "N=6~9인 시험이 여럿이다(§8.3)"}
+supports:
+  - {anchor: "§2.3~2.6 명제 1~5", kind: 증명, claim: 적힌 가정 아래의 대수. Lean 검증도 이 범위다}
+  - {anchor: "§3.2 표 2", kind: 측정, claim: "단어가 같은 문장 쌍을 가지 출구 탐침은 180/216, 출력 확률은 123/216 갈랐다"}
+  - {anchor: "§4.1 표 4", kind: 측정, claim: 개념의 관계가 연구소 사이에서 닮는다. 외부 임베더와 훈련하지 않은 망을 뺀 부분상관 0.516~0.823(6개 모델 14쌍)}
+  - {anchor: "§5.4 표 9", kind: 개입, claim: 점수 상위 채널이 활동을 맞춘 무작위 채널을 11회 중 한 번도 앞서지 못했다}
+does_not_support:
+  - 다른 모델에 조향 벡터, 채널 번호, KV를 그대로 옮길 수 있다는 말
+  - 훈련이 명제 1의 목적함수를 실제로 최적화한다는 말
+  - 방향 하나로 안전을 보증하거나 모든 정렬 방식을 설명한다는 말
+  - 내부 표현이 생각이나 의식이라는 말
+unresolved_gap:
+  - 표 9의 마지막 회를 서빙 논문 부록 표 10은 다른 모델로 적었다. 공개 실행 기록의 지문은 Gemma-4-31B-Base와 맞는다
+  - 부록 표 23의 일부 층 수와 폭이 공개 실행 기록의 지문과 다르다. 제원은 checkpoint의 config에서 읽는다
+falsifiers:
+  - 단어 묶음, 외부 임베더, 훈련하지 않은 망을 통제하면 연구소 사이의 닮음이 사라진다
+  - 활동을 맞춘 무작위 채널을 이기는 회가 미리 정한 기준으로 되풀이된다
+next_reading: [2권 31장 탐침, 2권 32장 기하, 2권 34장 경계]
+```
+
+카드가 있으면 큰 문장을 78.14.5절의 다섯 처분으로 바로 나눌 수 있다.
+
+| 만날 법한 문장 | 처분 | 까닭 |
+|---|---|---|
+| 수동 감시는 출력을 바꾸지 않는다 | accept-with-scope | 대수와 비트 비교가 함께 있다. vLLM `steer` 수준은 빠진다 |
+| 세 엔진은 동등하다 | subclaim마다 따로 | 항목마다 비교 상대와 등급이 다르다. [84장](84-cross-engine-equivalence-lab.md)의 표로 간다 |
+| 점수 1위 뉴런이 그 개념의 스위치다 | reject | 11회 대조에서 지지되지 않았다 |
+| 관계가 닮았으니 조향 벡터도 옮길 수 있다 | reject | 같은 폭의 두 모델에서 관계 유사도는 0.8656인데 좌표의 cosine은 0.0024였다(기하 논문 표 5) |
+| 우리 트래픽에서 판정이 0.5%도 어긋나지 않는다 | observation-needed | 576건 중 0건은 prompt 24개에서 나온 수다 |
+
+불일치를 적은 줄은 논문을 깎아내리려는 것이 아니다. 본문, 부속 기록, 코드가 서로 다르게 말할 때 어느 것을 따랐는지 남겨야 다음 판이 나왔을 때 무엇을 다시 볼지 알 수 있다. 새 판이 이 줄들을 고치면 카드의 `source`를 올리고 `unresolved_gap`에서 지운다.
+
 ## 78.14 Reference: 본문과 분리된 전체 reading ledger
 
 ### 78.14.1 독자가 마지막으로 닫을 한 경로
 
-이 책의 마지막 실습은 빈 ledger를 처음부터 모두 채우는 일이 아니다. 자신의 증상 하나를 골라 `claim → primary source → current implementation coordinate → counterexample → evidence gap`을 한 행으로 닫는다. 완성된 한 행이 열두 route의 빈 이름보다 낫다.
+이 장의 마지막 실습은 빈 ledger를 처음부터 모두 채우는 일이 아니다. 자신의 증상 하나를 골라 `claim → primary source → current implementation coordinate → counterexample → evidence gap`을 한 행으로 닫는다. 완성된 한 행이 열두 route의 빈 이름보다 낫다.
 
 예를 들어 long-context TTFT를 골랐다면 claim은 “어느 구간이 느려졌는지 source producer와 관측 timestamp를 같은 요청으로 연결해야 한다”다. Primary anchor는 scheduler·runner·backend selector의 고정 좌표고, current coordinate는 현재 revision의 queue mutation, scheduled work, runner shape와 completion owner다. Counterexample은 startup backend 문자열만으로 request별 실제 경로를 확정하는 것이다. effective selector event가 없다면 그 항목을 evidence gap으로 남긴다.
 
@@ -1225,7 +1299,7 @@ falsifying signature를 제공한다. 독자가 실제 환경에서 채운 obser
 조건에서 틀릴 수 있는가?” 네 질문에 답할 수 있으면 글은 최신 headline보다 오래간다. Source revision이 바뀌어도 design
 invariant와 first divergence를 다시 연결할 수 있고, 새로운 논문이 나와도 current implementation을 과장하지 않는다.
 
-R78은 책의 끝이면서 독자의 시작이다. 이 ledger를 가지고 vLLM·SGLang·llama.cpp·Transformers의 새 release, CUDA/NCCL
+R78은 기존 엔진을 읽는 긴 길의 끝이면서 독자의 시작이다. 이어지는 XIII부는 이 방법을 새 논문 두 편과 공개 도구 하나에 그대로 써 본다. 이 ledger를 가지고 vLLM·SGLang·llama.cpp·Transformers의 새 release, CUDA/NCCL
 문서와 새로운 serving paper를 읽으면 무엇을 믿어도 되는지뿐 아니라 무엇을 직접 더 파야 하는지가 보인다. 그것이 이
 책이 남겨야 할 실용적 능력이다.
 

@@ -118,6 +118,8 @@ capture는 흔히 static addresses와 shape buckets를 요구한다. node parame
 
 instantiate는 captured graph definition에서 launch 가능한 executable을 만든다. upload는 필요에 따라 준비 비용을 앞당길 수 있고 launch는 executable을 stream에 제출한다. graph exec update가 허용하는 변경 범위 안이면 기존 executable을 갱신할 수 있지만 topology/parameter 변경이 호환되지 않으면 재instantiate해야 한다.
 
+녹화되는 것은 stream에 제출된 device 작업이고, 그 작업을 제출한 Python은 녹화에 들어가지 않는다. capture 구간에서 Python 함수가 `if`로 kernel을 고르고 카운터를 하나 올렸다면, 고른 kernel만 node로 남고 `if`와 카운터는 replay 때 다시 실행되지 않는다. PyTorch 문서도 capture 구간의 CPU 작업은 replay에서 빠지며, 이 제약을 어기면 실행 오류가 아니라 조용한 오류가 될 수 있다고 분류한다([PyTorch 2.14, CUDA Graphs의 제약](https://docs.pytorch.org/docs/2.14/notes/cuda.html#constraints)). 그래서 요청마다 달라지는 판단은 Python 분기가 아니라 고정 주소 버퍼의 값으로 전달해야 한다. 다음 절의 `B_act`가 그런 값이고, 같은 원리로 관측과 조향까지 graph 안에 넣는 설계는 [80장](80-in-graph-fixed-buffer-instrumentation.md)이 다룬다.
+
 ### 43.4.2 capacity 8과 active 5는 서로 다른 state다
 
 capture capacity `B_cap=8`, replay active batch `B_act=5`라고 하자. static input/output/KV metadata buffers는 여덟 rows를 담는다. replay 전에 rows 0–4를 현재 requests의 값으로 갱신한다. rows 5–7에는 invalid sentinel 또는 zero를 채우고 kernel이 active length/predicate로 무효화해야 한다.

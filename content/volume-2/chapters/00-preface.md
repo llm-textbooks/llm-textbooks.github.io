@@ -34,6 +34,7 @@ flowchart LR
 | 18–20장: SFT·preference·RL | `SFT-001 → DPO-001 → RL-001`, policy/reward revision | 같은 부모와 분모를 사용했는가 |
 | 21–25장: modality·변경·평가·안전 | modality mask, ChangeID, EvalID, risk decision | 점수 변화와 학습 변화가 같은 사건인가 |
 | 26–30장: 관측·인수 | trace bundle, failure evidence, release manifest | clean process에서 반례까지 재생되는가 |
+| 31–36장: 모델 안의 측정 | 측정값마다 대조군·바닥·적용 범위를 적은 내부 측정 원장 | 같은 모델을 두 번 잰 차이보다 큰 변화인가 |
 
 ## 이 책이 답하려는 질문
 

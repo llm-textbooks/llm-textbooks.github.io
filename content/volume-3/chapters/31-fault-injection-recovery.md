@@ -242,13 +242,13 @@ flowchart LR
 
 ### retry budget을 fault 결과로 계산한다
 
-재시도 횟수 (n)이 늘면 성공확률만 오르는 것이 아니다. receiver가 이미 적용했을 확률과 queue 부하도 함께 커진다. attempt (i)의 비용을 (c_i), 중복 효과 손실을 (L_d), receiver 조회 비용을 (c_q)라 하면 blind retry보다 lookup-first가 유리한 조건은 대략 다음과 같다.
+재시도 횟수 $n$이 늘면 성공확률만 오르는 것이 아니다. receiver가 이미 적용했을 확률과 queue 부하도 함께 커진다. attempt $i$의 비용을 $c_i$, 중복 효과 손실을 $L_d$, receiver 조회 비용을 $c_q$라 하면 blind retry보다 lookup-first가 유리한 조건은 대략 다음과 같다.
 
 \[
 c_q < P(applied\mid timeout)\cdot L_d + c_{duplicate\ attempt}
 \]
 
-금전·메일·배포처럼 (L_d)가 큰 effect는 작은 조회 비용을 아끼려고 blind retry할 이유가 거의 없다. 조회 API가 없다면 이것은 기술적 retry flag가 아니라 업무 위험 승인 문제다.
+금전·메일·배포처럼 $L_d$가 큰 effect는 작은 조회 비용을 아끼려고 blind retry할 이유가 거의 없다. 조회 API가 없다면 이것은 기술적 retry flag가 아니라 업무 위험 승인 문제다.
 
 ### 회귀 suite 설계
 

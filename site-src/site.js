@@ -32,7 +32,18 @@
       fontFamily: "Pretendard, Inter, system-ui, sans-serif",
       flowchart: { htmlLabels: false, useMaxWidth: true }
     });
-    window.mermaid.run({ nodes: document.querySelectorAll(".mermaid"), suppressErrors: true }).catch(error => {
+    window.mermaid.run({ nodes: document.querySelectorAll(".mermaid"), suppressErrors: true }).then(() => {
+      // A wide diagram squeezed into the column becomes unreadable: keep at least 3/4 of its size and let the figure scroll.
+      document.querySelectorAll(".diagram svg").forEach(svg => {
+        const readable = (svg.viewBox.baseVal?.width || 0) * .75;
+        if (svg.getBoundingClientRect().width >= readable) return;
+        svg.style.minWidth = `${readable}px`;
+        const figure = svg.closest(".diagram");
+        if (figure.scrollWidth <= figure.clientWidth) return;
+        figure.tabIndex = 0;
+        figure.querySelector("figcaption")?.append(" · 옆으로 밀어 나머지 보기");
+      });
+    }).catch(error => {
       console.warn("Mermaid rendering failed", error);
       document.querySelectorAll("[data-diagram]").forEach(el => el.classList.add("diagram-error"));
     });

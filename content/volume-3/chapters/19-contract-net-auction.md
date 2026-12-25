@@ -173,7 +173,7 @@ uv run --with pytest --with rdflib \
 
 oracle은 late bid와 reservation 없는 award의 거절, self-reported cheapest bid의 거절, receipt 없는 settlement의 거절, 만료 lease의 거절, re-auction 뒤 stale fence의 거절이다. 마지막 test에서 새 worker의 새 fence와 새 receipt가 있어야만 `SETTLED`가 된다. 운영 로그에는 `run_id`, `contract_round`, `bidder`, `input_generation`, `reservation_id`, `fence`, `attempt_id`, `receipt_id`, `reauction_reason`을 각각 남긴다. 이 필드가 있어야 싼 bid 선택 문제, worker crash, 중복 effect를 같은 '경매 실패'로 뭉개지 않는다.
 
-selector의 실제 표면은 [AutoGen `SelectorGroupChat` 고정 코드](https://github.com/microsoft/autogen/blob/2b0f7093171350f7d3a3a4c6963bc1fcd873804f/python/packages/autogen-agentchat/src/autogen_agentchat/teams/_group_chat/_selector_group_chat.py#L274-L363)에서 읽을 수 있다. 이 selection 경로가 reservation store나 receiver fencing을 제공한다는 뜻은 아니다. 바로 그 차이가 이 장이 문헌을 설계로 옮길 때 반드시 드러내야 하는 추가 구현이다.
+selector의 실제 표면은 [AutoGen `SelectorGroupChat` 고정 코드](https://github.com/microsoft/autogen/blob/027ecf0a379bcc1d09956d46d12d44a3ad9cee14/python/packages/autogen-agentchat/src/autogen_agentchat/teams/_group_chat/_selector_group_chat.py#L152-L308)에서 읽을 수 있다. 이 selection 경로가 reservation store나 receiver fencing을 제공한다는 뜻은 아니다. 바로 그 차이가 이 장이 문헌을 설계로 옮길 때 반드시 드러내야 하는 추가 구현이다.
 
 ### 복구: revoke, expiry, re-auction의 질문을 분리한다
 
@@ -264,4 +264,4 @@ research/agents/runtime-evidence/contract-net-auction-sqlite-wave44/manifest.jso
 
 - [보존된 FIPA Contract Net Interaction Protocol](https://web.archive.org/web/20240101000000id_/http://www.fipa.org/specs/fipa00029/SC00029H.html)
 - [JADE Contract Net behavior](https://jade.tilab.com/doc/api/jade/proto/ContractNetInitiator.html)
-- [AutoGen group-chat selector](https://github.com/microsoft/autogen/blob/2b0f7093171350f7d3a3a4c6963bc1fcd873804f/python/packages/autogen-agentchat/src/autogen_agentchat/teams/_group_chat/_selector_group_chat.py#L274-L363)
+- [AutoGen group-chat selector](https://github.com/microsoft/autogen/blob/027ecf0a379bcc1d09956d46d12d44a3ad9cee14/python/packages/autogen-agentchat/src/autogen_agentchat/teams/_group_chat/_selector_group_chat.py#L152-L308)

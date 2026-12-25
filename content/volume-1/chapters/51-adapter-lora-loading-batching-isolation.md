@@ -182,6 +182,8 @@ Merge는 완전히 다른 경로다. Delta를 base weight에 물리적으로 더
 
 Cache key에는 base revision과 token prefix뿐 아니라 output에 영향을 주는 adapter content identity가 반영되어야 한다. Public name만 넣으면 같은 이름의 artifact가 hot replacement됐을 때 stale hit가 생긴다. Slot id만 넣으면 eviction 뒤 다른 adapter가 같은 slot을 차지할 때 충돌한다. Internal id가 process lifetime에만 unique하다면 persistent external cache의 key로 부족할 수 있다.
 
+Weight가 그대로여도 같은 문제가 생긴다. 요청에 따라 층의 출구값에 방향 벡터를 더하는 조향 프로필은 adapter를 싣지 않으므로 adapter 칸이 비어 있다. 그런데도 고친 층의 다음 층부터 K/V가 달라진다. 그래서 key에는 "어느 weight인가"와 나란히 "계산 도중에 무엇을 고쳤는가"가 들어가야 한다. Adapter와 프로필을 함께 쓰는 요청이면 둘 다 넣고, 어느 하나로 다른 하나를 대신하지 않는다. 넣을 항목과 뺄 항목, 엔진의 주입 지점, 재사용 시험은 [35장](35-prefix-sharing-hash-partial-block.md) 35.9절에서 다룬다.
+
 ### prefix cross-adapter fixture
 
 Prompt `P`를 A로 한 번 prefill해 cache를 만든다. 같은 `P`를 B로 요청하고 의도적으로 cache lookup을 수행한다. 정상이라면 miss이거나 B identity에 맞는 entry를 사용해야 한다. Hit가 났다면 첫 layer cached K/V sample과 B reference를 비교한다. Mapping과 adapter kernel이 모두 맞는데 cached K/V부터 다르면 cache-key divergence다.

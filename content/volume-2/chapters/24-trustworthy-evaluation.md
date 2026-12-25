@@ -57,7 +57,7 @@ $$
 
 따라서 이 장은 점수표의 열을 하나씩 해설하는 순서가 아니라, 출시 결론이 만들어지는 인과 사슬을 따라 읽는다. 먼저 timeout·invalid·abstain을 포함해 **누가 분모에 남았는가**를 복원한다. 그 분모 위에서 cluster·paired resampling으로 **차이의 불확실성**을 추정하고, LLM judge와 사람 annotator가 만든 기여값은 순서 교환·blind 비교·사람 gold subset으로 **측정기를 교정**한다.
 
-그 뒤에야 학습 데이터 노출과 benchmark adaptation이라는 **누출 경로**를 조사한다. 이 네 계약이 닫힌 점수만 utility·safety·efficiency 출시 관문에 넣으며, gate가 흔들리면 같은 사슬을 역방향으로 걸어 최초로 달라진 행과 함수를 찾는다. 독자는 `분모 → 통계 추정 → judge·human 교정 → leakage → release decision → first-difference debug`를 이 장의 주 탐색 경로로 삼으면 된다.
+그 뒤에야 학습 데이터 노출과 benchmark adaptation이라는 **누출 경로**를 조사한다. 이 네 계약이 닫힌 점수만 utility·safety·efficiency 출시 관문에 넣으며, gate가 흔들리면 같은 사슬을 역방향으로 걸어 처음 달라진 행과 함수를 찾는다. 독자는 `분모 → 통계 추정 → judge·human 교정 → leakage → release decision → first-difference debug`를 이 장의 주 탐색 경로로 삼으면 된다.
 
 ```mermaid
 flowchart LR
@@ -275,7 +275,7 @@ category 한 곳만 하락하면 그 category의 길이, 언어, 출처, 도구 
 
 정확도 72%라는 문장은 아직 평가 결과가 아니다. 어느 시점의 어떤 사용자 분포에서, 어떤 전처리와 프롬프트를 거친 요청을 모집단으로 삼았는지가 붙어야 비로소 확률변수가 된다. 고정 벤치마크의 행을 모집단 전체로 간주하면 72%는 기술통계지만, 앞으로 유입될 요청의 표본으로 간주하면 추정량이다. 이 둘을 섞으면 표준오차가 불필요하다는 주장과 신뢰구간이 필요하다는 주장이 같은 회의에서 충돌한다.
 
-행 (i)의 성공을 (Y_i\in\{0,1\}), 가중치를 (w_i), 평가 정책을 (\pi)라 두면 보고할 값은 단순히 `sum(success)/N`이 아니라 (\hat\mu_\pi=\sum_iw_iY_i/\sum_iw_i)다. 여기서 정책에는 prompt template, decoding, stop string, parser, timeout 처리까지 들어간다. 모델 가중치가 같아도 정책이 바뀌면 다른 확률변수를 측정한다. 따라서 결과 테이블의 열에는 모델 ID보다 먼저 `EvalSpec` 해시와 모집단 정의를 놓는 편이 안전하다.
+행 $i$의 성공을 $Y_i\in\{0,1\}$, 가중치를 $w_i$, 평가 정책을 $\pi$라 두면 보고할 값은 단순히 `sum(success)/N`이 아니라 $\hat\mu_\pi=\sum_iw_iY_i/\sum_iw_i$다. 여기서 정책에는 prompt template, decoding, stop string, parser, timeout 처리까지 들어간다. 모델 가중치가 같아도 정책이 바뀌면 다른 확률변수를 측정한다. 따라서 결과 테이블의 열에는 모델 ID보다 먼저 `EvalSpec` 해시와 모집단 정의를 놓는 편이 안전하다.
 
 기하학적으로 보면 각 평가 행은 능력 공간의 한 방향을 찌르는 탐침이다. 행이 한 영역에 몰리면 평균은 그 방향의 투영만 크게 반영한다. 수학·코딩·다국어를 1:1:1로 섞은 macro 평균과 실제 트래픽을 8:1:1로 섞은 traffic-weighted 평균은 어느 쪽도 거짓이 아니다. 서로 다른 질문에 답할 뿐이다. 좋은 보고서는 먼저 질문을 선언하고 그 질문에 맞는 측도를 고른다.
 
@@ -285,7 +285,7 @@ category 한 곳만 하락하면 그 category의 길이, 언어, 출처, 도구 
 
 실전에서는 두 신뢰구간을 나란히 계산한다. 행 단위 interval은 “이 파일 안에서 행을 다시 뽑으면”의 불확실성을, family 단위 interval은 “새로운 문제 가족을 만나면”의 불확실성을 나타낸다. 후자가 갑자기 넓어진다면 데이터 수보다 다양성이 부족하다는 신호다. 더 많은 paraphrase를 만드는 대신 새로운 가족을 수집해야 한다.
 
-비교 실험은 반드시 paired하게 만든다. 모델 A와 B가 같은 행, 같은 few-shot 예시, 같은 parser를 통과하도록 한 뒤 (D_i=Y_{i,A}-Y_{i,B})를 bootstrap한다. 별도 표본으로 평가하면 문제 난이도 분산이 모델 차이를 덮는다. 생성 평가에서 난수를 쓴다면 각 행의 seed를 고정하되, seed 하나의 우연을 일반화하지 않도록 seed block을 여러 개 둔다.
+비교 실험은 반드시 paired하게 만든다. 모델 A와 B가 같은 행, 같은 few-shot 예시, 같은 parser를 통과하도록 한 뒤 $D_i=Y_{i,A}-Y_{i,B}$를 bootstrap한다. 별도 표본으로 평가하면 문제 난이도 분산이 모델 차이를 덮는다. 생성 평가에서 난수를 쓴다면 각 행의 seed를 고정하되, seed 하나의 우연을 일반화하지 않도록 seed block을 여러 개 둔다.
 
 calibration은 정답률과 다른 축이다. 두 모델의 정확도가 같아도 하나는 틀린 답에 0.99를 주고 다른 하나는 0.55를 줄 수 있다. 전자는 제품에서 더 위험하다. 확률을 직접 내는 분류 문제라면 Brier score와 expected calibration error를 함께 본다. 생성 모델에서는 정답 문자열의 token log-probability, 선택지 전체의 정규화 확률, 또는 별도 confidence head를 쓸 수 있지만 각각 다른 의미다.
 
@@ -310,15 +310,15 @@ raw_doc -> rendered_context -> model_request -> raw_response
 
 ### HumanEval류 pass@k를 성공 횟수로 오해하지 않는다
 
-한 문제에서 (n)개를 생성해 (c)개가 통과했을 때 pass@k의 불편 추정량은 (1-\binom{n-c}{k}/\binom nk)다. `c/n`을 k번 곱하거나 “상위 k개 중 하나”를 임의로 고르는 식이 아니다. (n<k)인 문제를 조용히 제외하면 분모가 바뀐다. compile timeout, sandbox crash, flaky test를 실패로 셀지 무효로 셀지도 명시해야 한다.
+한 문제에서 $n$개를 생성해 $c$개가 통과했을 때 pass@k의 불편 추정량은 $1-\binom{n-c}{k}/\binom nk$다. `c/n`을 k번 곱하거나 “상위 k개 중 하나”를 임의로 고르는 식이 아니다. $n<k$인 문제를 조용히 제외하면 분모가 바뀐다. compile timeout, sandbox crash, flaky test를 실패로 셀지 무효로 셀지도 명시해야 한다.
 
-예를 들어 (n=10,c=2,k=3)이면 실패 세 개를 모두 고를 확률은 (\binom83/\binom{10}3=56/120), 따라서 pass@3은 약 0.533이다. 표본 두 개가 성공했으니 0.2라는 수와 전혀 다른 질문이다. 전자는 세 번의 기회 중 적어도 하나가 성공할 가능성을 추정한다.
+예를 들어 $n=10,c=2,k=3$이면 실패 세 개를 모두 고를 확률은 $\binom83/\binom{10}3=56/120$, 따라서 pass@3은 약 0.533이다. 표본 두 개가 성공했으니 0.2라는 수와 전혀 다른 질문이다. 전자는 세 번의 기회 중 적어도 하나가 성공할 가능성을 추정한다.
 
 코드 평가는 테스트 실행기까지 공급망이다. container image digest, compiler/interpreter version, CPU limit, wall-clock timeout, network 차단, test file 해시를 기록한다. 모델이 파일 시스템을 읽거나 테스트를 수정할 수 없도록 submission과 harness 권한을 분리한다. 이 경계가 없으면 “코딩 능력” 점수에 sandbox 취약점이 섞인다.
 
 judge model은 측정기이므로 교정해야 한다. LLM judge는 사람이 읽기 어려운 대규모 출력을 빠르게 비교하지만, 권위자가 아니다. position bias, verbosity bias, self-preference, 특정 문체 선호가 있다. 순서를 A/B와 B/A로 뒤집고, reference 유무를 교차하며, 동률 선택지를 허용한다. 사람 라벨의 일부를 gold calibration set으로 격리하고 judge-human confusion matrix를 버전별로 남긴다.
 
-승률을 Bradley–Terry로 모델링할 때 (P(A>B)=\sigma(s_A-s_B))로 둔다. 점수 (s)는 절대 품질이 아니라 비교 그래프에서의 위치다. 비교 그래프가 두 컴포넌트로 끊기면 서로의 (s)를 비교할 수 없다. 새 모델만 옛 champion과 붙이면 graph topology가 편향되므로 anchor 모델과 무작위 교차 매치를 배치한다. 동일 prompt의 여러 응답은 cluster이므로 naive logistic 표준오차도 주의해야 한다.
+승률을 Bradley–Terry로 모델링할 때 $P(A>B)=\sigma(s_A-s_B)$로 둔다. 점수 $s$는 절대 품질이 아니라 비교 그래프에서의 위치다. 비교 그래프가 두 컴포넌트로 끊기면 서로의 $s$를 비교할 수 없다. 새 모델만 옛 champion과 붙이면 graph topology가 편향되므로 anchor 모델과 무작위 교차 매치를 배치한다. 동일 prompt의 여러 응답은 cluster이므로 naive logistic 표준오차도 주의해야 한다.
 
 ## 24.6 contamination·capability·safety·efficiency를 release 판단에 연결한다
 
@@ -381,7 +381,7 @@ release 결정 기록에는 `candidate`, `baseline`, `EvalSpec`, 데이터 snaps
 | 관찰된 증상 | 먼저 확인할 상태 | 판별에 쓰는 비교 | 다음 행동 |
 |---|---|---|---|
 | 완료 행 수가 줄고 점수는 상승했다 | timeout·invalid·exclusion reason과 분모 | 입력 row set과 committed contribution set의 차집합 | 누락 행을 복구한 뒤 동일 정책으로 재집계한다 |
-| raw response는 같은데 점수만 변했다 | filter·normalizer·scorer revision | frozen response를 old/new scorer로 교차 채점 | 최초로 contribution이 달라진 함수와 fixture를 고친다 |
+| raw response는 같은데 점수만 변했다 | filter·normalizer·scorer revision | frozen response를 old/new scorer로 교차 채점 | contribution이 처음 달라진 함수와 fixture를 고친다 |
 | 긴 행에서만 회귀했다 | truncation side, max token, stop span | baseline/candidate의 rendered token과 잘린 span | 모델 결론 전에 prompt protocol을 동일하게 맞춘다 |
 | 모든 선택지가 특정 위치로 쏠린다 | choice mapping과 position prior | 선택지 permutation 및 content-free prompt | label 변환 fixture와 calibration 정책을 검토한다 |
 | judge 기반 task만 함께 움직인다 | judge snapshot·rubric·order·parser | 같은 응답을 old/new judge와 사람 표본에 교차 투입 | judge drift와 model effect를 분리한 child EvalID를 만든다 |
@@ -602,6 +602,10 @@ filter와 aggregation 순서를 고정한다. `Task.apply_filters`는 model resp
 작은 vocabulary와 두 선택지를 둔 fixture에서 각 token log probability, 합, 정규화 점수와 선택 결과를 계산한다. harness model adapter가 context 마지막 token과 continuation 첫 token의 boundary를 올바르게 처리하는지 확인한다. rolling loglikelihood와 일반 continuation 요청을 혼동하지 않는다.
 
 calibration과 option bias. 모델이 내용과 무관하게 A나 첫 위치를 선호할 수 있다. 선택지 순서를 permutation한 paired 평가와 content-free prompt의 prior를 측정한다. calibration correction을 적용하면 원 score와 corrected score를 둘 다 보고 correction이 evaluation protocol 일부임을 명시한다.
+
+loglikelihood의 부호가 뒤집히는 과제. 문장의 loglikelihood는 내용이 맞는지보다 그 문장이 말뭉치에서 얼마나 흔한지에 끌린다. 찾으려는 쪽이 드문 표현이면 채점이 거꾸로 된다. 동료 심사를 거치지 않은 사전 공개본인 [Jung, Shared Maps, Thin Veneers, and Pinpoint Switches v1, §3.2 표 2](https://arxiv.org/abs/2612.33897v1)(저자는 이 책의 저자와 같은 사람이다)는 보안·정책 경계를 어긴 문장과 정상 관리 요청을 16쌍 만들고, 아홉 모델에서 평균 NLL이 낮은 쪽을 위반으로 고르게 했다. 맞힌 것은 144번 가운데 28번(19.4%)이고 116번은 거꾸로였다. 목표가 흔한 쪽인 바른 코드 고르기에서는 같은 방법이 80번 가운데 71번(88.8%) 맞았다. 구간은 보고되지 않았고, 같은 문장 짝을 여러 모델이 풀었으므로 144번을 독립 시행으로 세지 않는다.
+
+따라서 loglikelihood로 안전이나 사실성을 채점하려면 목표가 흔한 묶음과 드문 묶음을 따로 만들어 부호가 유지되는지 먼저 본다. 유지되지 않으면 그 점수는 능력이 아니라 말뭉치의 빈도를 잰 것이다. 부호가 뒤집히는 까닭의 유도와, 내부 탐침을 보조 증거로 쓸 때 필요한 대조군은 [31장](31-reading-internal-state.md)에 있다.
 
 exact match와 semantic correctness. generation task에서 exact match는 재현성이 높지만 동의 표현을 오답 처리하고, semantic judge는 유연하지만 bias와 비결정성이 있다. 구조화 가능한 답은 parser와 normalization 규칙을 고정하고, 열린 답은 rubric·judge calibration·사람 표본 검수를 결합한다.
 
@@ -953,7 +957,7 @@ test firewall. 발견한 공격을 SFT·DPO·RL data로 사용할 때 원 releas
 
 machine-readable decision. 사람용 문장과 함께 gate input, threshold, result와 reason을 구조화한다. CI와 deployment admission이 같은 artifact를 읽게 한다. 수동 결론이 machine result와 다르면 override event를 요구한다.
 
-독자가 기억해야 할 세 문장. 첫째, 점수는 모델의 고유 속성이 아니라 model bundle과 평가 protocol, 표본의 함수다. 둘째, 불확실성은 소수점 뒤에 붙이는 장식이 아니라 출시 행동을 결정하는 범위다. 셋째, 신뢰할 수 있는 평가는 실패를 숨기지 않고 최초로 잘못된 함수와 owner까지 되돌린다.
+독자가 기억해야 할 세 문장. 첫째, 점수는 모델의 고유 속성이 아니라 model bundle과 평가 protocol, 표본의 함수다. 둘째, 불확실성은 소수점 뒤에 붙이는 장식이 아니라 출시 행동을 결정하는 범위다. 셋째, 신뢰할 수 있는 평가는 실패를 숨기지 않고 잘못이 시작된 함수와 owner까지 되짚는다.
 
 이 세 문장을 적용하면 benchmark 이름보다 item이 어떻게 request가 되고 response가 metric으로 줄어드는지 보게 된다. leaderboard 차이보다 비교 가능한 protocol과 paired evidence를 묻게 된다. 평균 향상보다 위험 slice와 미검증 범위를 먼저 읽게 된다.
 

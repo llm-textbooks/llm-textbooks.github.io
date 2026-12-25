@@ -12,6 +12,7 @@
 | 5–6 → 18 → 19 → 20 → 30 | 파인튜닝·정렬 종단 | [실습 색인](../labs/index.md), [stale rollout](../playbooks/08-stale-rollout.md) | `GR-001 → SFT-001 → DPO-001 → RL-001` |
 | 14–17 → 26 → 29 | 멀티 GPU·장애 | [멀티노드 실습](../labs/29-multinode-failure-lab.md), [rank hang](../playbooks/06-rank-hang.md) | rank별 collective·checkpoint·복구 trace |
 | 8–14 → 21–23 | 논문·새 아키텍처 | 각 절의 arXiv/공식 코드, 장의 negative fixture | 수식 전제→symbol→tensor→반례 매핑 |
+| 7 → 31 → 32 → 33 → 34 → 35 → 36 | 모델 안을 재고 해석하기 | [내부 측정 실습](../labs/31-internal-measurement-lab.md), [1권 XIII부](/books/volume-1/part-13/) | 불변군·대조군·바닥·적용 범위를 적은 측정 원장 |
 | 24–27 → 30 | 평가·안전·출판 | [평가 실습](../labs/24-eval-contamination-uncertainty-lab.md), [contamination](../playbooks/10-contamination.md) | EvalID·불확실성·계보가 있는 release 판단 |
 
 ### 한 절을 읽는 여섯 번의 왕복
@@ -64,6 +65,16 @@ token ID와 label, 유효 loss 토큰 수, 주요 activation shape, gradient nor
 ### 장마다 사용할 디깅 질문
 
 입력의 최소 단위는 무엇인가. 출력의 의미와 shape은 무엇인가. 학습되는 상태와 단순 buffer는 무엇인가. stochastic한 선택은 어디서 일어나는가. 동일성을 깨뜨릴 수 있는 비결정적 연산은 무엇인가. 이 다섯 질문은 새로운 모델을 만났을 때도 그대로 쓸 수 있다.
+
+## 훈련이 모델 안에 남긴 것을 재려는 독자
+
+### 재는 법을 먼저, 해석은 나중에
+
+7장에서 잔차와 norm을 확인한 뒤 31장으로 건너간다. 31장은 한 모델에서 값을 읽는 법과 대조군을 다루고, 32장은 두 모델을 비교할 때 남는 양과 사라지는 양을 가른다. 이 두 장이 뒤 네 장의 자가 된다. 33장은 정렬이 가중치의 어디에 어떤 모양으로 쓰이는지, 34장은 잘 읽히는 채널과 잘 듣는 채널이 왜 다른지, 35장은 훈련 뒤 가중치의 어디가 얼마나 움직였는지, 36장은 attention의 잡음과 층을 다시 지나는 계산을 다룬다. 시간이 없으면 31장, 32장, [내부 측정 실습](../labs/31-internal-measurement-lab.md)만 읽어도 다른 사람의 내부 측정을 검토할 수 있다.
+
+### 실제 서버에 붙이려면
+
+2권 31–36장은 **무엇을 재고 어떻게 해석하는가**를 맡는다. 돌고 있는 서버에서 그 값을 꺼내고 고치는 방법은 [1권 XIII부](/books/volume-1/part-13/)가 맡는다. 두 부가 쓰는 기호는 [1권 79장](/books/volume-1/chapters/79-residual-branch-exit-taps/)의 표를 기준으로 맞추었다.
 
 ## 표기와 근거를 읽는 법
 

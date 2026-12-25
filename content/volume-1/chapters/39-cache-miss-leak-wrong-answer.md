@@ -366,6 +366,19 @@ copy/load race는 같은 key·generation metadata를 보일 수 있다. destinat
 
 cache-off/on 문자열이 같아도 logits가 달랐지만 같은 argmax였을 수 있다. deterministic fixture에서 selected logits/checkpoint tolerance와 tenant cross-matrix A→A, A→B, B→A, B→B isolation를 확인한다.
 
+**사고 카드: 조향 프로필이 섞인 KV.** adapter도 weight도 같은데 같은 증상이 나는 경우가 있다. 앞 요청이 층의 출구값을 고치는 프로필을 달고 접두사를 만들었고, 프로필 없는 요청이 그 접두사를 물려받은 경우다.
+
+| 칸 | 내용 |
+|---|---|
+| 증상 | 프로필 없는 요청의 답이 앞 요청의 말투나 성향을 닮는다. hit는 높고 TTFT는 짧다 |
+| 그럴듯한 오해 | token ID, adapter, model revision이 모두 같으므로 cache는 무죄이고 표본추출의 우연이다 |
+| 최초 분기 | 조향한 층의 **다음** 층 K다. 층 10의 출구를 고쳤다면 층 10까지의 K/V는 reference와 같고 층 11의 K에서 처음 갈라진다 |
+| 경계 | lookup. 열쇠에 활성 프로필의 요약이 없어서 다른 계산의 결과가 같은 이름으로 저장됐다 |
+| 반증 시험 | 한 번만 쓰는 salt를 붙여 다시 보낸다. reference로 돌아오면 재사용 경로가 원인이고, 그대로면 프로필이 요청에 직접 붙었는지 본다 |
+| 종료 조건 | 프로필→없음과 없음→프로필은 miss, 같은 프로필끼리와 프로필 없는 요청끼리는 hit, 출력은 네 경우 모두 자기 reference와 허용 오차 안에서 같다 |
+
+adapter 사고와 조사 순서가 갈리는 곳은 최초 분기다. Q/K/V에 붙은 adapter는 층 0부터 K/V를 바꿀 수 있지만 조향은 고친 층 뒤에서만 바꾼다. 층 0의 attention만 reference와 비교하고 끝내면 cache를 잘못 풀어 준다. 이 사고에서는 층을 이분하며 K를 비교한다. 이름공간을 만드는 규칙, 14단계 재사용 시험, 이름이 같아도 틀리는 경우는 [35장](35-prefix-sharing-hash-partial-block.md) 35.9절이 정본이다.
+
 ### 39.4.6 긴 context boundary에서만 오답이다
 
 SWA/window start, partial page valid length, table/cell wrap boundary 앞뒤 positions를 추적한다. B-1, B, window-1, window positions를 fixture로 삼는다. short prompt 정상이라는 사실로 key identity 문제를 완전히 배제하지 않지만 boundary metadata 가설을 우선한다.

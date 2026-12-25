@@ -145,7 +145,7 @@ E[C_{trial}]=\sum_{i=1}^{n}P(i\text{가 취소 전 시작})\cdot(C^{token}_i+C^{
 
 ### queue budget과 SLO
 
-Little의 법칙 (L=\lambda W)에서 (W)를 service time으로만 두면 queue wait가 사라진다. deadline (D)에 대해 admission은 다음을 보수적으로 검사한다.
+Little의 법칙 $L=\lambda W$에서 $W$를 service time으로만 두면 queue wait가 사라진다. deadline $D$에 대해 admission은 다음을 보수적으로 검사한다.
 
 \[
 W_{queue,p99}+W_{service,p99}+W_{reconcile,p99}\le D
@@ -177,13 +177,13 @@ flowchart LR
 
 ## 34.10 stage별 queueing model로 병목을 찾는다
 
-AgentRun을 단일 server로 보지 말고 admission (Q_a), model (Q_m), retrieval (Q_r), tool (Q_t), verifier (Q_v), reconciliation (Q_c) queue의 network로 본다. branch가 갈라지면 한 요청이 여러 visit을 만든다. stage (j)의 평균 visit 수를 (V_j), 한 visit의 service time을 (S_j)라 두면 요청당 수요는 (D_j=V_jS_j)다. 가장 큰 (D_j/m_j)를 가진 stage가 먼저 포화한다.
+AgentRun을 단일 server로 보지 말고 admission $Q_a$, model $Q_m$, retrieval $Q_r$, tool $Q_t$, verifier $Q_v$, reconciliation $Q_c$ queue의 network로 본다. branch가 갈라지면 한 요청이 여러 visit을 만든다. stage $j$의 평균 visit 수를 $V_j$, 한 visit의 service time을 $S_j$라 두면 요청당 수요는 $D_j=V_jS_j$다. 가장 큰 $D_j/m_j$를 가진 stage가 먼저 포화한다.
 
 \[
 U_j=\lambda V_j S_j/m_j
 \]
 
-평균 utilization이 1보다 작아도 p99는 무너질 수 있다. service time이 heavy-tail이고 fan-out loser가 취소를 늦게 받으면 순간 (V_j)가 커진다. 그래서 stage별로 arrival, started, completed, canceled-but-running, deadline-expired를 따로 센다.
+평균 utilization이 1보다 작아도 p99는 무너질 수 있다. service time이 heavy-tail이고 fan-out loser가 취소를 늦게 받으면 순간 $V_j$가 커진다. 그래서 stage별로 arrival, started, completed, canceled-but-running, deadline-expired를 따로 센다.
 
 | stage | admission budget | 실행 budget | 포화 시 degrade |
 |---|---|---|---|
@@ -195,7 +195,7 @@ U_j=\lambda V_j S_j/m_j
 
 ### fan-out의 실제 잔여 비용
 
-branch (n)개 중 첫 성공에서 나머지를 cancel해도 이미 시작한 비용은 남는다. branch (i)의 시작 시각 (a_i), cancellation 관측 시각 (c_i), 실제 종료 (z_i)를 기록하면 잔여 면적은 (sum_i(z_i-c_i)^+)다. token streaming, remote job, child process마다 종료 receipt가 다르므로 `cancel_called`을 비용 0으로 계산하지 않는다.
+branch $n$개 중 첫 성공에서 나머지를 cancel해도 이미 시작한 비용은 남는다. branch $i$의 시작 시각 $a_i$, cancellation 관측 시각 $c_i$, 실제 종료 $z_i$를 기록하면 잔여 면적은 $\sum_i(z_i-c_i)^+$다. token streaming, remote job, child process마다 종료 receipt가 다르므로 `cancel_called`을 비용 0으로 계산하지 않는다.
 
 ```text
 if queue_wait_p99 > queue_budget:
@@ -241,7 +241,7 @@ arrival trace, task mix, model revision, cache state, tool latency fixture, util
 
 ### 수치 예제: 평균은 충분하지만 tail은 실패하는 경우
 
-초당 8개 요청이 들어오고 요청마다 model visit 2회, 평균 120ms라면 model 수요는 요청당 240ms다. stream slot 4개의 평균 utilization은 (8\times0.24/4=0.48)이다. 이 숫자만 보면 여유롭다. 그러나 요청 5%가 verifier 재호출로 visit 8회를 만들고 tool timeout 뒤 reconciliation까지 점유하면 p99의 visit 수와 체류시간은 평균식에서 사라진다. load ledger에는 visit histogram과 branch별 시작·종료를 남겨야 한다.
+초당 8개 요청이 들어오고 요청마다 model visit 2회, 평균 120ms라면 model 수요는 요청당 240ms다. stream slot 4개의 평균 utilization은 $8\times0.24/4=0.48$이다. 이 숫자만 보면 여유롭다. 그러나 요청 5%가 verifier 재호출로 visit 8회를 만들고 tool timeout 뒤 reconciliation까지 점유하면 p99의 visit 수와 체류시간은 평균식에서 사라진다. load ledger에는 visit histogram과 branch별 시작·종료를 남겨야 한다.
 
 autoscaler도 queue depth 하나만 보지 않는다. admission reject가 queue 앞에서 일어나면 depth는 낮은데 수요는 높을 수 있고, provider 429 재시도가 queue를 부풀리면 worker를 늘려도 외부 quota는 늘지 않는다. `eligible arrival`, `admitted`, `started`, `useful terminal`, `unknown residue`를 이어서 봐야 scale 방향을 정할 수 있다.
 

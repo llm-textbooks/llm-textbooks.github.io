@@ -1,4 +1,4 @@
-# Canonical publication manifest for the 78-chapter Korean reader spine.
+# Canonical publication manifest for the 84-chapter Korean reader spine.
 # This is intentionally separate from book.yaml and its legacy EPUB output.
 title: "CUDA로 내려가며 읽는 LLM 추론 서버"
 subtitle: "요청·스케줄러·KV 캐시·분산 실행·CUDA 커널을 원본 소스로 추적하기"
@@ -10,14 +10,14 @@ subjects:
   - "분산 시스템과 모델 서빙"
 lang: ko-KR
 edition: next-spine-preview-0.1
-date: 2026-08-23
+date: 2026-12-24
 rights: "Draft — source citations and licenses are tracked per chapter"
-description: "HTTP 요청과 tokenizer에서 scheduler, KV cache, model forward, CUDA kernel, GPU network 및 운영 진단까지 소스와 공식 문서를 따라 추적하는 한국어 기술서"
+description: "HTTP 요청과 tokenizer에서 scheduler, KV cache, model forward, CUDA kernel, GPU network, 운영 진단, 그리고 서빙 중인 모델의 안을 읽고 고치는 일까지 소스와 공식 문서를 따라 추적하는 한국어 기술서"
 include_ontology_catalog: false
 output: cuda-llm-serving-ko-next-spine-preview.epub
 toc_title: "목차"
 
-# chapters가 78개 canonical 장의 단일 원본이다. parts는 같은 장을 같은 순서로
+# chapters가 84개 canonical 장의 단일 원본이다. parts는 같은 장을 같은 순서로
 # 정확히 한 번씩 묶고, EPUB 빌드에서 각 묶음 앞에 독자 계약 page를 생성한다.
 # Part page는 출판 spine item이지만 canonical chapter 수에는 포함하지 않는다.
 parts:
@@ -223,7 +223,7 @@ parts:
       operations: "73장의 15분 map으로 owner를 찾고 74장 option trace 또는 75·76장 release/binary audit로 필요한 깊이만 선택한다."
       source_digging: "77장의 네 stack atlas와 78장의 claim→source→counterexample→gap ledger로 새 증거를 고정한다."
     exit_artifact: "새 문제 하나를 claim, immutable source, counterexample, observation gap과 rollback으로 닫은 investigation ledger"
-    next_handoff: "이제 독자는 특정 framework 이름이 아니라 의미 좌표와 증거 계약으로 다음 버전을 계속 읽을 수 있다."
+    next_handoff: "XIII부는 같은 조사법을 돌고 있는 모델의 안쪽에 적용해, 층의 출력을 읽고 고치면서도 다른 요청을 바꾸지 않는 서버를 만든다."
     chapters: &part12
       - next/chapters/73-api-to-cuda-15-minute-map.md
       - next/chapters/74-option-consumer-two-hour-trace.md
@@ -231,6 +231,23 @@ parts:
       - next/chapters/76-binary-wheel-container-supply-chain.md
       - next/chapters/77-four-stack-searchable-source-atlas.md
       - next/chapters/78-official-doc-paper-source-reading-ledger.md
+  - title: "XIII부. 안을 읽고 고치며 서빙하기"
+    question: "녹화된 graph와 공유 KV 위에서 도는 서버의 내부 상태를, 다른 요청을 바꾸지 않고 어떻게 읽고 고치는가?"
+    promise: "층마다 두 곳뿐인 가지 출구에서 출발해 graph 안 계측, 폐루프 제어, 층 반복과 세 엔진의 동등성 인수까지 잇는다."
+    prerequisites: ["III부의 residual transaction", "VI부의 KV identity", "43장의 CUDA graph 수명"]
+    routes:
+      straight: "79→84장을 순서대로 읽어 출구·graph·규칙·반복·인수의 경계를 쌓는다."
+      operations: "81장의 생성 중 감시와 84장의 인수 실습에서 시작한다."
+      source_digging: "79장의 코드 지도에서 livectl과 두 엔진의 고정 줄 번호를 따라간다."
+    exit_artifact: "프로필 하나의 출구 좌표·KV 이름공간·비용·동등성 등급을 적은 white-box 서빙 원장"
+    next_handoff: "2권 XI부가 여기서 읽은 값이 무엇을 뜻하는지, 훈련이 무엇을 바꾸었는지 잰다."
+    chapters: &part13
+      - next/chapters/79-residual-branch-exit-taps.md
+      - next/chapters/80-in-graph-fixed-buffer-instrumentation.md
+      - next/chapters/81-closed-loop-rules-and-streaming-moderation.md
+      - next/chapters/82-layer-loops-and-visit-kv.md
+      - next/chapters/83-live-prototyping-and-idle-slot-adaptation.md
+      - next/chapters/84-cross-engine-equivalence-lab.md
 
 chapters:
   - next/chapters/01-request-journey.md
@@ -311,3 +328,9 @@ chapters:
   - next/chapters/76-binary-wheel-container-supply-chain.md
   - next/chapters/77-four-stack-searchable-source-atlas.md
   - next/chapters/78-official-doc-paper-source-reading-ledger.md
+  - next/chapters/79-residual-branch-exit-taps.md
+  - next/chapters/80-in-graph-fixed-buffer-instrumentation.md
+  - next/chapters/81-closed-loop-rules-and-streaming-moderation.md
+  - next/chapters/82-layer-loops-and-visit-kv.md
+  - next/chapters/83-live-prototyping-and-idle-slot-adaptation.md
+  - next/chapters/84-cross-engine-equivalence-lab.md

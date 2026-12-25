@@ -73,6 +73,22 @@ retrieval_key = H(
 
 공유 prefix는 앞쪽에 모으고, 개인 데이터와 자주 변하는 timestamp는 뒤쪽으로 보낸다. 이는 모델 provider의 prefix-cache hit 가능성을 높이지만, 보안 경계도 명확히 한다. tenant A의 retrieved evidence를 “공통 prefix”로 올려 tenant B와 공유하는 것은 최적화가 아니라 데이터 격리 실패다. prefix 안정화는 문장 순서를 예쁘게 만드는 작업이 아니라 identity·authority를 분할하는 작업이다.
 
+### 모델을 고쳐 부르는 설정도 열쇠다
+
+공개 가중치 모델을 직접 서빙하면 열쇠에 축이 하나 늘어난다. 요청마다 모델 내부의 값에 방향 벡터를 더해 말투나 성향을 옮기는 조향 프로필이 그것이다. prompt와 모델 이름이 같아도 프로필이 다르면 서버가 저장하는 prefix 상태(KV)가 다르다. 프로필을 빼고 만든 열쇠는 조향된 에이전트가 만든 prefix를 보통 에이전트에게 넘겨준다. 오류도 나지 않고 hit ratio도 좋아 보인다.
+
+반대로 모든 설정을 넣으면 앞서 말한 대로 hit가 사라진다. 넣고 뺄 항목은 설정의 이름이 아니라 **그 저장물의 값을 바꾸는지**로 정한다. 그래서 같은 설정도 저장물에 따라 답이 다르다.
+
+|설정|prefix 상태의 열쇠|완성된 응답 cache의 열쇠|까닭|
+|---|---|---|---|
+|활성 조향 프로필의 내용 요약|넣는다|넣는다|두 값을 모두 바꾼다|
+|temperature, top_p, seed|뺀다|넣는다|prompt를 읽은 상태는 같고, 거기서 고르는 token만 달라진다|
+|출력 길이 상한|뺀다|넣는다|답이 잘리는 자리를 바꾼다|
+|읽기만 하는 감시 설정|뺄 수 있다|뺄 수 있다|값은 그대로다. 감시 결과가 차단이나 재시도로 이어지면 그 정책을 넣는다|
+|trace ID|뺀다|뺀다|관측용이다|
+
+프로필은 이름이 아니라 내용의 요약으로 넣는다. `calm-v1`이라는 이름을 두고 내용만 바꾸면 이름 열쇠는 옛 상태를 계속 돌려준다. 또 프로필을 넣었다고 tenant가 나뉘는 것은 아니다. 두 tenant가 같은 프로필을 쓰면 prefix를 함께 쓰게 되므로, 공유를 금하는 정책이라면 tenant 축을 따로 둔다. 추론 엔진의 어느 줄에 이 요약을 넣는지, 분리를 어떻게 시험하는지, 이름이 같아도 상태가 다른 경우가 무엇인지는 [1권의 prefix sharing 장](/books/volume-1/chapters/35-prefix-sharing-hash-partial-block/) 마지막 절에서 유도한다.
+
 ## 43.3 Codex 공개 코드에서 읽는 prefix와 turn-state의 경계
 
 고정 revision `0344625ccf4ae0ab6472c6c1e7b4ace6af14661e`의 Codex는 `prompt_cache_key`를 응답 요청에 넣는다. [키 선택 코드](https://github.com/openai/codex/blob/0344625ccf4ae0ab6472c6c1e7b4ace6af14661e/codex-rs/core/src/client.rs#L540-L552)는 override가 있으면 그것을 우선하고, 없으면 internal source와 parent thread ID, 그마저 없으면 session ID를 기반으로 값을 구성한다. 이 값은 `build_responses_request`에서 request property로 전달된다. [요청 조립 경로](https://github.com/openai/codex/blob/0344625ccf4ae0ab6472c6c1e7b4ace6af14661e/codex-rs/core/src/client.rs#L1012-L1031)

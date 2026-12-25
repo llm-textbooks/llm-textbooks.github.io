@@ -6,6 +6,7 @@ import { Marked } from "marked";
 import markedKatex from "marked-katex-extension";
 import hljs from "highlight.js";
 import YAML from "yaml";
+import { epubLabel, manuscriptDigest, readEditions } from "./epub-edition.mjs";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const OUT = path.join(ROOT, "_site");
@@ -45,6 +46,7 @@ class StableSlugger {
 }
 
 const siteConfig = yaml("books.yaml");
+const epubEditions = readEditions(ROOT);
 const published = [];
 const planned = [];
 const routeBySource = new Map();
@@ -71,7 +73,7 @@ for (const entry of siteConfig.books) {
     }
     return { ...part, index: partIndex + 1, docs: partDocs, route: `/books/${entry.id}/part-${partIndex + 1}/` };
   });
-  published.push({ ...entry, manifest, docs, parts, route: `/books/${entry.id}/` });
+  published.push({ ...entry, manifest, manifestPath: entry.manifest, docs, parts, route: `/books/${entry.id}/` });
 }
 
 function resolveMarkdownLink(book, doc, href) {
@@ -136,7 +138,6 @@ function renderMarkdown(book, doc, markdown) {
       if (lang === "mermaid") {
         return `<figure class="diagram" data-diagram><pre class="mermaid">${esc(token.text)}</pre><figcaption>구조와 상태 흐름을 나타낸 도식</figcaption></figure>`;
       }
-      if (lang === "math") return `<div class="math-display">${esc(token.text)}</div>`;
       const alias = lang === "sh" ? "bash" : lang === "py" ? "python" : lang;
       let highlighted;
       try { highlighted = hljs.getLanguage(alias) ? hljs.highlight(token.text, { language: alias }).value : esc(token.text); }
@@ -145,6 +146,10 @@ function renderMarkdown(book, doc, markdown) {
     }
   };
   const marked = new Marked({ gfm: true, breaks: false, renderer });
+  // Korean prose writes ranges as "3~5". GFM would read two such tildes in one
+  // paragraph as a strikethrough and cross out the text between them, so only
+  // the explicit double tilde counts.
+  marked.use({ tokenizer: { del(src) { return src.startsWith("~~") ? false : undefined; } } });
   marked.use(markedKatex({ throwOnError: false, strict: "ignore", nonStandard: true, output: "htmlAndMathml" }));
   const prepared = markdown
     .replace(/\\\[([\s\S]*?)\\\]/g, (_, body) => `\n$$\n${body.trim()}\n$$\n`)
@@ -193,9 +198,21 @@ ${book && doc ? `<aside class="page-toc" aria-label="현재 장의 절"><strong>
 <footer><p>© Jioh L. Jung · <a href="/author/">저자 소개</a> · <a href="${REPO}">원문과 개정 이력</a></p></footer></body></html>`;
 }
 
+// The number printed next to a document is the one in its own title, not its
+// position in the book: volume 2 opens with a preface and keeps labs between chapters.
+function docNumber(doc) {
+  const number = doc.kind === "chapters" ? Number(doc.slug.slice(0, 2)) : 0;
+  return number ? String(number).padStart(2, "0") : "·";
+}
+function docLabel(doc) {
+  if (doc.kind === "labs") return "실습";
+  if (doc.kind === "playbooks") return "장애 대응";
+  return Number(doc.slug.slice(0, 2)) ? `${Number(doc.slug.slice(0, 2))}장` : "들어가며";
+}
+
 function chapterNav(book, current) {
   return `<a class="book-nav-title" href="${book.route}"><span>${book.number}권</span>${esc(book.manifest.title)}</a>` + book.parts.map(part =>
-    `<details${current?.partIndex === part.index - 1 ? " open" : ""}><summary>${esc(part.title)}</summary>${part.docs.map(d => `<a href="${d.route}"${current?.route === d.route ? ' aria-current="page"' : ""}><span>${String(d.order).padStart(2,"0")}</span>${esc(d.title || d.slug)}</a>`).join("")}</details>`
+    `<details${current?.partIndex === part.index - 1 ? " open" : ""}><summary>${esc(part.title)}</summary>${part.docs.map(d => `<a href="${d.route}"${current?.route === d.route ? ' aria-current="page"' : ""}><span>${docNumber(d)}</span>${esc(d.title || d.slug)}</a>`).join("")}</details>`
   ).join("");
 }
 
@@ -232,15 +249,17 @@ for (const book of published) {
     const doc = book.docs[i];
     const prev = book.docs[i - 1], next = book.docs[i + 1];
     const sourceUrl = `${REPO}/blob/main/${doc.source}`;
-    const body = `<article class="chapter" data-pagefind-filter="volume:${book.number}권" data-pagefind-meta="title:${esc(doc.title)}"><div class="chapter-meta"><a href="${book.route}">${book.number}권</a><span>${esc(book.parts[doc.partIndex].title)}</span><span>${doc.kind === "chapters" ? `${doc.order}장` : doc.kind}</span></div>${doc.rendered.html}${referencePanel(doc.rendered.references)}<div class="chapter-source"><a href="${sourceUrl}">이 장의 Markdown 원문과 개정 이력 보기 ↗</a></div><nav class="pager" aria-label="이전과 다음 장">${prev ? `<a rel="prev" href="${prev.route}"><small>이전</small>${esc(prev.title)}</a>` : "<span></span>"}${next ? `<a rel="next" href="${next.route}"><small>다음</small>${esc(next.title)}</a>` : ""}</nav></article>`;
+    const body = `<article class="chapter" data-pagefind-filter="volume:${book.number}권" data-pagefind-meta="title:${esc(doc.title)}"><div class="chapter-meta"><a href="${book.route}">${book.number}권</a><span>${esc(book.parts[doc.partIndex].title)}</span><span>${docLabel(doc)}</span></div>${doc.rendered.html}${referencePanel(doc.rendered.references)}<div class="chapter-source"><a href="${sourceUrl}">이 장의 Markdown 원문과 개정 이력 보기 ↗</a></div><nav class="pager" aria-label="이전과 다음 장">${prev ? `<a rel="prev" href="${prev.route}"><small>이전</small>${esc(prev.title)}</a>` : "<span></span>"}${next ? `<a rel="next" href="${next.route}"><small>다음</small>${esc(next.title)}</a>` : ""}</nav></article>`;
     write(path.posix.join(doc.route, "index.html").slice(1), shell({ title: doc.title, description: doc.description, body, canonical: doc.route, book, doc, toc: doc.rendered.headings }));
   }
-  const downloadAction = book.download ? `<a class="button" href="${book.download}">EPUB 내려받기</a>` : "";
+  // The EPUB is built by hand, so it can be older than the pages. Say so on the button.
+  const digest = manuscriptDigest(ROOT, book.manifestPath, book.docs.map(d => d.source));
+  const downloadAction = book.download ? `<a class="button" href="${book.download}">${epubLabel(epubEditions[book.id], digest)}</a>` : "";
   const publicationState = book.status === "draft" ? "품질 검증 중인 공개 프리뷰" : "계속 개정되는 공개판";
   const bookBody = `<section class="book-hero"><p class="eyebrow">LLM 시스템 메커니즘 · ${book.number}권</p><h1>${esc(book.manifest.title)}</h1><p class="lead">${esc(book.manifest.subtitle || book.manifest.description)}</p><div class="actions"><a class="button primary" href="${book.docs[0]?.route}">처음부터 읽기</a>${downloadAction}</div><dl><div><dt>구성</dt><dd>${book.parts.length}부 · ${book.docs.length}개 문서</dd></div><div><dt>언어</dt><dd>한국어</dd></div><div><dt>상태</dt><dd>${publicationState}</dd></div></dl></section><div class="parts-grid">${book.parts.map(p => partCard(book,p)).join("")}</div>`;
   write(`books/${book.id}/index.html`, shell({ title: book.manifest.title, description: book.manifest.description, body: bookBody, canonical: book.route, book }));
   for (const part of book.parts) {
-    const body = `<article class="part-opener"><p class="eyebrow">${book.number}권 · ${part.index}부</p><h1>${esc(part.title)}</h1><p class="lead">${esc(part.promise || "")}</p><div class="contract-grid"><section><h2>핵심 질문</h2><p>${esc(part.question || "")}</p></section><section><h2>선행 지식</h2><ul>${(part.prerequisites || []).map(x=>`<li>${esc(x)}</li>`).join("")}</ul></section><section><h2>이 부를 마치면</h2><p>${esc(part.exit_artifact || "")}</p></section><section><h2>다음 연결</h2><p>${esc(part.next_handoff || "")}</p></section></div><ol class="chapter-list">${part.docs.map(d=>`<li><a href="${d.route}"><span>${String(d.order).padStart(2,"0")}</span><strong>${esc(d.title)}</strong></a></li>`).join("")}</ol></article>`;
+    const body = `<article class="part-opener"><p class="eyebrow">${book.number}권 · ${part.index}부</p><h1>${esc(part.title)}</h1><p class="lead">${esc(part.promise || "")}</p><div class="contract-grid"><section><h2>핵심 질문</h2><p>${esc(part.question || "")}</p></section><section><h2>선행 지식</h2><ul>${(part.prerequisites || []).map(x=>`<li>${esc(x)}</li>`).join("")}</ul></section><section><h2>이 부를 마치면</h2><p>${esc(part.exit_artifact || "")}</p></section><section><h2>다음 연결</h2><p>${esc(part.next_handoff || "")}</p></section></div><ol class="chapter-list">${part.docs.map(d=>`<li><a href="${d.route}"><span>${docNumber(d)}</span><strong>${esc(d.title)}</strong></a></li>`).join("")}</ol></article>`;
     write(`books/${book.id}/part-${part.index}/index.html`, shell({ title: part.title, description: part.promise, body, canonical: part.route, book }));
   }
 }
@@ -268,7 +287,7 @@ write("site-manifest.json", JSON.stringify({ generatedFrom: siteConfig.books.map
 
 for (const rel of ["public/downloads/volume-1-cuda-llm-serving-ko.epub", "public/downloads/volume-2-finetuning-mechanisms-ko.epub"]) copy(rel, rel.replace(/^public\//, ""));
 // Volume 3 is rebuilt from its manuscript during editorial work. Copy the
-// canonical dist artifact directly so the deployed download cannot lag behind
+// canonical dist artifact directly so the deployed download cannot differ from
 // the EPUB that was just validated.
 copy("content/volume-3/dist/llm-multi-agent-mechanisms-ko-draft.epub", "downloads/volume-3-multi-agent-mechanisms-ko-draft.epub");
 copyTree("labs/volume-3", "labs/volume-3");

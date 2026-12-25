@@ -61,8 +61,10 @@ flowchart LR
 
 query head $h$가 KV head $g(h)=\lfloor h/(H_q/H_{kv})\rfloor$를 공유할 때
 
-$$A_{hts}=mask_{ts}+{q_{ht}^{\top}k_{g(h)s}\over\sqrt D},\quad
-O_{ht}=\sum_s softmax(A_{ht:})_s v_{g(h)s}.$$
+$$
+A_{hts}=mask_{ts}+{q_{ht}^{\top}k_{g(h)s}\over\sqrt D},\quad
+O_{ht}=\sum_s softmax(A_{ht:})_s v_{g(h)s}.
+$$
 
 |기호|실제 객체|GR-001 값·검산|
 |---|---|---|
@@ -994,7 +996,7 @@ fixture는 `B=1,Hq=4,Hkv=2,Tq=2,Tk=3,D=2`로 둔다. `Hq`와 `Tk`를 같게 두�
 
 mask 후까지 같고 probability가 다르면 FP32 softmax와 softcap을 본다. probability는 같고 output이 다르면 V layout과 matmul accumulation을 본다. 값은 같지만 반환 stride가 다르면 transpose 뒤 contiguous 계약을 본다. forward는 같고 `dK/dV`가 group factor로 다르면 공유 head reduction이 최초 원인이다.
 
-optimized SDPA나 FlashAttention과 비교할 때도 이 중간 상태를 억지로 materialize하라고 요구하지 않는다. 작은 fixture에서 같은 논리적 경계의 checksum 또는 debug build를 얻고, 최초로 관측 가능한 분기를 기록한다. 실행 backend가 arbitrary additive mask, dropout backward, GQA를 지원하지 않아 eager로 fallback했다면 그 결과는 eager 정확성 증거이지 해당 kernel 증거가 아니다.
+optimized SDPA나 FlashAttention과 비교할 때도 이 중간 상태를 억지로 materialize하라고 요구하지 않는다. 작은 fixture에서 같은 논리적 경계의 checksum 또는 debug build를 얻고, 관측할 수 있는 첫 분기를 기록한다. 실행 backend가 arbitrary additive mask, dropout backward, GQA를 지원하지 않아 eager로 fallback했다면 그 결과는 eager 정확성 증거이지 해당 kernel 증거가 아니다.
 
 이 인용이 보장하는 것은 고정 revision의 eager 함수뿐이다. mask를 생성하는 상위 함수, RoPE가 적용된 시점, cache update, decorator가 선택하는 kernel은 각각 별도 함수다. 따라서 짧은 소스 인용 하나를 “Llama attention 전체 구현”의 증거로 부풀리지 않고, 이 함수가 실제로 소유한 repeat·score·mask addition·softmax·dropout·value mixing·layout 변환만 주장한다.
 
@@ -2031,6 +2033,8 @@ gradient는 decoder Q projection, cross K/V projection과 upstream encoder·proj
 sink를 유지하는 cache 정책은 sliding window에서 일부 초기 token을 보존해 품질을 안정화할 수 있지만, 어떤 모델·layer·head와 task에서 유효한지 측정해야 한다. 처음 몇 token을 무조건 남기면 cache byte와 kernel pattern이 바뀌고 prompt injection 같은 안전 측면도 검토해야 한다.
 
 관측은 평균 attention weight만 보지 않는다. 초기 token을 제거·교환·내용 중립 token으로 대체하고 logit·task 품질을 측정한다. position은 유지한 채 embedding만 바꾸는 실험과 position까지 당기는 실험을 분리하면 내용과 좌표 효과를 가를 수 있다.
+
+토큰 하나만 바꾼 통제 실험이 하나 있다. [Jung, Shared Maps, Thin Veneers, and Pinpoint Switches v1, §6.3 표 12](https://arxiv.org/abs/2612.33897v1)는 동료 심사를 거치지 않은 사전 공개본이고, 저자는 이 책의 저자와 같은 사람이다. Gemma-4-E4B-it의 chat template을 그대로 두고 맨 앞 `<bos>` 하나만 넣고 뺐다. 16개 개념 사이의 관계가 Qwen4-35B-A3B와 얼마나 닮았는지를 상관(RSA)으로 재자, 다섯 깊이 구간 모두 `<bos>`가 있는 쪽이 0.007~0.060 높았다. 모델 한 쌍의 결과이고 불확실성은 보고되지 않았다. 이 실험은 head별 attention weight와 `<bos>`의 value 크기를 재지 않았으므로 설명이 둘 남는다. 관련 없는 head가 몫을 둘 곳을 잃었을 수도 있고, 훈련 때 늘 있던 토큰이 빠져 입력이 낯설어졌을 수도 있다. 둘을 가르는 것이 바로 앞 문단의 교체 실험이다. softmax의 합이 1이라는 조건에서 나오는 유도와, 문맥이 길어질 때 sink의 몫이 줄어드는 계산은 [36장](36-attention-damping-and-recurrent-depth.md)에 있다.
 
 **special token 학습 계약**
 

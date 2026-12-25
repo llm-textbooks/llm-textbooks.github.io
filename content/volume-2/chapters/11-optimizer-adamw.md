@@ -456,7 +456,7 @@ cluster 교체나 framework upgrade도 optimizer 실험이다. 동일 이름의 
 
 이 절은 고정 revision의 source와 한 좌표의 숫자를 결합해 Python parameter group에서 최종 delta까지 읽는다.
 
-PyTorch의 기준 구현은 `https://github.com/pytorch/pytorch/blob/v2.8.0/torch/optim/adamw.py`와 `https://github.com/pytorch/pytorch/blob/v2.8.0/torch/optim/adam.py`를 함께 읽어야 한다. 전자에는 공개 계약과 functional 진입점이 있고, 후자에는 single-tensor·foreach·fused 구현을 선택하는 dispatcher가 있다. `https://pytorch.org/docs/stable/generated/torch.optim.AdamW.html`은 `amsgrad`, `maximize`, `foreach`, `capturable`, `differentiable`, `fused`의 사용자 의미를 정의한다. 문서만 읽으면 각 옵션이 어떤 state와 branch를 추가하는지 놓치고, 코드만 읽으면 지원 범위를 안정된 API라고 오해하기 쉽다.
+PyTorch의 기준 구현은 `https://github.com/pytorch/pytorch/blob/ba56102387ef21a3b04b357e5b183d48f0afefc7/torch/optim/adamw.py`와 `https://github.com/pytorch/pytorch/blob/ba56102387ef21a3b04b357e5b183d48f0afefc7/torch/optim/adam.py`를 함께 읽어야 한다. 전자에는 공개 계약과 functional 진입점이 있고, 후자에는 single-tensor·foreach·fused 구현을 선택하는 dispatcher가 있다. `https://pytorch.org/docs/stable/generated/torch.optim.AdamW.html`은 `amsgrad`, `maximize`, `foreach`, `capturable`, `differentiable`, `fused`의 사용자 의미를 정의한다. 문서만 읽으면 각 옵션이 어떤 state와 branch를 추가하는지 놓치고, 코드만 읽으면 지원 범위를 안정된 API라고 오해하기 쉽다.
 
 `capturable=True`는 단순 성능 힌트가 아니다. step counter와 learning rate처럼 갱신 중 읽는 값이 CUDA Graph가 재생할 수 있는 device-side 상태여야 한다. `differentiable=True`는 optimizer step 자체를 autograd graph에 포함해 보통의 `no_grad` 경계를 바꾼다. `foreach`는 parameter별 연산을 tensor-list 연산으로 묶어 launch 수를 줄이지만 intermediate tensor-list만큼 peak memory가 늘 수 있다. `fused`는 더 강한 수평·수직 fusion을 택하되 dtype·device·옵션 조합에 지원 경계가 있다. recipe에는 요청값뿐 아니라 실제 선택 backend를 남긴다.
 

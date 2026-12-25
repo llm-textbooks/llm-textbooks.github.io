@@ -322,7 +322,7 @@ Golden autopsy는 먼저 single-process state를 canonical graph로 만든 뒤 d
 
 **복구가 forward parity보다 어려운 이유.** checkpoint를 읽고 같은 logits가 나와도 다음 batch 순서, dropout mask, gradient accumulation microstep, scaler, scheduler와 optimizer moment가 다르면 다음 update가 갈라진다. 따라서 model-only round trip과 training-state round trip을 별도 시험한다. 중간 accumulation 지점 복구를 지원하지 않는 시스템은 그 사실을 명시하고 마지막 optimizer boundary로 되돌린다. 이미 소비한 sample을 다시 학습하는지 건너뛰는지 DatasetCursor와 ContributionID로 확인한다.
 
-**독자가 작성할 RCA 예시.** 증상은 “resume 직후 loss가 0.7% 다름”이 아니라 최초로 재현 가능한 차이를 적는다. 예를 들어 “parameter와 첫 forward는 동일, microbatch 2의 dropout output에서 checksum 분기, checkpoint에 CUDA RNG tracker state 없음”처럼 쓴다. 영향 범위는 해당 step 이후 CheckpointID와 그것에서 파생된 EvalID다. 수정은 RNG tracker 저장·복원이며 regression은 accumulation 2/4 지점에서 중단한 run과 uninterrupted run의 다음 두 parameter delta 비교다.
+**독자가 작성할 RCA 예시.** 증상은 “resume 직후 loss가 0.7% 다름”이 아니라 재현할 수 있는 첫 차이를 적는다. 예를 들어 “parameter와 첫 forward는 동일, microbatch 2의 dropout output에서 checksum 분기, checkpoint에 CUDA RNG tracker state 없음”처럼 쓴다. 영향 범위는 해당 step 이후 CheckpointID와 그것에서 파생된 EvalID다. 수정은 RNG tracker 저장·복원이며 regression은 accumulation 2/4 지점에서 중단한 run과 uninterrupted run의 다음 두 parameter delta 비교다.
 
 **출판 전 재감사.** source line은 고정 commit에서 다시 열어 함수 경계를 확인하고, 줄 번호만 맞고 내용이 바뀐 인용을 금지한다. 표의 모든 숫자는 계산식 또는 생성 script로 역추적 가능해야 한다. 코드 조각은 동작을 이해하는 최소 범위로 제한하고 생략된 branch를 문장으로 밝힌다. 실행 결과 표에는 실제 환경에서 생성된 값만 둔다. 미실행 상태를 서술로 숨기지 않는다. 독자는 이 원칙을 그대로 새 architecture의 해부 템플릿으로 복제할 수 있어야 한다.
 
@@ -2172,7 +2172,7 @@ Qwen/DeepSeek/GLM/Gemma의 새 모델 카드가 n-gram memory, Engram, mHC, hybr
 
 각 오류에는 antidote가 있다. fixed revision, actual type/source, requested/effective option, role-coded fixture, semantic function test, tokenizer row provenance, 계층별 parity, topology fixture, long probe, next-update resume, histogram/trace와 explicit `NotRun`이다.
 
-이 목록은 독자를 겁주기 위한 것이 아니라 조사 순서를 단순하게 만든다. 최초로 증명되지 않은 경계에서 멈추면 뒤 단계의 복잡한 현상을 앞 단계 오류로부터 분리할 수 있다.
+이 목록은 독자를 겁주기 위한 것이 아니라 조사 순서를 단순하게 만든다. 증명되지 않은 첫 경계에서 멈추면 뒤 단계의 복잡한 현상을 앞 단계 오류로부터 분리할 수 있다.
 
 **10장의 종합 인수 판정**
 
@@ -2416,6 +2416,8 @@ OLMo `Checkpointer.save_async`는 train state를 쓰고 model/optimizer 저장 f
 검산표에는 model-card revision과 수집일, checkpoint digest, config digest, Transformers/OLMo-core commit, tokenizer·chat-template digest를 적는다. architecture 열에는 embedding scale/tying, Q/K/V와 head shapes, RoPE, norm 위치·epsilon, MLP gate와 activation, MoE expert/top-k/router objective를 둔다. training 열에는 advertised와 configured와 realized를 세 열로 나눈다.
 
 realized 열이 비어 있으면 추정으로 채우지 않는다. `stage mixture unavailable`, `raw W&B export unavailable`, `checkpoint→metric digest join unavailable`처럼 필요한 artifact를 쓴다. dated snapshot 이후 카드나 main branch가 바뀌면 기존 주장을 덮지 않고 새 revision으로 연결한다. 이 표의 목적은 빈칸을 없애는 것이 아니라, 공개 checkpoint로 직접 확인한 실행 graph와 제작사의 공개되지 않은 학습 역사를 독자가 한눈에 구분하게 하는 것이다.
+
+검산표를 두 모델의 비교표로 넓힐 때 넣지 말아야 할 열이 하나 있다. "개념 X를 맡은 채널 번호"다. 은닉 폭이 같아도 따로 훈련한 두 모델의 515번 채널은 서로 다른 축이다. 폭이 5,376으로 같은 Gemma-3-27B-it와 Gemma-4-31B-it에 같은 문장 32개를 넣자, 문장 사이의 관계는 CKA 0.8656으로 닮았지만 좌표를 그대로 겹친 cosine은 0.0024였다([Jung, Shared Maps, Thin Veneers, and Pinpoint Switches v1, §4.2 표 5](https://arxiv.org/abs/2612.33897v1)). 이 책의 저자가 쓴, 동료 심사를 거치지 않은 사전 공개본의 측정이다. 채널 번호는 checkpoint digest와 함께 그 모델의 행에만 적는다. 모델 사이의 열에는 개념 방향끼리의 관계처럼 축을 돌려도 남는 값을, 관계가 없을 때 나오는 대조군의 값과 나란히 적는다. 어떤 값이 남고 어떤 값이 사라지는지, 형상이 같은 KV cache를 옮기면 왜 답이 틀리는지는 [32장](32-representation-geometry-and-transfer.md)에서 유도한다.
 
 ## 10.19 대표 모델의 attention을 같은 tensor 장부로 해부한다
 

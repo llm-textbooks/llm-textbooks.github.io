@@ -398,19 +398,19 @@ noise만 달라도 final loss가 비슷할 수 있다. sample-exact 요구에서
 
 ### epsilon·sample·velocity는 같은 출력 이름이 아니다
 
-Gaussian forward process를 (x_t=\alpha_t x_0+\sigma_t\epsilon)로 쓰자. 모델이 (epsilon)을 예측하면 (hat x_0=(x_t-\sigma_t\hat\epsilon)/\alpha_t)로 복원한다. sample prediction은 (hat x_0)를 직접 내고, velocity는 convention에 따라 (v=\alpha_t\epsilon-\sigma_t x_0) 같은 회전 좌표를 낸다. 세 target은 정보상 변환 가능해도 loss weighting과 수치 조건이 다르다.
+Gaussian forward process를 $x_t=\alpha_t x_0+\sigma_t\epsilon$로 쓰자. 모델이 $\epsilon$을 예측하면 $\hat x_0=(x_t-\sigma_t\hat\epsilon)/\alpha_t$로 복원한다. sample prediction은 $\hat x_0$를 직접 내고, velocity는 convention에 따라 $v=\alpha_t\epsilon-\sigma_t x_0$ 같은 회전 좌표를 낸다. 세 target은 정보상 변환 가능해도 loss weighting과 수치 조건이 다르다.
 
-Diffusers 고정 revision `d57cecde92a6d396845ab35425aa27469dff8173`의 [`DDPMScheduler.step`](https://github.com/huggingface/diffusers/blob/d57cecde92a6d396845ab35425aa27469dff8173/src/diffusers/schedulers/scheduling_ddpm.py)은 `prediction_type`에 따라 model output을 (x_0)로 변환하고 posterior mean과 variance branch를 계산한다. 같은 파일의 `add_noise`는 학습 시 (x_t)를 만든다. 학습 target과 sampling converter가 같은 convention인지 반드시 맞춘다.
+Diffusers 고정 revision `d57cecde92a6d396845ab35425aa27469dff8173`의 [`DDPMScheduler.step`](https://github.com/huggingface/diffusers/blob/d57cecde92a6d396845ab35425aa27469dff8173/src/diffusers/schedulers/scheduling_ddpm.py)은 `prediction_type`에 따라 model output을 $x_0$로 변환하고 posterior mean과 variance branch를 계산한다. 같은 파일의 `add_noise`는 학습 시 $x_t$를 만든다. 학습 target과 sampling converter가 같은 convention인지 반드시 맞춘다.
 
 checkpoint가 epsilon으로 학습되었는데 scheduler만 v-prediction으로 바꾸면 코드가 실행될 수 있다. shape도 맞는다. 그러나 model output을 잘못된 basis로 해석해 trajectory가 즉시 틀어진다. config validation은 `prediction_type`, alpha/sigma schedule, timestep scaling, latent scaling을 checkpoint metadata와 비교해 fail closed해야 한다.
 
 ### SNR weighting은 어느 timestep의 gradient를 키울지 정한다
 
-단순 MSE (\|\epsilon-\hat\epsilon\|^2)도 timestep sampling 분포 때문에 특정 SNR 영역을 더 자주 본다. min-SNR weighting이나 p2 weighting은 쉬운 고-SNR step이 gradient를 독점하는 것을 줄이려는 정책이다. lambda 이름만 기록하지 말고 timestep bin별 raw loss, weighted loss, gradient norm을 본다.
+단순 MSE $\|\epsilon-\hat\epsilon\|^2$도 timestep sampling 분포 때문에 특정 SNR 영역을 더 자주 본다. min-SNR weighting이나 p2 weighting은 쉬운 고-SNR step이 gradient를 독점하는 것을 줄이려는 정책이다. lambda 이름만 기록하지 말고 timestep bin별 raw loss, weighted loss, gradient norm을 본다.
 
-작은 fixture에서 동일 (x_0,\epsilon)을 두 timestep에 놓고 weight 전후 기여를 계산한다. batch mean 전에 spatial/channel 평균이 어디서 이루어지는지도 확인한다. loss reduction 순서가 다르면 같은 weight 공식이 다른 분모를 갖는다.
+작은 fixture에서 동일 $x_0,\epsilon$을 두 timestep에 놓고 weight 전후 기여를 계산한다. batch mean 전에 spatial/channel 평균이 어디서 이루어지는지도 확인한다. loss reduction 순서가 다르면 같은 weight 공식이 다른 분모를 갖는다.
 
-classifier-free guidance는 학습 dropout과 추론 결합의 계약이다. 조건 (c)를 일정 확률로 null condition으로 바꾸어 unconditional branch를 학습한다. 추론에서는 (hat y=\hat y_u+s(\hat y_c-\hat y_u))로 결합한다. guidance scale을 키우면 조건 적합도가 올라갈 수 있지만 vector field를 학습 분포 밖으로 외삽해 saturation과 artifact가 생긴다.
+classifier-free guidance는 학습 dropout과 추론 결합의 계약이다. 조건 $c$를 일정 확률로 null condition으로 바꾸어 unconditional branch를 학습한다. 추론에서는 $\hat y=\hat y_u+s(\hat y_c-\hat y_u)$로 결합한다. guidance scale을 키우면 조건 적합도가 올라갈 수 있지만 vector field를 학습 분포 밖으로 외삽해 saturation과 artifact가 생긴다.
 
 condition dropout probability, null embedding, negative prompt encoding이 checkpoint 계약이다. inference 코드만 두 번 forward한다고 unconditional model이 생기지 않는다. conditional/unconditional batch를 concat할 때 sample 순서와 timestep 복제가 맞는지 unit test한다.
 
@@ -418,11 +418,11 @@ condition dropout probability, null embedding, negative prompt encoding이 check
 
 분리 실험은 네 행이면 된다. `p_drop=0`에서는 unconditional branch가 학습되었다고 주장하지 않는다. `p_drop=1`에서는 서로 다른 caption이 동일 null condition tensor가 되는지 보되 데이터 augmentation과 timestep은 고정한다. inference에서 null과 negative prompt embedding을 교환해 첫 conditional difference가 condition encoder 출력에서 시작하는지 확인한다. CFG concat 경로에서는 `[uncond_0..B-1, cond_0..B-1]`와 duplicated timestep·latent의 행 대응을 의도적으로 뒤섞어 golden assertion이 잡는지 본다. 마지막 image의 선호도보다 첫 denoiser input/output pair가 먼저다.
 
-solver를 수치해석기로 읽는다. Euler의 한 step에는 상태 convention이 숨어 있다. Euler update는 (x_{i+1}=x_i+h_if(x_i,t_i))다. 쉬워 보이지만 Diffusers의 sigma scheduler에서는 model input을 (x/\sqrt{\sigma^2+1})로 scale한 뒤 denoised estimate에서 derivative를 만든다. [`EulerDiscreteScheduler.scale_model_input`](https://github.com/huggingface/diffusers/blob/d57cecde92a6d396845ab35425aa27469dff8173/src/diffusers/schedulers/scheduling_euler_discrete.py)과 같은 파일의 `step`을 떨어뜨려 읽으면 이 계약을 놓친다.
+solver를 수치해석기로 읽는다. Euler의 한 step에는 상태 convention이 숨어 있다. Euler update는 $x_{i+1}=x_i+h_if(x_i,t_i)$다. 쉬워 보이지만 Diffusers의 sigma scheduler에서는 model input을 $x/\sqrt{\sigma^2+1}$로 scale한 뒤 denoised estimate에서 derivative를 만든다. [`EulerDiscreteScheduler.scale_model_input`](https://github.com/huggingface/diffusers/blob/d57cecde92a6d396845ab35425aa27469dff8173/src/diffusers/schedulers/scheduling_euler_discrete.py)과 같은 파일의 `step`을 떨어뜨려 읽으면 이 계약을 놓친다.
 
-step index, sigma_hat, churn noise, predicted (x_0), derivative, next sigma를 trace로 남긴다. `scale_model_input` 호출을 누락한 고장 주입은 실행되지만 품질이 무너지는 대표 사례다. scheduler가 `is_scale_input_called` 같은 guard를 제공해도 custom loop가 경고를 무시하지 않게 테스트한다.
+step index, sigma_hat, churn noise, predicted $x_0$, derivative, next sigma를 trace로 남긴다. `scale_model_input` 호출을 누락한 고장 주입은 실행되지만 품질이 무너지는 대표 사례다. scheduler가 `is_scale_input_called` 같은 guard를 제공해도 custom loop가 경고를 무시하지 않게 테스트한다.
 
-Heun은 함수 평가를 더 써서 국소 오차를 줄인다. Euler predictor로 (	ilde x=x_i+h f(x_i,t_i))를 만들고 다음 위치의 vector field를 평가한 뒤 (x_{i+1}=x_i+\frac h2[f(x_i,t_i)+f(\tilde x,t_{i+1})])로 보정한다. [`HeunDiscreteScheduler.step`](https://github.com/huggingface/diffusers/blob/d57cecde92a6d396845ab35425aa27469dff8173/src/diffusers/schedulers/scheduling_heun_discrete.py)은 이전 derivative와 dt를 상태로 저장하며 predictor/corrector 호출이 번갈아 일어난다.
+Heun은 함수 평가를 더 써서 국소 오차를 줄인다. Euler predictor로 $\tilde x=x_i+h f(x_i,t_i)$를 만들고 다음 위치의 vector field를 평가한 뒤 $x_{i+1}=x_i+\frac h2[f(x_i,t_i)+f(\tilde x,t_{i+1})]$로 보정한다. [`HeunDiscreteScheduler.step`](https://github.com/huggingface/diffusers/blob/d57cecde92a6d396845ab35425aa27469dff8173/src/diffusers/schedulers/scheduling_heun_discrete.py)은 이전 derivative와 dt를 상태로 저장하며 predictor/corrector 호출이 번갈아 일어난다.
 
 따라서 resume checkpoint를 solver interval 중간에 찍으면 `prev_derivative`, `dt`, step index까지 저장해야 한다. 단순 timestep만 복원하면 corrector가 predictor로 바뀐다. 함수 평가 수(NFE)를 step 수와 구분해 latency를 비교한다.
 
@@ -436,9 +436,9 @@ DPM-Solver multistep은 history가 모델 상태다. 고차 multistep solver는 
 
 ### 직선 conditional path에서 target을 손으로 만든다
 
-noise (x_0\sim p_0), data (x_1\sim p_1)를 뽑고 (x_t=(1-t)x_0+tx_1)로 잇는다면 conditional velocity는 (u_t=x_1-x_0)다. 모델은 (v_\theta(x_t,t,c))가 이 velocity의 조건부 평균을 근사하도록 MSE를 학습한다. 개별 점 쌍은 직선이지만 marginal density의 전체 흐름은 단순 점대점 매칭이 아니다.
+noise $x_0\sim p_0$, data $x_1\sim p_1$를 뽑고 $x_t=(1-t)x_0+tx_1$로 잇는다면 conditional velocity는 $u_t=x_1-x_0$다. 모델은 $v_\theta(x_t,t,c)$가 이 velocity의 조건부 평균을 근사하도록 MSE를 학습한다. 개별 점 쌍은 직선이지만 marginal density의 전체 흐름은 단순 점대점 매칭이 아니다.
 
-기하학적으로 모델은 위치 (x_t)와 시간 (t)에서 접벡터를 낸다. sampling은 (dx/dt=v_\theta(x,t,c))를 적분한다. DDPM posterior 공식을 그대로 적용하지 않는 이유다. endpoint convention이 noise→data인지 data→noise인지 repository마다 확인한다.
+기하학적으로 모델은 위치 $x_t$와 시간 $t$에서 접벡터를 낸다. sampling은 $dx/dt=v_\theta(x,t,c)$를 적분한다. DDPM posterior 공식을 그대로 적용하지 않는 이유다. endpoint convention이 noise→data인지 data→noise인지 repository마다 확인한다.
 
 [`FlowMatchEulerDiscreteScheduler.set_timesteps`](https://github.com/huggingface/diffusers/blob/d57cecde92a6d396845ab35425aa27469dff8173/src/diffusers/schedulers/scheduling_flow_match_euler_discrete.py)는 sigma/timestep과 shift, terminal을 구성하고 `step`은 velocity에 (dt)를 곱한다. dynamic shift, Karras/exponential/beta schedule은 같은 vector field를 어디서 촘촘히 평가할지 바꾼다.
 
@@ -456,7 +456,7 @@ PI0 계열은 이미지가 아니라 action trajectory에 flow matching을 적�
 
 discrete diffusion의 확률공간을 분리한다. mask absorbing process와 uniform replacement는 다르다. mask diffusion에서는 token이 시간에 따라 `[MASK]`로 이동하고 reverse model이 원 token 분포를 예측한다. uniform corruption에서는 vocabulary의 임의 token으로 바뀐다. 전자는 corrupted 위치가 보이고, 후자는 입력 token이 진짜인지 noise인지 직접 알 수 없다. transition matrix와 loss weighting이 다르다.
 
-[`DiscreteDDIMScheduler.step`](https://github.com/huggingface/diffusers/blob/d57cecde92a6d396845ab35425aa27469dff8173/src/diffusers/schedulers/scheduling_discrete_ddim.py)은 categorical (x_0)와 clean/stay/uniform route를 sampling한다. 같은 파일의 `step_correct`는 leave-one-out logits와 선택된 좌표의 Gibbs식 resampling을 수행한다. continuous DDIM의 eta를 그대로 이 코드에 대입해서는 안 된다.
+[`DiscreteDDIMScheduler.step`](https://github.com/huggingface/diffusers/blob/d57cecde92a6d396845ab35425aa27469dff8173/src/diffusers/schedulers/scheduling_discrete_ddim.py)은 categorical $x_0$와 clean/stay/uniform route를 sampling한다. 같은 파일의 `step_correct`는 leave-one-out logits와 선택된 좌표의 Gibbs식 resampling을 수행한다. continuous DDIM의 eta를 그대로 이 코드에 대입해서는 안 된다.
 
 confidence-ranked refinement는 token별 clock을 만든다. [`BlockRefinementScheduler.step`](https://github.com/huggingface/diffusers/blob/d57cecde92a6d396845ab35425aa27469dff8173/src/diffusers/schedulers/scheduling_block_refinement.py)은 confidence 순으로 이번 step에 확정할 위치 수를 정하고 나머지를 mask 또는 uniform 상태로 둔다. 모든 위치가 같은 global timestep에 있어도 실질적으로는 확정 시각이 다르다.
 
@@ -466,7 +466,7 @@ DiffusionGemma는 바깥 AR와 안쪽 denoising을 결합한다. 같은 Transfor
 
 [`modeling_diffusion_gemma.py`](https://github.com/huggingface/transformers/blob/36deb0b53ed0863f4b4dfdea23dcaec7f3df3701/src/transformers/models/diffusion_gemma/modeling_diffusion_gemma.py)의 현재 forward는 logits와 self-conditioning graph를 제공하지만 labels와 training loss가 없다. inference 구현을 보았다고 pretraining corruption과 loss가 공개되었다고 확대하지 않는다. 이 negative boundary가 코드 독해의 일부다.
 
-학습 loop를 함수와 state로 고정한다. 다음 경계는 latent diffusion의 한 microstep이다. 전형적인 text-to-image 학습은 image를 VAE latent로 encode하고 scaling factor를 곱한다. timestep과 noise를 뽑아 scheduler `add_noise`로 (x_t)를 만든다. text encoder hidden state와 (x_t,t)를 denoiser에 넣고 prediction type에 맞는 target과 MSE를 계산한다. accelerator accumulation 경계에서 backward, clip, optimizer, scheduler, zero_grad를 수행한다.
+학습 loop를 함수와 state로 고정한다. 다음 경계는 latent diffusion의 한 microstep이다. 전형적인 text-to-image 학습은 image를 VAE latent로 encode하고 scaling factor를 곱한다. timestep과 noise를 뽑아 scheduler `add_noise`로 $x_t$를 만든다. text encoder hidden state와 $x_t,t$를 denoiser에 넣고 prediction type에 맞는 target과 MSE를 계산한다. accelerator accumulation 경계에서 backward, clip, optimizer, scheduler, zero_grad를 수행한다.
 
 이 호출 사슬에서 VAE posterior sampling seed, latent scaling, text dropout, noise, timestep이 모두 RNG state다. resume first-divergence trace에 각각의 checksum을 넣는다. 한 값이라도 다르면 최종 image 비교는 원인을 알려 주지 않는다.
 
@@ -482,9 +482,9 @@ optimizer parameter group을 이름 glob으로 만들 때 새 module이 누락�
 
 최종 이미지나 문장 차이가 아니라 time draw, corrupted input, target, block output와 solver state의 첫 불일치를 찾는다.
 
-NaN은 model output 이전과 이후로 나눈다. 먼저 input latent와 scaled input이 finite인지, model output이 finite인지, (x_0) 변환과 thresholding 뒤가 finite인지, variance와 noise 뒤가 finite인지 순서대로 검사한다. fp16 overflow, sigma=0 division, guidance scale, VAE scaling을 각각 분리한다. 최종 black image만 보고 원인을 추측하지 않는다.
+NaN은 model output 이전과 이후로 나눈다. 먼저 input latent와 scaled input이 finite인지, model output이 finite인지, $x_0$ 변환과 thresholding 뒤가 finite인지, variance와 noise 뒤가 finite인지 순서대로 검사한다. fp16 overflow, sigma=0 division, guidance scale, VAE scaling을 각각 분리한다. 최종 black image만 보고 원인을 추측하지 않는다.
 
-품질 회귀는 동일 noise에서 비교한다. baseline과 candidate가 동일 initial noise, condition embedding, timestep grid를 쓰게 한다. step별 latent cosine/L2, predicted (x_0), velocity norm을 비교해 첫 divergence를 찾는다. scheduler 변경이라면 같은 timestep index가 같은 sigma를 뜻하지 않으므로 sigma/time 값으로 정렬한다.
+품질 회귀는 동일 noise에서 비교한다. baseline과 candidate가 동일 initial noise, condition embedding, timestep grid를 쓰게 한다. step별 latent cosine/L2, predicted $x_0$, velocity norm을 비교해 첫 divergence를 찾는다. scheduler 변경이라면 같은 timestep index가 같은 sigma를 뜻하지 않으므로 sigma/time 값으로 정렬한다.
 
 이 흐름에서 23장으로 넘기는 artifact도 빠뜨릴 수 없다. 23장의 concept editing과 unlearning은 특정 개념을 지운 뒤 생성 trajectory가 어떻게 변했는지 평가해야 한다. 이 장은 `TrajectoryID`, initial noise, condition, model/VAE/text revisions, prediction target, scheduler config, timestep grid, step별 checksum, terminal output을 넘긴다. seed 하나의 결과가 아니라 여러 seed에서 target concept와 locality concept의 분포를 넘긴다.
 
@@ -500,21 +500,21 @@ step 수를 바꿀 때 sigma/timestep grid 전체를 저장한다. 같은 schedu
 
 resume는 RNG state와 solver state를 함께 복원해야 한다. noise draw 직전/직후 중 어디서 checkpoint했는지 명시한다. 중간 step 저장이 필요 없다면 지원하지 않는다고 fail closed하고 항상 interval boundary에서만 저장한다.
 
-guidance와 rescale은 vector field 크기를 바꾼다. guidance scale이 클수록 conditional-unconditional 차이가 커진다. rescale이나 dynamic thresholding은 폭주를 줄이지만 원 vector field를 변형한다. step별 conditional norm, unconditional norm, guided norm, predicted (x_0) range를 기록한다. 이미지 saturation만 보고 마지막 decoder를 탓하지 않는다.
+guidance와 rescale은 vector field 크기를 바꾼다. guidance scale이 클수록 conditional-unconditional 차이가 커진다. rescale이나 dynamic thresholding은 폭주를 줄이지만 원 vector field를 변형한다. step별 conditional norm, unconditional norm, guided norm, predicted $x_0$ range를 기록한다. 이미지 saturation만 보고 마지막 decoder를 탓하지 않는다.
 
 negative prompt는 null condition과 다르다. tokenizer truncation과 text encoder pooling까지 포함한 embedding checksum을 저장한다. prompt weighting extension을 쓴다면 공식 pipeline 밖의 변환임을 명시한다.
 
 ### quantization과 low precision이 trajectory에 누적되는 방식
 
-denoiser 오차는 step마다 다시 입력된다. autoregressive token generation처럼 이전 discrete choice만 돌아오는 것이 아니라 diffusion에서는 작은 denoiser 오차가 다음 continuous state 전체에 들어간다. (e_i)가 update에 (h_ie_i)로 주입되고 이후 Jacobian에 의해 증폭될 수 있다. timestep별 calibration이 필요한 이유다.
+denoiser 오차는 step마다 다시 입력된다. autoregressive token generation처럼 이전 discrete choice만 돌아오는 것이 아니라 diffusion에서는 작은 denoiser 오차가 다음 continuous state 전체에 들어간다. $e_i$가 update에 $h_ie_i$로 주입되고 이후 Jacobian에 의해 증폭될 수 있다. timestep별 calibration이 필요한 이유다.
 
-quantization calibration sample을 최종 clean latent만으로 만들면 noisy high-sigma activation range를 놓친다. timestep stratified calibration을 하고 block별 activation range와 output error를 측정한다. Q-Diffusion 고정 snapshot `715783da70baa267321d6700ceb8941400c309d1`의 [repository](https://github.com/Xiuyu-Li/q-diffusion/tree/715783da70baa267321d6700ceb8941400c309d1)는 timestep-aware calibration 계보를 읽는 출발점이다.
+quantization calibration sample을 최종 clean latent만으로 만들면 noisy high-sigma activation range를 놓친다. timestep stratified calibration을 하고 block별 activation range와 output error를 측정한다. Q-Diffusion 고정 snapshot `715783da70baa267321d6700ceb8941400c309d1`의 [repository](https://github.com/Xiuyu-Li/q-diffusion/tree/715783da70baa267321d6700ceb8941400c309d1/)는 timestep-aware calibration 계보를 읽는 출발점이다.
 
 text encoder·VAE·denoiser를 따로 양자화한다. condition embedding 오차, vector field 오차, latent encode/decode 오차는 영향 경로가 다르다. component를 하나씩 양자화해 동일 initial noise에서 first-divergence를 측정한다. 최종 FID 하나로 어느 component가 실패했는지 알 수 없다.
 
 mixed precision에서는 scheduler arithmetic을 fp32로 유지할지 확인한다. alpha cumulative product, sigma difference, variance가 fp16에서 underflow할 수 있다. model output은 low precision이어도 state update와 threshold 통계를 fp32로 올리는 구현이 많다.
 
-QAT·LoRA distillation의 target을 분리한다. EfficientDM snapshot `293e212b8c62c356a6da44d6550cd296c87b9f63`의 [repository](https://github.com/ThisisBillhe/EfficientDM/tree/293e212b8c62c356a6da44d6550cd296c87b9f63)에는 diffusion quantization-aware LoRA/distillation 계보가 정리돼 있다. teacher의 noise prediction, feature, 최종 sample 가운데 어느 것을 맞추는지 확인한다. teacher scheduler와 student scheduler가 다르면 같은 timestep index의 target을 비교해서는 안 된다.
+QAT·LoRA distillation의 target을 분리한다. EfficientDM snapshot `293e212b8c62c356a6da44d6550cd296c87b9f63`의 [repository](https://github.com/ThisisBillhe/EfficientDM/tree/293e212b8c62c356a6da44d6550cd296c87b9f63/)에는 diffusion quantization-aware LoRA/distillation 계보가 정리돼 있다. teacher의 noise prediction, feature, 최종 sample 가운데 어느 것을 맞추는지 확인한다. teacher scheduler와 student scheduler가 다르면 같은 timestep index의 target을 비교해서는 안 된다.
 
 ## 22.10 종단 실험·고장 주입·운영 인수를 하나의 trajectory로 닫는다
 
@@ -608,17 +608,17 @@ fix 뒤에는 wrong prediction type, timestep shift, stale condition, scale mism
 
 repository에서 corruption, target, model, reduction, EMA와 scheduler owner를 찾고 실제 장애 네 건에 적용한다.
 
-상태 공간과 endpoint. 첫 질문은 모델 이름이 아니라 (x_t)가 무엇인지다. pixel, VAE latent, Mel, action, atom coordinate, token ID 가운데 하나를 고른다. (t=0)과 (t=1) 중 어느 쪽이 data인지, terminal에서 어떤 invariant가 성립하는지 확인한다. 코드 변수 `sample`, `noise`, `latents`의 이름을 수식에 그대로 대입하지 않는다.
+상태 공간과 endpoint. 첫 질문은 모델 이름이 아니라 $x_t$가 무엇인지다. pixel, VAE latent, Mel, action, atom coordinate, token ID 가운데 하나를 고른다. $t=0$과 $t=1$ 중 어느 쪽이 data인지, terminal에서 어떤 invariant가 성립하는지 확인한다. 코드 변수 `sample`, `noise`, `latents`의 이름을 수식에 그대로 대입하지 않는다.
 
 corruption 생성자. 학습 입력을 만드는 함수에서 data, noise, timestep, transition matrix를 찾는다. continuous라면 alpha/sigma와 broadcasting axis, discrete라면 mask/uniform transition과 special token을 본다. noise가 dataloader, trainer, scheduler 중 누가 생성하는지와 generator owner를 기록한다.
 
-prediction target. forward 출력의 shape만 보지 말고 target을 만드는 branch를 찾는다. epsilon, (x_0), velocity, score, clean-token logits는 서로 다른 계약이다. 논문 수식과 코드 sign·scale·time convention을 작은 scalar fixture로 대조한다.
+prediction target. forward 출력의 shape만 보지 말고 target을 만드는 branch를 찾는다. epsilon, $x_0$, velocity, score, clean-token logits는 서로 다른 계약이다. 논문 수식과 코드 sign·scale·time convention을 작은 scalar fixture로 대조한다.
 
 loss reduction. unreduced error의 channel/spatial/token 축을 어디서 평균내고 timestep weight를 언제 곱하는지 본다. mask된 token만 학습하는지 전체 vocabulary CE인지 확인한다. distributed mean이 rank별 유효 unit 차이를 올바르게 반영하는지도 계산한다.
 
 condition 경로. text/image/audio/action condition이 encoder에서 어떤 dtype과 mask로 나오고 denoiser의 cross-attention·AdaLN·concat 중 어디에 들어가는지 찾는다. classifier-free dropout이 학습에 실제 존재하는지, null condition이 무엇인지 확인한다.
 
-solver 변환. model output을 (x_0), derivative, posterior logits로 바꾸는 함수를 찾는다. model input scaling과 output conversion을 한 쌍으로 읽는다. custom loop가 pipeline helper를 우회할 때 빠지는 전처리가 없는지 negative test를 만든다.
+solver 변환. model output을 $x_0$, derivative, posterior logits로 바꾸는 함수를 찾는다. model input scaling과 output conversion을 한 쌍으로 읽는다. custom loop가 pipeline helper를 우회할 때 빠지는 전처리가 없는지 negative test를 만든다.
 
 solver history. multistep derivative, predictor/corrector phase, step index, lower-order flag를 목록화한다. serialization이 이 state를 지원하지 않으면 중간 resume를 지원한다고 쓰지 않는다. boundary-only checkpoint 정책을 명시한다.
 
@@ -650,7 +650,7 @@ step을 늘렸는데 품질이 나빠졌다. 새 grid가 학습 time distributio
 
 이 판정이 닫히면 diffusion과 flow는 “노이즈를 지우는 모델”이라는 비유를 넘어선다. 학습된 vector field 또는 categorical reverse kernel, 이를 읽는 수치 적분기, condition과 decoder 공급망이 결합된 시스템으로 보인다. 23장은 이 시스템의 일부 weight나 concept를 바꿨을 때 어느 trajectory가 변하고 어느 이웃이 보존되는지를 같은 원장으로 검증한다.
 
-승인 reviewer는 마지막으로 두 개의 독립 계산을 수행한다. continuous fixture에서는 저장된 alpha·sigma 또는 time grid만으로 (x_t), prediction 변환, next state를 package 없이 다시 계산한다. discrete fixture에서는 transition probability를 합산해 1이 되는지, terminal에서 mask나 미확정 위치가 남지 않는지 확인한다. 구현 결과와 수식 결과가 tolerance 밖이면 GPU kernel 오차라는 설명부터 받아들이지 않는다. convention과 broadcasting을 먼저 검사한다.
+승인 reviewer는 마지막으로 두 개의 독립 계산을 수행한다. continuous fixture에서는 저장된 alpha·sigma 또는 time grid만으로 $x_t$, prediction 변환, next state를 package 없이 다시 계산한다. discrete fixture에서는 transition probability를 합산해 1이 되는지, terminal에서 mask나 미확정 위치가 남지 않는지 확인한다. 구현 결과와 수식 결과가 tolerance 밖이면 GPU kernel 오차라는 설명부터 받아들이지 않는다. convention과 broadcasting을 먼저 검사한다.
 
 운영 metric에는 timestep별 denoiser norm과 latency, solver step index, guidance norm ratio, VAE range, failed sample을 넣는다. 평균 latency가 안정돼도 특정 sigma 구간의 kernel fallback이나 dynamic shape compile이 tail을 만들 수 있다. 장애 시 `NoiseTrajectoryID` 하나를 선택해 condition encode, initial noise, 모든 model call, scheduler state, decode를 재생한다.
 

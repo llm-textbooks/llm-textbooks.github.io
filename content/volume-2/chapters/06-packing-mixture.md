@@ -2442,16 +2442,16 @@ DoReMi 공개 구현의 `DoReMiTrainer.training_step`(`doremi/trainer.py:272-388
 
 ### 6.13.7 `weight`라는 이름을 확률로 읽기 전에 selector의 동사를 읽는다
 
-같은 `weight` 필드도 구현에 따라 전혀 다른 상태를 바꾼다. Hugging Face Alignment Handbook의 `get_dataset`(`src/alignment/data.py:26-76`, commit `1de1fc9`)은 각 데이터셋을 읽은 뒤 `shuffle(seed).select(range(int(len(ds) * weight)))`를 수행한다. 여기서 weight는 매 draw의 source 확률이 아니라 **원본 행 가운데 한 번 보존할 비율**이다. 선택된 유한 데이터셋들을 이어 붙인 뒤 다시 한 번 shuffle한다. 따라서 (N_d)개 행을 가진 source (d)의 설정값이 (w_d)이면 구성 직후 행 수는
+같은 `weight` 필드도 구현에 따라 전혀 다른 상태를 바꾼다. Hugging Face Alignment Handbook의 `get_dataset`(`src/alignment/data.py:26-76`, commit `1de1fc9`)은 각 데이터셋을 읽은 뒤 `shuffle(seed).select(range(int(len(ds) * weight)))`를 수행한다. 여기서 weight는 매 draw의 source 확률이 아니라 **원본 행 가운데 한 번 보존할 비율**이다. 선택된 유한 데이터셋들을 이어 붙인 뒤 다시 한 번 shuffle한다. 따라서 $N_d$개 행을 가진 source $d$의 설정값이 $w_d$이면 구성 직후 행 수는
 
 \[
 n_d=\lfloor N_d w_d\rfloor,\qquad
 q_d^{\mathrm{row}}=\frac{n_d}{\sum_j n_j}
 \]
 
-가 된다. (w_d)의 합이 1이라는 사실만으로 (q_d^{\mathrm{row}}=w_d)가 되지 않는다. source 크기가 다르면 더 크게 어긋난다. replacement sampling도 아니므로 작은 source를 여러 epoch 반복 노출하는 정책과도 다르다. 공개 test `test_loading_dataset_mixture`와 `test_loading_with_fractional_weights`(`tests/test_data.py:25-105`)는 100행 source에서 0.5·0.3·0.2가 50·30·20행으로, 0.7·0.4가 70·40행으로 물질화되고 그 뒤 train/test split이 적용됨을 고정한다. 이 test가 증명하는 것은 행 수 계약이지 token 비율·supervised-token 비율·장기 sampling 분포가 아니다.
+가 된다. $w_d$의 합이 1이라는 사실만으로 $q_d^{\mathrm{row}}=w_d$가 되지 않는다. source 크기가 다르면 더 크게 어긋난다. replacement sampling도 아니므로 작은 source를 여러 epoch 반복 노출하는 정책과도 다르다. 공개 test `test_loading_dataset_mixture`와 `test_loading_with_fractional_weights`(`tests/test_data.py:25-105`)는 100행 source에서 0.5·0.3·0.2가 50·30·20행으로, 0.7·0.4가 70·40행으로 물질화되고 그 뒤 train/test split이 적용됨을 고정한다. 이 test가 증명하는 것은 행 수 계약이지 token 비율·supervised-token 비율·장기 sampling 분포가 아니다.
 
-이 경로를 다섯 분모로 풀면 설정 오류가 빨리 보인다. `configured`는 입력 (w_d), `selected`는 floor 뒤 (n_d), `emitted`는 tokenizer·truncation·packer를 통과한 token, `supervised`는 label mask 뒤 loss-bearing token, `consumed`는 실제 optimizer update에 commit된 token이다. 예컨대 instruction source A와 장문 code source B가 같은 행 수로 선택돼도 B의 emitted token 질량이 훨씬 클 수 있다. response-only loss라면 prompt가 긴 A의 supervised 질량은 다시 작아진다. 그러므로 source별 계기판은 `selected_rows`, `emitted_tokens`, `valid_target_tokens`, `committed_update_tokens`를 나란히 보여야 한다.
+이 경로를 다섯 분모로 풀면 설정 오류가 빨리 보인다. `configured`는 입력 $w_d$, `selected`는 floor 뒤 $n_d$, `emitted`는 tokenizer·truncation·packer를 통과한 token, `supervised`는 label mask 뒤 loss-bearing token, `consumed`는 실제 optimizer update에 commit된 token이다. 예컨대 instruction source A와 장문 code source B가 같은 행 수로 선택돼도 B의 emitted token 질량이 훨씬 클 수 있다. response-only loss라면 prompt가 긴 A의 supervised 질량은 다시 작아진다. 그러므로 source별 계기판은 `selected_rows`, `emitted_tokens`, `valid_target_tokens`, `committed_update_tokens`를 나란히 보여야 한다.
 
 재개 경계도 엄격히 나눈다. 이 함수의 두 shuffle은 seed가 같고 입력 dataset revision과 행 순서가 같을 때 materialized 결과를 재구성하는 장치다. trainer가 어느 행까지 소비했는지, packer의 남은 조각이 무엇인지, prefetch 중 어느 batch가 optimizer step에 commit됐는지는 저장하지 않는다. `get_dataset` test를 sample-exact resume의 근거로 승격해서는 안 된다. 최소 fixture는 크기가 다른 두 source, 길이가 다른 행, response mask를 가진다. 구성 전후 행 ID와 순서를 고정하고 tokenize→pack→mask 뒤 네 분모를 계산한 다음 중간 update에서 중단한다. 복원 후 다음 `SampleID`, pack residual, RNG counter와 committed token ledger가 모두 같을 때만 exact resume다.
 
@@ -2471,7 +2471,7 @@ OLMo VSL의 공개 테스트는 curriculum의 또 다른 조각을 닫는다. �
 
 **mixture scheduler를 확률·관측·제어의 세 층으로 읽는다.**
 
-시간 (t)의 configured distribution을 (p_d(t)), 실제 draw 수를 (N_d^{draw}), 유효 정답 token을 (T_d^{valid}), 성공 update에 반영된 질량을 (T_d^{commit})이라 하자. 운영자가 알고 싶은 realized 비율은 목적에 따라 달라진다.
+시간 $t$의 configured distribution을 $p_d(t)$, 실제 draw 수를 $N_d^{draw}$, 유효 정답 token을 $T_d^{valid}$, 성공 update에 반영된 질량을 $T_d^{commit}$이라 하자. 운영자가 알고 싶은 realized 비율은 목적에 따라 달라진다.
 
 \[
 q_d^{draw}=\frac{N_d^{draw}}{\sum_jN_j^{draw}},\qquad
@@ -2479,7 +2479,7 @@ q_d^{valid}=\frac{T_d^{valid}}{\sum_jT_j^{valid}},\qquad
 q_d^{commit}=\frac{T_d^{commit}}{\sum_jT_j^{commit}}.
 \]
 
-세 값이 다르다는 사실은 sampler 오류가 아니다. 문서 길이, filter pass rate, truncation, packing tail, response mask와 failed update가 만든 예상 가능한 변환일 수 있다. 오류는 이 차이를 계측하지 않거나, configured (p_d)만 저장하고 실제 gradient 질량으로 보고하는 것이다.
+세 값이 다르다는 사실은 sampler 오류가 아니다. 문서 길이, filter pass rate, truncation, packing tail, response mask와 failed update가 만든 예상 가능한 변환일 수 있다. 오류는 이 차이를 계측하지 않거나, configured $p_d$만 저장하고 실제 gradient 질량으로 보고하는 것이다.
 
 DoReMi의 exponentiated-gradient 갱신처럼 scheduler가 feedback을 받는다면 checkpoint에는 weight만 넣어서는 부족하다. reference/proxy revision, domain loss numerator·valid-token denominator, observation window, step, learning rate (eta), floor (epsilon), sampler RNG와 새 weight의 effective draw boundary를 저장한다. 재개 직전 계산한 새 weight가 이미 sampler에 반영됐는지 모르면 한 window를 중복 또는 누락한다. RegMix처럼 offline proxy 결과에서 비율을 고르는 경우에는 후보 vector, proxy run/seed/metric, regression artifact와 선택 규칙이 상태다.
 

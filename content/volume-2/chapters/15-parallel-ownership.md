@@ -588,9 +588,9 @@ rollout은 manifest dry-run, toy oracle, one-step, checkpoint migration, short p
 
 gradient `G`와 optimizer moment `M,V`가 parameter와 항상 같은 shard 함수를 쓰는 것은 아니다. DDP에서는 `W,G,M,V`가 DP rank마다 복제되지만 gradient collective가 replica 값을 합의한다. FSDP full shard에서는 parameter와 state가 local slice로 내려가며 계산 구간에 full parameter가 임시 materialize된다. TP에서는 `W` 자체가 model dimension으로 잘리고 local matmul의 결과가 partial 또는 partitioned tensor가 된다. 따라서 소유권은 정적인 파일 배치가 아니라 시간에 따른 함수다.
 
-PyTorch `v2.7.1`의 DDP 진입과 reducer 연결은 [`torch/nn/parallel/distributed.py`](https://github.com/pytorch/pytorch/blob/v2.7.1/torch/nn/parallel/distributed.py), C++ reducer의 bucket 상태는 [`torch/csrc/distributed/c10d/reducer.cpp`](https://github.com/pytorch/pytorch/blob/v2.7.1/torch/csrc/distributed/c10d/reducer.cpp)에서 확인한다.
+PyTorch `v2.7.1`의 DDP 진입과 reducer 연결은 [`torch/nn/parallel/distributed.py`](https://github.com/pytorch/pytorch/blob/e2d141dbde55c2a4370fac5165b0561b6af4798b/torch/nn/parallel/distributed.py), C++ reducer의 bucket 상태는 [`torch/csrc/distributed/c10d/reducer.cpp`](https://github.com/pytorch/pytorch/blob/e2d141dbde55c2a4370fac5165b0561b6af4798b/torch/csrc/distributed/c10d/reducer.cpp)에서 확인한다.
 
-FSDP wrapper 상태와 runtime 경로는 [`torch/distributed/fsdp/fully_sharded_data_parallel.py`](https://github.com/pytorch/pytorch/blob/v2.7.1/torch/distributed/fsdp/fully_sharded_data_parallel.py), composable fully-shard 경로는 [`torch/distributed/_composable/fsdp/fully_shard.py`](https://github.com/pytorch/pytorch/blob/v2.7.1/torch/distributed/_composable/fsdp/fully_shard.py)에서 분리해 읽는다. 같은 “FSDP” 이름을 두 구현의 state와 checkpoint 보장으로 확대하지 않는다.
+FSDP wrapper 상태와 runtime 경로는 [`torch/distributed/fsdp/fully_sharded_data_parallel.py`](https://github.com/pytorch/pytorch/blob/e2d141dbde55c2a4370fac5165b0561b6af4798b/torch/distributed/fsdp/fully_sharded_data_parallel.py), composable fully-shard 경로는 [`torch/distributed/_composable/fsdp/fully_shard.py`](https://github.com/pytorch/pytorch/blob/e2d141dbde55c2a4370fac5165b0561b6af4798b/torch/distributed/_composable/fsdp/fully_shard.py)에서 분리해 읽는다. 같은 “FSDP” 이름을 두 구현의 state와 checkpoint 보장으로 확대하지 않는다.
 
 ### DP와 DDP의 gradient scale을 정확히 유도한다
 
@@ -612,7 +612,7 @@ forward 직전 `_pre_forward`는 Reducer를 새 backward에 맞춰 준비한다.
 
 backward가 시작되면 autograd engine은 전체 Jacobian을 만들지 않는다. root edge에서 시작한 `GraphTask`가 dependency count가 0이 된 node를 ready queue에 넣고, 각 node의 vector–Jacobian product가 선행 gradient를 더한다. parameter의 AccumulateGrad가 끝나면 DDP의 post-accumulate hook가 해당 bucket entry를 ready로 표시한다. bucket의 모든 expected entry가 준비된 순간에만 기본 all-reduce나 `register_comm_hook`로 등록한 Future 기반 hook가 실행된다. 즉 계산–통신 overlap의 시작점은 “backward 호출 시각”이 아니라 **그 bucket의 마지막 dependency가 풀린 시각**이다.
 
-`no_sync()`에서는 `require_backward_grad_sync`를 잠시 끄므로 중간 microbatch의 local contribution이 `.grad`에 남는다. 문맥 밖의 동기화 forward/backward가 마지막 contribution만 reduce하는 것이 아니라 그때까지 같은 gradient storage에 누적된 값을 reduce해야 한다. 하지만 Reducer는 loss denominator를 고쳐 주지 않는다. rank별 유효 token 수가 (D_r), local loss sum이 (S_r)이고 Reducer가 world size (R)로 평균한다면, 각 rank가 (R S_r/\sum_r D_r)에 해당하는 gradient를 제공해야 최종 값이 (\nabla(\sum_r S_r/\sum_r D_r))와 같아진다. microbatch mean을 매번 backward한 뒤 마지막에 통신만 미루는 방식은 (D_r)가 다를 때 이 등식을 깨뜨린다.
+`no_sync()`에서는 `require_backward_grad_sync`를 잠시 끄므로 중간 microbatch의 local contribution이 `.grad`에 남는다. 문맥 밖의 동기화 forward/backward가 마지막 contribution만 reduce하는 것이 아니라 그때까지 같은 gradient storage에 누적된 값을 reduce해야 한다. 하지만 Reducer는 loss denominator를 고쳐 주지 않는다. rank별 유효 token 수가 $D_r$, local loss sum이 $S_r$이고 Reducer가 world size $R$로 평균한다면, 각 rank가 $R S_r/\sum_r D_r$에 해당하는 gradient를 제공해야 최종 값이 $\nabla(\sum_r S_r/\sum_r D_r)$와 같아진다. microbatch mean을 매번 backward한 뒤 마지막에 통신만 미루는 방식은 $D_r$가 다를 때 이 등식을 깨뜨린다.
 
 문제가 생기면 네 상태를 같은 iteration ID로 기록한다. 첫째, `GraphTask`의 ready event와 parameter logical ID다. 둘째, bucket ID·offset·expected/ready entry 수다. 셋째, communication hook의 Future 생성·완료 시각과 process-group sequence number다. 넷째, 누적 window의 local/global numerator·denominator와 optimizer 직전 gradient norm이다.
 
@@ -644,7 +644,7 @@ upstream source 좌표와 test는 선택한 태그에서 고정한다. test가 s
 
 column-parallel linear에서 `W=[W_0;…;W_{p-1}]`로 output row를 나누면 rank `i`는 `Y_i=XW_i^T`를 계산한다. `Y_i`는 output feature partition이며 다음 row-parallel layer가 바로 소비하면 gather가 필요 없다. row-parallel에서는 input feature와 weight column을 나눠 각 rank가 partial sum `Z_i`를 만들고 `Z=Σ_i Z_i`가 되어야 한다. 여기서 all-reduce 또는 reduce-scatter의 owner가 생긴다.
 
-Megatron-LM의 고정 commit에서 tensor-parallel layer와 mapping은 [`megatron/core/tensor_parallel/layers.py`](https://github.com/NVIDIA/Megatron-LM/blob/8ab3c0b6e6c14f909906f016768a4053fc22797b/megatron/core/tensor_parallel/layers.py)와 [`megatron/core/tensor_parallel/mappings.py`](https://github.com/NVIDIA/Megatron-LM/blob/8ab3c0b6e6c14f909906f016768a4053fc22797b/megatron/core/tensor_parallel/mappings.py)에서 연결한다.
+Megatron-LM의 고정 commit에서 tensor-parallel layer와 mapping은 [`megatron/core/tensor_parallel/layers.py`](https://github.com/NVIDIA/Megatron-LM/blob/8ac7abc4edb515334d8756fecf9ced07439c60b9/megatron/core/tensor_parallel/layers.py)와 [`megatron/core/tensor_parallel/mappings.py`](https://github.com/NVIDIA/Megatron-LM/blob/8ac7abc4edb515334d8756fecf9ced07439c60b9/megatron/core/tensor_parallel/mappings.py)에서 연결한다.
 
 autograd forward에 identity인 연산이 backward에서 collective를 수행할 수 있으므로 Python 함수 이름만 보고 통신이 없다고 판단하지 않는다.
 
@@ -684,7 +684,7 @@ schedule test는 event DAG가 cycle 없이 모든 microbatch를 정확히 한 �
 
 context parallel은 sequence `[0,T)`를 rank 구간으로 나눈다. attention query가 자신의 과거 K/V를 모두 볼 수 있도록 K/V block을 ring 또는 all-gather 방식으로 교환한다. causal attention에서는 global query position보다 미래인 key block을 배제해야 한다. local index만 비교하면 rank 경계에서 mask가 틀린다.
 
-NVIDIA Megatron-LM의 context-parallel 코드 경로는 같은 고정 commit의 [`megatron/core/transformer/dot_product_attention.py`](https://github.com/NVIDIA/Megatron-LM/blob/8ab3c0b6e6c14f909906f016768a4053fc22797b/megatron/core/transformer/dot_product_attention.py)와 process-group 구성부를 함께 읽는다. 실제 backend가 Transformer Engine attention으로 내려가면 public CP 옵션에서 TE 함수와 통신 스트림까지 호출 사슬을 닫는다.
+NVIDIA Megatron-LM의 context-parallel 코드 경로는 같은 고정 commit의 [`megatron/core/transformer/dot_product_attention.py`](https://github.com/NVIDIA/Megatron-LM/blob/8ac7abc4edb515334d8756fecf9ced07439c60b9/megatron/core/transformer/dot_product_attention.py)와 process-group 구성부를 함께 읽는다. 실제 backend가 Transformer Engine attention으로 내려가면 public CP 옵션에서 TE 함수와 통신 스트림까지 호출 사슬을 닫는다.
 
 **position, mask, RNG 불변식**
 
@@ -704,7 +704,7 @@ EP는 weight shard만이 아니라 token permutation, split vector와 combine in
 
 expert parallel은 router가 만든 `(token_id, expert_id, weight)`를 expert owner별로 정렬하고 all-to-all로 보낸 뒤 계산 결과를 원래 token 순서로 되돌린다. dispatch metadata가 없으면 output shape는 맞아도 token이 섞일 수 있다. token ledger에는 source rank, original position, expert, slot, destination rank, combine position을 둔다.
 
-DeepSpeed 고정 태그의 MoE layer는 [`deepspeed/moe/layer.py`](https://github.com/deepspeedai/DeepSpeed/blob/v0.17.2/deepspeed/moe/layer.py), sharded optimizer의 대표 구현 경계는 [`deepspeed/runtime/zero/stage3.py`](https://github.com/deepspeedai/DeepSpeed/blob/v0.17.2/deepspeed/runtime/zero/stage3.py)에서 읽을 수 있다. 서로 다른 subsystem이지만 EP와 ZeRO가 결합될 때 expert parameter owner와 DP shard owner가 중첩되는 방식을 확인하는 좌표다.
+DeepSpeed 고정 태그의 MoE layer는 [`deepspeed/moe/layer.py`](https://github.com/deepspeedai/DeepSpeed/blob/15f054d97fc4261780821a916fd8e2da79c3a6f7/deepspeed/moe/layer.py), sharded optimizer의 대표 구현 경계는 [`deepspeed/runtime/zero/stage3.py`](https://github.com/deepspeedai/DeepSpeed/blob/15f054d97fc4261780821a916fd8e2da79c3a6f7/deepspeed/runtime/zero/stage3.py)에서 읽을 수 있다. 서로 다른 subsystem이지만 EP와 ZeRO가 결합될 때 expert parameter owner와 DP shard owner가 중첩되는 방식을 확인하는 좌표다.
 
 ### expert capacity와 auxiliary objective의 owner를 정한다
 
@@ -722,7 +722,7 @@ peer별 send count의 행 합은 local dispatched token 수이고, 모든 rank s
 
 DP, TP, PP, CP, EP의 곱이 world size와 맞는다는 것은 필요조건일 뿐 충분조건이 아니다. EP가 DP 축의 일부를 재해석하거나 expert tensor에만 별 mesh를 쓸 수 있다. 각 tensor가 어느 mesh와 placements를 쓰는지 적는다. global rank를 `(dp,tp,pp,cp,ep)`로 바꾸는 함수와 inverse를 exhaustive test한다.
 
-PyTorch DeviceMesh와 DTensor 개념은 [DeviceMesh 공식 문서](https://pytorch.org/docs/2.7/distributed.html#devicemesh) 및 [`torch/distributed/tensor/_api.py`](https://github.com/pytorch/pytorch/blob/v2.7.1/torch/distributed/tensor/_api.py)에서 확인한다. placement의 `Shard`, `Replicate`, `Partial`은 단순 annotation이 아니라 collective가 필요한 상태를 표현한다. `Partial` tensor를 일반 replicated tensor처럼 소비하지 않는다.
+PyTorch DeviceMesh와 DTensor 개념은 [DeviceMesh 공식 문서](https://pytorch.org/docs/2.7/distributed.html#devicemesh) 및 [`torch/distributed/tensor/_api.py`](https://github.com/pytorch/pytorch/blob/e2d141dbde55c2a4370fac5165b0561b6af4798b/torch/distributed/tensor/_api.py)에서 확인한다. placement의 `Shard`, `Replicate`, `Partial`은 단순 annotation이 아니라 collective가 필요한 상태를 표현한다. `Partial` tensor를 일반 replicated tensor처럼 소비하지 않는다.
 
 **group membership invariant**
 
@@ -740,7 +740,7 @@ ring all-reduce의 rank당 wire byte 근사는 `2(p-1)/p·N`이지만 실제 시
 
 분산 checkpoint가 저장해야 하는 핵심은 rank 파일 목록이 아니라 논리 tensor와 local slice의 대응이다. tensor마다 global shape, layout, shard axis, offsets, padding, replica group, dtype, logical alias를 둔다. optimizer moment와 FP8 scale state도 parameter를 따라가거나 별 shard 함수를 가진다. topology 변경은 이 함수를 old mesh에서 new mesh로 합성하는 작업이다.
 
-PyTorch distributed checkpoint planner와 state 경로는 [`torch/distributed/checkpoint/state_dict.py`](https://github.com/pytorch/pytorch/blob/v2.7.1/torch/distributed/checkpoint/state_dict.py)와 같은 태그의 planner 구현에서 읽는다. API 호출 성공만 확인하지 않고 어떤 객체가 canonical key와 tensor metadata를 생성하고 load 때 reshard하는지 추적한다.
+PyTorch distributed checkpoint planner와 state 경로는 [`torch/distributed/checkpoint/state_dict.py`](https://github.com/pytorch/pytorch/blob/e2d141dbde55c2a4370fac5165b0561b6af4798b/torch/distributed/checkpoint/state_dict.py)와 같은 태그의 planner 구현에서 읽는다. API 호출 성공만 확인하지 않고 어떤 객체가 canonical key와 tensor metadata를 생성하고 load 때 reshard하는지 추적한다.
 
 **same topology와 changed topology**
 
@@ -862,7 +862,7 @@ mesh manifest에는 dimension name과 size, coordinate order, rank mapping, proc
 
 **DP와 DDP의 gradient 의미를 끝까지 계산한다**
 
-rank (r)가 local valid token (n_r)개에서 loss sum (S_r)를 얻는다고 하자. 목표 global token mean은 (L=\sum_r S_r/\sum_r n_r)다. 각 rank가 먼저 (S_r/n_r)를 backward하고 DDP가 gradient를 rank 평균하면 token 수가 다른 rank에 같은 무게를 준다. 올바른 scaling은 global denominator를 사용하거나 local gradient에 적절한 (n_r) 가중치를 적용해야 한다.
+rank $r$가 local valid token $n_r$개에서 loss sum $S_r$를 얻는다고 하자. 목표 global token mean은 $L=\sum_r S_r/\sum_r n_r$다. 각 rank가 먼저 $S_r/n_r$를 backward하고 DDP가 gradient를 rank 평균하면 token 수가 다른 rank에 같은 무게를 준다. 올바른 scaling은 global denominator를 사용하거나 local gradient에 적절한 $n_r$ 가중치를 적용해야 한다.
 
 DDP reducer가 sum 뒤 world size로 나누는지, loss에서 이미 나눈 값이 무엇인지 source로 확인한다. gradient accumulation과 `no_sync`를 쓰면 여러 local microbatch의 denominator도 합쳐야 한다. 마지막 partial window가 작거나 rank 하나가 zero-valid batch를 가지면 단순 평균 오류가 커진다.
 
@@ -1068,7 +1068,7 @@ FSDP wrap, reshard-after-forward, prefetch와 mixed-precision option은 full par
 
 기존 mesh가 `dp=4, pp=4, tp=2, cp=2`라면 64 GPU다. 장애 뒤 48 GPU만 사용할 수 있다. TP와 CP를 유지하고 PP를 4로 두면 DP는 3이 되어 `dp=3, pp=4, tp=2, cp=2`가 가능하다. 그러나 수학적으로 factorization이 된다는 사실만으로 안전한 migration은 아니다.
 
-먼저 global token batch를 본다. 기존 local microbatch 1, accumulation 8이라면 sequence batch는 (4\times1\times8=32)다. 새 DP 3에서 같은 accumulation이면 24가 된다. accumulation을 정수로 조정해 32를 정확히 만들 수 없으므로 30 또는 33 같은 후보와 variable accumulation pattern을 고려할 수 있다. sequence가 아니라 valid token을 기준으로 하면 packing 변동까지 포함해야 한다.
+먼저 global token batch를 본다. 기존 local microbatch 1, accumulation 8이라면 sequence batch는 $4\times1\times8=32$다. 새 DP 3에서 같은 accumulation이면 24가 된다. accumulation을 정수로 조정해 32를 정확히 만들 수 없으므로 30 또는 33 같은 후보와 variable accumulation pattern을 고려할 수 있다. sequence가 아니라 valid token을 기준으로 하면 packing 변동까지 포함해야 한다.
 
 batch 24를 허용하면 gradient noise와 optimizer update 의미가 달라진다. lr를 그대로 유지할지 scaling 후보를 시험하고 scheduler의 remaining token horizon을 migration한다. batch 32에 가까운 alternating accumulation을 쓰면 update마다 token 분포가 주기적으로 달라질 수 있다. pattern과 counter를 checkpoint state에 넣는다.
 

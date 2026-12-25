@@ -48,8 +48,10 @@ flowchart LR
 
 embedding과 RMSNorm은
 
-$$X_{bt:}=E[input\_ids_{bt}],\qquad
-RMSNorm(x)=g\odot{x\over\sqrt{C^{-1}\sum_jx_j^2+\epsilon}}.$$
+$$
+X_{bt:}=E[input\_ids_{bt}],\qquad
+RMSNorm(x)=g\odot{x\over\sqrt{C^{-1}\sum_jx_j^2+\epsilon}}.
+$$
 
 |기호|코드 객체|shape/검산|
 |---|---|---|
@@ -1174,7 +1176,7 @@ roofline은 상한을 이해하는 모델이지 실제 성능 증명은 아니�
 
 운영 중 alert가 발생하면 판정표의 최초 불일치 행을 선택한다. invalid ID면 tokenizer·resize, alias면 load·optimizer, position이면 packer·cache·RoPE, scale이면 norm·collective로 이동한다. 한 번에 context length와 dtype, kernel, batch를 모두 바꾸지 않는다. 고정 GoldenBatch에서 한 축씩 반증한다.
 
-재현 결과를 기록할 때 “모델이 불안정했다”라고 쓰지 않는다. 예를 들어 “position 4096에서 config revision A와 runtime resolver B가 다른 inverse-frequency tensor를 만들었고 rotated key가 최초로 갈라졌다”처럼 state와 source를 명시한다. 그래야 다른 팀이 같은 현상을 독립적으로 확인한다.
+재현 결과를 기록할 때 “모델이 불안정했다”라고 쓰지 않는다. 예를 들어 “position 4096에서 config revision A와 runtime resolver B가 다른 inverse-frequency tensor를 만들었고 rotated key가 처음 갈라졌다”처럼 state와 source를 명시한다. 그래야 다른 팀이 같은 현상을 독립적으로 확인한다.
 
 이 구체성이 7장의 최종 품질 기준이다. 독자는 수학 용어를 외우는 데서 끝나지 않고 특정 checkpoint와 tokenizer, distributed layout을 열어 무엇이 왜 다른지 찾아낼 수 있어야 한다. 모든 근거는 실행 여부와 범위를 드러내며, 추측은 검증 결과처럼 쓰이지 않는다.
 
@@ -1704,7 +1706,7 @@ revision 변경 시 body fingerprint와 caller diff로 affected cells를 stale �
 
 독자는 이 두 반례를 통해 “같은 이름이면 같다”와 “코드가 움직였으면 전부 다르다”는 양쪽 오류를 피한다. 안정적인 기준은 이름이 아니라 row identity, position transform, scale equation, ownership과 관측된 tensor 결과다.
 
-최종 재현은 단일 token과 선택 feature pair에서 시작한다. token row를 읽어 norm 입력·출력, position phase나 bias, attention에 넘길 Q/K 좌표를 계산하고, backward에서는 같은 좌표의 gradient를 embedding row와 norm weight까지 추적한다. checkpoint round trip과 분산 재구성 뒤에도 global identity가 유지돼야 한다. 값이 다르면 허용 오차부터 넓히지 말고 최초로 달라진 연산과 compute dtype을 찾는다. 이 왕복은 많은 평균 그래프보다 구현 의미를 강하게 증명한다.
+최종 재현은 단일 token과 선택 feature pair에서 시작한다. token row를 읽어 norm 입력·출력, position phase나 bias, attention에 넘길 Q/K 좌표를 계산하고, backward에서는 같은 좌표의 gradient를 embedding row와 norm weight까지 추적한다. checkpoint round trip과 분산 재구성 뒤에도 global identity가 유지돼야 한다. 값이 다르면 허용 오차부터 넓히지 말고 처음 달라진 연산과 compute dtype을 찾는다. 이 왕복은 많은 평균 그래프보다 구현 의미를 강하게 증명한다.
 
 재현 기록에는 입력 좌표, equation, source symbol, dtype, tolerance, tensor digest와 판정자를 함께 남긴다. 이후 revision은 이 기록에서 영향받은 경계만 다시 실행하되, 미실행 결과를 과거 통과로 채우지 않는다. 정상과 실패 fixture가 서로 다른 reason code를 내는지도 확인한다.
 
@@ -2470,7 +2472,9 @@ Transformers의 Llama 경로에서 `input_ids[B,T]`는 embedding table `[V,D]`�
 
 orthogonal rotation Q에 hidden을 `XQ`, probe를 `QᵀW`로 바꾸면 prediction은 같지만 개별 축의 이름은 바뀐다. 따라서 “뉴런 731이 개념 C다”는 서술은 gauge에 의존할 수 있다. orthogonal rotation은 dot product를 보존하지만 일반 invertible transform은 그렇지 않다. 표현 비교에서 rotation invariance와 arbitrary basis invariance를 같은 말로 쓰지 않는다.
 
-linear probe 성공은 정보가 선형으로 판독된다는 뜻이지 model이 그 방향을 causal하게 사용한다는 증거가 아니다. control task와 selectivity, held-out split, intervention을 함께 둔다. logit lens는 중간 hidden을 final norm/unembedding에 넣는 off-manifold probe이고 tuned lens도 별도 decoder를 fitting한다. Jacobian `J=∂f/∂h`의 `f(h+δ)≈f(h)+Jδ`는 작은 δ의 국소 근사다. singular spectrum과 curvature remainder를 확인하지 않은 큰 intervention을 선형 법칙으로 설명하지 않는다. J-space·Jacobian lens의 관찰도 해당 model·layer·prompt 범위의 실험 결과로 읽는다.
+linear probe 성공은 정보가 선형으로 판독된다는 뜻이지 model이 그 방향을 causal하게 사용한다는 증거가 아니다. control task와 selectivity, held-out split, intervention을 함께 둔다. logit lens는 중간 hidden을 final norm/unembedding에 넣는 off-manifold probe이고 tuned lens도 별도 decoder를 fitting한다. Jacobian `J=∂f/∂h`의 `f(h+δ)≈f(h)+Jδ`는 작은 δ의 국소 근사다. singular spectrum과 curvature remainder를 확인하지 않은 큰 intervention을 선형 법칙으로 설명하지 않는다. J-space·Jacobian lens의 관찰도 해당 model·layer·prompt 범위의 실험 결과로 읽는다. 탐침을 만들고 NLL·자기 보고·외부 임베더와 비교하는 절차는 [31장](31-reading-internal-state.md)에서, 읽힌 방향을 실제로 고쳤을 때 생기는 일은 [34장](34-boundaries-and-write-leverage.md)에서 다룬다.
+
+잘 읽히는 방향이라고 깨끗하게 써지는 것도 아니다. 동료 심사를 거치지 않은 사전 공개본인 [Jung, Shared Maps, Thin Veneers, and Pinpoint Switches v1, §7.2 표 16](https://arxiv.org/abs/2612.33897v1)(저자는 이 책의 저자와 같은 사람이다)은 AUROC 1.000으로 읽히는 방향도 더하면 목표가 아닌 행동으로 샌다고 보고한다. Qwen4-35B-A3B와 Muse-Glimmer-1.5에서 여섯 축을 비교하자 탐침끼리의 관계는 상관 0.9497로 닮았지만, 새는 양을 적은 행렬의 상관은 0.3036이었다. 읽기 시험을 통과한 방향도 쓰기 시험은 checkpoint마다 다시 치러야 한다.
 
 ### Fisher metric은 parameter 자가 아니라 분포 변화의 자다
 

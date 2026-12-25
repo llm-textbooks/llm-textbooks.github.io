@@ -139,7 +139,7 @@ heartbeat 처리기는 소유권을 판정하는 곳이 아니라 관측 사실�
 
 세 프로세스의 replicated vector store에서 한 peer를 나머지 둘과 양방향 격리했다. 격리 peer의 낮은 consistency read는 성공했지만 `all` read와 strong write는 실패했다. 연결된 majority의 strong write는 성공했고, 통신을 복구한 뒤 visible point 집합은 다시 수렴했다. 이 관측을 “모든 partition에서 quorum이 안전하다”로 넓히면 안 된다. 다만 heartbeat가 보이는 peer와 write 권한을 가진 경로가 같지 않음을 보여 준다.
 
-Qdrant v1.19.0의 [strong ordering 경로](https://github.com/qdrant/qdrant/blob/af875b4bfd98103f7c0ee34fe4f25c5099893ca9/lib/collection/src/shards/replica_set/update.rs#L210-L228)는 leader를 통한 update 경로를 선택한다. 운영자는 HTTP status뿐 아니라 요청의 ordering, consistency, peer, generation, 복구 후 postcondition을 기록해야 한다.
+Qdrant v1.19.0의 [strong ordering 경로](https://github.com/qdrant/qdrant/blob/74f3e85b9473c62560006c043e13737ce6b48412/lib/collection/src/shards/replica_set/update.rs#L210-L228)는 leader를 통한 update 경로를 선택한다. 운영자는 HTTP status뿐 아니라 요청의 ordering, consistency, peer, generation, 복구 후 postcondition을 기록해야 한다.
 
 \[
 \operatorname{MayWrite}(w)=
@@ -182,7 +182,7 @@ lease는 **진행 보장**이 아니다. current token을 가진 worker가 model
 
 ## 30.9 lease를 시간표가 아니라 순서 대수로 읽는다
 
-lease record를 (L=(r,o,e,f))로 쓰자. (r)은 resource, (o)는 owner, (e)는 만료 시각, (f)는 단조 증가 fencing token이다. acquire가 성공할 조건은 저장소가 보는 현재 record (L_c)에 대해 `expired(Lc) OR same_owner(Lc)`이고, 새 record의 token은 언제나 (f'>f_c)여야 한다. 여기서 중요한 것은 wall clock보다 token의 순서다. 서로 다른 worker의 시계가 어긋나도 receiver는 숫자 하나를 비교해 오래된 write를 거절할 수 있다.
+lease record를 $L=(r,o,e,f)$로 쓰자. $r$은 resource, $o$는 owner, $e$는 만료 시각, $f$는 단조 증가 fencing token이다. acquire가 성공할 조건은 저장소가 보는 현재 record $L_c$에 대해 `expired(Lc) OR same_owner(Lc)`이고, 새 record의 token은 언제나 $f'>f_c$여야 한다. 여기서 중요한 것은 wall clock보다 token의 순서다. 서로 다른 worker의 시계가 어긋나도 receiver는 숫자 하나를 비교해 오래된 write를 거절할 수 있다.
 
 \[
 Accept(write)=authenticated(owner)\land f_{request}\ge f_{receiver}\land revision_{expected}=revision_{current}
@@ -222,11 +222,11 @@ receiver apply(effect_key, fence, expected_revision, payload):
 | old owner apply 후 응답 유실 | local unknown | receipt 존재 | 조회 후 commit 복원 |
 | ledger partition | 둘이 owner라고 믿을 수 있음 | 높은 token만 수용 | receiver fence가 최후 방어선 |
 
-Qdrant v1.19.0의 strong ordering update는 leader 경로를 택한다([고정 소스](https://github.com/qdrant/qdrant/blob/af875b4bfd98103f7c0ee34fe4f25c5099893ca9/lib/collection/src/shards/replica_set/update.rs#L210-L228)). 실제 세 peer 격리에서는 minority strong write가 실패하고 연결된 쪽의 strong write가 성공했다. 이 결과는 위 대수의 일반 증명이 아니라, leader 도달성과 API 사후조건을 관측한 한 사례다. application lease token을 Qdrant ordering 옵션과 동일시해서는 안 된다.
+Qdrant v1.19.0의 strong ordering update는 leader 경로를 택한다([고정 소스](https://github.com/qdrant/qdrant/blob/74f3e85b9473c62560006c043e13737ce6b48412/lib/collection/src/shards/replica_set/update.rs#L210-L228)). 실제 세 peer 격리에서는 minority strong write가 실패하고 연결된 쪽의 strong write가 성공했다. 이 결과는 위 대수의 일반 증명이 아니라, leader 도달성과 API 사후조건을 관측한 한 사례다. application lease token을 Qdrant ordering 옵션과 동일시해서는 안 된다.
 
 ### TTL을 정하는 식과 함정
 
-TTL은 보통 (T_{lease}>T_{renew,p99}+T_{pause,p99}+T_{network,p99}+margin)으로 잡는다. 너무 짧으면 정상 worker가 반복해서 fence되고, 너무 길면 죽은 worker의 회수 RTO가 길어진다. 평균 latency를 넣지 말고 GC pause, event-loop stall, storage tail, clock uncertainty를 포함한 percentile을 쓴다. renewal storm을 막으려면 모든 worker가 정확히 절반 시점에 갱신하지 않도록 jitter를 둔다.
+TTL은 보통 $T_{lease}>T_{renew,p99}+T_{pause,p99}+T_{network,p99}+margin$으로 잡는다. 너무 짧으면 정상 worker가 반복해서 fence되고, 너무 길면 죽은 worker의 회수 RTO가 길어진다. 평균 latency를 넣지 말고 GC pause, event-loop stall, storage tail, clock uncertainty를 포함한 percentile을 쓴다. renewal storm을 막으려면 모든 worker가 정확히 절반 시점에 갱신하지 않도록 jitter를 둔다.
 
 ```mermaid
 flowchart TD

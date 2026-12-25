@@ -167,7 +167,7 @@ d.policyRev\sim p_{now}\land t<d.expiresAt\land
 \neg Revoked(d)\land Scope(d)\supseteq Effect(a_{now}).
 $$
 
-여기서 (\sim)은 단순한 revision 동일성이 아니다. 정책 소유자가 그 action class에 대해 발급한 좁은 compatibility 관계다. 권한 축소나 target allow-list 변경에는 성립시키지 않는다. action digest에는 canonical target, args, content hash, receiver, destructive mode가 들어가야 한다. 사람이 본 화면은 별 `presentationDigest`로 묶는다. 둘 중 하나라도 달라지면 기존 결정을 재사용하지 않는다.
+여기서 $\sim$은 단순한 revision 동일성이 아니다. 정책 소유자가 그 action class에 대해 발급한 좁은 compatibility 관계다. 권한 축소나 target allow-list 변경에는 성립시키지 않는다. action digest에는 canonical target, args, content hash, receiver, destructive mode가 들어가야 한다. 사람이 본 화면은 별 `presentationDigest`로 묶는다. 둘 중 하나라도 달라지면 기존 결정을 재사용하지 않는다.
 
 ```mermaid
 stateDiagram-v2

@@ -729,7 +729,7 @@ hash hit metric도 1이다. 그러나 block table이 A/B 모두 physical 1을 �
 
 first divergence는 lookup cached length가 4가 아니라 6으로 과대 계산됐는지, fork가 partial block을
 포함했는지, append 전 `refcount>1 && partial` COW predicate와 new block mapping이 있었는지 순서로 본다.
-cache write index에서 A/B overlap이 최초로 나타날 수 있다.
+cache write index에서 A/B overlap이 처음 나타날 수 있다.
 
 sentinel fixture는 physical block을 직접 검증한다. A block0=100, block1 prefix=200, B suffix=300 pattern을
 사용하고 B write 뒤 A readback이 그대로인지 본다. runtime 실행은 이 장에서 하지 않지만 expected
@@ -1442,7 +1442,7 @@ length, 마지막으로 pin한 block 또는 radix node, COW 발생 위치, alloc
 있다.
 
 첫 요청은 miss이고 두 번째 요청은 hit인 A/A 재생, 마지막 token만 다른 A/B 재생, adapter만 다른
-A/B 재생을 나란히 놓으면 key construction, logical match, physical acceptance 중 최초로 갈라지는 지점이
+A/B 재생을 나란히 놓으면 key construction, logical match, physical acceptance 중 처음 갈라지는 지점이
 보인다. 이 최초 불일치가 디버깅의 시작점이다. 최종 출력이 달라진 뒤 모든 레이어를 훑는 방식은 너무
 늦고, prefix hit가 기록됐다는 이유만으로 scheduler나 kernel을 의심하는 방식은 너무 이르다.
 
@@ -1488,3 +1488,394 @@ prefix cache는 identity equality, longest usable prefix, physical owner pin, pr
 36장에는 hybrid/sliding representation이 들어간다. 이 장은 address translation을 반복하지 않고 group
 identity가 key/ownership에 포함돼야 한다는 계약만 넘긴다. 독자는 A/B fixture로 새 implementation을
 검산할 수 있어야 한다.
+
+## 35.9 조향된 요청도 같은 토큰을 가졌다: 프로필 이름공간
+
+요청 A는 말투를 차분하게 바꾸는 프로필을 달고 들어왔다. 층의 출구값에 방향 벡터를 더하는 조향(steering)이다. 몇 초 뒤 요청 B가 아무 프로필 없이 들어왔다. 두 요청은 247 token을 앞머리로 함께 쓴다. 그런데 B의 답까지 차분해졌다.
+
+앞 절들의 목록으로 B의 열쇠를 검사하면 흠이 없다. token ID가 같고 parent hash가 같다. LoRA도 media도 prompt embedding도 없고 weight 파일도 같다. A가 바꾼 것은 이 목록 어디에도 적히지 않는다. 바뀐 것은 계산 도중의 값이고, 그 값에서 나온 K/V가 공용 접두사 cache에 들어갔다. 35.6절의 adapter 사고와 뿌리는 같다. 다만 이번에는 열쇠에 적을 이름이 엔진에 아예 없었다.
+
+이 절은 그 이름, 곧 **KV 이름공간**(namespace)을 만든다. 무엇이 같아야 K/V를 나눠 써도 되는지 유도하고, 그 조건을 짧은 문자열로 줄이고, vLLM과 SGLang의 어느 줄에 넣는지 본다. 이어 분리가 맞는지 재는 14단계 시험을 읽고 장난감 서버로 다시 만든다. 이름이 같은데도 K/V가 다른 경우도 찾는다.
+
+근거는 셋이다. 서빙 논문은 [Jung, How Inference Changes LLMs from Black Box to White Box v1](https://arxiv.org/abs/2612.33896v1), 기하 논문은 [Jung, Shared Maps, Thin Veneers, and Pinpoint Switches v1](https://arxiv.org/abs/2612.33897v1)이다. 둘 다 동료 심사를 거치지 않은 사전 공개본이고 저자는 이 책의 저자와 같은 사람이다. 셋째는 공개 도구 livectl의 고정 commit `e695b735c178cfb699b22fac8f5daeb0923b6641`이다. 논문의 측정은 그보다 앞선 판에서 했다. 엔진은 논문이 잰 vLLM v0.35.0(`4cc0dd4cb95e7cbe783e2532778520cfda95b914`)과 SGLang v1.0.1(`48602b700b00aab999a28a1925c8012bec4c604a`)에서 읽는다. 이 장의 다른 절과 버전이 다르므로 줄 번호를 섞지 않는다. 출구와 조향의 식은 [79장](79-residual-branch-exit-taps.md)이 정본이다.
+
+### 어느 층부터 K/V가 달라지는가
+
+층 $l$의 K/V는 그 층에 **들어오는** residual에서 만들어진다.
+
+$$
+K^{(l)}_t=W_K^{(l)}\,\mathrm{norm}\big(h^{(l)}_t\big),\qquad V^{(l)}_t=W_V^{(l)}\,\mathrm{norm}\big(h^{(l)}_t\big)
+$$
+
+층 $l_0$의 출구에 벡터를 더하면 처음 바뀌는 입력은 $h^{(l_0+1)}$이다. attention 출구든 MLP 출구든, 그 층의 K/V를 만든 뒤에 있기 때문이다. 따라서 0번부터 $l_0$번 층까지의 K/V는 그대로이고 $l_0+1$번부터 달라진다. 42층 모델에서 층 10을 고치면 11~41번, 모두 31개 층이다. 층마다 K/V를 따로 갖는 모델에서 센 값이므로, 앞 층의 K/V를 빌려 쓰는 층이 있으면 빌려주는 층을 기준으로 다시 센다.
+
+이 경계는 사고를 조사할 때 좌표가 된다. cache를 끈 실행과 비교해 층 10까지 같고 층 11의 K에서 처음 갈라졌다면, 의심할 곳은 kernel보다 층 10을 고치는 프로필이다.
+
+B는 얼마나 물드는가. head 하나에서 접두사 $P$의 value만 $\varepsilon$만큼 밀렸다고 하자. attention weight $a_\tau$가 그대로라면 출력의 변화는 다음과 같다.
+
+$$
+\Delta o=\sum_{\tau\in P}a_\tau\,(V_\tau+\varepsilon)-\sum_{\tau\in P}a_\tau V_\tau=\Big(\sum_{\tau\in P}a_\tau\Big)\,\varepsilon
+$$
+
+숫자로 해 보자. 접두사 두 token의 value가 1과 3, B 자신의 value가 2이고 weight가 모두 $1/3$이면 깨끗한 출력은 2다. A가 접두사의 value를 0.6씩 밀어 두었다면 $(1.6+3.6+2)/3=2.4$다. B의 조향 세기는 0인데 출력은 0.4 움직였다. A가 건 0.6 가운데 접두사가 받는 attention의 몫, $2/3$만큼이다. 실제로는 K도 바뀌어 $a_\tau$까지 달라지므로 이 식은 크기를 어림하는 데만 쓴다. 그래도 공용 앞머리에 attention이 많이 쏠리는 요청일수록 남의 조향을 크게 물려받는다는 것은 읽을 수 있다.
+
+### 나눠 써도 되는 조건
+
+서빙 논문은 조건을 한 문장으로 적는다. 두 요청이 접두사의 모든 token에 똑같은 전이 함수를 실행했을 때, 그리고 그때만 공유가 옳다(§2.3). 풀어 쓰면 이렇다. $S_t$를 $t$번째 token까지 쌓인 모든 층의 K/V, $u_t$를 그 token의 계산에 가한 개입이라 하자. 개입은 어느 출구에 어떤 벡터를 어떤 세기로 더했는지를 뜻한다.
+
+$$
+S_t=F_\theta(S_{t-1},\,x_t,\,u_t),\qquad S_0=\varnothing
+$$
+
+두 요청에서 weight $\theta$, token $x_1,\dots,x_n$, 개입 $u_1,\dots,u_n$이 모두 같다고 하자. $S_0$은 같다. $S_{t-1}$이 같으면 $F_\theta$에 들어가는 세 값이 모두 같으므로 $S_t$도 같다. 귀납법으로 $S_n$이 같다. 앞 절들은 $\theta$와 $x$를 열쇠에 넣었다. 빠졌던 것은 $u$다.
+
+"그때만"은 조심해서 읽는다. 마지막 층의 출구만 고치는 프로필은 그 뒤에 K/V를 만드는 층이 없으므로, $u$가 달라도 $S_n$이 같다. 값이 우연히 같을 수는 있지만 서버는 lookup 시점에 그 우연을 판정할 수 없다. 그래서 "공유를 **보장하려면** 개입이 같아야 한다"는 뜻으로 쓴다.
+
+### 기술자에 넣을 것과 뺄 것
+
+요청마다 $u_1,\dots,u_n$을 늘어놓고 비교할 수는 없다. 대신 개입을 정하는 설정을 모아 기술자 $\delta$라 부르고, 그 요약을 이름으로 쓴다. 넣고 빼는 기준은 35.1절과 같다. K/V를 바꿀 수 있는 것은 넣고, 바꿀 수 없는 것은 뺀다.
+
+| 항목 | K/V를 바꾸는가 | 기술자 | 빠뜨리거나 잘못 넣으면 |
+|---|---|---|---|
+| 방향 파일의 내용 | 바꾼다 | 넣는다 | 같은 이름으로 파일을 갈아 끼운 뒤 옛 K/V를 읽는다 |
+| 세기, 출구 목록 | 바꾼다 | 넣는다 | 0.1로 민 K/V를 0.3 요청이 읽는다 |
+| 문턱 규칙, 유지 시간, 적용 시점 | 바꿀 수 있다 | 넣는다 | 켜지는 조건이 다른 두 프로필이 섞인다 |
+| 층 반복, 좌표 하나의 덧댐 | 바꾼다 | 넣는다 | 반복한 요청의 상태가 보통 요청으로 샌다 |
+| temperature, top_p, 최대 길이 | prompt의 K/V는 바꾸지 않는다 | 뺀다 | 넣으면 오답은 없지만 같은 접두사를 설정마다 다시 계산한다 |
+| 읽기만 하는 감시 | 바꾸지 않는다 | 설계에 따라 다르다 | 아래의 livectl과 2단계 승격을 비교한다 |
+
+논문의 정의는 두 갈래다. 기본 모델을 $m_0$, 프로필을 $\pi$, 64비트 요약 함수를 $H_{64}$라 하면
+
+$$
+\mathcal N(m_0,\pi)=\begin{cases}\mathrm{Base}(m_0) & \delta(\pi)=\varnothing\\ \mathrm{Salted}\big(H_{64}(\delta(\pi))\big) & \text{그 밖의 경우}\end{cases}
+$$
+
+이다. livectl은 같은 생각을 문자열로 만든다([`cache_namespace`](https://github.com/ziozzang/livectl/blob/e695b735c178cfb699b22fac8f5daeb0923b6641/core/livectl_core/core.py#L107-L127)).
+
+```text
+lc|프로필 이름|요약 16자리[|uniq=요청 ID][|요청자가 준 값]
+```
+
+요약은 감시, 벡터, 규칙, 차단 방식, 층 반복 설정과 방향 파일의 내용 hash를 정렬된 JSON으로 적고 SHA-256의 앞 16자리(64비트)를 딴 것이다([L526-L529](https://github.com/ziozzang/livectl/blob/e695b735c178cfb699b22fac8f5daeb0923b6641/core/livectl_core/core.py#L526-L529)). 논문의 정의와 다른 점이 셋 있다.
+
+- **이름이 들어간다.** 내용이 같아도 프로필 이름이 다르면 나눠 쓰지 않는다. 재사용을 조금 잃을 뿐 오답은 생기지 않는다.
+- **감시도 들어간다.** 읽기만 하는 프로필도 자기 공간을 갖는다. 기본 요청이 만든 접두사를 물려받지 못하므로 처음 한 번은 다시 계산한다.
+- **파일의 길이와 수정 시각이 아니라 내용을 쓴다.** livectl은 등록할 때 읽은 바이트로 방향과 요약을 함께 만든다([`load_adapter`](https://github.com/ziozzang/livectl/blob/e695b735c178cfb699b22fac8f5daeb0923b6641/core/livectl_core/core.py#L96-L104)). 등록한 뒤 디스크의 파일만 바꾸면 서빙하는 벡터도 요약도 그대로다. 요약이 가리키는 것은 디스크가 아니라 적재된 내용이다.
+
+분리에는 자리값이 든다. 35.1절의 fixture(32층, KV head 8, head 폭 128, FP16)에서 K/V는 token마다 $32\times8\times128\times2\times2=131{,}072$ byte, 곧 128 KiB다. 240 token 접두사 하나가 30 MiB이므로, 같은 system prompt를 프로필 10개가 쓰면 사본만 300 MiB다. 프로필을 잘게 쪼개 등록할수록 cache가 서로를 밀어낸다.
+
+### 명제 2를 네 갈래로 읽는다
+
+서빙 논문의 명제 2는 위 정의에서 네 가지를 끌어낸다. 전제는 하나, 서로 다른 기술자가 같은 요약으로 충돌하지 않는다는 것이다.
+
+1. **같은 기술자끼리만 나눈다.** 두 활성 프로필의 이름이 같다는 것은 $H_{64}(\delta_A)=H_{64}(\delta_B)$라는 뜻이고, 충돌이 없으므로 $\delta_A=\delta_B$와 같은 말이다.
+2. **표본추출만 바꾸는 프로필은 기본 이름공간을 쓴다.** 이때 $\delta=\varnothing$이므로 정의의 첫 줄이 된다. livectl에서는 표본추출 기본값을 프로필이 아니라 가상 모델이 맡는다. 프로필 없이 temperature만 정한 가상 모델의 요청에는 프로필이 붙지 않으므로 기본 공간을 쓴다([`rewrite_body`](https://github.com/ziozzang/livectl/blob/e695b735c178cfb699b22fac8f5daeb0923b6641/core/livectl_core/http.py#L72-L86)).
+3. **파일이 바뀌면 이름도 바뀐다.** 파일의 길이나 수정 시각이 $\delta$에 들어 있으므로 둘 중 하나만 달라져도 $\delta$가 달라지고, 1에 따라 이름이 달라진다. 옛 항목을 찾아 지울 필요가 없다. 아무도 찾지 않는 항목은 eviction이 가져간다.
+4. **승격된 요청은 승격 전의 공간을 더럽히지 않는다.** 승격 여부를 $\delta$의 한 칸으로 두면 승격 전후의 기술자가 다르고, 고친 K/V는 새 이름으로만 쓰인다.
+
+3의 전제는 "길이나 시각이 달라지는 갱신"이다. 백업에서 `cp -p`로 시각까지 되살리거나, 배포 도구가 모든 파일의 시각을 한 값으로 맞추면 길이가 같은 두 파일은 구별되지 않는다. 실습의 둘째 코드가 그 경우를 보인다. 내용 hash에는 이 구멍이 없다.
+
+충돌이 없다는 전제도 수로 확인한다. 64비트 요약이 고르게 퍼진다고 보면 두 기술자가 겹칠 확률은 $2^{-64}$다. 기술자 $n$개에서 짝은 $n(n-1)/2$개이므로 어느 하나라도 겹칠 확률은 그 합을 넘지 못한다.
+
+$$
+\Pr[\text{충돌}]\le\frac{n(n-1)}{2}\cdot2^{-64}<\frac{n^2}{2^{65}}
+$$
+
+$n=10^6$이면 약 $2.7\times10^{-8}$이다. 우연한 충돌은 걱정하지 않아도 된다. 그러나 이 값은 이 책의 계산이고 악의가 없을 때의 이야기다. 일부러 겹치는 짝을 찾는 데 드는 시도는 $2^{32}$, 약 43억 번 규모여서 개인용 컴퓨터로도 닿는다. 믿을 수 없는 사람이 프로필을 등록할 수 있다면 요약을 자르지 말고, 등록 권한부터 막는다.
+
+이 명제는 논문의 부속 자료에서 Lean 4로도 검증됐다. 기계가 확인한 모형은 요약 함수를 쓰지 않고 기술자 자체를 이름으로 삼는다. 충돌 없음은 증명된 것이 아니라 정의에 들어 있다. 엔진이 그 이름을 정말 lookup에 쓰는지도 증명 밖의 일이다. 다음 두 소절이 그것을 본다.
+
+### 엔진의 어느 줄에 넣는가
+
+**vLLM**은 요청마다 `cache_salt`를 받는다. v0.35.0의 `generate_block_hash_extra_keys`는 첫 block에서만 `("cache_salt", salt)`를 extra key에 넣는다([L699-L712](https://github.com/vllm-project/vllm/blob/4cc0dd4cb95e7cbe783e2532778520cfda95b914/vllm/v1/core/kv_cache_utils.py#L699-L712)). 35.7절에서 본 대로 첫 hash가 뒤 block의 parent가 되므로 한 번만 넣어도 사슬 전체가 갈라진다.
+
+livectl은 엔진 코어가 요청을 받는 `preprocess_add_request`에서 salt를 덮어쓴다. 여기서 놓치기 쉬운 한 줄이 `request.block_hashes = None`이다([L272-L289](https://github.com/ziozzang/livectl/blob/e695b735c178cfb699b22fac8f5daeb0923b6641/vllm/livectl_vllm/patches.py#L272-L289)). vLLM은 앞단이 미리 계산한 block hash를 요청에 실어 보낼 수 있고, 엔진은 그 hash 뒤부터 이어서 계산한다([L240-L248](https://github.com/vllm-project/vllm/blob/4cc0dd4cb95e7cbe783e2532778520cfda95b914/vllm/v1/request.py#L240-L248)). salt만 바꾸고 이 목록을 두면 옛 salt로 만든 hash가 그대로 lookup에 쓰인다. 필드는 고쳐졌는데 소비자는 다른 값을 읽는, 35.7절의 producer 손실과 같은 모양이다.
+
+**SGLang**은 `extra_key`를 받는다. radix tree의 child를 찾는 열쇠가 `(extra_key, token)` 꼴이 되므로 이름이 다르면 뿌리에서부터 다른 가지로 내려간다([L285-L313](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/mem_cache/radix_cache.py#L285-L313)). livectl은 scheduler가 요청을 받기 직전의 공식 hook에서 이 값을 바꾼다([L51-L61](https://github.com/ziozzang/livectl/blob/e695b735c178cfb699b22fac8f5daeb0923b6641/sglang/livectl_sglang/plugin.py#L51-L61)).
+
+두 엔진 모두 서버가 값을 정하고 요청자는 끌 수 없다. 고정 commit의 `cache_namespace`를 CPU에서 직접 불러 보면 다음과 같다. `D`는 16자리 요약이다.
+
+| 프로필 | 요청자가 준 값 | 고유값 | 결과 |
+|---|---|---|---|
+| 없음 | 없음 | 없음 | 없음(기본 공간) |
+| 없음 | `t1` | 없음 | `t1` |
+| A | 없음 | 없음 | `lc\|A\|D` |
+| A | `t1` | 없음 | `lc\|A\|D\|t1` |
+| 없음 | `lc\|A\|D` | 없음 | `u\|lc\|A\|D` |
+| A | 없음 | `r9` | `lc\|A\|D\|uniq=r9` |
+
+넷째 줄에서 보듯 요청자의 값은 지워지지 않고 뒤에 붙는다. 프로필 이름은 correctness를 지키고, tenant salt는 35.1절에서 말한 기밀을 지킨다. 같은 프로필을 쓰는 두 tenant는 요청자 쪽 salt가 없으면 여전히 접두사를 나눠 쓰고, 적중 시간으로 서로의 prompt를 짐작할 수 있다. 다섯째 줄은 프로필 없는 요청이 서버의 접두사를 흉내 낼 때 옆으로 밀어내는 규칙이다.
+
+마지막 줄의 고유값은 상태를 남과 나눌 수 없는 요청에 붙는다. 층 반복이 하나라도 있거나, 생성 중 제어를 켠 요청이다([L130-L133](https://github.com/ziozzang/livectl/blob/e695b735c178cfb699b22fac8f5daeb0923b6641/core/livectl_core/core.py#L130-L133)). 앞쪽은 회차별 K/V가 엔진의 장부 밖에 있고([82장](82-layer-loops-and-visit-kv.md)), 뒤쪽은 운영자의 명령이 언제 들어올지 프로필에 적혀 있지 않다.
+
+이름을 나누는 것과 batch를 나누는 것은 다른 결정이다. 논문의 탐색 엔진 mlxcel은 salt가 다르면 decode batch도 나눈다. livectl은 행마다 다른 계수를 써서 한 번의 GPU 순전파에 함께 태우고 접두사 조회만 나눈다(§2.3).
+
+### 먼저 읽고, 넘칠 때만 갈라진다
+
+감시기가 문턱을 넘은 요청만 조향이나 층 반복으로 보내고 싶을 때가 있다. 모든 요청을 처음부터 별도 공간에 넣으면 대부분의 평범한 요청이 접두사 공유를 잃는다. 서빙 논문의 2단계 승격은 순서를 바꾼다. 먼저 고치지 않고 읽는다. 문턱을 넘은 요청만 새 이름으로 다시 시작한다.
+
+```mermaid
+flowchart TB
+  R["승격 규칙이 붙은 요청"] --> P1["1단계: 읽기만 하며 prefill"]
+  P1 --> NB[("승격 전 이름공간")]
+  P1 --> Q{"문턱을 넘었는가"}
+  Q -- 아니오 --> G1["그대로 생성한다"]
+  Q -- 예 --> P2["2단계: 고치며 prefill 다시"]
+  P2 --> NP[("승격 이름공간")]
+  NP --> G2["승격된 상태로 생성한다"]
+```
+
+문턱과 비교하는 값은 여러 출구에서 읽은 판독값의 평균이다. 승격 전 이름공간에는 깨끗한 K/V만, 승격 이름공간에는 고친 K/V만 들어간다. 읽기는 출구값을 바꾸지 않으므로 1단계의 K/V는 보통 요청의 것과 값이 같다. 접두사가 적중해도 판독은 남는다. 논문의 감시는 마지막 prefill token을 읽고, 엔진은 logits를 얻으려고 그 token을 항상 다시 계산하기 때문이다([vLLM L346-L351](https://github.com/vllm-project/vllm/blob/4cc0dd4cb95e7cbe783e2532778520cfda95b914/vllm/v1/core/kv_cache_manager.py#L346-L351)). prompt 전체의 평균을 읽는 감시라면 사정이 다르다. 적중한 token은 계산되지 않으므로 읽을 값이 없다.
+
+비용은 문턱을 넘은 요청이 낸다. 접두사 적중이 없다고 하면 prompt가 $N$ token이고 승격 비율이 $p$일 때 평균 prefill은 $(1+p)N$이다. $N=2{,}000$, $p=0.05$이면 2,100 token으로 5% 는다. 평균은 작아 보여도 승격된 요청 자신은 prefill을 두 번 하므로 첫 token이 그만큼 늦다.
+
+두 가지를 구별해 둔다. 첫째, 논문 본문은 1단계가 "기본 이름공간"에서 돈다고 적지만, 부속 Lean 명제는 같은 기술자에서 승격 칸만 끈 이름을 쓴다. 증명에 필요한 것은 승격 전후의 이름이 다르다는 사실뿐이라 결론은 같다. 보통 요청과 접두사를 나누는지는 구현에서 확인할 일이다. 둘째, livectl은 이 최적화를 하지 않는다. 승격용 층 반복을 선언한 프로필은 문턱을 넘었는지와 관계없이 처음부터 요청마다 고유한 공간을 받는다([L523](https://github.com/ziozzang/livectl/blob/e695b735c178cfb699b22fac8f5daeb0923b6641/core/livectl_core/core.py#L523)). 더 보수적이고, 재사용은 없다.
+
+### 열네 단계로 누출을 찾는다
+
+분리를 "프로필 요청 뒤에 보통 요청을 보내 봤더니 괜찮았다"로 확인하면 두 가지를 놓친다. 분리가 지나쳐 공유가 끊긴 경우와, 시험 자체가 누출을 못 잡는 경우다. 논문의 시험은 적중해야 할 때와 하지 말아야 할 때를 섞고, 보호를 끈 서버에서 같은 순서를 되풀이한다. 접두사 cache는 두 엔진의 기본값대로 켜 두었다. 먼저 한 번만 쓰는 salt로 기준 출력 3건을 만들고, 같은 247 token prompt로 아래 11건을 차례로 보낸다. 합쳐서 14단계다.
+
+| 단계 | 보낸 요청 | 기대 | vLLM 적중 token | SGLang 적중 token | 이 단계가 잡는 결함 |
+|---:|---|---|---:|---:|---|
+| 1 | 프로필 A. 요청자는 salt를 주지 않음 | 계산 | 0 | 0 | 출발점 |
+| 2 | 바로 뒤 프로필 없는 요청 | 계산 | 0 | 4 | A의 K/V가 기본 요청으로 샌다 |
+| 3 | 프로필 없는 요청 다시 | 적중 | 128 | 246 | 기본 요청끼리의 공유까지 끊겼다 |
+| 4 | 프로필 A 다시 | 적중 | 128 | 246 | 같은 프로필끼리 못 나눈다 |
+| 5 | 프로필 B(다른 조향) | 계산 | 0 | 0 | 프로필 사이에서 샌다 |
+| 6 | 프로필 C(A에 감시 하나를 더함) | 계산 | 0 | 0 | 기술자에서 빠진 필드가 있다 |
+| 7 | 프로필 없이 A의 이름공간 문자열을 흉내 | 계산 | 0 | 0 | 요청자가 서버의 이름을 위조한다 |
+| 8 | A의 이름은 두고 내용만 교체 | 계산 | 0 | 0 | 이름만 보고 내용은 보지 않는다 |
+| 9 | A를 원래 내용으로 되돌림 | 적중 | 128 | 246 | 요약이 내용이 아닌 것에 흔들린다 |
+| 10 | A에 생성 중 제어를 켬 | 계산 | 0 | 0 | 요청마다 달라질 상태를 나눈다 |
+| 11 | A 일반 요청 다시 | 적중 | 128 | 246 | 10단계가 A의 공간을 건드렸다 |
+
+출처: 서빙 논문의 공개 부속 자료 가운데 A100 실험 기록 `live_ctl/RESULT.md` 6절의 표를 다시 배열하고 마지막 열을 이 책이 덧붙임. CC BY 4.0.
+
+vLLM의 128은 16 token block 여덟 개다. 247 token에는 full block이 15개, 240 token이 들어가는데 왜 128에서 멈췄는지는 기록에 없다. 이 장의 규칙만으로 240을 기대했다면 [36장](36-sliding-hybrid-cache-physical-address.md)의 cache group 정렬부터 확인할 일이다. SGLang은 token 단위라 마지막 하나를 뺀 246이 적중했다. 2단계의 4는 대화 틀의 머리말이라고 기록은 적는다. 모든 대화 요청이 똑같이 시작하는 부분이다.
+
+결과는 세 층으로 읽는다.
+
+- **적중과 미적중:** 두 엔진 모두 14/14가 기대와 같았다. eager mode와 기본 CUDA graph mode에서 모두 그랬다(논문 표 5).
+- **출력:** 11건 모두 자기 기준과 token 열이 같았다. 첫 token KL의 최댓값은 graph mode에서 vLLM 0.0014, SGLang 0.0012 nat이었고, 다른 프로필의 출력과는 적어도 0.35 떨어져 있었다. 기록이 쓴 통과선은 0.01이다. 0.0014는 비트 동일이 아니다. 뒤에서 보듯 cache에 적중하면 조향이 없어도 끝자리가 달라진다.
+- **시험의 힘:** `LIVECTL_UNSAFE_NO_NAMESPACE=1`로 보호를 끄자 eager mode에서 두 엔진 모두 14단계 가운데 9단계만 통과했다. 2단계의 보통 요청이 조향된 K/V를 vLLM에서 128 token, SGLang에서 246 token 가져다 썼고, 기준과의 KL은 0.038과 2.74였다. 이 설정은 누출을 재현하는 시험 서버에서만 쓴다.
+
+마지막 항목의 숫자는 주의해서 옮긴다. 논문 본문은 9/14를 "누출된 단계"로 적었다(§1.2, §4.2). 부속 기록이 세는 9는 **통과한** 단계이고, 깨진 것은 5단계다. 이 책은 원기록을 따른다. 아래 실습에서 같은 순서를 적중 여부로 세어도 9/14가 나온다.
+
+통과 수와 오염 수가 다르다는 점도 실습에서 드러난다. 보호를 끄면 3단계의 보통 요청은 "적중"이라는 기대를 채운다. 그러나 그 K/V는 A가 만든 것이다. 적중만 세는 시험은 이 오염을 통과로 적는다. 반대로 6단계는 기대를 어기지만 A와 C의 조향이 같아 답은 틀리지 않는다. 그래서 적중 여부와 자기 기준과의 KL을 함께 본다.
+
+비교의 바닥도 재 두어야 한다. 부속 기록은 조향을 전혀 하지 않은 SGLang에서 같은 문항을 cache에 적중한 채 다시 보내자 24개 중 18개만 글이 같았다고 적는다. 한 번만 쓰는 salt로 적중을 막은 두 실행은 24/24가 같았다. 적중하면 한 번에 계산하는 token 수가 달라지고 16비트 계산의 끝자리도 달라지기 때문이라고 기록은 설명한다. 그러므로 "조향을 넣었더니 글이 바뀌었다"를 말하려면 두 실행의 적중 상태부터 맞춘다.
+
+이 시험이 말하지 않는 것도 적는다. Gemma-4-E4B-it 하나, A100 한 장, worker 하나, prompt 하나를 차례로 보낸 결과다. 동시에 들어온 요청, eviction 뒤의 재사용, host나 원격 저장소로 내린 K/V는 들어 있지 않다. 이 시험의 실행 코드는 공개 저장소에 아직 없다([README L423-L424](https://github.com/ziozzang/livectl/blob/e695b735c178cfb699b22fac8f5daeb0923b6641/README.md#L423-L424)). 그래서 위 표를 설계도로 삼아 직접 짜야 한다.
+
+### 이름이 같아도 K/V가 다른 경우
+
+앞의 증명은 $u_1,\dots,u_n$이 같다고 가정했다. 기술자가 같으면 이 가정이 저절로 채워지는가. 그렇지 않다. $\delta$는 개입을 정하는 **규칙**이고, $u_t$는 그 규칙이 실제로 낸 **값**이다.
+
+$u_t$가 그 자리까지의 token만으로 정해지면, 곧 $u_t=U_\delta(x_1,\dots,x_t)$이면 문제가 없다. 접두사가 같으면 $u_1,\dots,u_n$도 같다. 늘 같은 세기로 더하는 벡터가 그렇다. 그런데 규칙이 뒤 token을 보고 앞 token을 고치면 식이 $u_t=U_\delta(x_1,\dots,x_T)$로 바뀐다($T>t$). 같은 접두사라도 뒤에 붙은 질문이 다르면 $u_t$가 다르고, 접두사의 K/V도 다르다.
+
+livectl의 고정 commit에 이런 경로가 있다. `timing: same` 규칙과 `action: steer` 감시는 요청의 마지막 행을 읽어 판정한다([L926-L927](https://github.com/ziozzang/livectl/blob/e695b735c178cfb699b22fac8f5daeb0923b6641/core/livectl_core/core.py#L926-L927)). 더하기는 그 단계에 계산하는 요청의 모든 행에 들어간다([L772-L774](https://github.com/ziozzang/livectl/blob/e695b735c178cfb699b22fac8f5daeb0923b6641/core/livectl_core/core.py#L772-L774), [L953-L959](https://github.com/ziozzang/livectl/blob/e695b735c178cfb699b22fac8f5daeb0923b6641/core/livectl_core/core.py#L953-L959)). decode에서는 행이 하나라 차이가 없다. prefill에서는 마지막 token의 판정이 앞 token 전부의 K/V를 바꾼다. 고유한 이름공간은 층 반복과 생성 중 제어에만 붙으므로 이런 요청들은 접두사를 나눠 쓴다.
+
+| 개입 | $u_t$를 정하는 것 | 같은 이름공간에서 나눠도 되는가 |
+|---|---|---|
+| 없음, 읽기만 | 없음 | 된다 |
+| 늘 같은 세기로 더하기 | 프로필 | 된다 |
+| 마지막 행을 보고 그 단계의 모든 행을 고침 | 접미사까지 | 안 된다 |
+| 규칙이 켜진 채 생성한 token을 다음 턴의 prompt로 재사용 | 생성할 때의 규칙 상태 | 처음부터 계산한 값과 다르다 |
+
+이 책은 livectl 저장소의 단위 시험이 쓰는 장난감 모델에 고정 commit의 코드를 그대로 걸어 CPU에서 확인했다. 마지막 token 하나만 바꾸자 셋째 줄의 두 경우 모두 조향을 시작한 층의 다음 층부터 접두사 K/V가 달라졌다. 늘 더하는 벡터에서는 차이가 0이었다. 넷째 줄도 규칙이 켜진 채 만든 K/V와 같은 token 열을 한 번에 계산한 K/V가 달랐다. 실제 엔진에서 재현한 것은 아니며, 논문의 14단계는 prompt가 하나뿐이라 이 경우를 시험하지 않는다.
+
+고치는 길은 넷이다. 지금 코드로 할 수 있는 것은 이런 규칙을 쓰는 요청에 요청마다 다른 salt를 함께 보내는 것이다. 요청자의 값이 이름 뒤에 붙으므로 공간이 나뉜다. 구현을 고칠 수 있으면 이런 프로필에도 고유값을 붙이거나, 판정을 읽은 행에만 더한다. 마지막 길은 앞 소절에 이미 있다. 2단계 승격은 판정 결과를 이름의 한 칸으로 넣는다. 이름이 판정까지 가리키면 그 공간 안에서는 개입이 늘 같으므로 승격된 요청끼리 접두사를 다시 나눠 쓸 수 있다. 대가는 두 번의 prefill이다.
+
+표의 넷째 줄은 무엇을 정답으로 볼지부터 정해야 한다. 대화가 실제로 지나온 상태를 이어 갈 수도 있고, 처음부터 다시 계산한 상태와 같기를 요구할 수도 있다. 이것은 구현이 아니라 제품의 결정이다.
+
+### checkpoint가 다르면 이름공간으로 고칠 수 없다
+
+이름공간은 섞이지 않게 나누는 장치다. 서로 다른 것을 맞춰 주지는 않는다. 같은 구조의 두 checkpoint 사이에서 K/V를 옮기는 일은 이름을 같게 적는다고 되지 않는다. attention head 안쪽 좌표를 $R$만큼 돌리고 출력 쪽에서 되돌리면 모델의 출력은 그대로인데 저장된 K/V는 다른 좌표로 적힌다. 기하 논문은 Base 모델이 만든 K/V를 그 모델을 사후 훈련한 판에 그대로 실었을 때 첫 token KL이 세 짝에서 2.71, 8.18, 4.50 nat이었다고 보고한다(§4.3 표 6, prompt 12개). 유도와 예외는 [2권 32장](/books/volume-2/chapters/32-representation-geometry-and-transfer/)에서 다룬다. 여기서 가져갈 규칙은 하나다. weight의 revision은 프로필 이름보다 앞에 있는 열쇠이고, 여러 배포가 저장소 하나를 함께 쓰면 그 열쇠가 빠지기 쉽다.
+
+### 실패 장면과 반증
+
+| 증상 | 그럴듯한 오해 | 최초 분기 | 반증하는 시험 |
+|---|---|---|---|
+| 프로필 없는 답이 앞 요청의 말투를 닮는다 | 표본추출의 우연이다 | 열쇠에 활성 프로필이 없다. 조향한 층의 다음 층 K가 처음 다르다 | 한 번만 쓰는 salt로 다시 보낸다. 정상으로 돌아오면 재사용 경로다 |
+| salt를 바꿨는데도 샌다 | 엔진이 salt를 무시한다 | 앞단이 옛 salt로 만든 block hash가 남았다 | 엔진 코어가 lookup에 쓴 첫 block hash를 새로 계산한 값과 비교한다 |
+| 적중률이 갑자기 0이 됐다 | cache가 고장 났다 | 모든 요청에 고유값이 붙었다 | 이름공간의 종류(기본, 프로필, 고유)별로 요청 수를 센다 |
+| 방향 파일을 바꿨는데 옛 말투가 남는다 | 벡터가 듣지 않는다 | 다시 등록하지 않았거나, 길이와 시각만 보는 요약이 그대로다 | 적재된 내용의 SHA-256을 비교한다 |
+| 같은 프로필인데 앞에 온 요청에 따라 답이 다르다 | 엔진이 비결정적이다 | 뒤 token을 보고 앞 token을 고치는 규칙이다 | 요청마다 salt를 달리한다. 순서 의존이 사라지면 맞다 |
+| 보호를 켰는데 KL이 0이 아니다 | 아직 샌다 | 적중 때문에 계산 모양이 달라졌다 | 프로필 없이 적중과 미적중을 비교해 바닥을 잰다 |
+
+사고 기록에는 이름공간의 종류, 프로필 요약, 적중 token 수, 자기 기준과의 KL을 남긴다. 요청자가 준 salt의 원문은 남기지 않는다. 프로필을 등록하고 바꾸는 `/livectl/*` 주소에는 인증이 없으므로([README L442](https://github.com/ziozzang/livectl/blob/e695b735c178cfb699b22fac8f5daeb0923b6641/README.md#L442)) 외부에 열지 말고 앞단에서 막는다.
+
+### 실습: 장난감 서버에서 14단계를 다시 만든다
+
+GPU도 모델 파일도 필요 없다. 층 4개, 폭 8의 작은 모델에 block 4 token짜리 접두사 cache를 붙인다. 열쇠는 vLLM처럼 첫 block에만 salt를 넣는 사슬 hash다. 이름공간 함수는 livectl의 규칙을 줄여 옮겼다. 확인할 것은 네 가지다.
+
+1. 층 1의 출구를 고치면 층 2의 K/V부터 달라지는가.
+2. 보호를 켜면 14/14, 끄면 몇 단계가 맞는가.
+3. 적중 기대가 깨진 단계와 출력이 오염된 단계가 같은가.
+4. 이름공간이 같아도 규칙이 접미사를 보면 접두사가 오염되는가.
+
+```python
+import hashlib, json
+import numpy as np
+
+rng = np.random.default_rng(35)
+L, H, V, BLOCK = 4, 8, 32, 4                       # 층, 폭, 어휘, cache block의 token 수
+mat = lambda *s: rng.standard_normal(s) / np.sqrt(s[-1])
+E, POS, HEAD = 3 * mat(V, H), mat(64, H), 2 * mat(H, V)
+WQ, WK, WV, WO, UP, DOWN = (mat(L, H, H) for _ in range(6))
+DIRS = {n: (lambda v: v / np.linalg.norm(v))(rng.standard_normal(H)) for n in ("calm", "formal")}
+norm = lambda x: x / np.sqrt((x * x).mean() + 1e-6)
+
+def token(tok, pos, past, add):
+    """token 하나를 계산한다. add는 층 1의 mlp 출구에 더하는 벡터. 이 token의 층별 (k, v)와 마지막 h를 돌려준다."""
+    h, new = E[tok] + POS[pos], []
+    for l in range(L):
+        x = norm(h)
+        new.append((WK[l] @ x, WV[l] @ x))
+        K = np.array([p[l][0] for p in past] + [new[l][0]]); W = np.array([p[l][1] for p in past] + [new[l][1]])
+        a = np.exp(K @ (WQ[l] @ x) / np.sqrt(H)); a /= a.sum()
+        h = h + WO[l] @ (a @ W)                                      # 출구 1
+        y = DOWN[l] @ np.tanh(UP[l] @ norm(h))
+        h = h + (y + add if l == 1 else y)                           # 출구 2, 층 1에서만 조향
+    return new, h
+
+def steer(prof, toks):
+    if prof is None: return np.zeros(H)
+    on = prof.get("rule") != "same" or E[toks[-1]] @ DIRS[prof["vector"]] > 0   # same: 마지막 token만 보고 정한다
+    return prof["scale"] * on * DIRS[prof["vector"]]
+
+def block_keys(toks, salt):
+    out, parent = [], "root"
+    for i in range(0, len(toks) - BLOCK + 1, BLOCK):
+        extra = salt if i == 0 else None                             # 첫 block에만 넣어도 사슬로 퍼진다
+        parent = hashlib.sha256(repr((parent, tuple(toks[i:i + BLOCK]), extra)).encode()).hexdigest()
+        out.append(parent)
+    return out
+
+def serve(store, toks, prof, salt):
+    keys, kv = block_keys(toks, salt), []
+    for k in keys[:(len(toks) - 1) // BLOCK]:                        # 마지막 token은 늘 다시 계산한다
+        if k not in store: break
+        kv += store[k]
+    hit, add = len(kv), steer(prof, toks)
+    for t in range(hit, len(toks)):
+        new, h = token(toks[t], t, kv, add); kv.append(new)
+    for i, k in enumerate(keys): store.setdefault(k, kv[i * BLOCK:(i + 1) * BLOCK])
+    z = norm(h) @ HEAD
+    return hit, z - np.log(np.exp(z).sum()), kv
+
+def namespace(name, prof, uniq=None, client=None, protect=True):
+    if not protect: return client
+    if name is None: return "u|" + client if (client or "").startswith("lc|") else client
+    digest = hashlib.sha256(json.dumps(prof, sort_keys=True).encode()).hexdigest()[:16]
+    return "|".join(["lc", name, digest] + [f"uniq={uniq}"] * bool(uniq) + [client] * bool(client))
+
+kl = lambda p, q: float((np.exp(p) * (p - q)).sum())
+prompt = [int(t) for t in rng.integers(0, V, 22)]
+A, B = {"vector": "calm", "scale": 3.0, "monitors": []}, {"vector": "formal", "scale": 3.0, "monitors": []}
+C = {**A, "monitors": ["calm"]}
+STEPS = [  # 설명, 이름, 프로필, 고유값, 요청자가 준 값, 적중 기대, 견줄 기준
+    ("A 처음", "A", A, None, None, 0, "A"), ("프로필 없음", None, None, None, None, 0, "-"),
+    ("프로필 없음 다시", None, None, None, None, 1, "-"), ("A 다시", "A", A, None, None, 1, "A"),
+    ("B", "B", B, None, None, 0, "B"), ("C = A + 감시 하나", "C", C, None, None, 0, "A"),
+    ("프로필 없이 A의 이름공간을 흉내", None, None, None, namespace("A", A), 0, "-"),
+    ("이름은 A, 내용은 B로 교체", "A", B, None, None, 0, "B"), ("A를 원래 내용으로", "A", A, None, None, 1, "A"),
+    ("A + 생성 중 제어", "A", A, "r10", None, 0, "A"), ("A 일반 요청", "A", A, None, None, 1, "A")]
+
+def fourteen(protect):
+    store, ref, rows = {}, {}, []
+    for i, (n, p) in enumerate({"-": None, "A": A, "B": B}.items()):    # 기준 3건: 한 번만 쓰는 salt
+        hit, ref[n], _ = serve(store, prompt, p, f"cold-{i}"); rows.append((hit == 0, hit, 0.0))
+    for _, name, p, uniq, client, want, r in STEPS:
+        hit, lp, _ = serve(store, prompt, p, namespace(name, p, uniq, client, protect))
+        rows.append(((hit > 0) == bool(want), hit, kl(ref[r], lp)))
+    return rows
+
+_, _, kv0 = serve({}, prompt, None, None); _, _, kvA = serve({}, prompt, A, None)
+print("A와 프로필 없음의 접두사 K/V 최대 차이, 층 0~3:",
+      [round(float(max(np.abs(a[l][j] - b[l][j]).max() for a, b in zip(kv0, kvA) for j in (0, 1))), 3) for l in range(L)])
+on, off = fourteen(True), fourteen(False)
+print("단계 기대 | 보호 켬: token    KL | 보호 끔: token    KL | 한 일")
+for i, s in enumerate(STEPS):
+    a, b = on[i + 3], off[i + 3]
+    print(f"{i + 1:4d} {'적중' if s[5] else '계산'} | {a[1]:14d} {a[2]:.3f} | {b[1]:14d} {b[2]:.3f} | {s[0]}")
+print("적중 여부가 기대와 맞은 단계:", f"{sum(r[0] for r in on)}/14, {sum(r[0] for r in off)}/14")
+print("적중 기대가 깨진 단계:", [i - 2 for i, r in enumerate(off) if not r[0]], "| 출력이 자기 기준과 다른 단계:", [i - 2 for i, r in enumerate(off) if r[2] > 0.01])
+
+R = {"vector": "calm", "scale": 3.0, "rule": "same"}
+fire = [t for t in range(V) if E[t] @ DIRS["calm"] > 0][0]; calm = [t for t in range(V) if E[t] @ DIRS["calm"] <= 0][0]
+p1, p2 = prompt[:20] + [fire], prompt[:20] + [calm]                 # 앞 20 token은 같고 마지막만 다르다
+_, own, _ = serve({}, p2, R, None)
+for label, salts in (("같은 이름공간", (None, None)), ("요청마다 salt", ("q1", "q2"))):
+    store = {}
+    serve(store, p1, R, namespace("R", R, client=salts[0]))
+    hit, lp, _ = serve(store, p2, R, namespace("R", R, client=salts[1]))
+    print(f"같은 프로필, 접미사만 다름, {label}: 적중 {hit}, 자기 기준과의 KL {kl(own, lp):.3f}")
+```
+
+NumPy 2.5.3으로 CPU에서 돌린 출력이다.
+
+```text
+A와 프로필 없음의 접두사 K/V 최대 차이, 층 0~3: [0.0, 0.0, 1.8, 3.121]
+단계 기대 | 보호 켬: token    KL | 보호 끔: token    KL | 한 일
+   1 계산 |              0 0.000 |              0 0.000 | A 처음
+   2 계산 |              0 0.000 |             20 0.026 | 프로필 없음
+   3 적중 |             20 0.000 |             20 0.026 | 프로필 없음 다시
+   4 적중 |             20 0.000 |             20 0.000 | A 다시
+   5 계산 |              0 0.000 |             20 0.076 | B
+   6 계산 |              0 0.000 |             20 0.000 | C = A + 감시 하나
+   7 계산 |              0 0.000 |              0 0.000 | 프로필 없이 A의 이름공간을 흉내
+   8 계산 |              0 0.000 |             20 0.076 | 이름은 A, 내용은 B로 교체
+   9 적중 |             20 0.000 |             20 0.000 | A를 원래 내용으로
+  10 계산 |              0 0.000 |             20 0.000 | A + 생성 중 제어
+  11 적중 |             20 0.000 |             20 0.000 | A 일반 요청
+적중 여부가 기대와 맞은 단계: 14/14, 9/14
+적중 기대가 깨진 단계: [2, 5, 6, 8, 10] | 출력이 자기 기준과 다른 단계: [2, 3, 5, 8]
+같은 프로필, 접미사만 다름, 같은 이름공간: 적중 20, 자기 기준과의 KL 0.053
+같은 프로필, 접미사만 다름, 요청마다 salt: 적중 0, 자기 기준과의 KL 0.000
+```
+
+첫 줄에서 층 0과 1의 차이는 정확히 0이고 층 2부터 벌어진다. 보호를 켠 열의 KL은 모두 0이다. 이 모델은 적중하든 하지 않든 token을 하나씩 같은 순서로 계산하므로 끝자리까지 같다. 실제 엔진의 0.0014와 다른 점이다.
+
+보호를 끈 열에서 기대가 깨진 단계는 2, 5, 6, 8, 10이고 출력이 오염된 단계는 2, 3, 5, 8이다. 두 목록은 겹치지만 같지 않다. 3단계는 적중했으므로 통과로 세지만 KL은 2단계와 똑같이 0.026이다. 6단계와 10단계는 기대를 어겼지만 A의 K/V가 자기 것과 같아 값은 맞다. 다만 10단계는 운영자가 아직 명령을 보내지 않았을 때의 이야기다.
+
+마지막 두 줄이 이름공간의 한계다. 두 요청은 프로필도 이름공간도 앞 20 token도 같다. 앞 요청의 마지막 token이 규칙을 켜는 바람에 접두사가 조향된 채 저장됐고, 규칙이 켜지지 않는 뒤 요청이 그것을 읽었다. 요청마다 salt를 달리하면 적중은 0이 되고 차이도 0이 된다.
+
+둘째 코드는 파일이 바뀐 것을 무엇으로 알아채는지 비교한다.
+
+```python
+import hashlib, os, tempfile
+
+def by_stat(p): s = os.stat(p); return hashlib.sha256(f"{s.st_size}|{s.st_mtime_ns}".encode()).hexdigest()[:16]
+def by_content(p): return hashlib.sha256(open(p, "rb").read()).hexdigest()[:16]
+
+with tempfile.TemporaryDirectory() as d:
+    p = os.path.join(d, "direction.bin")
+    open(p, "wb").write(b"\x00" * 64); t0 = 1_700_000_000_000_000_000
+    os.utime(p, ns=(t0, t0)); old = by_stat(p), by_content(p)
+    for what, data, t in (("내용 교체, 시각도 바뀜", b"\x01" * 64, t0 + 1), ("내용 교체, 길이와 시각은 보존", b"\x02" * 64, t0),
+                          ("내용은 그대로, 시각만 바뀜", b"\x00" * 64, t0 + 1)):
+        open(p, "wb").write(data); os.utime(p, ns=(t, t))
+        print(f"길이+시각 요약 {'바뀜' if by_stat(p) != old[0] else '그대로'} | 내용 요약 {'바뀜' if by_content(p) != old[1] else '그대로'} | {what}")
+```
+
+```text
+길이+시각 요약 바뀜 | 내용 요약 바뀜 | 내용 교체, 시각도 바뀜
+길이+시각 요약 그대로 | 내용 요약 바뀜 | 내용 교체, 길이와 시각은 보존
+길이+시각 요약 바뀜 | 내용 요약 그대로 | 내용은 그대로, 시각만 바뀜
+```
+
+둘째 줄이 명제 2의 셋째 갈래에 붙은 전제가 깨지는 경우다. 내용이 달라졌는데 길이와 시각의 요약은 그대로다. 셋째 줄은 반대쪽 손해다. 내용이 같은데 시각만 바뀌어 멀쩡한 접두사를 다시 계산한다.
+
+판정이 깨지는지도 확인한다. `namespace`의 `digest`를 이름만으로 만들면 보호를 켜도 8단계가 깨져 13/14가 된다. `block_keys`에서 `extra`를 첫 block이 아니라 마지막 full block에만 넣으면 앞 block들의 hash가 모두 같아져 5/14로 떨어진다. 그런데 이때 보호를 켠 열의 KL은 전부 0으로 보인다. 기준 출력을 만들 때부터 남의 접두사를 읽어서, 오염된 값을 오염된 기준과 비교했기 때문이다. 기준 3건의 적중이 정말 0인지 먼저 확인해야 하는 까닭이다.
+
+### 연습문제
+
+1. 42층 모델에서 프로필이 층 30의 MLP 출구만 고친다. K/V가 달라지는 층은 몇 개인가. 0~30번 층의 K/V만 나눠 쓰는 cache를 만들면 무엇이 절약되고 무엇이 어려워지는가. (답의 방향: 11개. 앞 층의 K/V만 있으면 층 31부터는 그 층에 들어오는 residual이 필요한데, cache에는 K/V만 있고 residual은 없다.)
+2. 요약을 32비트로 줄이고 프로필 버전을 1만 개 등록했다. 충돌 확률의 상한은 얼마인가. livectl처럼 이름을 함께 적으면 무엇이 달라지는가. (답의 방향: $10^8/2^{33}\approx0.0116$. 이름이 다르면 요약이 겹쳐도 공간이 나뉘므로 같은 이름의 버전끼리만 센다.)
+3. 보호를 끈 서버에서 3단계가 "통과"로 나왔다. 이 단계의 오염을 잡도록 판정식을 고치고, 실습 코드로 통과 수가 어떻게 바뀌는지 확인하라. (답의 방향: 적중 기대와 KL 0.01 미만을 함께 요구하면 8/14다.)
+4. 감시만 하는 프로필을 요청의 절반에 붙였더니 공용 접두사가 차지하는 메모리가 두 배가 됐다. livectl의 이름공간 규칙으로 까닭을 설명하고, 감시를 기술자에서 빼도 되는 조건을 적어라. (답의 방향: 프로필 없는 요청의 사본과 감시 프로필의 사본이 따로 생긴다. 어떤 규칙도 판독값으로 K/V를 바꾸지 않을 때만 뺄 수 있다.)
+5. 두 tenant가 같은 프로필과 같은 system prompt를 쓴다. correctness와 기밀의 관점에서 각각 공유해도 되는지 답하고, 기밀 쪽을 막는 가장 작은 변경을 적어라. (답의 방향: 값은 맞다. 적중 시간이 새므로 tenant salt를 요청자 값으로 붙인다.)
+6. 14단계에 "프로필은 같고 접미사만 다른 두 요청"을 더해 16단계로 만들어라. 늘 더하는 벡터와 `timing: same` 규칙에서 기대 적중과 기대 출력을 각각 적고, 어느 관측이 둘을 가르는지 말하라.
+
+이 절이 정한 것은 이름을 붙이는 규칙이다. K/V를 바꿀 수 있는 설정을 모아 요약하고, 그 이름을 lookup이 실제로 읽는 자리에 넣고, 적중과 출력을 함께 잰다. 이름은 개입의 규칙을 가리킬 뿐이므로, 규칙이 낸 값까지 접두사만으로 정해지는지는 따로 확인한다. 같은 사고를 증상에서 거꾸로 찾아가는 길은 [39장](39-cache-miss-leak-wrong-answer.md)에 있다.

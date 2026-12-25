@@ -66,7 +66,7 @@ scaled gradient를 먼저 clip하면 임계값 의미가 `S`배 달라진다. �
 
 정상 fixture만으로 이 순서를 증명하지 않는다. 첫 음성 대조군은 unscale 전에 clip해 최종 clip coefficient와 parameter delta가 달라져야 한다. 둘째는 한 rank에만 Inf를 넣어 모든 rank의 parameter·moment hash가 그대로인지 확인한다. 셋째는 overflow인데 scheduler만 전진시키고 다음 성공 step의 learning rate와 delta가 uninterrupted control에서 갈라지는지 본다. 이 세 실험은 각각 단위 오류, finite 합의 오류, commit clock 오류를 분리한다.
 
-NaN·overflow·underflow도 한 증상으로 묶지 않는다. overflow fixture는 큰 finite 입력을 점차 키워 최초 Inf가 생긴 operator를 찾는다. underflow fixture는 작은 gradient를 로그 스케일로 줄이며 zero 비율과 master delta를 본다. NaN fixture는 `Inf-Inf`, 잘못된 denominator, invalid normalization처럼 생성 원인이 다른 입력을 쓴다. FP32 eager→목표 dtype eager→fused→distributed 순으로 올라가 최초로 달라진 edge만 조사한다. seed를 고정했는데 실행마다 오차 부호가 달라지면 atomic·reduction tree·stochastic rounding RNG를 별 축으로 분리한다.
+NaN·overflow·underflow도 한 증상으로 묶지 않는다. overflow fixture는 큰 finite 입력을 점차 키워 최초 Inf가 생긴 operator를 찾는다. underflow fixture는 작은 gradient를 로그 스케일로 줄이며 zero 비율과 master delta를 본다. NaN fixture는 `Inf-Inf`, 잘못된 denominator, invalid normalization처럼 생성 원인이 다른 입력을 쓴다. FP32 eager→목표 dtype eager→fused→distributed 순으로 올라가 처음 달라진 edge만 조사한다. seed를 고정했는데 실행마다 오차 부호가 달라지면 atomic·reduction tree·stochastic rounding RNG를 별 축으로 분리한다.
 
 ### 14.1.3 fused backward
 
@@ -122,7 +122,7 @@ import 실패는 shared library resolution과 ABI를, extension compile 실패�
 
 ## 14.2 오차 예산에서 migration failure까지
 
-단일 연산의 오차가 작다는 사실만으로 한 step이 안전해지지는 않는다. Transformer Engine과 Torch가 소유하는 scale state, CUDA 세대 이행, failure injection을 한 오차 예산에 놓아 최초로 허용 범위를 벗어난 경계를 찾는다.
+단일 연산의 오차가 작다는 사실만으로 한 step이 안전해지지는 않는다. Transformer Engine과 Torch가 소유하는 scale state, CUDA 세대 이행, failure injection을 한 오차 예산에 놓아 처음 허용 범위를 벗어난 경계를 찾는다.
 
 ### 14.2.1 floating-point error budget을 분해한다
 
@@ -394,11 +394,11 @@ archive는 portable checkpoint와 재생성 가능한 compile/binary cache를 �
 
 저정밀 학습을 검토할 때 가장 먼저 버려야 할 그림은 `autocast가 텐서를 FP8로 바꾸고 GEMM을 호출한다`는 한 줄짜리 그림이다. 실제 경로에는 레시피 선택, 텐서별 양자화기 생성, amax 관측, scale 계산, 입력 변환, 행렬 배치 변환, 커널 선택, 누산, 출력 변환, 역전파용 상태 저장이 차례로 끼어든다. 이 단계 가운데 하나라도 BF16 fallback이면 실행 결과와 비용 구조가 달라진다. 그러므로 함수 지도는 사용자 옵션에서 시작해 실제 CUDA 커널과 저장 상태까지 닫혀야 한다.
 
-NVIDIA Transformer Engine의 고정 태그 `v2.6.0`을 예로 들면 Python의 FP8 API 진입점은 [`transformer_engine/pytorch/fp8.py`](https://github.com/NVIDIA/TransformerEngine/blob/v2.6.0/transformer_engine/pytorch/fp8.py)에 놓인다.
+NVIDIA Transformer Engine의 태그 `v2.6`(commit `c90a720765bc01ebb5ba1f70a7ce2d16b2e46d77`)을 예로 들면 Python의 FP8 API 진입점은 [`transformer_engine/pytorch/fp8.py`](https://github.com/NVIDIA/TransformerEngine/blob/c90a720765bc01ebb5ba1f70a7ce2d16b2e46d77/transformer_engine/pytorch/fp8.py)에 놓인다.
 
-양자화기와 텐서 표현은 [`transformer_engine/pytorch/tensor/float8_tensor.py`](https://github.com/NVIDIA/TransformerEngine/blob/v2.6.0/transformer_engine/pytorch/tensor/float8_tensor.py)에서 확인한다. 모듈 공통 상태는 [`transformer_engine/pytorch/module/base.py`](https://github.com/NVIDIA/TransformerEngine/blob/v2.6.0/transformer_engine/pytorch/module/base.py)가 소유한다.
+양자화기와 텐서 표현은 [`transformer_engine/pytorch/tensor/float8_tensor.py`](https://github.com/NVIDIA/TransformerEngine/blob/c90a720765bc01ebb5ba1f70a7ce2d16b2e46d77/transformer_engine/pytorch/tensor/float8_tensor.py)에서 확인한다. 모듈 공통 상태는 [`transformer_engine/pytorch/module/base.py`](https://github.com/NVIDIA/TransformerEngine/blob/c90a720765bc01ebb5ba1f70a7ce2d16b2e46d77/transformer_engine/pytorch/module/base.py)가 소유한다.
 
-CUDA 측 cast와 transpose 경로는 [`transformer_engine/common/cast/cast.cu`](https://github.com/NVIDIA/TransformerEngine/blob/v2.6.0/transformer_engine/common/cast/cast.cu), GEMM 경계는 [`transformer_engine/common/gemm/cublaslt_gemm.cu`](https://github.com/NVIDIA/TransformerEngine/blob/v2.6.0/transformer_engine/common/gemm/cublaslt_gemm.cu)에서 추적한다. 파일 이름을 나열하는 데서 끝내지 말고 `recipe → quantizer → tensor metadata → extension binding → device kernel` 호출 사슬을 같은 소스 태그 안에서 잇는다.
+CUDA 측 cast와 transpose 경로는 [`transformer_engine/common/util/cast.cu`](https://github.com/NVIDIA/TransformerEngine/blob/c90a720765bc01ebb5ba1f70a7ce2d16b2e46d77/transformer_engine/common/util/cast.cu), GEMM 경계는 [`transformer_engine/common/gemm/cublaslt_gemm.cu`](https://github.com/NVIDIA/TransformerEngine/blob/c90a720765bc01ebb5ba1f70a7ce2d16b2e46d77/transformer_engine/common/gemm/cublaslt_gemm.cu)에서 추적한다. 파일 이름을 나열하는 데서 끝내지 말고 `recipe → quantizer → tensor metadata → extension binding → device kernel` 호출 사슬을 같은 소스 태그 안에서 잇는다.
 
 **상태 기계: 관측, 갱신, 소비**
 
@@ -424,9 +424,9 @@ format 옵션은 표현 가능한 지수 범위와 fraction 정밀도를 바꾸�
 
 ### 14.5.2 CUDA 12.x와 13.x: 지원 문장을 실행 계약으로 번역하기
 
-NVIDIA의 [CUDA Compatibility 문서](https://docs.nvidia.com/deploy/cuda-compatibility/)는 드라이버와 CUDA user-space 구성요소의 호환 관계를 설명한다. [CUDA 12.9.1 Release Notes](https://docs.nvidia.com/cuda/archive/12.9.1/cuda-toolkit-release-notes/index.html)와 [CUDA 13.0 Release Notes](https://docs.nvidia.com/cuda/archive/13.0/cuda-toolkit-release-notes/index.html)는 각 toolkit의 구성요소, 지원 환경, 알려진 제한을 기록한다.
+NVIDIA의 [CUDA Compatibility 문서](https://docs.nvidia.com/deploy/cuda-compatibility/)는 드라이버와 CUDA user-space 구성요소의 호환 관계를 설명한다. [CUDA 12.9.1 Release Notes](https://docs.nvidia.com/cuda/archive/12.9.1/cuda-toolkit-release-notes/index.html)와 [CUDA 13.0 Release Notes](https://docs.nvidia.com/cuda/archive/13.0.0/cuda-toolkit-release-notes/index.html)는 각 toolkit의 구성요소, 지원 환경, 알려진 제한을 기록한다.
 
-[CUDA C++ Programming Guide 12.9.1](https://docs.nvidia.com/cuda/archive/12.9.1/cuda-c-programming-guide/index.html)와 [CUDA C++ Programming Guide 13.0](https://docs.nvidia.com/cuda/archive/13.0/cuda-c-programming-guide/index.html)는 실행·메모리·동기화 의미를 확인하는 기준이다. Compatibility 문서, Release Notes와 Programming Guide는 서로 대신 읽을 수 없다.
+[CUDA C++ Programming Guide 12.9.1](https://docs.nvidia.com/cuda/archive/12.9.1/cuda-c-programming-guide/index.html)와 [CUDA C++ Programming Guide 13.0](https://docs.nvidia.com/cuda/archive/13.0.0/cuda-c-programming-guide/index.html)는 실행·메모리·동기화 의미를 확인하는 기준이다. Compatibility 문서, Release Notes와 Programming Guide는 서로 대신 읽을 수 없다.
 
 “CUDA 13 지원”을 다섯 문장으로 분해한다. 드라이버가 해당 runtime을 지원한다. framework wheel이 해당 CUDA 변형으로 배포되었다. C++/CUDA extension이 해당 toolkit header와 ABI로 빌드된다. binary가 대상 GPU의 cubin 또는 호환 PTX를 포함한다. 실제 model shape가 기대한 저정밀 kernel로 dispatch된다. 앞 네 문장이 참이어도 마지막은 fallback일 수 있다.
 
@@ -446,7 +446,7 @@ CUDA 12→13 비교 실험은 같은 binary를 두 드라이버에서 비교하�
 
 ### 14.5.3 커널 디스패치와 소스 좌표 감사
 
-PyTorch의 autocast 정책과 scaler 계약은 고정 태그의 [`torch/amp/grad_scaler.py`](https://github.com/pytorch/pytorch/blob/v2.7.1/torch/amp/grad_scaler.py) 및 [`aten/src/ATen/autocast_mode.cpp`](https://github.com/pytorch/pytorch/blob/v2.7.1/aten/src/ATen/autocast_mode.cpp)에서 읽는다. scaled loss 생성, optimizer별 found-inf, skip, growth tracker update 순서를 실제 함수 호출과 맞춘다. 문서의 사용 예만으로 여러 optimizer와 accumulation의 state transition을 추론하지 않는다.
+PyTorch의 autocast 정책과 scaler 계약은 태그 `v2.7.1`이 가리키는 commit의 [`torch/amp/grad_scaler.py`](https://github.com/pytorch/pytorch/blob/e2d141dbde55c2a4370fac5165b0561b6af4798b/torch/amp/grad_scaler.py) 및 [`aten/src/ATen/autocast_mode.cpp`](https://github.com/pytorch/pytorch/blob/e2d141dbde55c2a4370fac5165b0561b6af4798b/aten/src/ATen/autocast_mode.cpp)에서 읽는다. scaled loss 생성, optimizer별 found-inf, skip, growth tracker update 순서를 실제 함수 호출과 맞춘다. 문서의 사용 예만으로 여러 optimizer와 accumulation의 state transition을 추론하지 않는다.
 
 scaled gradient의 검사 시점이 중요한 이유는 clip과 weight decay가 단위를 소비하기 때문이다. `unscale_` 전에 norm을 재면 scale이 포함되고, overflow step에서 scheduler를 먼저 전진시키면 parameter update 수와 learning-rate clock이 갈라진다. test는 finite step, 한 optimizer만 overflow, accumulation 중 overflow, growth interval 직전 checkpoint를 포함한다. 각 case에서 optimizer step count와 scheduler step count가 기대값인지 본다.
 
@@ -554,6 +554,8 @@ input staging buffer에 다음 microbatch를 너무 일찍 덮으면 replay kern
 
 gradient cosine만 높고 norm이 일정 배수로 틀리면 optimizer와 clipping 결과는 달라진다. loss가 같아도 rare token logit이 크게 다를 수 있다. 평균 metric은 saturation이 특정 expert나 layer에 몰린 현상을 숨긴다. scale, zero, saturation, error를 tensor 역할과 layer별로 보고 rank max도 확인한다.
 
+layer마다 허용 기준을 달리 두려면 어느 layer부터 시험할지 정할 근거가 필요하다. 신호 대 잡음비가 \(u\)인 출구에 신호 대 양자화 잡음비가 \(q\)인 양자화 오차가 더해지고 두 잡음이 독립이면, 남는 비는 \(uq/(u+q)\)이고 잃은 몫은 \(u/(u+q)\)다. 양자화기가 같다면 원래 깨끗하던 layer가 더 큰 몫을 잃는다. [Jung, Shared Maps, Thin Veneers, and Pinpoint Switches v1, §7.1 표 14](https://arxiv.org/abs/2612.33897v1)는 645개 layer에서 양자화 전 용량과 INT4에서 잃은 용량의 상관을 0.909로 보고한다. 동료 심사를 거치지 않은 사전 공개본이고, 저자는 이 책의 저자와 같은 사람이다. 부속 자료를 보면 layer는 15개 모델에서 나왔고, 잃은 양을 비율로 바꾸면 상관은 0.850이다. 둘 다 과제 점수가 아니라 개념 30개로 계산한 용량이다. 그러므로 이 순위는 먼저 시험할 후보를 고르는 데만 쓴다. 후보를 하나씩 저정밀로 바꾸어 첫 token KL과 task metric을 재고, 같은 수의 무작위 layer와 비교하고, 마지막 조합은 통째로 다시 잰다. 유도, 상관이 부풀려지는 까닭, 순위가 맞지 않은 모델은 [35장](35-post-training-weight-tomography.md)의 35.10절에 있다.
+
 **허용오차를 사후 조정하지 않는다**
 
 BF16, FP8, fused reduction마다 reference와 기대 error budget을 pilot에서 정하고 release 전에 고정한다. failure를 본 뒤 tolerance를 넓히면 wrong mask와 정상 rounding을 구분할 수 없다. mathematical invariant인 finite count, ignored gradient zero, causal future contribution zero는 근사 tolerance와 별도로 둔다.
@@ -658,7 +660,7 @@ autocast context는 thread-local 또는 실행 context의 상태일 수 있다. 
 
 **GradScaler의 정확한 사건 순서**
 
-scaled loss (L_s=sL)를 backward하면 gradient도 (s)배다. optimizer update 전에 (s)로 나누어 원래 scale로 되돌린다. clipping은 보통 unscale 뒤 수행해야 원래 gradient norm의 threshold와 비교된다. nonfinite 검사는 parameter group과 device에 걸쳐 일관되게 합쳐야 한다.
+scaled loss $L_s=sL$를 backward하면 gradient도 $s$배다. optimizer update 전에 $s$로 나누어 원래 scale로 되돌린다. clipping은 보통 unscale 뒤 수행해야 원래 gradient norm의 threshold와 비교된다. nonfinite 검사는 parameter group과 device에 걸쳐 일관되게 합쳐야 한다.
 
 정상 step에서는 optimizer update가 commit되고 growth tracker가 증가한다. 정해진 interval 동안 정상이라면 scale을 growth factor만큼 키울 수 있다. Inf/NaN이 발견되면 optimizer step을 skip하고 scale을 backoff하며 tracker를 초기화한다. 이 순서가 scheduler committed clock과 연결된다.
 
@@ -792,13 +794,13 @@ CUDA migration 실습은 두 toolkit을 대규모로 실행하는 대신 고정 
 
 **softmax와 normalization의 수치 경계를 해부한다**
 
-attention score의 softmax를 그대로 (e^{x_i}/\sum_j e^{x_j})로 계산하면 큰 양수에서 overflow가 난다. 보통 row maximum을 빼 (e^{x_i-m})으로 계산한다. 이 변환은 정확한 실수에서는 같은 값이지만 finite precision에서는 범위를 안정화한다. causal mask와 padding mask가 들어간 row에서 모든 원소가 masked된 경우, maximum과 denominator가 어떻게 처리되는지도 명시해야 한다.
+attention score의 softmax를 그대로 $e^{x_i}/\sum_j e^{x_j}$로 계산하면 큰 양수에서 overflow가 난다. 보통 row maximum을 빼 $e^{x_i-m}$으로 계산한다. 이 변환은 정확한 실수에서는 같은 값이지만 finite precision에서는 범위를 안정화한다. causal mask와 padding mask가 들어간 row에서 모든 원소가 masked된 경우, maximum과 denominator가 어떻게 처리되는지도 명시해야 한다.
 
-fused attention은 score matrix 전체를 HBM에 쓰지 않고 tile 단위로 online maximum과 normalization sum을 갱신할 수 있다. 이전 tile의 maximum (m_{old})와 새 maximum (m_{new})가 다르면 이전 누적합과 output accumulator를 (e^{m_{old}-m_{new}})로 rescale한다. 이 상태 전이가 틀리면 forward output뿐 아니라 backward gradient가 오염된다.
+fused attention은 score matrix 전체를 HBM에 쓰지 않고 tile 단위로 online maximum과 normalization sum을 갱신할 수 있다. 이전 tile의 maximum $m_{old}$와 새 maximum $m_{new}$가 다르면 이전 누적합과 output accumulator를 $e^{m_{old}-m_{new}}$로 rescale한다. 이 상태 전이가 틀리면 forward output뿐 아니라 backward gradient가 오염된다.
 
 저정밀 입력을 사용해도 maximum, exponential, sum과 output accumulator를 더 높은 dtype에서 처리할 수 있다. 어떤 단계가 FP32인지 kernel source와 dispatch 옵션으로 확인한다. output dtype만 보고 내부 안정성을 판단하지 않는다. 긴 sequence, 큰 score range, mask-only row와 noncontiguous stride를 numerical fixture에 넣는다.
 
-LayerNorm은 평균과 분산을 구하고 정규화한다. (E[x^2]-E[x]^2) 형태는 큰 평균과 작은 분산에서 cancellation에 취약할 수 있다. Welford류 online algorithm 또는 higher-precision accumulation 여부가 중요하다. RMSNorm은 mean subtraction이 없지만 square reduction과 reciprocal square root의 오차가 남는다.
+LayerNorm은 평균과 분산을 구하고 정규화한다. $E[x^2]-E[x]^2$ 형태는 큰 평균과 작은 분산에서 cancellation에 취약할 수 있다. Welford류 online algorithm 또는 higher-precision accumulation 여부가 중요하다. RMSNorm은 mean subtraction이 없지만 square reduction과 reciprocal square root의 오차가 남는다.
 
 epsilon이 어디에 더해지는지, epsilon dtype과 값, variance가 biased인지가 output을 바꾼다. fused residual-add+norm은 residual을 어느 dtype으로 더하고 저장하는지도 중요하다. residual stream을 FP32로 유지하는 recipe와 낮은 dtype으로 유지하는 recipe는 memory와 정확성 계약이 다르다.
 
@@ -942,7 +944,7 @@ optimizer boundary에서 GradScaler가 unscale하고 global norm을 계산하며
 
 **FP8 scale 지연을 수치로 이해한다**
 
-간단히 FP8 최대 유한 magnitude를 (F), 관측 amax를 (a), margin을 (m)이라 하자. 이상화한 scale은 대략 (s=F/(a2^m)) 형태로 생각할 수 있다. 실제 library는 power-of-two rounding, epsilon, format과 recipe에 따라 다르므로 source 식을 확인한다. 여기서는 scale이 range와 precision을 어떻게 교환하는지 보기 위한 직관이다.
+간단히 FP8 최대 유한 magnitude를 $F$, 관측 amax를 $a$, margin을 $m$이라 하자. 이상화한 scale은 대략 $s=F/(a2^m)$ 형태로 생각할 수 있다. 실제 library는 power-of-two rounding, epsilon, format과 recipe에 따라 다르므로 source 식을 확인한다. 여기서는 scale이 range와 precision을 어떻게 교환하는지 보기 위한 직관이다.
 
 정상 step의 amax가 8인데 갑자기 128 outlier가 들어오면 history max 방식은 scale을 16분의 1 수준으로 줄일 수 있다. 다음 여러 step의 실제 amax가 다시 8이어도 history window에 outlier가 남아 있으면 작은 값이 FP8 grid의 좁은 부분을 사용한다. saturation은 줄지만 quantization error가 늘 수 있다. history length가 state와 품질에 영향을 주는 이유다.
 
@@ -998,7 +1000,7 @@ framework upgrade 때 source symbol이 이동하면 content hash와 semantic rol
 
 승인 회의에서 각 owner는 하나의 질문에 답한다. build owner는 어떤 compiler와 library가 실제 binary에 들어갔는가, numerical owner는 오차 예산을 무엇으로 증명했는가, runtime owner는 graph·stream·allocator 상태를 어떻게 복구하는가, training owner는 skipped update와 checkpoint의 의미가 보존되는가를 답한다.
 
-이 리허설이 완료되면 CUDA 12.x에서 13.x로의 전환은 더 이상 모호한 업그레이드가 아니다. 환경·binary·dtype·kernel·state의 변화가 추적 가능한 migration이 된다. 문제가 생겼을 때도 “CUDA가 이상하다”가 아니라 최초로 달라진 library, dispatch, scale 또는 stream edge까지 내려갈 수 있다.
+이 리허설이 완료되면 CUDA 12.x에서 13.x로의 전환은 더 이상 모호한 업그레이드가 아니다. 환경·binary·dtype·kernel·state의 변화가 추적 가능한 migration이 된다. 문제가 생겼을 때도 “CUDA가 이상하다”가 아니라 처음 달라진 library, dispatch, scale 또는 stream edge까지 내려갈 수 있다.
 
 **수치·binary·runtime 증거를 읽는 순서**
 
@@ -1262,7 +1264,7 @@ stream 경계에서는 producer completion과 consumer wait를 test한다. autoc
 
 한 열의 실패를 다른 열의 성공으로 덮지 않는다. 정확하지만 미검증 fallback은 dispatch 실패다. 빠르지만 scale history가 복구되지 않으면 state 실패다. CUDA 13에서 source compile이 되어도 target GPU cubin/PTX와 runtime library가 검증되지 않으면 compatibility 실패다. 모든 열이 PASS인 정확한 artifact와 RecipeID만 배포한다.
 
-incident 뒤에는 같은 판정표에서 최초로 깨진 열과 fixture를 찾는다. environment 변경이면 compatibility ladder, 특정 shape면 dispatch guard, finite drift면 numerical ladder, resume 전용이면 state round trip, 느려짐이면 profiler와 compile cache를 연다. 모든 최적화를 끄는 것은 임시 containment일 수 있지만 root cause 증거가 아니다. 최소 반례를 회귀 test에 추가한 뒤 전체 카드와 장기 probe를 다시 실행한다.
+incident 뒤에는 같은 판정표에서 처음 깨진 열과 fixture를 찾는다. environment 변경이면 compatibility ladder, 특정 shape면 dispatch guard, finite drift면 numerical ladder, resume 전용이면 state round trip, 느려짐이면 profiler와 compile cache를 연다. 모든 최적화를 끄는 것은 임시 containment일 수 있지만 root cause 증거가 아니다. 최소 반례를 회귀 test에 추가한 뒤 전체 카드와 장기 probe를 다시 실행한다.
 
 이 마지막 카드는 3장의 작은 GPT golden run을 device kernel 수준으로 확장하고, 28장의 single-GPU golden run을 CUDA 세대 전환의 기준점으로 만든다. 이어 15장의 분산 실행에서는 같은 카드에 placement와 collective 열을 추가한다. 한 GPU에서 정의하지 못한 dtype·state·commit 의미는 여러 GPU에서 통신을 붙인다고 명확해지지 않는다.
 
@@ -2635,7 +2637,7 @@ Pageable --pin/copy--> PinnedAvailable --enqueue H2D--> InFlight(stream,event)
 
 `non_blocking=False`는 같은 상태를 더 빨리 만드는 옵션이 아니라 `memcpy_and_sync`로 호출자가 완료를 기다리는 다른 전이이다. `True`에서는 host 호출이 돌아왔다는 사실과 device consumer가 읽어도 된다는 사실을 구분해야 한다. 별도 copy stream을 쓰면 consumer compute stream이 event를 기다려야 하고, host buffer는 copy event가 끝날 때까지 재사용할 수 없다.
 
-pinned pool 크기도 throughput 숫자 하나로 결정하지 않는다. batch당 pinned byte를 (B_p), 동시에 살아 있는 prefetch·in-flight batch 수를 (Q), allocator rounding과 fragmentation 계수를 \(\rho\ge1\)라 하면 최소 working set은 대략
+pinned pool 크기도 throughput 숫자 하나로 결정하지 않는다. batch당 pinned byte를 $B_p$, 동시에 살아 있는 prefetch·in-flight batch 수를 $Q$, allocator rounding과 fragmentation 계수를 \(\rho\ge1\)라 하면 최소 working set은 대략
 
 \[
 M_{pin}\approx B_pQ\rho

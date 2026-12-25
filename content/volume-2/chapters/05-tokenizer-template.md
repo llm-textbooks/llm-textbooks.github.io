@@ -6,7 +6,7 @@
 
 따라서 앞 단계의 공백 하나가 달라지면 분절과 ID 길이가 달라지고, 같은 `max_length`에서도 잘리는 assistant span이 달라진다. 그 결과 valid-target 분모와 loss가 움직이고, 서빙에서는 prefill 길이·KV cache 크기·stop 위치가 바뀐다. checkpoint의 embedding row 의미와 실제 ID가 어긋나면 더 위험하다. shape가 맞아도 다른 행을 조회하므로 학습과 생성이 조용히 다른 함수를 계산할 수 있다.
 
-이 장의 디버깅 원칙도 이 순서를 따른다. 출력 문장이 이상하다는 마지막 증상에서 거꾸로 추측하지 않는다. 동일한 message fixture를 training과 serving에 넣고 `rendered bytes → normalized spans → pre-token chunks → pieces → IDs → special mask → labels/positions → first logits → generated IDs와 stop reason`을 왼쪽부터 비교한다. 최초로 달라진 경계가 관찰값이며, 그 경계를 소유한 설정·함수·artifact가 원인 후보가 된다. 한 입력과 한 옵션만 바꾼 최소 재현에서 그 경계가 함께 복구되어야 원인으로 판정한다. 뒤 단계의 우연한 출력 일치는 앞 단계 호환성의 증거가 아니다.
+이 장의 디버깅 원칙도 이 순서를 따른다. 출력 문장이 이상하다는 마지막 증상에서 거꾸로 추측하지 않는다. 동일한 message fixture를 training과 serving에 넣고 `rendered bytes → normalized spans → pre-token chunks → pieces → IDs → special mask → labels/positions → first logits → generated IDs와 stop reason`을 왼쪽부터 비교한다. 처음 달라진 경계가 관찰값이며, 그 경계를 소유한 설정·함수·artifact가 원인 후보가 된다. 한 입력과 한 옵션만 바꾼 최소 재현에서 그 경계가 함께 복구되어야 원인으로 판정한다. 뒤 단계의 우연한 출력 일치는 앞 단계 호환성의 증거가 아니다.
 
 ## 5.0 GR-001 규범 trace: DocumentID를 손실 좌표가 있는 token span으로 바꾼다
 
@@ -540,6 +540,10 @@ training collator와 serving frontend가 같은 message를 서로 독립 렌더�
 
 같은 checkpoint와 dtype에서 training-side model forward와 serving-side prefill의 first logits를 비교한다. optimized serving kernel은 tolerance가 필요할 수 있으나 input IDs와 position은 exact해야 한다. 첫 mismatch가 IDs면 template/tokenizer owner, IDs가 같고 embedding이 다르면 artifact, embedding이 같고 logits가 다르면 model/backend를 본다.
 
+BOS 하나의 누락은 first logit뿐 아니라 내부 표현의 비교까지 흔든다. 동료 심사를 거치지 않은 사전 공개본인 [Jung, Shared Maps, Thin Veneers, and Pinpoint Switches v1, §6.3 표 12](https://arxiv.org/abs/2612.33897v1)(저자는 이 책의 저자와 같은 사람이다)는 Gemma-4-E4B-it에서 14-token template를 그대로 두고 맨 앞 `<bos>` 하나만 넣고 뺐다. 개념 16개의 관계표를 고정한 Qwen4-35B-A3B의 관계표와 비교한 상관은 깊이 다섯 구간 모두에서 `<bos>`가 있을 때 높았고, 차이는 0.0068~0.0602였다. 같은 글의 부록 B 표 22에서 MedGemma-2와 Gemma-4-12B의 상관은 template도 `<bos>`도 없을 때 0.36, `<bos>`로 통일했을 때 0.95였다. 구간은 보고되지 않았고, 부속 자료에는 거의 변하지 않거나 조금 내려간 지표도 있다.
+
+그래서 활성값을 읽거나 두 checkpoint를 비교하는 실험의 기록에는 template digest, 첫 token ID 몇 개와 `<bos>` 개수를 넣는다. token 열이 다르면 모델의 차이를 잰 것이 아니다. token 하나가 왜 이런 일을 하는지는 [36장](36-attention-damping-and-recurrent-depth.md)에서, 활성값을 재는 절차는 [31장](31-reading-internal-state.md)에서 다룬다.
+
 ## 5.4 vocabulary 변경을 model surgery로 다룬다
 
 template까지 고정해도 ID 사전을 바꾸면 checkpoint가 계산하는 함수 자체가 달라진다. 따라서 vocabulary migration은 문자열 파일 교체가 아니라 parameter·optimizer·adapter·export artifact를 함께 옮기는 수술이다.
@@ -1022,7 +1026,7 @@ upgrade에서는 effective class, method override, kwargs schema, output keys, p
 
 토크나이저 학습을 모델 학습보다 가벼운 전처리로 취급하면 첫 좌표계부터 재현성을 잃는다. BPE에서 매 단계 선택되는 pair는 전체 corpus의 현재 symbol sequence에서 센 빈도로 결정된다. 빈도가 같은 pair가 여럿이면 tie-break 규칙, shard 순서, reduction 순서와 구현의 map iteration order가 다음 merge를 바꾼다. 한 번 다른 merge가 선택되면 이후 symbolization과 pair count가 달라지므로 작은 비결정성이 완전히 다른 merge table로 증폭된다. 따라서 seed만 기록해서는 부족하다. 입력 manifest의 정렬 규칙, decompression과 decoding 정책, document boundary, sampling weight, worker 수, count datatype, reduction과 tie-break key를 함께 고정한다.
 
-BPE 실험은 최소한 네 원장을 남긴다. 첫째는 `(left_piece, right_piece, count, rank)` merge trace다. 둘째는 script·domain·길이 구간별로 merge 전후 bytes/token과 fallback 비율을 계산한 evaluation table이다. 셋째는 reserved·added·learned token이 차지한 logical ID 공간이다. 넷째는 동일 corpus를 worker 수와 shard 배치를 바꿔 학습했을 때 artifact digest가 같은지 확인한 결정성 결과다. digest가 다르면 최종 평균 압축률만 비교하지 말고 최초로 달라진 merge rank와 그때의 원시 count contribution을 찾는다. 이 지점이 원인에 가장 가까운 관측점이다.
+BPE 실험은 최소한 네 원장을 남긴다. 첫째는 `(left_piece, right_piece, count, rank)` merge trace다. 둘째는 script·domain·길이 구간별로 merge 전후 bytes/token과 fallback 비율을 계산한 evaluation table이다. 셋째는 reserved·added·learned token이 차지한 logical ID 공간이다. 넷째는 동일 corpus를 worker 수와 shard 배치를 바꿔 학습했을 때 artifact digest가 같은지 확인한 결정성 결과다. digest가 다르면 최종 평균 압축률만 비교하지 말고 처음 달라진 merge rank와 그때의 원시 count contribution을 찾는다. 이 지점이 원인에 가장 가까운 관측점이다.
 
 Unigram 계열은 후보 vocabulary와 piece score가 문장의 가능한 분절 전체에 확률을 부여한다. 한 문장 `x`의 가능도는 가능한 segmentation `z`에 대한 합 `p(x)=Σ_z p(x,z)`이며, forward-backward가 piece의 expected count를 만든다. 낮은 기여 후보를 prune하고 다시 추정하는 과정에서 후보 생성, pruning fraction, score precision과 stopping criterion이 결과를 바꾼다. 독자는 “더 전역적인 최적화”라는 문장에 멈추지 않고, 한 fixture의 lattice를 저장해 각 edge의 piece ID·span·score, 최적 경로와 marginal count를 확인해야 한다. normalization 전후 offset을 함께 보관해야 높은 확률의 분절이 원문의 어느 byte와 grapheme를 가리키는지도 검증할 수 있다.
 
@@ -2078,7 +2082,7 @@ multilingual fixture는 NFC/NFKC, 결합문자, Hangul Jamo, CJK, RTL, emoji ZWJ
 
 DataTrove의 `MegatronTokenizer.write_tokens`는 document batch를 `encode_batch`로 바꾼 뒤 각 `Encoding.ids`의 길이를 `tokens` 통계에 더하고 binary writer에 쓴다. 이 값은 명확하고 유용하지만 **tokenizer stage가 산출한 ID 개수**다. source별 planned mixture, packer가 버린 tail, label `-100`, gradient accumulation 중 폐기된 microbatch, optimizer update에 실제 반영된 token을 뜻하지 않는다. 같은 단어 `tokens`를 쓴다고 같은 분모가 아니다.
 
-source (d)의 상태를 최소 네 개로 분리한다. (T_d^{emit})는 tokenizer가 쓴 token, (T_d^{pack})은 packed slot에 들어간 token, (T_d^{valid})는 label mask 뒤 정답 token, (T_d^{commit})은 성공한 update에 반영된 token이다. padding과 prompt-only token을 각각 (P_d), (M_d)라 하면 단순한 경우에도 (T_d^{valid}=T_d^{pack}-P_d-M_d)다. truncation, sequence-boundary loss와 failed update가 있으면 (T_d^{emit})에서 (T_d^{commit})까지 더 줄어든다.
+source $d$의 상태를 최소 네 개로 분리한다. $T_d^{emit}$는 tokenizer가 쓴 token, $T_d^{pack}$은 packed slot에 들어간 token, $T_d^{valid}$는 label mask 뒤 정답 token, $T_d^{commit}$은 성공한 update에 반영된 token이다. padding과 prompt-only token을 각각 $P_d$, $M_d$라 하면 단순한 경우에도 $T_d^{valid}=T_d^{pack}-P_d-M_d$다. truncation, sequence-boundary loss와 failed update가 있으면 $T_d^{emit}$에서 $T_d^{commit}$까지 더 줄어든다.
 
 계측은 token shard sidecar에 `(SourceID, DocumentRevision, token_start, token_end, tokenizer_digest)`를 쓰고, packer가 이를 packed span으로 옮기며, collator가 valid bitmap 또는 집계를 붙이고, trainer가 성공한 `UpdateID`와 commit한다. tokenizer writer의 카운터는 이 사슬의 첫 체크포인트다. 이 숫자 하나를 realized training mixture라고 부르면 긴 prompt source, padding이 많은 source, 재시도된 microbatch가 모두 왜곡된다.
 

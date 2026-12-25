@@ -7,6 +7,7 @@
     "clean": "rm -rf _site",
     "build:html": "node scripts/build.mjs",
     "build:search": "pagefind --site _site --glob '**/*.html'",
+    "build:epub": "npm run build:html && node scripts/build-epub.mjs",
     "build": "npm run clean && npm run build:html && npm run build:search",
     "verify:kubernetes-lab": "node scripts/verify-volume3-kubernetes-lab.mjs",
     "verify:execution-lab": "node scripts/verify-volume3-execution-lab.mjs",

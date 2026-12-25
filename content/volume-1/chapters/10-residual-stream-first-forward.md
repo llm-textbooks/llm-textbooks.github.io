@@ -593,7 +593,9 @@ L layers, T token rows, D hidden, BF16 2 bytes일 때 layer output 하나는 `T�
 
 hook이 `clone()`을 device에 남기면 수학값은 안정적으로 보존하지만 메모리가 늘어난다. CPU로 즉시 copy하면 device lifetime은 줄일 수 있어도 D2H bandwidth와 synchronization이 execution을 교란한다. 비동기 copy를 쓰면 source buffer가 copy completion까지 살아야 한다. 표본 row, layer 이분 탐색, safe synthetic fixture로 probe를 줄이는 이유다.
 
-CUDA graph는 주소와 실행 shape를 고정한다. 임의 hook, 동적 clone, Python callback은 graph capture를 깨뜨리거나 eager fallback을 유발할 수 있다. 디버그 모드에서 오류가 사라지면 hook이 값을 고쳤다는 뜻이 아니라 effective backend와 scheduling이 달라졌을 가능성이 있다. trace에는 requested hook뿐 아니라 selected graph/eager path를 기록한다.
+CUDA graph는 주소와 실행 shape를 고정한다. 임의 hook, 동적 clone, Python callback을 끼웠을 때의 결과는 셋이다. graph capture가 깨지거나, eager fallback으로 느려지거나, **아무 오류 없이 hook만 실행되지 않는다**. 앞의 둘은 로그와 속도로 드러나지만 셋째는 요청이 HTTP 200으로 끝나고 관측값만 비어 있다. vLLM과 SGLang의 기본 graph 설정에 평범한 PyTorch hook을 걸었을 때 84개 가운데 0개가 실행된 측정이 있다. 동료 심사를 거치지 않은 사전 공개본의 보고이며, 출처와 조건은 [80장](80-in-graph-fixed-buffer-instrumentation.md) 80.1절에 적었다. 따라서 빈 관측을 "신호가 없다"로 읽기 전에 hook이 불린 횟수부터 센다. 재생되는 graph 안에서도 살아남는 관측을 만드는 법도 80장에서 유도한다.
+
+디버그 모드에서 오류가 사라지면 hook이 값을 고쳤다는 뜻이 아니라 effective backend와 scheduling이 달라졌을 가능성이 있다. trace에는 requested hook뿐 아니라 selected graph/eager path를 기록한다.
 
 ### 10.11.6 in-place wrong-answer incident를 경쟁 가설로 분해한다
 

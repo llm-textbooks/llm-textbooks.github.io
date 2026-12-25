@@ -190,7 +190,7 @@ Qdrant v1.19.0, 16차원 2,003개 point, `m=4`, `ef_construct=8`, query `hnsw_ef
 
 이 분모는 “exact 검색기가 고른 이웃”이다. 사람이 정한 의미 gold, 정책상 허용된 문서, 출처가 완전한 문서의 분모와 같지 않다. ANN recall이 1이어도 답은 틀리거나 금지되거나 오래될 수 있다.
 
-Qdrant의 [`HNSW read dispatch`](https://github.com/qdrant/qdrant/blob/af875b4bfd98103f7c0ee34fe4f25c5099893ca9/lib/segment/src/index/hnsw_index/hnsw/read_view/dispatch.rs#L56-L174)는 `exact` 여부뿐 아니라 vector 수와 filter cardinality에 따라 plain search와 graph search를 선택한다. 그래서 API에 `exact=false`가 찍혔다고 모든 요청이 HNSW를 탔다고 단정할 수 없다. 실행 경로를 확인하려면 인덱싱된 vector 수, filter cardinality 추정, 실제 search parameters를 함께 남겨야 한다.
+Qdrant의 [`HNSW read dispatch`](https://github.com/qdrant/qdrant/blob/74f3e85b9473c62560006c043e13737ce6b48412/lib/segment/src/index/hnsw_index/hnsw/read_view/dispatch.rs#L56-L174)는 `exact` 여부뿐 아니라 vector 수와 filter cardinality에 따라 plain search와 graph search를 선택한다. 그래서 API에 `exact=false`가 찍혔다고 모든 요청이 HNSW를 탔다고 단정할 수 없다. 실행 경로를 확인하려면 인덱싱된 vector 수, filter cardinality 추정, 실제 search parameters를 함께 남겨야 한다.
 
 ### top-k 절단과 동점은 exact에서도 남는다
 

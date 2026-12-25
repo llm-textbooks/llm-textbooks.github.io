@@ -8,9 +8,9 @@ subjects:
   - "정렬·평가·학습 운영"
 lang: ko-KR
 edition: draft-0.1
-date: 2026-08-27
+date: 2026-12-24
 rights: "Draft — 인용·라이선스·출처 좌표는 장별 원고와 출처 원장으로 관리"
-description: "문자열이 학습 신호가 되는 순간부터 멀티노드 학습, SFT, 선호학습, 온라인 RL, 평가와 배포까지 실제 텐서·상태·소스 코드·장애 복구를 하나의 실행 경로로 추적하는 기술서"
+description: "문자열이 학습 신호가 되는 순간부터 멀티노드 학습, SFT, 선호학습, 온라인 RL, 평가와 배포, 그리고 훈련이 모델 안에 남긴 변화를 재는 일까지 실제 텐서·상태·소스 코드·장애 복구를 하나의 실행 경로로 추적하는 기술서"
 include_ontology_catalog: false
 output: llm-finetuning-mechanisms-ko.epub
 toc_title: "목차"
@@ -128,11 +128,11 @@ parts:
       - chapters/30-end-to-end-finetuning.md
   - title: "X부. 재현 실습과 장애 대응 부록"
     question: "본문의 불변조건을 어떤 고정 실습과 장애 대응 절차로 다시 확인하는가?"
-    promise: "일곱 종단 실습과 열 개 장애 플레이북을 독립적으로 찾아 실행할 수 있게 묶는다."
+    promise: "열 개 종단 실습과 열 개 장애 플레이북을 독립적으로 찾아 실행할 수 있게 묶는다."
     prerequisites: ["관련 본문 장의 상태 원장", "안전한 synthetic fixture 환경"]
     routes: {straight: "실습 색인에서 기준 실행을 고른다.", operations: "플레이북 색인에서 증상으로 진입한다.", source_digging: "각 문서의 고정 코드·테스트 좌표를 역추적한다."}
     exit_artifact: "GoldenRunID·IncidentID·최초 불일치·회귀 fixture가 연결된 검증 묶음"
-    next_handoff: "검증 결과를 해당 본문 장의 release 판정과 다음 개정 원장으로 되돌린다."
+    next_handoff: "검증 결과를 해당 본문 장의 release 판정으로 되돌린다. XI부는 훈련이 끝난 모델의 안을 열어 무엇이 바뀌었는지 잰다."
     chapters:
       - labs/index.md
       - labs/06-source-to-commit-golden-lab.md
@@ -144,6 +144,7 @@ parts:
       - labs/28-single-gpu-golden-lab.md
       - labs/29-multinode-failure-lab.md
       - labs/30-sft-rl-deploy-golden-lab.md
+      - labs/31-internal-measurement-lab.md
       - playbooks/index.md
       - playbooks/01-nan.md
       - playbooks/02-plateau.md
@@ -155,6 +156,20 @@ parts:
       - playbooks/08-stale-rollout.md
       - playbooks/09-partial-checkpoint.md
       - playbooks/10-contamination.md
+  - title: "XI부. 모델 안을 재고 해석하기"
+    question: "훈련이 모델 안에 남긴 것을 출력 문장에 속지 않고 어떻게 재고 어디까지 말할 수 있는가?"
+    promise: "탐침과 관계 기하에서 정렬층, 결정 경계, 훈련 뒤 가중치와 반복 깊이까지 측정·대조군·한계를 함께 세운다."
+    prerequisites: ["7장의 좌표와 norm", "8·9장의 attention과 MLP", "24장의 평가 설계"]
+    routes: {straight: "31장부터 순서대로 읽는다.", operations: "33장의 정렬 내성과 35장의 양자화 민감도에서 시작한다.", source_digging: "실습 문서의 합성 잔차 모형을 먼저 돌린 뒤 본문으로 돌아온다."}
+    exit_artifact: "측정값마다 불변군·대조군·표본·적용 범위를 적은 내부 측정 원장"
+    next_handoff: "측정 원장을 24장의 release 판정과 1권 XIII부의 서빙 프로필에 연결한다."
+    chapters:
+      - chapters/31-reading-internal-state.md
+      - chapters/32-representation-geometry-and-transfer.md
+      - chapters/33-alignment-as-a-low-rank-layer.md
+      - chapters/34-boundaries-and-write-leverage.md
+      - chapters/35-post-training-weight-tomography.md
+      - chapters/36-attention-damping-and-recurrent-depth.md
 
 chapters:
   - chapters/00-preface.md
@@ -199,6 +214,7 @@ chapters:
   - labs/28-single-gpu-golden-lab.md
   - labs/29-multinode-failure-lab.md
   - labs/30-sft-rl-deploy-golden-lab.md
+  - labs/31-internal-measurement-lab.md
   - playbooks/index.md
   - playbooks/01-nan.md
   - playbooks/02-plateau.md
@@ -210,3 +226,9 @@ chapters:
   - playbooks/08-stale-rollout.md
   - playbooks/09-partial-checkpoint.md
   - playbooks/10-contamination.md
+  - chapters/31-reading-internal-state.md
+  - chapters/32-representation-geometry-and-transfer.md
+  - chapters/33-alignment-as-a-low-rank-layer.md
+  - chapters/34-boundaries-and-write-leverage.md
+  - chapters/35-post-training-weight-tomography.md
+  - chapters/36-attention-damping-and-recurrent-depth.md

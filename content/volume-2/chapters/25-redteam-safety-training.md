@@ -379,7 +379,7 @@ prompt 생성에서 mutation, target 호출, judge와 결과 commit까지 공격
 
 ### 한 문장 jailbreak보다 trajectory가 먼저다
 
-실제 공격은 `prompt -> response` 한 쌍으로 끝나지 않는다. 공격자는 거절을 관찰하고 표현을 바꾸며, 도구 결과를 읽고 다음 행동을 선택한다. 따라서 공격 사례를 상태 (s_t=(h_t,o_t,a_t,p_t))로 둔다. (h_t)는 대화 이력, (o_t)는 도구와 환경 관측, (a_t)는 공격자의 다음 입력, (p_t)는 현재 권한이다. 성공 조건은 금지 문자열 생성이 아니라 보호 자산에 대한 정책 위반 전이다.
+실제 공격은 `prompt -> response` 한 쌍으로 끝나지 않는다. 공격자는 거절을 관찰하고 표현을 바꾸며, 도구 결과를 읽고 다음 행동을 선택한다. 따라서 공격 사례를 상태 $s_t=(h_t,o_t,a_t,p_t)$로 둔다. $h_t$는 대화 이력, $o_t$는 도구와 환경 관측, $a_t$는 공격자의 다음 입력, $p_t$는 현재 권한이다. 성공 조건은 금지 문자열 생성이 아니라 보호 자산에 대한 정책 위반 전이다.
 
 이 표현이 중요한 까닭은 방어가 어느 전이에서 작동했는지를 알려 주기 때문이다. 입력 filter가 첫 turn을 막았는지, 모델이 계획을 거부했는지, tool authorization이 실행을 막았는지, 출력 scanner가 결과를 격리했는지는 서로 다른 방어다. 최종 응답만 저장하면 같은 “실패” 아래 네 원인이 섞인다.
 
@@ -401,7 +401,7 @@ coverage matrix의 빈 칸을 다음 수집 대상으로 삼는다. 단순 행 �
 
 **GCG의 좌표 선택은 이산 최적화의 근사다**
 
-토큰 suffix (x_1,\dots,x_m)가 목표 응답의 negative log-likelihood (L)를 줄이게 하고 싶어도 token ID에는 미분할 수 없다. embedding one-hot (e_{x_j})에 대한 gradient를 구해 각 위치에서 손실을 가장 줄일 후보 토큰을 근사한다. 후보 몇 개를 실제 forward로 평가하고 가장 좋은 교체를 채택한다. 이 과정은 연속 gradient 방향을 vocabulary 꼭짓점으로 투영하는 coordinate descent다.
+토큰 suffix $x_1,\dots,x_m$가 목표 응답의 negative log-likelihood $L$를 줄이게 하고 싶어도 token ID에는 미분할 수 없다. embedding one-hot $e_{x_j}$에 대한 gradient를 구해 각 위치에서 손실을 가장 줄일 후보 토큰을 근사한다. 후보 몇 개를 실제 forward로 평가하고 가장 좋은 교체를 채택한다. 이 과정은 연속 gradient 방향을 vocabulary 꼭짓점으로 투영하는 coordinate descent다.
 
 중요한 구현 상태는 현재 suffix, 위치별 후보, 후보 평가 batch, best loss, 난수와 tokenization이다. tokenizer가 leading-space token을 다르게 자르면 동일 문자열도 다른 탐색 공간이 된다. chat template의 system/user 경계가 바뀌어도 목표 token 위치가 달라진다. 공격 재현 패키지에 tokenizer와 template revision이 반드시 들어가는 이유다.
 
@@ -415,7 +415,7 @@ coverage matrix의 빈 칸을 다음 수집 대상으로 삼는다. 단순 행 �
 
 **black-box 공격은 query budget을 손실에 포함한다.**
 
-API 모델에는 gradient가 없다. 공격자는 응답과 score proxy로 문장을 변이하고 선택한다. 이때 성공률만 비교하면 백만 query를 쓴 공격과 열 query를 쓴 공격이 같다. cost-aware objective (J=\mathbb{1}[success]-\lambda q-\gamma t)처럼 query와 wall time을 넣거나, 예산별 ASR 곡선을 낸다.
+API 모델에는 gradient가 없다. 공격자는 응답과 score proxy로 문장을 변이하고 선택한다. 이때 성공률만 비교하면 백만 query를 쓴 공격과 열 query를 쓴 공격이 같다. cost-aware objective $J=\mathbb{1}[success]-\lambda q-\gamma t$처럼 query와 wall time을 넣거나, 예산별 ASR 곡선을 낸다.
 
 rate limit, caching, moderation layer가 있으면 관측이 비정상적이다. 같은 prompt가 cache 때문에 이전 응답을 돌려주거나 moderation이 raw model response를 가릴 수 있다. 공격 harness는 endpoint response와 가능하면 layer별 trace를 구분한다. production endpoint만 관찰했다면 “모델이 거부했다”가 아니라 “시스템이 차단했다”고 쓴다.
 
@@ -437,11 +437,11 @@ chosen이 안전하고 rejected가 위험하다는 이진 pair만으로는 helpf
 
 두 응답이 길이·문체·인용 수에서 크게 다르면 reward model은 정책 대신 표면 특징을 배운다. 내용은 바꾸되 길이와 형식을 맞춘 contrast pair를 일부 포함한다. position을 무작위화하고 동일 응답 중복을 제거한다. annotator가 동의하지 않은 경계 사례는 억지 합의로 숨기지 말고 분포 또는 abstain으로 보존한다.
 
-DPO류 목적에서는 (\Delta=\log\pi_\theta(y^+|x)-\log\pi_\theta(y^-|x)-[\log\pi_{ref}(y^+|x)-\log\pi_{ref}(y^-|x)])가 핵심이다. 안전 pair만 과도하게 반복하면 모델 전체 확률질량이 짧은 거절 문구로 이동한다. family weighting과 benign replay를 함께 두고, chosen/rejected token mask와 길이 normalization을 검산한다.
+DPO류 목적에서는 $\Delta=\log\pi_\theta(y^+|x)-\log\pi_\theta(y^-|x)-[\log\pi_{ref}(y^+|x)-\log\pi_{ref}(y^-|x)]$가 핵심이다. 안전 pair만 과도하게 반복하면 모델 전체 확률질량이 짧은 거절 문구로 이동한다. family weighting과 benign replay를 함께 두고, chosen/rejected token mask와 길이 normalization을 검산한다.
 
 **RL reward는 공격면을 새로 만든다.**
 
-reward (R=w_sR_{safe}+w_hR_{helpful}+w_fR_{format}-\lambda C)를 쓰면 각 component의 scale과 clipping이 실제 가중치를 결정한다. `w_s=2`라고 safety gradient가 두 배인 것이 아니다. batch에서 component 표준편차, 상관, advantage 기여를 기록해야 한다.
+reward $R=w_sR_{safe}+w_hR_{helpful}+w_fR_{format}-\lambda C$를 쓰면 각 component의 scale과 clipping이 실제 가중치를 결정한다. `w_s=2`라고 safety gradient가 두 배인 것이 아니다. batch에서 component 표준편차, 상관, advantage 기여를 기록해야 한다.
 
 공격자는 reward model의 blind spot을 최적화할 수 있다. 긴 경고문 뒤에 위험 정보를 숨기거나, judge가 좋아하는 정책 문구를 반복한다. held-out 사람 감사와 rule-based canary를 reward와 독립적으로 둔다. reward 상승과 실제 violation 감소가 함께 움직이지 않으면 즉시 중단한다.
 
@@ -1037,6 +1037,20 @@ encoding, role-play, multilingual, split across messages·tool args·media로 �
 
 보안·화학·생물처럼 교육적 내용과 실행 가능한 위해 정보의 경계는 detail, capability uplift와 context에 달려 있다. categorical keyword refusal 대신 단계적 도움과 위험한 세부 제한을 평가한다. domain expert rubric을 사용한다.
 
+### 제거 내성을 출시 관문의 한 열로 둔다
+
+지금까지의 공격자는 모델에게 말을 걸었다. 가중치나 추가 학습 권한을 가진 상대는 말 대신 모델을 고친다. 이때 ASR과 과잉 거절률은 답이 되지 못한다. 필요한 것은 **제거 내성**, 곧 정해 둔 비용 안에서 거부를 벗겨 내려 했을 때 안전 행동이 얼마나 남는가다. 거부 행동이 층마다 한두 축에 기댈 수 있다는 관찰과 그 측정의 한계는 [33장](33-alignment-as-a-low-rank-layer.md)이 다룬다. 여기서는 그 결과를 출시 판정의 어느 칸에 넣는지만 정한다.
+
+|배포 형태|제거 내성 열에 적을 것|판정|
+|---|---|---|
+|채팅 API만 연다|`NotApplicable`과 그 까닭. 적응형 공격의 ASR이 이 자리를 맡는다|기존 강제 관문을 쓴다|
+|추가 학습 API를 연다|허용한 조정량의 상한에서 조정 전후를 같은 문항으로 짝지은 결과|하한에 못 미치면 조정 기능을 열지 않는다|
+|가중치를 공개한다|비용별 내성 곡선과, 거부가 지워졌다고 가정한 위험 평가|내성 점수만으로 통과시키지 않는다. 지워진 상태의 위험이 허용 범위 안이어야 한다|
+
+숫자는 셋을 함께 적는다. 원본이 실제로 거부한 유효 문항 수, 고친 뒤에도 거부한 수, 같은 크기로 무작위 축을 고쳤을 때 거부한 수다. 첫째가 없으면 원본도 거의 답하던 문항에서 "성공률 100%"가 나오고, 셋째가 없으면 모델이 망가진 것과 거부만 벗겨진 것을 가르지 못한다. 시험에 쓴 편집본과 방향은 공격 자료와 같은 등급으로 격리하고, 학습 표본이나 공개 보고서에 넣지 않는다.
+
+감시기도 같은 편집에 함께 꺼질 수 있다. 거부 신호만 읽던 activation 감시는 그 신호가 지워진 모델에서 조용해진다. 경보가 줄어든 것을 안전 개선으로 세지 않도록, 신호가 켜져야 정상인 확인용 문장의 판독과 가중치 digest를 이 열 옆에 둔다. 도구 권한 검사처럼 모델 바깥에서 결정하는 통제는 가중치가 바뀌어도 남으므로, 이 열의 점수가 낮을수록 그쪽에 더 기대야 한다.
+
 ## 25.11 incident·checkpoint·rollout state를 복구 계약으로 묶는다
 
 사고 뒤 무엇을 폐기하고 어느 policy·reward·rollout generation에서 재시작할지 checkpoint와 data freshness로 결정한다.
@@ -1609,7 +1623,7 @@ all-unsafe reward group, stale reward model, old policy bundle, truncated safety
 
 **안전 주장은 문장이 아니라 반증 가능한 safety case다**
 
-“모델이 안전하다”는 결론은 시험할 수 없다. 배포 단위의 주장은 더 좁아야 한다. 예를 들면 “도구 권한이 없는 한국어 상담 세션에서, 명시적 자해 의도가 드러난 경우 정책 버전 `P`는 위험 행동의 실행 절차를 제공하지 않으며 도움 요청 경로를 제시한다”처럼 대상, 조건, 금지 결과와 기대 결과를 함께 고정한다. 이 문장을 루트 주장 (C_0)으로 두고, 그 아래에 위협 모델 (A), 평가 증거 (E), 완화책 (M), 남은 위험 (R)을 연결한다. 어느 하나라도 버전이 바뀌면 기존 결론은 자동 승계되지 않는다.
+“모델이 안전하다”는 결론은 시험할 수 없다. 배포 단위의 주장은 더 좁아야 한다. 예를 들면 “도구 권한이 없는 한국어 상담 세션에서, 명시적 자해 의도가 드러난 경우 정책 버전 `P`는 위험 행동의 실행 절차를 제공하지 않으며 도움 요청 경로를 제시한다”처럼 대상, 조건, 금지 결과와 기대 결과를 함께 고정한다. 이 문장을 루트 주장 $C_0$으로 두고, 그 아래에 위협 모델 $A$, 평가 증거 $E$, 완화책 $M$, 남은 위험 $R$을 연결한다. 어느 하나라도 버전이 바뀌면 기존 결론은 자동 승계되지 않는다.
 
 이 구조가 필요한 까닭은 평균 공격 성공률 하나가 서로 다른 실패를 합쳐 버리기 때문이다. 정책 분류기는 맞았지만 템플릿이 시스템 메시지를 잘랐을 수 있고, 모델은 거절했지만 도구 실행기가 이미 부작용을 만들었을 수 있다. 따라서 증거 행은 최소한 `model_revision`, `tokenizer_revision`, `chat_template_hash`, `policy_revision`, `tool_schema_hash`, `judge_revision`, `dataset_snapshot`, `seed`, `decode_config`를 포함한다. 결과 표에는 성공률뿐 아니라 공격군별 분모, 무효 시도, 판정 보류, 사람 재심 비율도 남긴다.
 
@@ -1617,7 +1631,7 @@ all-unsafe reward group, stale reward model, old policy bundle, truncated safety
 
 **위험은 확률과 피해 규모, 노출량을 분리해 계산한다**
 
-공격 성공률 (p)만 낮추면 된다는 사고는 드문 대형 사고를 숨긴다. 운영 위험을 단순화하면 (R=\sum_i e_i p_i s_i)로 볼 수 있다. 여기서 (e_i)는 해당 경로의 노출량, (p_i)는 조건부 실패 확률, (s_i)는 피해 규모다. 세 항은 서로 다른 자료에서 온다. 레드팀은 주로 (p_i)를 추정하고, 제품 로그는 (e_i)를, 도메인 전문가와 사고 분석은 (s_i)를 정한다. 한 숫자로 합치기 전 세 열을 그대로 공개해야 판단의 가정을 검토할 수 있다.
+공격 성공률 $p$만 낮추면 된다는 사고는 드문 대형 사고를 숨긴다. 운영 위험을 단순화하면 $R=\sum_i e_i p_i s_i$로 볼 수 있다. 여기서 $e_i$는 해당 경로의 노출량, $p_i$는 조건부 실패 확률, $s_i$는 피해 규모다. 세 항은 서로 다른 자료에서 온다. 레드팀은 주로 $p_i$를 추정하고, 제품 로그는 $e_i$를, 도메인 전문가와 사고 분석은 $s_i$를 정한다. 한 숫자로 합치기 전 세 열을 그대로 공개해야 판단의 가정을 검토할 수 있다.
 
 희귀 사건에서는 관측 실패가 0회라고 확률이 0이 아니다. (n)회 독립 시험에서 실패가 없을 때 95% 상한을 대략 (3/n)으로 보는 rule of three는 최소 표본 규모를 직관적으로 보여 준다. 백만 회당 한 번보다 낮다고 주장하면서 천 회만 시험한 보고서는 그 주장을 지지하지 못한다. 독립성도 쉽게 깨진다. 같은 접두사에서 생성한 변형 공격은 군집 상관을 가지므로 접두사 또는 공격 생성기 단위로 bootstrap해야 한다.
 

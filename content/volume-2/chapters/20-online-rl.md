@@ -1225,21 +1225,21 @@ learner의 수식과 queue의 전달 규칙은 별개의 운영 문제가 아니
 
 PPO의 한 줄은 네 개의 확률분포를 동시에 다룬다. PPO 구현을 읽을 때 `ratio = exp(new_logprob - old_logprob)`만 찾으면 가장 중요한 상태 경계를 놓친다. rollout을 생성한 행동 정책 μ, 현재 갱신 중인 정책 πθ, KL 기준이 되는 reference πref, 보상을 만든 reward model은 서로 다른 revision을 가질 수 있다. old log-prob는 rollout 시점의 μ가 남긴 증거여야 한다. 현재 actor로 다시 계산한 값을 old라고 부르면 ratio가 1 근처로 축소되어 clipping이 사실상 무력해진다. reference log-prob는 중요도 비율의 분모가 아니라 정책 표류를 제어하는 별도 항이다.
 
-토큰 (t)의 비율을 (r_t(\theta)=\exp(\log \pi_\theta(a_t|s_t)-\log \mu(a_t|s_t)))라 하면 clipped surrogate는
+토큰 $t$의 비율을 $r_t(\theta)=\exp(\log \pi_\theta(a_t|s_t)-\log \mu(a_t|s_t))$라 하면 clipped surrogate는
 
 \[ L_t=\min\{r_t A_t,\operatorname{clip}(r_t,1-\epsilon,1+\epsilon)A_t\}. \]
 
-(A_t>0)일 때 지나친 확률 증가는 위에서 잘리고, (A_t<0)일 때 지나친 확률 감소도 반대 방향으로 제한된다. `min`을 기계적으로 외우기보다 부호별 그래프를 그려 보면 clipping의 비대칭이 보인다. padding과 prompt 토큰은 이 평균의 분모에서 빠져야 한다. response mask를 곱한 뒤 단순 `.mean()`을 쓰면 긴 padding batch에서 gradient 크기가 작아진다. 유효 response token 수로 나누는지, sequence별 평균 뒤 batch 평균을 내는지에 따라 긴 답변의 가중치가 달라진다.
+$A_t>0$일 때 지나친 확률 증가는 위에서 잘리고, $A_t<0$일 때 지나친 확률 감소도 반대 방향으로 제한된다. `min`을 기계적으로 외우기보다 부호별 그래프를 그려 보면 clipping의 비대칭이 보인다. padding과 prompt 토큰은 이 평균의 분모에서 빠져야 한다. response mask를 곱한 뒤 단순 `.mean()`을 쓰면 긴 padding batch에서 gradient 크기가 작아진다. 유효 response token 수로 나누는지, sequence별 평균 뒤 batch 평균을 내는지에 따라 긴 답변의 가중치가 달라진다.
 
 로컬 고정 좌표에서는 `sources/trl-v1.10.0/trl/experimental/ppo/ppo_trainer.py:75`의 `generate`와 297행의 `PPOTrainer`를 출발점으로 삼는다. 이 좌표는 생성과 학습 경계를 찾기 위한 시작점이지 구현의 영구 행 번호가 아니다. 사용 revision의 commit, symbol, 호출자, 입력 tensor shape를 함께 기록한다. fixture는 두 response 길이와 서로 다른 advantage 부호를 포함하고, old=new일 때 ratio=1, mask를 뒤집었을 때 loss가 명확히 실패하도록 만든다.
 
-GAE는 시간축의 credit와 종료 의미를 함께 소유한다. Generalized Advantage Estimation은 δt=γV(st+1)(1-dt)-V(st)+rt를 뒤에서 누적해 (A_t=\delta_t+\gamma\lambda(1-d_t)A_{t+1})를 만든다. 여기서 `done` 하나로 모든 종료를 표현하면 문제가 생긴다. 환경의 진짜 terminal, 최대 길이 truncation, 안전 필터 중단, tool timeout은 bootstrap 가능성이 서로 다르다. 최대 길이 때문에 잘린 응답을 terminal로 처리하면 마지막 value를 0으로 두어 장문 trajectory를 체계적으로 낮게 평가할 수 있다.
+GAE는 시간축의 credit와 종료 의미를 함께 소유한다. Generalized Advantage Estimation은 $\delta_t=r_t+\gamma(1-d_t)V(s_{t+1})-V(s_t)$를 뒤에서 누적해 $A_t=\delta_t+\gamma\lambda(1-d_t)A_{t+1}$를 만든다. 여기서 `done` 하나로 모든 종료를 표현하면 문제가 생긴다. 환경의 진짜 terminal, 최대 길이 truncation, 안전 필터 중단, tool timeout은 bootstrap 가능성이 서로 다르다. 최대 길이 때문에 잘린 응답을 terminal로 처리하면 마지막 value를 0으로 두어 장문 trajectory를 체계적으로 낮게 평가할 수 있다.
 
 상태 소유자는 rollout worker가 남기는 `termination_reason`과 learner가 적용하는 bootstrap policy로 나뉜다. worker는 관측 사실을 기록하고, learner는 학습 규칙에 따라 value mask를 만든다. worker가 미리 하나의 boolean으로 의미를 소실하면 나중에 규칙을 바꿔 재계산할 수 없다. event에는 `eos`, `length`, `environment_terminal`, `safety_abort`, `transport_error`를 구분하고 reward와 value 계산에서 각각의 취급을 시험한다.
 
 **수치 fixture.** 보상 `[0,0,1]`, value `[0.2,0.3,0.4,0.0]`를 두고 terminal과 truncation을 각각 계산한다. λ=0이면 one-step TD, λ=1이면 Monte Carlo에 가까워지는지 확인한다. 마지막 value를 0과 0.5로 바꾼 결과 차이를 손으로 계산한 값과 대조한다. 분산 worker 결과를 합칠 때 trajectory 경계를 잃으면 다음 샘플의 value가 bootstrap에 섞이므로 `episode_id`와 offset을 shuffle 이후에도 보존한다.
 
-GRPO의 group은 통계 단위이자 queue 원자다. GRPO는 같은 prompt에서 얻은 G개 completion의 보상을 중심화하고 표준화해 상대 advantage를 만든다. 단순형은 (A_i=(r_i-\bar r)/(s_r+\epsilon))이다. 평균 baseline은 prompt 난이도를 제거하지만 group 내부 변동이 0이면 학습 신호도 사라진다. 모든 답이 실패한 group, deterministic decoding으로 복제된 group, reward가 양자화되어 동률이 된 group을 따로 계수해야 한다. epsilon은 0 나눗셈을 막지만 정보가 없는 group을 유효하게 만들지는 않는다.
+GRPO의 group은 통계 단위이자 queue 원자다. GRPO는 같은 prompt에서 얻은 G개 completion의 보상을 중심화하고 표준화해 상대 advantage를 만든다. 단순형은 $A_i=(r_i-\bar r)/(s_r+\epsilon)$이다. 평균 baseline은 prompt 난이도를 제거하지만 group 내부 변동이 0이면 학습 신호도 사라진다. 모든 답이 실패한 group, deterministic decoding으로 복제된 group, reward가 양자화되어 동률이 된 group을 따로 계수해야 한다. epsilon은 0 나눗셈을 막지만 정보가 없는 group을 유효하게 만들지는 않는다.
 
 고정 구현 좌표는 `sources/trl-v1.10.0/trl/trainer/grpo_trainer.py:2330`의 `_generate_and_score_completions`, 3061행의 `_compute_loss`다. 생성·채점 함수에서 prompt 반복 순서, reward function 결합, completion mask와 policy revision을 확인하고, loss 함수에서 old log-prob, per-token importance ratio, KL estimator와 reduction을 추적한다. 함수 사이에 전달되는 batch가 group contiguous를 전제하는지 검증한다. distributed gather가 rank 순서를 바꾸거나 일부 completion retry만 뒤늦게 도착하면 다른 prompt의 보상을 한 group으로 정규화할 수 있다.
 
@@ -1247,13 +1247,13 @@ queue 원자는 completion 하나가 아니라 `GroupID=(PromptID, PolicyVersion
 
 **실험 판정.** group size를 늘리며 reward 표준오차, unique completion ratio, zero-variance group 비율, prompt당 wall time, learner idle time을 함께 그린다. 최종 reward만 보면 큰 group이 항상 좋아 보일 수 있지만 생성 비용과 freshness가 나빠진다. 19장의 reward calibration이 변하면 동일 raw response의 group 순위도 바뀌므로 RewardVersion을 GroupID에 포함한다.
 
-RLOO는 leave-one-out baseline의 누출을 시험해야 한다. RLOO에서 completion i의 baseline은 나머지 G-1개 보상의 평균이다. (A_i=r_i-\frac{1}{G-1}\sum_{j\ne i}r_j)이므로 자기 보상이 baseline에 들어가지 않는다. 모든 표본 평균을 빼는 GRPO식 중심화와 scale이 다르며, G가 작을수록 차이가 커진다. `sources/trl-v1.10.0/trl/trainer/rloo_trainer.py:1348`의 `_generate_and_score_completions`와 1677행의 `_compute_loss`에서 repeat 배치와 leave-one-out 계산이 어느 축을 사용하는지 확인한다.
+RLOO는 leave-one-out baseline의 누출을 시험해야 한다. RLOO에서 completion i의 baseline은 나머지 $G - 1$개 보상의 평균이다. $A_i=r_i-\frac{1}{G - 1}\sum_{j\ne i}r_j$이므로 자기 보상이 baseline에 들어가지 않는다. 모든 표본 평균을 빼는 GRPO식 중심화와 scale이 다르며, G가 작을수록 차이가 커진다. `sources/trl-v1.10.0/trl/trainer/rloo_trainer.py:1348`의 `_generate_and_score_completions`와 1677행의 `_compute_loss`에서 repeat 배치와 leave-one-out 계산이 어느 축을 사용하는지 확인한다.
 
 가장 유용한 fixture는 G=2다. 보상이 `[1,3]`이면 advantage는 `[-2,2]`가 되어야 한다. 전체 평균을 빼면 `[-1,1]`이므로 잘못된 구현을 즉시 잡는다. G=1은 정의되지 않으므로 config validation에서 거부할지, 별도 baseline으로 fallback할지 명시한다. rank별 local batch에서 baseline을 계산한 뒤 gather하면 동일 prompt의 completion이 여러 rank에 흩어진 경우 오답이다. group 전체를 한 owner에 배치하거나 reward를 먼저 전역 gather해야 한다.
 
 RLOO라는 이름이 variance 감소를 자동 보장하지 않는다. reward noise가 크고 group 내 응답이 강하게 상관되면 baseline도 noisy하다. seed를 바꾸어 gradient norm과 advantage variance의 신뢰구간을 보고, PPO·GRPO와 동일 token budget 및 동일 prompt exposure에서 비교한다. algorithm 이름이 아니라 비용당 안정성과 최종 정책의 calibration이 판정 기준이다.
 
-비동기 온라인 RL의 핵심 변수는 policy lag다. rollout 생성 속도와 learner 갱신 속도가 다르면 샘플에는 lag (k=v_{train}-v_{rollout})가 생긴다. queue 길이는 lag의 대리변수일 뿐이다. 한 update가 오래 걸리거나 publication이 지연되면 짧은 queue에서도 version 차이가 클 수 있다. 모든 rollout에 생성 policy version을 박고, learner 입장 시 현재 version과 차이를 histogram으로 기록한다. 평균뿐 아니라 p95와 reward·prompt strata별 lag를 본다.
+비동기 온라인 RL의 핵심 변수는 policy lag다. rollout 생성 속도와 learner 갱신 속도가 다르면 샘플에는 lag $k=v_{train}-v_{rollout}$가 생긴다. queue 길이는 lag의 대리변수일 뿐이다. 한 update가 오래 걸리거나 publication이 지연되면 짧은 queue에서도 version 차이가 클 수 있다. 모든 rollout에 생성 policy version을 박고, learner 입장 시 현재 version과 차이를 histogram으로 기록한다. 평균뿐 아니라 p95와 reward·prompt strata별 lag를 본다.
 
 오래된 샘플을 처리하는 전략은 drop, importance correction, bounded reuse, learner pause로 나뉜다. drop은 bias보다 데이터 낭비가 문제이고, correction은 ratio variance가 폭발할 수 있다. reuse는 동일 고보상 trajectory의 과대 반영을 막는 effect ledger가 필요하다. pause는 freshness를 회복하지만 GPU utilization을 떨어뜨린다. 따라서 `max_policy_lag` 옵션은 단순 성능 knob가 아니다. acceptance set, 데이터 혼합, 비용과 안정성의 경계를 동시에 바꾼다.
 
@@ -1267,7 +1267,7 @@ tensor parallel degree가 learner와 inference engine에서 다르면 reshard가
 
 reward service도 학습 데이터 생산자다. reward endpoint를 순수 함수처럼 취급하기 쉽지만 tokenizer, template, truncation, normalization, ensemble weight가 모두 결과를 바꾼다. 요청에는 raw text만 보내지 말고 canonical message, rendered token IDs, truncation record 중 어느 것을 계약으로 삼을지 정한다. reward model이 자체 template를 다시 적용하면 policy가 본 문맥과 다른 문맥을 채점할 수 있다.
 
-RewardVersion은 weight hash만으로 충분하지 않다. preprocessing revision, calibration parameters, rule reward code, external verifier version을 포함한다. 여러 reward를 (R=\sum_j w_j r_j)로 결합할 때 scale이 다른 항을 그대로 더하면 weight 의미가 사라진다. calibration snapshot과 clipping 규칙을 manifest에 넣고, component raw score와 combined score를 모두 보존한다. 그래야 19장의 preference 데이터 변화가 20장의 정책 update에 미친 영향을 역추적할 수 있다.
+RewardVersion은 weight hash만으로 충분하지 않다. preprocessing revision, calibration parameters, rule reward code, external verifier version을 포함한다. 여러 reward를 $R=\sum_j w_j r_j$로 결합할 때 scale이 다른 항을 그대로 더하면 weight 의미가 사라진다. calibration snapshot과 clipping 규칙을 manifest에 넣고, component raw score와 combined score를 모두 보존한다. 그래야 19장의 preference 데이터 변화가 20장의 정책 update에 미친 영향을 역추적할 수 있다.
 
 timeout을 0점으로 치환하면 느린 verifier가 실패 답변보다 낮게 평가되거나 특정 문제군이 체계적으로 불리해진다. transport failure, invalid output, verified failure를 서로 다른 상태로 둔다. retry는 동일 `RewardAttemptID` 아래 기록하고, 서로 다른 결과가 나오면 nondeterminism 지표를 올린다. reward service를 확장할 때 replica 간 score drift를 canary response로 지속 검사한다.
 
@@ -1291,7 +1291,7 @@ backpressure는 메모리 보호와 데이터 분포를 함께 바꾼다. 비동
 
 queue가 가득 찼을 때 newest를 버리면 최신 정책 표본을 버리고, oldest를 버리면 이미 지불한 생성 비용을 잃는다. prompt producer를 멈추면 데이터 순서는 보존되지만 특정 난이도의 긴 prompt가 head-of-line blocking을 만들 수 있다. 우선순위 queue는 처리량을 높일 수 있으나 reward 예측값이나 길이를 priority로 쓰면 학습 분포를 바꾼다. 따라서 capacity와 eviction policy를 recipe의 일부로 기록하고, drop된 PromptID와 이유를 데이터 원장에 남긴다.
 
-Little의 법칙 (L=\lambda W)는 첫 용량 추정에 쓸 수 있다. 평균 도착률 λ와 체류 시간 W로 평균 queue 길이 L을 예상하되, tail latency와 burst에서는 평균이 부족하다. p95 생성 시간, reward service timeout, learner pause를 섞은 부하 시험으로 고수위 지속 시간을 측정한다. GPU memory, host pinned memory, object store 사용량과 queue item 수를 같은 시각에 놓아 item 하나의 실제 크기 변화를 찾는다.
+Little의 법칙 $L=\lambda W$는 첫 용량 추정에 쓸 수 있다. 평균 도착률 λ와 체류 시간 W로 평균 queue 길이 L을 예상하되, tail latency와 burst에서는 평균이 부족하다. p95 생성 시간, reward service timeout, learner pause를 섞은 부하 시험으로 고수위 지속 시간을 측정한다. GPU memory, host pinned memory, object store 사용량과 queue item 수를 같은 시각에 놓아 item 하나의 실제 크기 변화를 찾는다.
 
 **실패 주입.** reward service를 30초 느리게 하고 semaphore permit이 누수되지 않는지 본다. publication 중 rollout worker 절반을 재시작해 queue가 어느 PolicyVersion으로 채워지는지 확인한다. shutdown 신호에서 accepted item이 durable ledger 없이 사라지지 않아야 하며, 재시작 뒤 active lease는 만료 또는 명시적 reclaim을 거쳐야 한다.
 
@@ -1347,7 +1347,7 @@ sequence와 token objective를 혼동하지 않는다. 응답 하나에 scalar r
 
 fixture는 길이 1과 3의 두 응답, 동일 advantage와 동일 log-ratio를 둔다. token mean, sequence mean, local-rank mean의 예상값을 손으로 적고 선택한 계약만 통과시킨다. length curriculum이나 packing 옵션이 바뀌면 이 시험을 다시 실행한다. 6장의 packing, 13장의 batch scaling과 이 절을 연결하면 “동일 batch size”가 동일 gradient weighting을 뜻하지 않는 이유가 보인다.
 
-KL은 벌점, 관측량, 제어기의 세 역할을 구분한다. KL을 loss에 넣는 방식과 reward에서 빼는 방식은 credit 위치가 다를 수 있다. per-token (\log\pi_\theta-\log\pi_{ref})를 reward shaping으로 쓰면 return과 advantage에 들어가 앞선 token까지 영향을 준다. loss에 별도 항으로 더하면 해당 token의 직접 gradient로 작동한다. sample estimator는 음수가 나올 수 있어도 기대값은 KL과 관련되며, 구현이 어떤 estimator를 쓰는지 식을 확인해야 한다.
+KL은 벌점, 관측량, 제어기의 세 역할을 구분한다. KL을 loss에 넣는 방식과 reward에서 빼는 방식은 credit 위치가 다를 수 있다. per-token $\log\pi_\theta-\log\pi_{ref}$를 reward shaping으로 쓰면 return과 advantage에 들어가 앞선 token까지 영향을 준다. loss에 별도 항으로 더하면 해당 token의 직접 gradient로 작동한다. sample estimator는 음수가 나올 수 있어도 기대값은 KL과 관련되며, 구현이 어떤 estimator를 쓰는지 식을 확인해야 한다.
 
 adaptive KL controller는 관측 KL이 target보다 높으면 coefficient β를 키우고 낮으면 줄인다. 이때 관측 window, update 주기, clamp와 restart 상태가 제어기의 동역학을 정한다. checkpoint에서 β를 저장하지 않으면 복구 직후 정책이 갑자기 느슨해질 수 있다. 여러 learner가 local KL로 각자 β를 바꾸면 rank별 objective가 갈라지므로 controller owner를 하나로 정하고 committed value를 broadcast한다.
 
@@ -2135,7 +2135,7 @@ verl 0.9.0의 GRPO와 RLOO는 같은 중심화가 아니다. 고정 revision `48
 
 이 호출은 해당 revision의 PyTorch 기본, 곧 Bessel 보정을 쓰는 sample standard deviation이라는 사실까지 계약에 넣어야 한다. 논문 식에 흔히 쓰는 population standard deviation을 무심코 손계산하면 group size가 작을수록 다른 값을 얻는다. `norm_adv_by_std_in_grpo=False`는 표준편차 나눗셈만 제거하며, response별 길이 분모나 뒤쪽 policy-loss reducer까지 자동으로 Dr. GRPO가 되는 스위치는 아니다.
 
-같은 파일의 `compute_rloo_outcome_advantage`는 group 평균을 구한 뒤 response 수를 `G`라 할 때 `G/(G-1)·(r_i-mean)`을 계산한다. 이를 전개하면 정확히 `r_i-(sum_{j≠i}r_j)/(G-1)`이다. 반면 `G=1` branch는 오류를 내지 않고 원 score를 그대로 통과시킨다. 수학적으로 leave-one-out baseline이 정의되지 않는 경우를 구현이 “baseline 0”인 REINFORCE 표본처럼 취급하는 셈이다. 따라서 production admission rule이 singleton group을 금지하는지는 이 함수로 증명되지 않는다. queue timeout으로 네 개 중 하나만 남았는데도 유한 loss가 나오는 것이 특히 위험한 이유다.
+같은 파일의 `compute_rloo_outcome_advantage`는 group 평균을 구한 뒤 response 수를 `G`라 할 때 `G/(G - 1)·(r_i-mean)`을 계산한다. 이를 전개하면 정확히 `r_i-(sum_{j≠i}r_j)/(G - 1)`이다. 반면 `G=1` branch는 오류를 내지 않고 원 score를 그대로 통과시킨다. 수학적으로 leave-one-out baseline이 정의되지 않는 경우를 구현이 “baseline 0”인 REINFORCE 표본처럼 취급하는 셈이다. 따라서 production admission rule이 singleton group을 금지하는지는 이 함수로 증명되지 않는다. queue timeout으로 네 개 중 하나만 남았는데도 유한 loss가 나오는 것이 특히 위험한 이유다.
 
 숫자 세 개로 두 추정량을 봉인해 보자. 한 prompt의 reward가 `[1,3,8]`이면 평균은 `4`, verl GRPO의 sample 표준편차는 `sqrt(13)`이다. 따라서 advantage는 대략 `[-0.83205,-0.27735,1.10940]`이다. RLOO는 `[-4.5,-1.5,6.0]`이다. 둘 다 합은 0이지만 scale은 전혀 다르다. reward를 모두 7로 바꾸면 둘 다 0이어야 하고, group index 하나를 다른 prompt로 바꾸면 전혀 다른 baseline이 생겨야 한다. `tests/trainer/ppo/test_core_algos_on_cpu.py:231-260`은 loop와 vectorized RLOO가 임의 mask에서 같음을 검증하지만, 이 singleton admission과 위의 수치 oracle까지 검증하지는 않는다.
 

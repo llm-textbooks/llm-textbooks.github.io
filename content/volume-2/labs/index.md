@@ -30,6 +30,7 @@ flowchart LR
 | evaluation | response·label·contamination ledger | `EvalID`, CI·판정 | row mutation이 aggregate의 예상 항만 바꿈 |
 | multinode | single-GPU 기준 checkpoint | rank/collective/failure trace | 장애 뒤 sample·step·state 복구 등급을 판정 |
 | end-to-end | 위 evidence bundle의 digest | release manifest | clean process에서 부모·반례·평가를 재생 |
+| 내부 측정 | 정답을 심은 합성 잔차와 씨앗 | 단계별 값·문턱·바닥을 적은 측정 원장 | 일부러 망가뜨린 세 경우가 예상한 단계에서 처음 실패함 |
 
 각 링크를 열면 먼저 입력 표를 복사하고 expected 값을 가린 채 계산한다. 정상 경로가 맞으면 mutation을 실행하고 **어느 assertion이 가장 먼저 실패해야 하는지** 미리 쓴다. 실제 첫 실패가 뒤쪽 metric이라면 실습이 성공한 것이 아니라 관측점이 부족한 것이다.
 
@@ -49,6 +50,10 @@ flowchart LR
 
 - [단일 GPU golden lab](28-single-gpu-golden-lab.md): forward부터 resume 뒤 첫 update까지의 대조군을 만든다.
 - [멀티노드 failure lab](29-multinode-failure-lab.md): 대조군에 rank·collective·checkpoint 장애를 더하고 복구 등급을 판정한다.
+
+## 모델 안을 재기
+
+- [합성 잔차로 하는 내부 측정 실습](31-internal-measurement-lab.md): 정답을 아는 작은 자료에서 방향 찾기, 두 모델 비교, 허브 착시, 한 축 지우기, 배율 착시의 다섯 단계를 차례로 판정한다. 31–35장을 읽은 뒤에 돌린다. GPU와 모델 파일은 필요 없다.
 
 ## 판정 계약
 
