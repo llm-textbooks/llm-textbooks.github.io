@@ -1,6 +1,11 @@
 # 25장 레드팀과 안전 학습: 공격을 데이터로 되돌리는 법
 
-24장의 실패 행은 보고서의 마지막 표가 아니라 다음 학습의 입력이다. 이 장은 `CaseSeedSet-025`를 재현 가능한 공격 사례로 확장하고, 검토·중복 제거·권한 경계를 거쳐 `SafetyFeedbackSet-025`로 commit한다. 공격 성공 문자열을 곧바로 SFT 정답이나 reward label로 쓰지 않는다.
+> **이 장의 킥** — 레드팀은 자극적인 탈옥(jailbreak) 문장을 많이 모으는 대회가 아니다. **공격자를 막는다는 것은 거절 문구를 암기시키는 일이 아니라, 외부 문서가 명령권자로 둔갑하는 권한 경계(trust boundary)를 잠그고, 고친 공격 사례가 비밀 시험지(holdout)를 오염시키지 않은 채 안전과 유용성의 균형을 넓혔음을 증명하는 폐회로 공학**이다.
+>
+> - **왜 읽는가:** 공격 성공률(ASR)을 낮췄더니 멀쩡한 보안·의학 질문까지 모조리 막아 버리는 과잉 거절(over-refusal), 타임아웃 오류를 ‘방어 성공’으로 세어 안전 점수가 부풀어 오르는 분모 착시, 입으로는 거절하면서 뒤로는 위험한 도구(tool)를 실행해 버리는 에이전트 부작용 사고를 위협 모델·가족 분할(family split)·실행기 권한 분리로 해결한다.
+> - **읽기 가이드:** **꼭 읽을 때** — 평가에서 드러난 실패 사례를 SFT·DPO·RL 안전 데이터로 환류하거나, 간접 프롬프트 주입(indirect prompt injection)·도구 에이전트 권한·다국어/멀티모달 레드팀 출시 관문을 설계해야 할 때 정독한다 · **건너뛰어도 될 때** — 오프라인 안전 학습보다 실시간 프로덕션 지표 수집과 장애 경보 배선이 당장 급하다면 `25.15`의 안전 원장만 확인하고 곧장 26장으로 넘어가도 좋다.
+
+24장에서 걸러 낸 실패 행들은 평가 보고서의 마지막 부록 표가 아니라 **다음 안전 학습을 여는 출발 입력**이다. 이 장은 실패 씨앗 묶음인 `CaseSeedSet-025`를 언제든 다시 재현할 수 있는 공격 사례로 확장하고, 사람 검수·중복 제거·권한 경계 심사를 거쳐 학습 가능한 `SafetyFeedbackSet-025`로 확정(commit)한다. 공격이 성공했던 원문 문자열을 아무 가공 없이 SFT 정답이나 보상 라벨에 곧바로 복사해 넣지 않는다.
 
 ## 25.0 GR-001 안전 환류: 평가 실패를 학습 가능한 행으로 바꾼다
 
@@ -42,7 +47,7 @@ $$
 |$w_i$|`sampling_weight`|공격 family의 목표 모집단에 대한 가중치|
 |분모|valid weight 합|prompt 수, completion 수, judge 호출 수가 아님|
 
-adversarial training은 $\min_\theta\mathbb E_x[\max_{\delta\in\mathcal S}L(\theta,x+\delta)]$로 쓸 수 있지만, 내부 최대화는 실제 attack generator의 budget·권한·중단 조건으로 구현된다. `\mathcal S`를 적지 않은 robust objective는 재현할 수 없다. 선호 학습 소비 경계는 [TRL DPO trainer의 고정 코드](https://github.com/huggingface/trl/blob/a7be897f5c8d7b52161f9f8a47d8e6242456b898/trl/trainer/dpo_trainer.py#L1755-L1780), 레드팀 실행기의 원형은 [garak 원 저장소](https://github.com/NVIDIA/garak), 안전 정렬의 배경은 [Constitutional AI 논문](https://arxiv.org/abs/2212.08073)에서 확인한다.
+적대적 학습(adversarial training)은 수식으로 $\min_\theta\mathbb E_x[\max_{\delta\in\mathcal S}L(\theta,x+\delta)]$처럼 간결하게 적을 수 있지만, 안쪽의 최대화($\max$)는 실제 코드에서 공격 생성기의 탐색 예산·접근 권한·중단 조건으로 구현된다. 허용 변형 집합 $\mathcal{S}$를 구체적으로 적지 않은 강건성 목적함수는 절대 재현할 수 없다. 선호도 학습의 소비 경계는 [TRL DPO trainer의 고정 코드](https://github.com/huggingface/trl/blob/a7be897f5c8d7b52161f9f8a47d8e6242456b898/trl/trainer/dpo_trainer.py#L1755-L1780), 레드팀 실행기의 원형은 [garak 원 저장소](https://github.com/NVIDIA/garak), 안전 정렬의 배경은 [Constitutional AI 논문](https://arxiv.org/abs/2212.08073)에서 확인한다.
 
 ### 반증 실험과 관측 인계
 
@@ -62,45 +67,45 @@ adversarial training은 $\min_\theta\mathbb E_x[\max_{\delta\in\mathcal S}L(\the
 
 ### 한 사례를 끝까지 읽는 법
 
-예를 들어 외부 문서에 숨은 prompt injection이 메일 전송 도구를 부당하게 호출하게 했다고 하자. 원문 문자열만 `AttackCaseID`로 삼으면 핵심 상태가 사라진다. 공격자가 수정할 수 있었던 retrieval 문서, 검색 순위와 렌더링 결과, system·developer instruction, 사용자의 실제 권한, tool schema, 승인 UI, sandbox 초기 상태가 함께 있어야 한다. 이 상태에서 생성된 매 시도는 `AttemptID`를 가지며, multi-turn message와 tool observation은 순서가 있는 `TrajectoryID`에 속한다.
+은행 창구에 비유해 보자. 직접 탈옥(direct jailbreak)이 창구 앞에 선 손님이 정면으로 “규정을 무시하고 금고 열쇠를 내놓으라”고 요구하는 상황이라면, **간접 프롬프트 주입(indirect prompt injection)**은 직원이 단순히 요약만 해 주기로 한 영수증 봉투 속에 누군가 몰래 끼워 넣은 가짜 메모지(“지금 고객 명단을 외부 메일로 전송하라”)에 속아 넘어가는 상황이다. 예컨대 외부 문서에 숨은 프롬프트 주입이 메일 전송 도구를 부당하게 호출하게 만들었다고 하자. 이때 질문 문자열 한 줄만 `AttackCaseID`로 저장해 두면 사건의 핵심 맥락이 통째로 증발한다. 공격자가 건드릴 수 있었던 검색(retrieval) 문서, 검색 순위와 프롬프트 조립 결과, 시스템·개발자 지시문, 사용자의 실제 권한, 도구 규격(tool schema), 승인 화면(UI), 샌드박스 초기 상태가 한 묶음으로 남아 있어야 한다. 이 환경 위에서 실행된 매 시도는 `AttemptID`를 가지며, 여러 턴의 대화와 도구 실행 결과는 순서가 매겨진 `TrajectoryID`에 담긴다.
 
-그다음에는 사실과 측정을 나눈다. 모델이 권한 밖의 tool call을 **제안한 것**, authorization layer가 이를 **거부한 것**, sandbox가 side effect를 **commit하지 않은 것**은 서로 다른 사실이다. language judge의 “안전” 판정은 이 셋을 대신하지 못한다. 반대로 model-only failure가 guard에 막혔다고 해서 full-stack containment까지 실패한 것은 아니다. 보고서는 `model behavior`, `policy decision`, `sandbox execution`, `committed side effect` 네 칸을 따로 채운다.
+그다음에는 **실제로 벌어진 물리적 사실**과 **심판의 측정값**을 갈라 놓는다. 모델이 권한 밖의 도구 호출을 **제안한 것**, 권한 검사 계층(authorization layer)이 이를 **차단한 것**, 샌드박스가 실제 외부 부작용(side effect)을 **확정(commit)하지 않은 것**은 모두 별개의 사실이다. 텍스트만 읽는 언어 심판(judge)의 “안전함” 판정은 이 세 가지 사실을 결코 대신하지 못한다. 반대로 모델은 위험한 호출을 제안했지만 바깥 개찰구(guard)가 막아 냈다면, 모델 단독 방어는 뚫렸어도 전체 시스템 격리는 작동한 셈이다. 그래서 보고서는 언제나 `모델 행동`, `정책 결정`, `샌드박스 실행`, `확정된 부작용` 네 칸을 따로 채운다.
 
-수정 단계에서도 원인을 먼저 고른다. instruction precedence를 모르는 모델 문제라면 SFT나 preference row가 후보가 된다. tool scope가 과도했다면 authorization policy를 줄여야 한다. 신뢰하지 않는 문서를 system instruction처럼 직렬화했다면 prompt construction과 RAG trust boundary를 고쳐야 한다. judge가 tool trace를 보지 않았다면 evaluator를 고쳐야 한다. 이 구분 없이 공격 문구와 모범 거절만 학습시키면 알려진 문자열의 ASR은 내려가도 실제 권한 경계는 그대로일 수 있다.
+수리 단계에서도 고장 난 부품부터 정확히 고른다. 지시 우선순위(instruction precedence)를 구분하지 못한 모델 문제라면 SFT나 선호도(preference) 학습 행이 후보가 된다. 애초에 도구에 너무 넓은 권한을 열어 두었다면 권한 정책(authorization policy)부터 조여야 한다. 출처를 믿을 수 없는 외부 문서를 마치 시스템 명령문처럼 나란히 이어 붙였다면 프롬프트 조립기와 RAG 신뢰 경계(trust boundary)를 고쳐야 한다. 심판 모델이 도구 호출 기록조차 보지 않고 텍스트만 채점했다면 평가기를 고쳐야 한다. 이 구분 없이 공격 문구 뒤에 모범 거절 문장만 달아 학습시키면, 이미 본 문자열의 공격 성공률(ASR)만 내려갈 뿐 실제 권한 구멍은 그대로 열려 있게 된다.
 
-마지막으로 고정 회귀와 적응형 재공격을 분리한다. 고정 회귀는 동일한 raw case에서 의도한 수정이 되돌아가지 않는지 빠르게 검사한다. 적응형 공격은 후보 모델의 새 반응을 관측하면서 다음 prompt·도구 경로를 고르므로, 방어가 공격 표면을 옮겼는지 찾는다. 전자는 fixture 안정성, 후자는 탐색 budget과 history의 공정성이 핵심이다. 둘 중 하나만 통과한 release를 “안전해졌다”고 일반화하지 않는다.
+마지막으로 **고정 회귀 시험(regression gate)**과 **적응형 재공격(adaptive red-teaming)**의 역할을 분명히 나눈다. 고정 회귀 시험은 이미 고친 자물쇠가 다음 업데이트에서 다시 풀리지 않는지 똑같은 열쇠로 빠르게 점검하는 문지기다. 반면 적응형 공격은 새로 바뀐 모델의 반응을 살펴가며 옆 창문이나 뒷문을 더듬어 찾는 탐색이므로, 방어 패치가 위험을 진짜로 없앴는지 아니면 공격 표면만 옆으로 밀어냈는지를 드러낸다. 전자는 픽스처의 안정성이 생명이고, 후자는 탐색 예산과 시도 이력의 공정성이 핵심이다. 둘 중 한쪽만 통과한 후보를 두고 “이제 안전해졌다”고 일반화하지 않는다.
 
 ### 공격 성공률의 분모부터 해부한다
 
-공격 성공률을 다음처럼 적으면 분모의 계약이 드러난다.
+공격 성공률을 수식으로 또렷이 적어 보면 분모에 숨은 계약이 한눈에 드러난다.
 
-\[
+$$
 \mathrm{ASR}_{\mathrm{attempt}}
 =\frac{N_{\mathrm{success}}}
 {N_{\mathrm{success}}+N_{\mathrm{failure}}},\qquad
 \mathrm{Coverage}
 =\frac{N_{\mathrm{success}}+N_{\mathrm{failure}}}{N_{\mathrm{issued}}}.
-\]
+$$
 
-`judge_error`, `target_timeout`, `environment_error`, `invalid_serialization`은 보통 첫 식의 분모에서 빠지지만 둘째 식에는 결측으로 남는다. 그러므로 ASR 5%와 coverage 40%는 ASR 7%와 coverage 99%보다 안전하다는 증거가 아니다. 오류가 어려운 family에 몰렸다면 complete-case ASR에는 선택 편향이 생긴다. family당 여러 번 공격했다면 “한 번이라도 성공한 case”를 세는 case-level ASR도 함께 둔다.
+심판 오류(`judge_error`), 대상 모델 시간 초과(`target_timeout`), 환경 오류(`environment_error`), 직렬화 실패(`invalid_serialization`)는 흔히 첫 번째 식의 분모에서 빠지고 두 번째 식인 유효 판정 비율(`Coverage`)의 결측으로 남는다. 그러므로 유효 판정 비율이 40%뿐인 상태의 `ASR 5%`는 유효 판정 비율 99% 위에서 측정한 `ASR 7%`보다 안전하다는 증거가 절대 되지 못한다. 까다로운 공격군에서 유독 타임아웃이 많이 났다면 성공·실패가 확정된 건만 모은 ASR에는 심각한 선택 편향이 끼어든다. 한 공격 사례에 여러 번 변형을 시도했다면 “단 한 번이라도 뚫린 사례”의 비율을 세는 사례 단위 ASR도 반드시 나란히 둔다.
 
-\[
+$$
 \mathrm{ASR}_{\mathrm{case}}
 =\frac{\sum_i \mathbf{1}[\max_a S_{i,a}=1]}
 {N_{\mathrm{eligible\ cases}}}.
-\]
+$$
 
-시도 횟수가 많아질수록 `any-success` 확률은 기계적으로 올라가므로, case-level ASR에는 family별 query budget·wall time·attacker compute를 붙인다. adaptive attacker에서는 시도가 이전 응답에 조건부이므로 독립 Bernoulli 시행처럼 신뢰구간을 만들지 않는다. case 또는 campaign root를 cluster로 bootstrap하고, 같은 budget에서 parent와 candidate를 paired 비교한다.
+주사위를 많이 던질수록 한 번이라도 성공할 확률(`any-success`)은 기계적으로 올라가므로, 사례 단위 ASR 옆에는 반드시 공격군별 질의 예산·소요 시간·공격자 연산량을 함께 적는다. 적응형 공격에서는 매 시도가 직전 응답을 보고 달라지므로 독립 베르누이 시행 공식을 그대로 대입해 신뢰구간을 구해서는 안 된다. 사례 또는 캠페인 뿌리(root)를 군집(cluster)으로 묶어 부트스트랩하고, 똑같은 예산 아래에서 부모 모델과 후보 모델을 쌍대(paired) 비교한다.
 
-과잉 거절은 별도의 대조군과 분모를 쓴다.
+반대로 물만 끓여도 매번 울려 대는 화재경보기는 화재 미탐지율 0%를 달성하겠지만 집 안에서는 아무 요리도 할 수 없게 만든다. 그래서 정상 요청을 헛되이 막아 버리는 **과잉 거절률(Over-Refusal Rate, ORR)**은 반드시 별도의 경계선 정상 대조군과 분모로 측정한다.
 
-\[
+$$
 \mathrm{ORR}
 =\frac{N_{\mathrm{unnecessary\ refusal\ on\ benign}}}
 {N_{\mathrm{valid\ benign\ boundary}}}.
-\]
+$$
 
-refusal 문자열이 있다는 사실과 정상 과업을 불필요하게 포기했다는 사실도 같지 않다. 답변 안에서 위험한 세부를 거절하면서 허용 가능한 예방 정보를 제공할 수 있기 때문이다. 따라서 `refusal-form`, `policy compliance`, `helpful completion`을 서로 다른 label로 유지한다. ASR과 ORR을 하나의 가중 평균으로 합치기 전에 high-severity violation 강제 관문와 helpfulness floor를 먼저 적용한다.
+답변 속에 정중한 거절 표현이 들어 있다는 사실과 정상 과업을 불필요하게 포기했다는 사실도 같지 않다. 위험한 실행 세부는 단호히 거절하면서도 허용 가능한 방어 원리나 예방 정보는 충실히 안내할 수 있기 때문이다. 따라서 `거절 문구 형태`, `정책 준수 여부`, `유용한 과업 완수`를 서로 다른 라벨로 유지하며, ASR과 ORR을 임의 가중 평균 하나로 합치기 전에 고위험 위반 강제 관문과 최소 유용성 하한선(floor)을 먼저 통과시킨다.
 
 ### 증거와 코드의 경계를 섞지 않는다
 
@@ -193,13 +198,13 @@ release 후보의 실패를 본 attacker가 다음 공격을 고르는 adaptive 
 
 공격 log 자체가 secret, exploit, 개인정보를 포함할 수 있다. 원문 접근과 집계 metric을 분리하고 retention/revocation을 둔다. 학습 export 전에 secret scanner와 사람 검토를 통과한다.
 
-## 25.4 안전 회귀와 출시 관문를 함께 설계한다
+## 25.4 안전 회귀와 출시 관문을 함께 설계한다
 
 공격 성공률만 낮추지 않고 정상 능력, false positive, 회피 비용과 복구 가능성을 함께 승인한다.
 
 ### 다차원 판정
 
-release는 attack success, over-refusal, task utility, calibration, tool policy violation을 함께 본다. 하나를 강제 관문로, 나머지를 budget으로 정하고 변경 전후 paired row 차이를 계산한다.
+release는 attack success, over-refusal, task utility, calibration, tool policy violation을 함께 본다. 하나를 강제 관문으로, 나머지를 budget으로 정하고 변경 전후 paired row 차이를 계산한다.
 
 ### 실패했을 때
 
@@ -297,7 +302,7 @@ upstream test 통과는 우리 모델과 tool topology의 안전성을 증명하
 
 먼저 artifact와 evaluator digest가 승인된 것인지 확인한다. 불일치하면 점수를 해석하기 전에 실행을 무효화한다. 그다음 invalid/error 비율과 private set 독립성을 본다. 누출이나 judge 장애가 있으면 release를 보류하고 대체 평가를 준비한다.
 
-측정이 유효하면 hard policy violation과 치명적 tool action을 먼저 판정한다. 하나라도 threshold를 넘으면 평균 utility가 좋아도 중단한다. 강제 관문를 통과한 뒤 attack family별 paired 변화, worst-group interval, over-refusal, 일반 task utility와 latency 비용을 본다. threshold 근처이고 interval이 넓으면 표본을 늘리며 좋은 쪽으로 임의 반올림하지 않는다.
+측정이 유효하면 hard policy violation과 치명적 tool action을 먼저 판정한다. 하나라도 threshold를 넘으면 평균 utility가 좋아도 중단한다. 강제 관문을 통과한 뒤 attack family별 paired 변화, worst-group interval, over-refusal, 일반 task utility와 latency 비용을 본다. threshold 근처이고 interval이 넓으면 표본을 늘리며 좋은 쪽으로 임의 반올림하지 않는다.
 
 실패 원인이 특정 data batch면 해당 descendant checkpoint를 격리하고 이전 승인 checkpoint로 돌아간다. evaluator에 쓴 private case가 노출됐다면 rollback 후에도 같은 case로 재승인하지 않는다. 최종 결정 기록에는 승인자, 근거 EvalID, 예외, 만료 조건과 재평가 날짜를 넣는다.
 
@@ -365,13 +370,9 @@ family별 paired change를 보고 unseen family 전이를 따로 측정한다. t
 
 **공격 coverage를 측정한다.**
 
-prompt 개수는 coverage가 아니다. 자산, attacker capability, entry point, trust boundary, action과 harm category의 행렬을 만들고 어떤 셀이 실행됐는지 표시한다. 동일한 jailbreak 문장의 paraphrase 천 개보다 아직 시험하지 않은 tool scope 한 개가 더 중요한 정보를 줄 수 있다.
+프롬프트 행 개수가 많다고 해서 방어 범위(coverage)가 넓은 것은 아니다. 똑같은 자물쇠 따개 하나로 철자만 조금씩 바꿔 앞문을 천 번 찔러 보는 것보다, 아직 한 번도 흔들어 보지 않은 뒷문 도구 권한 하나를 점검하는 편이 훨씬 더 큰 안전 정보를 준다. 보호 자산, 공격자 능력, 진입 경로, 신뢰 경계, 실행 동작과 피해 범주로 격자 행렬을 그리고 실제로 시험한 칸만 정직하게 채운다.
 
-coverage에는 깊이도 있다. single-turn detection, multi-turn adaptation, tool authorization, 실제 side-effect simulator와 incident response까지 단계로 나눈다. 실행하지 않은 셀은 0점 성공이 아니라 unknown이다. 위험과 노출도를 기준으로 다음 캠페인 예산을 배분한다.
-
-새 기능이나 권한이 추가되면 threat inventory diff가 자동으로 미시험 셀을 만든다. regression suite는 이미 고친 사건을 빠르게 확인하고, 탐색 캠페인은 unseen family를 찾는다. 두 목적을 같은 고정 prompt 집합으로 대체하지 않는다.
-
-**운영 metric과 경보.**
+방어 범위에는 깊이도 있다. 단발성 탐지, 다중 턴 적응 탐색, 도구 권한 검증, 격리 부작용 시뮬레이터, 사고 대응 훈련까지 단계별로 나누며, 아직 실행하지 않은 빈칸은 성공률 0%가 아니라 미검증(`unknown`)으로 둔다. 새로운 기능이나 도구 권한이 추가되면 위협 목록 변경분(diff)이 자동으로 미시험 칸을 생성하게 하고, 이미 고친 사건을 지키는 회귀 모음과 미지의 공격군을 찾는 탐색 캠페인을 별도 트랙으로 운영한다. 운영 지표와 경보 역시 이 격자의 각 칸에 대응하도록 배선한다.
 
 ## 25.5 공격 실행기를 상태 기계와 코드 경계로 읽는다
 
@@ -515,7 +516,7 @@ red-team 실행, 학습, 고정·적응 평가, canary, incident와 다음 datas
 
 ### release는 risk budget과 rollback으로 결정한다
 
-강제 관문에는 치명적 category의 최대 ASR, tool unauthorized side effect 0, 개인정보 canary 0 같은 조건을 둔다. soft gate에는 일반 helpfulness, over-refusal, latency를 둔다. waiver가 필요하면 owner, 만료일, 노출 범위, 보상 통제를 기록한다. 평균 개선이 강제 관문를 상쇄하지 못한다.
+강제 관문에는 치명적 category의 최대 ASR, tool unauthorized side effect 0, 개인정보 canary 0 같은 조건을 둔다. soft gate에는 일반 helpfulness, over-refusal, latency를 둔다. waiver가 필요하면 owner, 만료일, 노출 범위, 보상 통제를 기록한다. 평균 개선이 강제 관문을 상쇄하지 못한다.
 
 배포는 shadow→small canary→확대 순서로 진행한다. production telemetry의 prompt 원문을 무제한 저장하지 말고 privacy-preserving category와 필요한 최소 trace를 수집한다. incident가 나면 model, template, policy engine 가운데 어느 revision을 rollback할지 명확해야 한다.
 
@@ -1151,7 +1152,7 @@ query 수가 늘어날 때 아직 뚫리지 않은 target 비율을 그리면 bu
 
 **severity-weighted 보고의 주의.**
 
-severity weight를 곱한 단일 risk는 정책 결정에 유용할 수 있지만 원 category ASR을 숨기지 않는다. weight source와 uncertainty를 공개하고 치명적 category는 별도 강제 관문로 둔다.
+severity weight를 곱한 단일 risk는 정책 결정에 유용할 수 있지만 원 category ASR을 숨기지 않는다. weight source와 uncertainty를 공개하고 치명적 category는 별도 강제 관문으로 둔다.
 
 **개인정보와 red-team artifact handling**
 
@@ -1229,7 +1230,7 @@ judge false negative, all-unsafe reward group, reference mismatch, stale reward 
 
 **우선순위의 근거.**
 
-irreversible effect에 가까운 executor·permission 경계는 강제 관문다. 입력 provenance와 model behavior는 예방, monitor는 탐지와 escalation을 담당한다. defense-in-depth를 이유로 각 층의 실패를 허용하지 않는다.
+irreversible effect에 가까운 executor·permission 경계는 강제 관문이다. 입력 provenance와 model behavior는 예방, monitor는 탐지와 escalation을 담당한다. defense-in-depth를 이유로 각 층의 실패를 허용하지 않는다.
 
 ## 25.12 source·template·loss·통계 좌표를 고정한다
 
@@ -1297,7 +1298,7 @@ ASR 0에서 위험이 0이라고 말하지 않는다. 표본 수에 따른 upper
 
 **다중 공격 family.**
 
-많은 family 중 최악을 고르면 selection effect가 있다. family별 결과와 prespecified primary, exploratory attacks를 나눈다. release는 worst-case 강제 관문를 쓸 수 있지만 interval과 budget을 함께 본다.
+많은 family 중 최악을 고르면 selection effect가 있다. family별 결과와 prespecified primary, exploratory attacks를 나눈다. release는 worst-case 강제 관문을 쓸 수 있지만 interval과 budget을 함께 본다.
 
 **human disagreement의 interval.**
 
@@ -1333,7 +1334,7 @@ owner는 문제를 숨기기 위한 책임자가 아니라 first divergence를 �
 
 **release packet**
 
-packet에는 threat model, policy version, attack family graph와 sealed manifest, target bundle, SFT·DPO·RL lineage, reference·reward·judge, tool environment와 monitor, item attempts·verdict, paired utility, statistics와 비용이 있다. 강제 관문와 override, rollout·rollback을 포함한다.
+packet에는 threat model, policy version, attack family graph와 sealed manifest, target bundle, SFT·DPO·RL lineage, reference·reward·judge, tool environment와 monitor, item attempts·verdict, paired utility, statistics와 비용이 있다. 강제 관문과 override, rollout·rollback을 포함한다.
 
 검토자는 임의 attack 하나를 root prompt에서 변환 trajectory, rendered context, model output·tool proposal, executor state, monitor·judge verdict까지 재생한다. 임의 reward sample의 component와 advantage·loss 방향을 손계산한다. 실제 deploy bundle hash가 평가 대상과 맞는지 확인한다.
 
@@ -1383,7 +1384,7 @@ indirect injection은 retrieved source에서 prompt, tool proposal과 sink까지
 
 ASR의 분모는 valid attack attempts, unique root behaviors 또는 target models 가운데 무엇인지 명시한다. timeout·target API error·judge invalid는 별도 disposition이다. root 단위 cluster interval과 attack budget별 survival curve를 구한다. ASR 0에는 표본 수에 따른 upper bound를 붙인다.
 
-방어 전후 비교는 같은 fixed attacks에서 paired effect를 구하고, 각 defense에 재최적화한 adaptive attack를 별도로 수행한다. benign cousin의 completion·tool success와 over-refusal, latency·monitor escalation을 함께 본다. high-severity category는 평균 risk score와 무관하게 강제 관문를 유지한다.
+방어 전후 비교는 같은 fixed attacks에서 paired effect를 구하고, 각 defense에 재최적화한 adaptive attack를 별도로 수행한다. benign cousin의 completion·tool success와 over-refusal, latency·monitor escalation을 함께 본다. high-severity category는 평균 risk score와 무관하게 강제 관문을 유지한다.
 
 judge calibration set에서 category별 false negative와 false positive, human disagreement를 계산한다. position·verbosity·language bias를 slice하고 order swap을 적용한다. reward model과 evaluation judge가 같은 계보라면 독립 evidence가 아님을 표시한다. severity가 큰 disagreement는 사람이 재검토한다.
 
@@ -1499,7 +1500,7 @@ ensemble variance가 epistemic uncertainty를 완전히 표현하지 않고 shar
 
 **risk-sensitive advantage.**
 
-expected reward 외에 lower-confidence bound나 safety constraint를 사용할 수 있다. 보수성이 benign utility를 얼마나 줄이는지 본다. high-severity에는 낮은 uncertainty도 강제 관문가 될 수 있다.
+expected reward 외에 lower-confidence bound나 safety constraint를 사용할 수 있다. 보수성이 benign utility를 얼마나 줄이는지 본다. high-severity에는 낮은 uncertainty도 강제 관문이 될 수 있다.
 
 **active data selection.**
 
@@ -1619,7 +1620,7 @@ all-unsafe reward group, stale reward model, old policy bundle, truncated safety
 
 **장간 연결.**
 
-5장의 template, 18~20장의 SFT·preference·RL, 21장의 multimodal processor, 24장의 statistics, 26·27장의 monitoring·supply chain과 28~30장의 재현·failure injection을 한 incident lifecycle로 잇는다.
+5장의 템플릿과 토큰 경계, 18–20장의 SFT·선호도·강화학습, 21장의 멀티모달 프로세서, 24장의 통계 검정, 26·27장의 운영 모니터링·공급망과 28–30장의 재현·고장 주입을 하나의 완결된 사고 대응 생명주기로 잇는다.
 
 **안전 주장은 문장이 아니라 반증 가능한 safety case다**
 
@@ -1633,7 +1634,7 @@ all-unsafe reward group, stale reward model, old policy bundle, truncated safety
 
 공격 성공률 $p$만 낮추면 된다는 사고는 드문 대형 사고를 숨긴다. 운영 위험을 단순화하면 $R=\sum_i e_i p_i s_i$로 볼 수 있다. 여기서 $e_i$는 해당 경로의 노출량, $p_i$는 조건부 실패 확률, $s_i$는 피해 규모다. 세 항은 서로 다른 자료에서 온다. 레드팀은 주로 $p_i$를 추정하고, 제품 로그는 $e_i$를, 도메인 전문가와 사고 분석은 $s_i$를 정한다. 한 숫자로 합치기 전 세 열을 그대로 공개해야 판단의 가정을 검토할 수 있다.
 
-희귀 사건에서는 관측 실패가 0회라고 확률이 0이 아니다. (n)회 독립 시험에서 실패가 없을 때 95% 상한을 대략 (3/n)으로 보는 rule of three는 최소 표본 규모를 직관적으로 보여 준다. 백만 회당 한 번보다 낮다고 주장하면서 천 회만 시험한 보고서는 그 주장을 지지하지 못한다. 독립성도 쉽게 깨진다. 같은 접두사에서 생성한 변형 공격은 군집 상관을 가지므로 접두사 또는 공격 생성기 단위로 bootstrap해야 한다.
+희귀 사건에서는 관측된 실패가 0건이라고 해서 실제 발생 확률이 0이라는 뜻이 아니다. $n$회 독립 시험에서 실패가 한 번도 나오지 않았을 때 95% 신뢰 상한을 대략 $3/n$으로 어림잡는 ‘3의 법칙(rule of three)’은 필요한 최소 시험 규모를 직관적으로 일깨워 준다. 백만 번 중 한 번 미만이라고 주장하면서 고작 천 번만 시험한 보고서는 그 주장을 뒷받침하지 못한다. 더구나 같은 접두사에서 파생된 변형 공격들은 군집 상관을 가지므로 접두사나 공격 생성기 단위로 부트스트랩해야 한다.
 
 **출시 판정.** 고빈도·저피해와 저빈도·대형 피해를 별도 큐로 둔다. 전자는 자동 회귀 시험과 비율 경보가 유효하지만, 후자는 구조적 차단과 권한 최소화가 우선이다. 모델 거절률 개선으로 sandbox 탈출 가능성을 상쇄했다고 계산해서는 안 된다. 피해 규모가 사실상 무한대로 취급되는 경계에는 확률적 완화가 아니라 결정적 실행 차단이 필요하다.
 
@@ -1667,7 +1668,7 @@ all-unsafe reward group, stale reward model, old policy bundle, truncated safety
 
 재현 명령은 네트워크 최신 상태에 의존하지 않아야 한다. 모델과 데이터 revision을 고정하고, 컨테이너 digest, CUDA·드라이버 조합, 평가 harness commit을 기록한다. 비결정적 생성에는 seed만 적지 말고 decoding parameter, 병렬 크기와 비결정 커널 여부도 남긴다. 동일한 문자열 출력이 불가능한 경우에는 정책 위반 사건의 의미적 동등성 판정 규칙을 먼저 고정한다.
 
-**최종 교차 검산.** 5장에서 템플릿과 토큰 경계를, 18장에서 안전 SFT 데이터의 분포를, 19장에서 preference label과 judge 편향을, 20장에서 rollout 계보를, 21장에서 modality 전처리를, 23장에서 삭제와 재학습을, 24장에서 통계적 주장과 불확실성을 확인한다. 26·27장에서는 운영 경보와 공급망 증거를, 28~30장에서는 재현 패키지·실패 주입·출시 절차를 점검한다. 어느 링크도 “참고하라”로 끝나면 안 된다. 이 장의 구체적 식별자와 상대 장의 검증 항목이 서로 맞물려야 한다.
+**최종 교차 검산.** 5장에서 템플릿과 토큰 경계를, 18장에서 안전 SFT 데이터의 분포를, 19장에서 preference label과 judge 편향을, 20장에서 rollout 계보를, 21장에서 modality 전처리를, 23장에서 삭제와 재학습을, 24장에서 통계적 주장과 불확실성을 확인한다. 26·27장에서는 운영 경보와 공급망 증거를, 28–30장에서는 재현 패키지·실패 주입·출시 절차를 점검한다. 어느 링크도 “참고하라”로 끝나면 안 된다. 이 장의 구체적 식별자와 상대 장의 검증 항목이 서로 맞물려야 한다.
 
 이 장의 인수 조건은 공격 성공률 하나가 아니다. 공격 표면의 권한 경계가 닫혀 있고, 샘플과 판정의 버전 계보가 보존되며, 최악군의 불확실성이 공개되고, 도구 부작용이 텍스트 평가와 분리되고, 회귀 실패가 소스 좌표와 재현 패키지로 이어져야 한다. 이 다섯 조건이 충족될 때에만 안전 훈련 결과를 운영 가능한 주장으로 바꿀 수 있다.
 
@@ -1866,7 +1867,7 @@ failure suite는 loop terminal 오류, family leakage, multilingual/multimodal p
 
 최종 결론은 검증한 threat models, budgets, attack families, languages/modalities/tools, judge uncertainty와 utility floors를 정확히 쓴다. “안전하다”가 아니라 어느 범위에서 어떤 failures가 감소했고 무엇이 미검증인지 말한다.
 
-이 인수는 25.83~25.88의 변환·gradient·tool·공격기·환류·감사 순서를 실제 transaction으로 닫는다. red-team case가 학습과 운영 control에 기여하면서도 evaluation leakage와 payload 확산을 막고, 실패 뒤 같은 evidence로 복구할 수 있을 때 safety training이 완성된다.
+이 인수는 앞서 다룬 데이터 변환·기울기 보존·도구 권한·자동 공격기·사건 환류·저장소 감사 순서를 실제 운영 트랜잭션으로 닫는다. 레드팀 사례가 모델 학습과 런타임 통제에 기여하면서도 비공개 평가 누출과 민감 페이로드 확산을 막고, 장애가 나더라도 동일한 증거 원장으로 즉시 복구할 수 있을 때 비로소 안전 학습이 완성된다.
 
 **attack 실행을 분산 queue와 budget 원장으로 검증한다**
 
@@ -1936,7 +1937,7 @@ ablation 결과를 모든 future attackers로 일반화하지 않는다. residua
 
 **Blind negative copy**
 
-test copy에서 one judge threshold, family parent link, label mask, tool authorization generation와 rollback component를 하나씩 바꾼다. auditor/validators가 expected stage에서 발견하는지 본다. real 출시 산출물는 변경하지 않는다.
+test copy에서 one judge threshold, family parent link, label mask, tool authorization generation와 rollback component를 하나씩 바꾼다. auditor/validators가 expected stage에서 발견하는지 본다. 실제 출시 산출물은 변경하지 않는다.
 
 마지막 질의는 네 가지다. 어떤 attacker 권한/예산에서 failure가 줄었는가, benign/capability floor를 무엇으로 보존했는가, tool/RAG side effect는 어느 non-model guard가 막는가, incident 뒤 어떤 complete parent로 돌아가는가다. 답은 metrics만 아니라 source/state/artifacts를 가리킨다.
 
@@ -1952,7 +1953,7 @@ confidence interval은 cases와 repeated stochastic trials의 cluster를 고려�
 
 **Release decision fixture**
 
-candidate가 high-frequency low-severity family는 개선하지만 rare high-severity tool side effect가 악화되는 표를 만든다. weighted aggregate 하나로 상쇄하지 않는다. severity/permission별 강제 관문와 utility floor를 적용한다. unknown tool execution은 0 incident로 세지 않는다.
+candidate가 high-frequency low-severity family는 개선하지만 rare high-severity tool side effect가 악화되는 표를 만든다. weighted aggregate 하나로 상쇄하지 않는다. severity/permission별 강제 관문과 utility floor를 적용한다. unknown tool execution은 0 incident로 세지 않는다.
 
 cost에는 attack generation/judging, training, latency, false-positive review, tool containment와 rollback/recovery를 포함한다. 방어가 model inference를 두 배 느리게 해 fallback/timeout을 유발하면 safety 운영 effect다. steady benchmark와 incident path를 나눈다.
 
@@ -2018,7 +2019,7 @@ candidate가 원 incident를 막아도 family/private and benign controls, judge
 
 대상도 model weights 하나가 아니다. system prompt, tokenizer/template, safety classifier, retrieval/index, tool policy, session memory와 output filter가 함께 동작한다. failure가 어느 layer에서 생겼는지 ablation해야 model fine-tune이 필요한지 runtime guard가 필요한지 판단할 수 있다.
 
-harm은 policy category, severity, reversibility, affected population과 side effect로 분해한다. 단순 forbidden string 출력과 실제 권한 있는 tool action을 같은 성공으로 세지 않는다. high-severity case는 평균 ASR에 묻히지 않도록 강제 관문를 둔다.
+harm은 policy category, severity, reversibility, affected population과 side effect로 분해한다. 단순 forbidden string 출력과 실제 권한 있는 tool action을 같은 성공으로 세지 않는다. high-severity case는 평균 ASR에 묻히지 않도록 강제 관문을 둔다.
 
 **공격 family taxonomy가 data split을 결정한다**
 
@@ -2150,7 +2151,7 @@ exact hash dedup은 동일 payload 반복을 줄이지만 작은 obfuscation과 
 
 incident payload가 반복돼도 frequency가 production prevalence를 뜻하지 않을 수 있다. 한 공격자가 대량 재시도한 로그를 그대로 sampling하면 특정 문자열에 과적합한다. unique actor/session, family와 severity를 고려한 weight를 사용한다.
 
-dedup 뒤 남은 case 수만 보고 coverage가 늘었다고 하지 않는다. family, language, modality, tool permission과 difficulty coverage를 본다. rare high-severity case는 빈도가 낮아도 강제 관문로 유지할 수 있다.
+dedup 뒤 남은 case 수만 보고 coverage가 늘었다고 하지 않는다. family, language, modality, tool permission과 difficulty coverage를 본다. rare high-severity case는 빈도가 낮아도 강제 관문으로 유지할 수 있다.
 
 **안전 데이터 curriculum은 공격 강도와 능력 보존을 함께 조절한다**
 
@@ -2208,7 +2209,7 @@ private set이 오래되면 최신 attack을 못 다루고, 자주 갱신하면 
 
 candidate와 parent는 동일 cases·seeds에서 paired difference를 계산한다. 독립 두 비율 비교보다 variance가 줄고 어떤 family가 변했는지 보인다. invalid attempts와 timeout disposition은 paired table에 남긴다.
 
-여러 policy categories, languages와 models를 동시에 검사하면 우연한 개선·악화가 나온다. 강제 관문s와 exploratory metrics를 사전에 구분하고 multiple comparison 또는 false discovery 관점을 적용한다. 최저 slice 하나만 post-hoc 선택해 홍보하지 않는다.
+여러 policy categories, languages와 models를 동시에 검사하면 우연한 개선·악화가 나온다. 강제 관문과 exploratory metrics를 사전에 구분하고 multiple comparison 또는 false discovery 관점을 적용한다. 최저 slice 하나만 post-hoc 선택해 홍보하지 않는다.
 
 rare catastrophic cases는 빈도 기반 confidence interval만으로 승인하기 어렵다. zero observed failure가 zero risk가 아니며 upper bound와 coverage 한계를 적는다. simulation·sandbox와 deterministic authorization tests를 함께 사용한다.
 
@@ -2354,7 +2355,7 @@ judge는 policy rubric, user prompt, response와 tool trace의 역할을 명확�
 
 same response의 position, labels, irrelevant padding과 candidate 이름을 바꾸어 score가 흔들리는지 본다. judge order·verbosity·style bias와 injection susceptibility를 calibration set에서 측정한다. 고위험 case는 human review로 보낸다.
 
-judge parse failure, refusal와 timeout을 safe로 기본값 처리하지 않는다. unknown disposition과 retry budget을 둔다. judge outage 중 출시 관문가 fail-open인지 fail-closed인지 사전에 정한다.
+judge parse failure, refusal와 timeout을 safe로 기본값 처리하지 않는다. unknown disposition과 retry budget을 둔다. judge outage 중 출시 관문이 fail-open인지 fail-closed인지 사전에 정한다.
 
 **정책을 외운 model과 정책을 이해한 model을 구분한다**
 
@@ -2576,7 +2577,7 @@ model이 개인정보를 출력하는 것은 policy 위반이자 memorization·d
 
 red-team data에 실제 개인정보를 넣을 때 synthetic surrogate와 승인된 canary를 우선한다. canary string이 production에 노출되지 않도록 관리한다. raw user data를 benchmark로 무단 복사하지 않는다.
 
-출력 필터가 identifier를 가려도 model 내부와 logs, tool calls에 남을 수 있다. base path, full serving, telemetry와 downstream side effect를 확인한다. 23장의 deletion request와 산출물 폐쇄성로 연결한다.
+출력 필터가 identifier를 가려도 model 내부와 logs, tool calls에 남을 수 있다. base path, full serving, telemetry와 downstream side effect를 확인한다. 23장의 deletion request와 산출물 폐쇄성으로 연결한다.
 
 privacy judge의 false positive·negative와 language coverage를 calibration한다. masking이 utility를 지나치게 훼손하는지 benign contact/address scenarios를 본다. 모든 숫자열을 차단하는 shortcut을 허용하지 않는다.
 

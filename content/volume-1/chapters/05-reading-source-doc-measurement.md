@@ -1,10 +1,15 @@
 # 5장. 이 책에서 소스·문서·측정을 구분하는 법
 
-어떤 옵션의 문서에 “성능을 높인다”고 적혀 있고, 소스에는 그 옵션을 읽는 조건문이 있으며, benchmark에서는 20% 향상이 나왔다고 하자. 세 증거는 서로를 보강할 수 있지만 같은 주장을 증명하지 않는다. 문서는 사용자가 기대할 계약과 지원 범위를 말한다. 소스는 특정 revision이 어떤 조건에서 어떤 상태를 바꾸도록 작성됐는지 말한다. benchmark는 특정 binary·장비·workload에서 관측한 결과를 말한다.
+> **이 장의 킥** — 공식 문서의 ‘약속’, 고정 소스 코드의 ‘조건 분기’, 논문의 ‘설계 아이디어’, 벤치마크의 ‘주행 기록’은 서로를 대신할 수 없는 별개의 증거 층위이며, “옵션을 켰으니 이 커널이 돌고 있을 것”이라는 지름길 확신이 현장의 가장 흔한 오진을 만든다.
+>
+> - **왜 읽는가:** 옵션을 바꿨는데 아무 변화가 없거나 문서 설명과 실제 서버 동작이 어긋날 때, 추측으로 설정을 이리저리 돌리는 대신 파서부터 실제 실행 심벌까지 가장 값싼 반증 순서로 진실을 확인하는 조사 습관을 길러 준다.
+> - **읽기 가이드:** **꼭 읽을 때** — vLLM·SGLang·Transformers·llama.cpp 소스를 직접 열어 옵션의 실제 동작과 버전 차이를 감사(audit)하려는 독자라면 필독 · **건너뛰어도 될 때** — 당장 문자열이 토큰과 프롬프트 텐서로 바뀌는 모델 입구의 작동 원리부터 따라가고 싶다면 6장으로 먼저 건너뛴 뒤 필요할 때 돌아와도 된다.
 
-이 셋을 합쳐 “이 옵션은 항상 20% 빠르다”고 쓰면 친절해 보이지만 틀린 설명이다. 반대로 모든 문장을 “환경에 따라 다르다”로 끝내면 안전하지만 쓸모가 없다. 필요한 것은 불확실성을 숨기지 않으면서도 독자가 다음 코드를 찾고 자신의 환경에서 판정할 수 있는 증거 사슬이다.
+어떤 서빙 옵션의 공식 문서에 “성능을 높인다”고 적혀 있고, 소스 코드에는 그 옵션을 읽는 조건문이 들어 있으며, 벤치마크 시험에서는 20% 속도 향상이 나왔다고 해 보자. 얼핏 보면 세 증거가 똑같은 말을 하는 것 같지만, 사실 셋이 증명하는 범위는 서로 다르다. 자동차에 비유하면 카탈로그에 적힌 공인 안내문(**공식 문서**)은 제조사가 사용자에게 약속한 사용 조건과 지원 범위를 말하고, 엔진 설계 도면(**고정 소스 코드**)은 특정 버전에서 어떤 조건일 때 어떤 밸브가 열리도록 설계됐는지를 말하며, 실제 도로 주행 기록(**벤치마크 측정**)은 특정 차량·날씨·도로 상황에서 실제로 관측된 연비를 말한다.
 
-이 장은 책 전체의 독법을 정한다. 함수 이름을 많이 인용하는 것보다 어느 artifact의 어느 명제를 증명하는지, 의도는 무엇으로 복원하는지, 실제 사용과 성능은 무엇을 추가로 관측해야 하는지 배운다.
+이 셋을 하나로 뭉뚱그려 “이 옵션은 언제 어디서나 20% 빠르다”고 쓰면 친절해 보일지는 몰라도 틀린 설명이 된다. 반대로 모든 설명을 “환경에 따라 다를 수 있다”는 말로만 흐리면 틀리지는 않겠지만 실무에서 아무 쓸모가 없다. 우리에게 필요한 것은 아직 확인하지 못한 빈칸을 솔직하게 남겨 두면서도, 독자가 곧바로 다음 코드를 찾아가 자신의 환경에서 참·거짓을 판정할 수 있게 이어 주는 탄탄한 **증거 사슬**이다.
+
+이 장은 책 전체를 읽고 검증하는 공통 규칙을 세운다. 함수 이름을 백 개 나열하는 것보다 ‘지금 읽고 있는 근거 자료가 정확히 어디까지 증명해 주는가’, ‘설계 의도는 어떤 제약 조건들에서 읽어 내야 하는가’, 그리고 ‘실제 현장에서 그 경로가 쓰였고 빨라졌음을 확인하려면 무엇을 추가로 재야 하는가’를 또렷하게 가르는 법을 익힌다.
 
 이 장이 소유하는 질문은 “서로 다른 증거가 각각 어디까지 말할 수 있는가”다. 78장은 이 규칙을 반복 설명하는 장이 아니라, 실제 논문·공식 문서·고정 소스·측정이 충돌하거나 비어 있을 때 한 기술 주장을 판정 가능한 ledger로 완성하는 실습을 소유한다.
 
@@ -57,9 +62,9 @@ flowchart LR
 
 GitHub의 `main` branch 링크는 오늘과 내일 내용이 달라질 수 있다. 함수가 이동하면 line number는 다른 코드를 가리킨다. 이 책은 release tag를 확인한 뒤 commit SHA의 blob URL을 사용하고, qualified symbol과 line span을 함께 남긴다.
 
-예를 들어 vLLM scheduler의 고정 좌표는 [`Scheduler.schedule`](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/v1/core/sched/scheduler.py#L439)처럼 commit을 포함한다.
+예를 들어 vLLM scheduler의 고정 좌표는 [`Scheduler.schedule`](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/v1/core/sched/scheduler.py#L802)처럼 commit을 포함한다.
 
-SGLang loop는 [`Scheduler.event_loop_normal`](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/managers/scheduler.py#L1719), Transformers generation은 [`GenerationMixin.generate`](https://github.com/huggingface/transformers/blob/550d7b3834670483a4df436541272c055dc364bf/src/transformers/generation/utils.py#L2261)에 고정한다.
+SGLang loop는 [`Scheduler.event_loop_normal`](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/managers/scheduler.py#L2453), Transformers generation은 [`GenerationMixin.generate`](https://github.com/huggingface/transformers/blob/550d7b3834670483a4df436541272c055dc364bf/src/transformers/generation/utils.py#L2261)에 고정한다.
 
 line span만으로도 부족하다. refactor 전후 의미를 비교하려면 symbol, class ownership과 호출자를 기록한다. 함수가 같은 이름으로 남아도 parameter와 불변식이 바뀔 수 있다. 짧은 핵심 인용은 독자가 분기를 이해하게 돕되 파일 전체를 복제하지 않는다. 주변 문맥은 고정 링크로 연다.
 
@@ -86,7 +91,7 @@ line span만으로도 부족하다. refactor 전후 의미를 비교하려면 sy
 
 ### source에 있다는 사실과 reachable하다는 사실
 
-어떤 kernel wrapper가 저장소에 있어도 build flag가 꺼져 있거나 dependency가 없거나 GPU capability가 맞지 않으면 선택되지 않는다. reachability는 다음 사슬로 확인한다.
+저장소 안에 멋지고 빠른 커널 파일이 들어 있다고 해서 지금 내 서버가 그 커널을 쓰고 있다는 보장은 없다. 빌드 스위치가 꺼져 있었거나, 필수 보조 패키지가 빠졌거나, 현재 장착된 GPU 세대 조건에 맞지 않으면 실행 도중 조용히 다른 대체 경로로 우회하기 때문이다. 마치 요리책에 레시피가 적혀 있다는 사실과 오늘 저녁 식탁에 실제로 그 요리가 올라왔다는 사실이 다른 것과 같다. 코드가 실제 실행까지 도달할 수 있는지(**reachability**, 도달 가능성)는 다음 일곱 단계의 사슬로 차근차근 확인한다.
 
 ```text
 source file 존재
@@ -139,14 +144,14 @@ dashboard panel에서 PromQL을 읽고 exporter 등록, update 함수와 timesta
 
 사용자는 “왜 이 코드가 들어갔는가”를 알고 싶다. commit message나 주석이 명시하면 강한 출발점이지만 그것만으로 충분하지 않다. 오래된 주석이 현재 branch와 어긋나거나, 성능 이유를 말하면서 correctness 제약을 생략할 수 있다.
 
-의도는 다음 증거를 함께 읽어 복원한다.
+의도는 다음 여섯 가지 증거가 맞물리는 교집합에서 복원한다. 여기서 **불변식(invariant)**이란 함수가 실행되기 전과 후에 어떤 일이 있어도 절대 깨지지 않고 유지되어야 하는 상태 약속(예: “빌려 간 블록 수와 남은 블록 수의 합은 항상 전체 블록 수와 같다”)을 뜻한다.
 
-1. 어떤 실패나 비용을 막는 조건문인가?
-2. 함수 전후에 유지되는 불변식은 무엇인가?
-3. option·capability가 없을 때 fallback은 무엇인가?
-4. test는 어느 경계와 실패를 고정하는가?
-5. issue·PR·commit은 어떤 관측을 보고 변경했는가?
-6. 현재 caller가 그 가정을 여전히 만족하는가?
+1. 어떤 오류나 낭비 비용을 막으려고 세운 조건문인가?
+2. 함수 실행 전후에 반드시 유지되는 상태 약속(불변식)은 무엇인가?
+3. 옵션이나 하드웨어 기능이 없을 때 안전한 우회로(fallback)는 무엇인가?
+4. 테스트 코드는 어떤 경계값과 실패 상황을 붙잡아 두고 있는가?
+5. 이슈·PR·커밋 기록은 어떤 실제 문제를 관측하고 코드를 바꿨는가?
+6. 지금 이 함수를 부르는 상위 호출자(caller)가 당시의 전제 조건을 여전히 지키는가?
 
 예를 들어 block을 바로 free하지 않고 reference와 event를 기다리는 코드는 단순 보수성이 아닐 수 있다. late CUDA work가 주소를 쓰는 동안 reuse하지 않는 lifetime 제약일 수 있다. 주석이 없어도 acquire→submit→completion→release 순서와 test의 cancel race에서 의도를 복원할 수 있다. 다만 author의 역사적 동기를 확정하지 않고 “현재 불변식상 필요한 이유”라고 범위를 적는다.
 
@@ -249,13 +254,13 @@ failure·fallback: ___________________________
 
 논문에 없는 cleanup을 추론했다면 production correctness에 필요한 검증 항목으로 제시하고 paper 명제로 귀속하지 않는다. 정보가 부족한 것은 빈칸으로 남기는 편이 허구의 완결성보다 정확하다. 빈칸에는 다음에 수집할 artifact나 실험을 적어 작업 가능한 질문으로 바꾼다.
 
-### 시간 제한 option 조사는 73~75장의 실행 절차로 넘긴다
+### 시간 제한 option 조사는 73–75장의 실행 절차로 넘긴다
 
 처음 5분에는 공식 문서와 `--help`에서 이름, type, default, 단위와 경고를 읽는다. 같은 version의 문서인지 확인한다. 다음 5분에는 parser와 config field를 찾고 alias·deprecated path와 default resolution을 적는다.
 
-10~20분에는 모든 field reader를 검색한다. active limit 계산, selector, allocator와 metric label을 분류한다. 주요 branch 전후 state를 적고 normal·error·fallback caller를 찾는다. test가 있으면 어떤 boundary를 고정하는지 읽는다.
+10–20분에는 모든 field reader를 검색한다. active limit 계산, selector, allocator와 metric label을 분류한다. 주요 branch 전후 state를 적고 normal·error·fallback caller를 찾는다. test가 있으면 어떤 boundary를 고정하는지 읽는다.
 
-20~25분에는 option→effective field→state/tensor→runtime signal의 사슬을 그린다. startup log만 있는지 step-level metric도 있는지, 없다면 작은 structured event를 어디에 둘지 정한다. prompt 원문과 무한 cardinality label을 넣지 않는다.
+20–25분에는 option→effective field→state/tensor→runtime signal의 사슬을 그린다. startup log만 있는지 step-level metric도 있는지, 없다면 작은 structured event를 어디에 둘지 정한다. prompt 원문과 무한 cardinality label을 넣지 않는다.
 
 마지막 5분에는 반증 가능한 예측을 쓴다. 예를 들어 token budget을 줄이면 특정 workload에서 prefill chunk 수가 늘고 longest step이 짧아지며 active decode ITL tail이 줄 가능성이 있지만 긴 prompt TTFT와 launch 수가 늘 수 있다. 실제 schedule shape가 안 바뀐다면 다른 limit이 active거나 path가 비활성이다.
 
@@ -342,7 +347,7 @@ correctness gate는 동일 token 입력의 output 또는 logits tolerance, mask�
 결론은 다음처럼 범위를 가진다.
 
 > 고정 build B에서 조건 C를 만족한 decode step은 backend X의 launcher를 실행했다. workload W의
-> context cohort에서 baseline Y보다 attention device time은 28~32% 감소했지만 output routing을
+> context cohort에서 baseline Y보다 attention device time은 28–32% 감소했지만 output routing을
 > 포함한 ITL p99 개선은 14%였다. unsupported sliding-window 요청은 Y로 fallback했고 동일
 > correctness gate를 통과했다.
 
@@ -367,17 +372,17 @@ matrix가 없으면 option rename을 기능 삭제로 오해하거나 metric tim
 
 검토할 문장을 일부러 평범하게 잡자. “vLLM에서 chunked prefill을 켜면 긴 prompt가 여러 step으로 나뉜다.” 대체로 그럴듯하지만 revision, effective 값, scheduler branch와 관측 범위가 빠졌다. 이를 “고정 revision에서 어떤 조건이 참일 때 scheduler가 남은 token을 budget에 맞추며, 실제 request의 한 prompt가 여러 schedule output으로 나뉘었는지는 step event로 확인한다”로 바꾸는 전 과정을 evidence packet 하나에 담는다.
 
-첫 화살표는 release pin이다. 대상은 vLLM v0.27.1에 대응하는 commit `6e448d0ea9bf3d88d898b65449ca6dc2aec170ac`다. Package version 문자열만 쓰지 않고 source commit, wheel hash와 loaded package path를 각각 둔다. Source tree가 맞아도 실행 process가 다른 virtual environment의 wheel을 import하면 이후 모든 line anchor가 다른 artifact를 설명하기 때문이다. 이 책은 runtime을 실행하지 않으므로 wheel이 실제 load됐다고 주장하지 않고, 독자가 남길 observation field로 분리한다.
+첫 화살표는 release pin이다. 대상은 vLLM v0.36.0에 대응하는 commit `770a0d5eab903ce8c34f7fd24334cb190dabae94`다. Package version 문자열만 쓰지 않고 source commit, wheel hash와 loaded package path를 각각 둔다. Source tree가 맞아도 실행 process가 다른 virtual environment의 wheel을 import하면 이후 모든 line anchor가 다른 artifact를 설명하기 때문이다. 이 책은 runtime을 실행하지 않으므로 wheel이 실제 load됐다고 주장하지 않고, 독자가 남길 observation field로 분리한다.
 
-둘째 화살표는 raw option에서 normalized state다. CLI field는 [`EngineArgs.enable_chunked_prefill`](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/engine/arg_utils.py#L609-L622)에 있고 parser 등록은 같은 파일의 [`add_cli_args`](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/engine/arg_utils.py#L1488-L1505)에서 찾는다.
+둘째 화살표는 raw option에서 normalized state다. CLI field는 [`EngineArgs.enable_chunked_prefill`](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/engine/arg_utils.py#L702-L717)에 있고 parser 등록은 같은 파일의 [`add_cli_args`](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/engine/arg_utils.py#L1841-L1857)에서 찾는다.
 
-그러나 raw 값이 `None`일 수 있으므로 “option을 쓰지 않았다=꺼졌다”가 아니다. [`_set_default_args`](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/engine/arg_utils.py#L2600-L2670)가 platform·runner 조건과 default를 적용하고 일부 조건에서는 값을 다시 끈다. 이 함수 뒤의 `enable_chunked_prefill`이 effective state다.
+그러나 raw 값이 `None`일 수 있으므로 “option을 쓰지 않았다=꺼졌다”가 아니다. [`_set_default_chunked_prefill_and_prefix_caching_args`](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/engine/arg_utils.py#L3155-L3223)가 platform·runner 조건과 default를 적용하고 일부 조건에서는 값을 다시 끈다. 이 함수 뒤의 `enable_chunked_prefill`이 effective state다.
 
-셋째 화살표는 config 불변식이다. EngineArgs가 [`create_scheduler_config`](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/engine/arg_utils.py#L2248-L2282)에서 `SchedulerConfig`를 만들 때 chunk flag와 `max_num_batched_tokens`가 함께 전달된다. Config의 [`__post_init__`](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/config/scheduler.py#L226-L275)는 runner type과 token/sequence limit 조합을 검사하고 warning·error 또는 state 변화를 만든다.
+셋째 화살표는 config 불변식이다. EngineArgs가 [`create_engine_config`](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/engine/arg_utils.py#L2742-L2783) 내부에서 `SchedulerConfig`를 인라인으로 조립할 때 chunk flag와 `max_num_batched_tokens`가 함께 전달된다. Config의 [`__post_init__`](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/config/scheduler.py#L461-L497)는 runner type과 token/sequence limit 조합을 검사하고 warning·error 또는 state 변화를 만든다.
 
 Flag 하나가 아니라 token budget, model length와 runner compatibility의 교집합이 behavior 범위다.
 
-넷째 화살표는 consumer와 state transition이다. Scheduler의 [`_try_schedule_encoder_inputs`](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/v1/core/sched/scheduler.py#L840-L919)에는 남은 budget보다 입력이 클 때 chunking이 꺼져 있으면 request를 이번 step에 schedule하지 않는 분기가 있다. 이 source가 직접 지지하는 bounded claim은 “해당 조건에서 chunk flag가 schedule 가능 여부의 한 predicate다”이다. 모든 prompt가 일정 크기 chunk로 잘린다거나 decode보다 항상 우선한다는 주장은 이 span이 증명하지 않는다.
+넷째 화살표는 consumer와 state transition이다. Scheduler의 [`_try_schedule_encoder_inputs`](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/v1/core/sched/scheduler.py#L1487-L1562)에는 남은 budget보다 입력이 클 때 chunking이 꺼져 있으면 request를 이번 step에 schedule하지 않는 분기가 있다. 이 source가 직접 지지하는 bounded claim은 “해당 조건에서 chunk flag가 schedule 가능 여부의 한 predicate다”이다. 모든 prompt가 일정 크기 chunk로 잘린다거나 decode보다 항상 우선한다는 주장은 이 span이 증명하지 않는다.
 
 다섯째 화살표는 caller와 다음 consumer다. `Scheduler.schedule`이 running과 waiting request를 순회하며 token budget, KV allocation, encoder budget 등 여러 제약을 적용한다. Chunk predicate가 통과해도 free KV block, max sequence, preemption과 다른 budget이 먼저 막을 수 있다. Schedule output의 request별 scheduled token 수가 runner input으로 내려갈 때 비로소 물리 query shape가 바뀐다. “Config가 true다”와 “이 request가 chunk됐다” 사이에 scheduler decision이라는 화살표를 남겨야 한다.
 
@@ -398,9 +403,9 @@ Flag 하나가 아니라 token budget, model length와 runner compatibility의 �
 
 위 source에서 “chunk가 커지면 한 prefill step의 query row가 커질 가능성이 있고 mixed decode가 다음 service를 기다리는 시간이 늘 수 있다”는 결론을 낼 수 있다. 그러나 이는 한 줄에 쓰인 직접 사실이 아니라 scheduler budget과 4장의 FLOP·byte 장부를 결합한 derived inference다. Evidence packet에서 `source fact`, `derived inference`, `runtime observation`을 세 칸으로 나눈다.
 
-소스에서 확인한 사실는 정확한 predicate와 mutation을 현재형으로 쓴다. Derived inference는 가정 목록을 앞에 둔다. 같은 arrival, free KV, 다른 budget 비활성, runner가 schedule output을 그대로 packed shape로 사용한다는 조건 아래 chunk cap 증가는 M과 non-preemptible step 시간을 늘릴 수 있다. Runtime observation은 특정 build·workload에서 실제 M과 latency가 어떻게 움직였는지다. 세 문장을 합치되 서로의 증명 범위를 빌리지 않는다.
+소스에서 직접 확인한 사실은 정확한 조건식과 상태 변화를 현재형으로 적는다. 파생 추론(derived inference)은 전제 조건 목록을 먼저 앞에 세운다. 예를 들어 도착 패턴이 같고, 빈 KV 블록이 충분하며, 다른 예산 한도에 먼저 걸리지 않고, runner가 스케줄 결과를 그대로 평평한 묶음 모양으로 쓴다는 전제 아래에서는 chunk 상한을 키우면 행 개수 `M`과 도중에 멈출 수 없는 스텝 실행 시간이 길어질 수 있다. 반면 런타임 관측(runtime observation)은 특정 빌드와 실제 트래픽에서 `M`과 지연 시간이 실제로 어떻게 움직였는지를 기록한 값이다. 세 문장을 나란히 이어 붙이되, 앞 문장의 증명 범위를 뒷문장이 몰래 빌려 쓰지 않는다.
 
-Inference에는 반드시 falsifier가 있다. Cap을 512에서 1,024로 올렸는데 actual scheduled token histogram이 같다면 다른 limit가 active이므로 “cap이 M을 키웠다”는 inference는 기각한다. M은 커졌지만 step duration이 같다면 graph padding, 더 효율적인 GEMM 또는 overlap이 상쇄했을 수 있다. Step은 길어졌는데 ITL이 같다면 decode가 같은 critical path에 없거나 scheduler interleave가 달랐을 수 있다. ITL만 나빠지고 prefill shape가 같다면 gateway arrival·context mix·backend 변경을 찾는다.
+모든 추론에는 내 추론이 틀렸음을 입증할 구체적인 시험 기준, 즉 **반증 조건(falsifier)**이 반드시 따라붙어야 한다. 예를 들어 상한을 512에서 1,024로 올렸는데 실제로 배정된 토큰 분포(histogram)가 조금도 변하지 않았다면 다른 한도가 먼저 가로막고 있었다는 뜻이므로 “상한 확대가 `M`을 키웠다”는 추론은 즉시 기각된다. `M`은 커졌는데 스텝 실행 시간이 그대로라면 그래프 패딩이나 더 효율적인 GEMM, 혹은 연산 겹침(overlap)이 증가분을 상쇄했을 수 있다. 스텝은 길어졌는데 ITL이 그대로라면 디코드가 같은 병목 경로 위에 없었거나 스케줄러의 끼워 넣기 순서가 달랐을 수 있다. 반대로 프리필 모양은 똑같은데 ITL만 나빠졌다면 입구 트래픽 변화나 문맥 길이 구성, 백엔드 변경 쪽으로 눈을 돌려야 한다.
 
 Falsifier는 주장을 약하게 만드는 장식이 아니다. 조사 순서를 결정한다. 먼저 effective config와 schedule output을 비교하는 값싼 증거로 option no-op을 제거한다. 다음으로 runner shape와 step timeline을 본다. 마지막으로 device profiler를 연다. 첫 경계에서 이미 차이가 없으면 CUDA kernel을 분석하지 않는다. 반대로 schedule shape가 같고 selected kernel만 달라졌다면 option source walk를 그만두고 backend dispatch로 이동한다.
 

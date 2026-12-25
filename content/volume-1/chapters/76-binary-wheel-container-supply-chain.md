@@ -1,74 +1,90 @@
 # 76장. 같은 이미지인데 왜 다른 코드를 실행했나: 바이너리에서 GPU까지 배포 폐쇄성을 증명하기
 
-S76 사건은 모순처럼 시작했다. 승인 시스템에는 같은 image digest가 기록돼 있었고 모든 replica가 같은 Python package
-version을 출력했다. 그런데 일부 node에서만 attention extension이 탈락하고 느린 fallback이 선택됐다. 재배포해도 node
-pool에 따라 증상이 갈렸다. “같은 image면 같은 실행”이라는 전제가 틀렸지만, 어느 범위까지 틀렸는지는 아무도 설명하지
-못했다.
+> **이 장의 킥** — 두 컨테이너의 이미지 해시 지문과 `pip list` 버전 숫자가 글자 하나까지 똑같아도, 컨테이너 바깥에서 끼어드는 초기화 다운로드·호스트 드라이버 마운트·공유 즉석 컴파일(JIT) 캐시 세 군데 중 하나만 열려 있으면 런타임에는 전혀 다른 `.so` 기계어 커널이 실행된다.
+>
+> - **왜 읽는가:** "어제 승인한 그 이미지 그대로 배포했는데 왜 새로 증설한 서버군에서만 최적화 커널이 탈락하고 지연 시간이 40%나 튀는가?"라는 유령 같은 운영 장애를 끝내고, 소스 코드부터 파이썬 휠(wheel)·내장 탐색 경로(`RPATH`)·컨테이너 적층 겹·GPU 실행 경로까지 빈틈없이 잠그는 공급망 검증 체계를 세우기 위해서다.
+> - **읽기 가이드:** **꼭 읽을 때** — 서버마다 성능이나 커널 선택이 갈리는 환경 불일치(drift) 사고를 겪고 있거나, 컨테이너 반입 심사(admission)와 원상 복구 묶음을 설계해야 할 때 정독한다 · **건너뛰어도 될 때** — 이미 배포 신원의 다섯 계층을 이해하고 있어 당장 현장에서 쓸 서명된 배포 명세서 양식과 역방향 점검표만 급하다면 76.14절로 바로 건너뛰어도 좋다.
 
-조사에서 세 mutable input이 드러났다. 한 node pool은 host-mounted driver library 경로가 달랐다. Init 단계는 network
-index에서 optional wheel을 다시 설치했다. 여러 release가 release·toolkit·SM 구분 없이 같은 writable JIT cache를 썼다.
-Image digest는 거짓이 아니었다. 다만 image 밖에서 실행을 결정한 bytes와 capability가 배포 identity에서 빠져 있었다.
+이 장의 중심 사건인 `S76`은 마치 마술 같은 모순에서 시작됐다. 배포 승인 기록장에는 모든 서버에 똑같은 컨테이너 이미지 지문(해시 다이제스트)이 찍혀 있었고, 실행 중인 모든 복제본(레플리카)이 토씨 하나 다르지 않은 파이썬 패키지 버전 번호를 출력했다. 그런데 유독 일부 서버군에서만 핵심 어텐션 확장 모듈이 탈락하고 느린 기본 우회 경로(fallback)가 선택됐다. 이미지를 다시 내려받아 재배포해도 서버군에 따라 증상이 두 갈래로 갈렸다. "같은 컨테이너 이미지면 당연히 같은 기계어 코드를 실행한다"는 굳은 믿음이 깨졌지만, 도대체 어디서부터 무엇이 달라졌는지는 아무도 설명하지 못했다.
 
-이 장은 package 설치 안내서가 아니다. 승인한 source에서 실제 GPU path까지
-`source→resolution→build→native payload→wheel→image→runtime loader→device capability→effective backend`를 digest와
-predicate로 잇는다. 이름·version·digest·provenance·signature·runtime evidence를 가르고, drift의 최초 경계와 안전한
-rollback set을 독자가 직접 만들게 한다.
+정밀 조사 끝에 컨테이너 이미지 바깥에서 슬그머니 끼어든 세 가지 가변 입력(mutable input)이 모습을 드러냈다. 첫째, 한쪽 서버군은 호스트 운영체제에서 마운트해 넣어 준 드라이버 라이브러리 경로가 달랐다. 둘째, 파드가 켜질 때 먼저 도는 초기화(init) 단계가 네트워크 패키지 저장소에서 선택적 파이썬 휠(wheel, 미리 구워 묶은 파이썬 배포 꾸러미)을 실시간으로 다시 내려받아 깔고 있었다. 셋째, 서로 다른 배포판들이 배포 세대·툴킷 버전·GPU 아키텍처(`SM`) 구분도 없이 쓰기 가능한 하나의 공유 즉석 컴파일(JIT) 캐시 폴더를 함께 쓰고 있었다. 컨테이너 이미지 지문은 거짓말을 하지 않았다. 다만 이미지 바깥에서 실제 실행 프로그램을 결정지은 바이트 덩어리와 하드웨어 조건이 우리의 '배포 신원(deployment identity)' 장부에서 통째로 빠져 있었을 뿐이다.
 
-첫 독자는 76.1의 identity 층, 76.4~76.8의 wheel→image→loader→JIT drift와 76.12의 rollback만 따라가면
-S76을 이해할 수 있다. 76.2~76.3은 build를 감사할 때, 76.9~76.11은 fleet admission을 설계할 때
-돌아오는 응용편이다. 76.13의 YAML과 여덟 사건표는 선형 tutorial이 아니라 실제 검토용 reference다.
-Package·digest·build ID를 처음부터 모두 외우지 않는 이유는 간단하다. 독자가 먼저 알아야 할 것은
-“어느 immutable subject 뒤에 어떤 mutable owner가 붙어 effective GPU path를 바꿨는가”이며, 좌표는 그
-first drift를 증명할 때만 가치가 있기 때문이다.
+수백 명의 손님에게 똑같은 요리를 내야 하는 대형 주방 두 곳을 떠올려 보자. 본사 공장에서 밀봉해 보낸 밀키트 상자의 출고 봉인 스티커(컨테이너 이미지 지문)와 겉면의 조리법 이름(패키지 버전)이 두 주방에서 완전히 똑같더라도, 한쪽 주방에서 상자를 연 뒤 동네 마트에서 방금 사 온 다른 브랜드 향신료를 추가로 붓거나(초기화 단계 네트워크 재설치), 주방 선반에 이미 놓여 있던 다른 육수 통을 쓰거나(호스트 드라이버 마운트), 어제 다른 메뉴를 만들다 남겨 둔 공용 양념통을 이름표도 확인하지 않고 퍼 넣는다면(공유 JIT 캐시) 손님 식탁에는 전혀 다른 음식이 올라갈 수밖에 없다.
 
-**현장 사건: 같은 이미지에서 다른 wheel·JIT·kernel이 실행됐다.**
+따라서 이 장은 단순한 패키지 설치 안내서가 아니다. 우리가 승인한 원본 소스 코드에서 실제 GPU 연산 경로에 이르기까지 `소스 코드 → 의존성 해결 → 빌드 → 네이티브 기계어 부품 → 파이썬 휠 → 컨테이너 이미지 → 동적 로더 → 장치 지원 능력 → 실제 선택된 백엔드`로 이어지는 긴 사슬을 해시 지문과 판별 조건식(predicate)으로 단단히 묶는 방법을 다룬다. 패키지 이름·버전 번호·해시 지문·출처 이력(provenance)·전자 서명·실행 시점 관측 증거의 역할을 칼같이 가르고, 불일치(drift)가 처음 시작된 경계와 안전한 원상 복구 묶음을 독자가 직접 설계할 수 있게 돕는다.
 
+처음 읽는 독자는 76.1절의 배포 신원 다섯 계층, 76.4–76.8절의 `휠 → 이미지 → 동적 로더 → JIT 캐시` 불일치 추적, 그리고 76.12절의 원상 복구 설계만 먼저 따라가도 `S76` 사건의 전모를 명쾌하게 이해할 수 있다. 76.2–76.3절은 빌드 파이프라인을 감사할 때, 76.9–76.11절은 운영 서버군 반입 심사(fleet admission)를 설계할 때 다시 펼쳐 보는 응용편이며, 76.13–76.14절의 YAML 양식과 여덟 가지 사건 역색인표는 실무 검토 현장에서 옆에 두고 쓰는 참고 도감이다. 패키지 이름이나 해시값, 빌드 ID를 처음부터 외울 필요가 없는 까닭은 간단하다. 먼저 붙잡아야 할 핵심은 **"바뀌지 않게 봉인한 산출물 뒤에 어떤 가변 요소가 달라붙어 실제 GPU 실행 경로를 틀어 놓았는가"**이며, 세부 좌표는 그 최초의 갈림길을 증명할 때 비로소 빛을 발하기 때문이다.
 
-**증상에서 시작하되 package version을 원인으로 착각하지 않는다.**
+**현장 사건 해부: 같은 이미지에서 서로 다른 휠·JIT·커널이 실행됐다.**
 
-월요일 배포 R18은 동일한 release workflow에서 한 번 만들어졌고 운영 화면에는 모든 pod가 `serve:2026.08.18`을 실행한다고 표시됐다. Python에서 조회한 serving package와 attention extension의 version도 각각 같았다. 그런데 새 node pool B에서는 long-context prefill의 p99가 기존 pool A보다 41% 느렸고 profiler의 kernel name은 generic attention으로 보였다. Error rate와 최종 token sample은 같았다. 팀의 첫 설명은 “새 GPU의 clock이 덜 올라왔다”였지만, 이 설명은 왜 특정 backend만 탈락했는지 예측하지 못했다.
+**증상에서 출발하되 패키지 버전 번호를 원인으로 착각하지 않는다.**
 
-조사자는 먼저 증상을 세 문장으로 분리한다. 관측은 `pool B에서 long-context prefill만 느리다`, 실행 가설은 `optimized kernel이 선택되지 않았다`, 공급망 가설은 `같다고 승인한 build identity 아래 실제 native/device payload가 갈렸다`다. 아직 원인은 아니다. 짧은 prompt와 decode가 정상이라는 사실은 장애가 없다는 뜻이 아니라, 문제 path를 여는 shape predicate가 좁다는 뜻이다. 따라서 비교 workload는 model, tokenized input, batch composition, cache state와 graph mode를 맞추고 optimized backend가 선택돼야 하는 boundary shape를 포함한다.
+월요일 정기 배포판인 `R18`은 단일 자동화 워크플로에서 딱 한 번 빌드되었고, 운영 상황판에는 모든 파드가 `serve:2026.08.18`을 실행 중이라고 찍혀 있었다. 파이썬 내부에서 조회한 서빙 본체 패키지와 어텐션 확장 모듈의 버전 문자열도 모든 서버에서 일치했다. 그런데 새로 증설한 서버군 B에서는 긴 문맥 사전 채우기(long-context prefill)의 상위 99% 지연 시간(`p99`)이 기존 서버군 A보다 41%나 느렸고, 프로파일러를 열어 보니 최적화된 전용 커널 대신 느린 범용(generic) 어텐션 커널이 돌고 있었다. 오류 발생률과 최종 생성된 토큰 표본은 양쪽이 똑같았다. 운영팀의 첫 추측은 "새 서버 GPU들의 작동 클록이 덜 올라왔다"는 것이었지만, 클록 속도 저하만으로는 왜 특정 연산 백엔드 자체가 아예 탈락했는지 설명할 길이 없었다.
 
-첫 표에는 선언값과 관측값을 나란히 놓는다. 두 pod의 tag는 같았지만 registry에서 해석한 child manifest digest를 비교하니 A와 B 모두 `sha256:I18`이었다. Pod status의 image ID와 runtime이 pull한 manifest도 일치했다. 이 증거는 “서로 다른 tag 대상” 가설을 닫지만 host mount, init 변경과 JIT artifact까지 같다고 말하지 않는다. 다음으로 image config의 entrypoint와 environment, layer digest를 확인한 뒤 container가 시작한 이후 root와 mount를 별도로 조사한다.
+조사자는 먼저 엉킨 실타래를 세 개의 명확한 문장으로 쪼갠다.
+- **관측 사실:** `서버군 B에서 긴 문맥 사전 채우기 구간만 유독 느리다.`
+- **실행 가설:** `최적화 커널이 선택되지 않고 우회 경로로 빠졌다.`
+- **공급망 가설:** `똑같다고 승인한 빌드 신원 아래에서 실제 네이티브·GPU 기계어 부품이 두 갈래로 갈렸다.`
 
-두 pod에서 `importlib.metadata.distribution()`으로 distribution name, version, files와 `direct_url.json` 존재 여부를 읽었다. Version은 같았지만 이것만으로 archive가 같다고 판정하지 않았다. 설치된 `.dist-info/RECORD`와 wheel archive digest, native member digest를 manifest에 연결했다. 여기서 A의 extension `.so` digest는 `N18a`, B는 `N18b`였다. 첫 byte divergence가 확인됐다. “이미지가 같고 package version도 같으므로 build가 같다”는 문장은 이 지점에서 공식적으로 폐기된다.
+아직 어느 것도 확정된 원인은 아니다. 짧은 질문과 디코딩 단계가 멀쩡하다는 사실은 장애가 없다는 뜻이 아니라, 문제 경로를 깨우는 텐서 모양 조건식이 그만큼 좁다는 뜻이다. 따라서 대조 실험에 쓸 작업 부하는 모델, 토큰화된 입력, 배치 구성, 캐시 상태, 그래프 모드를 양쪽에서 똑같이 맞추고 반드시 최적화 백엔드가 선택되어야만 하는 경계 모양을 포함해야 한다.
 
-**관측을 한 단계씩 좁혀 실제 binary가 바뀐 경계를 찾는다.**
+첫 번째 조사표에는 '선언된 약속값'과 '실제 관측값'을 나란히 올려놓는다. 두 파드에 붙은 이미지 태그는 같았지만 태그만 믿지 않고 컨테이너 저장소(레지스트리)가 실제로 해석해 준 플랫폼별 하위 명세서(child manifest) 지문을 대조해 보니 A와 B 모두 `sha256:I18`로 완전히 같았다. 파드 상태에 찍힌 이미지 ID와 컨테이너 런타임이 내려받은 명세서도 일치했다. 이 증거 하나로 "같은 태그가 서로 다른 이미지를 가리켰다"는 가설은 깔끔하게 기각된다. 하지만 이것만으로는 호스트 마운트, 초기화 단계 파일 변경, JIT 산출물까지 같다는 보장이 없다. 다음 단계로 이미지 설정에 적힌 시작 명령(entrypoint)과 환경 변수, 컨테이너 적층 겹(layer) 지문을 확인한 뒤, 컨테이너가 실제로 켜진 이후의 최종 루트 파일 시스템과 마운트 목록을 따로 들여다본다.
 
-왜 같은 image 안의 파일이 달라졌을까. Layer inventory의 extension member는 `N18a`였으므로 registry artifact 자체는 A와 같았다. B의 final root에서만 `N18b`가 나타났다. Pod lifecycle을 시간순으로 펼치자 init container가 `/opt/extensions`에 writable volume을 mount하고 `pip install --upgrade attention-ext==X.Y`를 실행했다. Internal index는 같은 version 문자열의 wheel을 며칠 뒤 다시 게시했고, hash pin이 없던 resolver가 B의 늦은 시작 시각에 새 wheel을 받았다. A는 volume에 남은 이전 wheel을 사용했다. Source commit과 workflow run은 같다는 release 기록이 사실이어도, B가 실행한 wheel은 그 workflow output이 아니었다.
+두 파드 안에서 파이썬 표준 `importlib.metadata.distribution()`을 호출해 패키지 이름, 버전, 설치 파일 목록, `direct_url.json` 유무를 읽어 냈다. 버전 문자열은 똑같았지만 그것만 보고 원본 압축 파일까지 같다고 넘겨짚지 않았다. 설치된 `.dist-info/RECORD` 기록과 원본 휠 지문, 그리고 실제 디스크에 풀린 네이티브 `.so` 파일의 해시 지문을 명세서에 이어 붙였다. 바로 여기서 결정적인 단서가 잡혔다! 서버군 A의 확장 모듈 `.so` 파일 지문은 `N18a`였는데, 서버군 B의 같은 경로 파일 지문은 `N18b`였다. **최초의 바이트 분기(first byte divergence)**가 포착된 순간이다. "이미지가 같고 패키지 버전도 같으니 실행 바이너리도 같다"는 통념은 이 지점에서 공식 폐기되었다.
 
-이제 원인을 `pip가 이상했다`로 끝내지 않는다. 최초 통제 실패는 admission 중 network resolution을 허용하면서 expected archive digest를 지정하지 않은 것이다. 두 번째 실패는 final-root manifest가 image layer가 아니라 변경 뒤 filesystem을 검사하지 않은 것이다. 세 번째 실패는 backend readiness가 Python import 성공만 확인하고 native payload target과 selected operator를 확인하지 않은 것이다. 같은 사건에 세 control gap이 있었으므로 wheel을 다시 설치하는 임시 조치만으로 재발이 닫히지 않는다.
+**관측 범위를 한 걸음씩 좁혀 실제로 바이너리가 바꿔치기된 경계를 찾는다.**
 
-ELF 경계를 읽으면 성능 차이가 어떻게 생겼는지 설명할 수 있다. 설치된 extension 경로를 출발점으로 ELF dynamic section의 `NEEDED`, `RPATH`와 `RUNPATH`를 수집하고, 실제 process mapping에서 loader가 선택한 절대 경로를 확인한다. `ldd` 한 번의 출력은 조사 shell의 environment를 반영할 수 있으므로 실행 중 process의 mapping과 loader diagnostic을 함께 보존한다. A의 `N18a`는 image 안의 CUDA runtime dependency와 SM90 cubin을 가졌지만, B의 `N18b`는 build farm의 기본 target 때문에 SM80 cubin과 PTX만 포함했다. Basename과 SONAME은 같아도 device payload가 달랐다.
+도대체 왜 똑같은 컨테이너 이미지에서 출발했는데 안의 파일이 달라졌을까? 원본 이미지 적층 겹 목록을 뒤져 보니 그 안에 들어 있던 확장 모듈은 분명 `N18a`였다. 즉 저장소에서 내려받은 원본 컨테이너 자체는 A와 B가 똑같았고, 오직 B의 최종 실행 파일 시스템에서만 `N18b`가 튀어나온 것이다.
 
-B의 SM90에서는 native cubin이 없어 PTX JIT 가능성을 검사했다. 공식 CUDA compatibility 문서가 허용 가능성을 설명해도 실제 PTX ISA, driver와 JIT policy의 조합을 대신 검증하지 않는다. B node의 driver는 해당 PTX를 처리할 수 있었지만 운영 정책이 첫 요청 JIT를 막았고 selector는 generic framework path로 내려갔다. 따라서 `optimized extension import 성공`, `CUDA available`, `GPU architecture SM90` 세 관측이 모두 참인 상태에서도 optimized kernel은 실행되지 않았다. 실제 loaded kernel provenance는 extension path·digest, embedded code target, JIT disposition과 request별 selected backend가 합쳐져야 완성된다.
+파드의 탄생 과정을 시간순으로 펼쳐 보자 범인이 드러났다. 본 컨테이너가 뜨기 직전에 실행되는 초기화 컨테이너(init container)가 `/opt/extensions` 경로에 쓰기 가능한 볼륨을 마운트한 뒤 `pip install --upgrade attention-ext==X.Y` 명령을 돌리고 있었다. 사내 패키지 저장소(internal index)에는 며칠 뒤 누군가 똑같은 버전 번호(`X.Y`)로 다시 빌드한 새 휠을 덮어써 올려 두었고, 해시 지문 고정(`--require-hashes`)이 없던 패키지 해결기는 뒤늦게 증설되어 켜진 서버군 B에 새로 올라온 휠을 내려받아 깔아 버렸다. 반면 일찍 켜졌던 서버군 A는 볼륨에 이미 깔려 있던 예전 휠을 그대로 쓰고 있었다. 소스 커밋과 배포 워크플로 실행 번호가 하나였다는 배포 기록 자체는 참이었지만, 정작 서버군 B가 실행한 휠은 그 승인된 워크플로에서 나온 산출물이 아니었던 셈이다.
 
-조사의 분기표는 짧고 명확하다. Image child가 다르면 registry promotion과 tag resolution으로 돌아간다. Image는 같지만 final root가 다르면 init·mount·writable layer를 본다. Native file도 같지만 mapping이 다르면 RPATH/RUNPATH, environment와 host driver/plugin mount를 본다. Mapping까지 같고 device code가 다르면 fatbinary extraction과 JIT cache를 본다. 이 모두가 같은데 backend만 다르면 device capability, request shape와 selector predicate로 넘어간다. 각 `same`에는 비교한 digest scope와 process generation을 적는다.
+여기서 원인을 "그날 `pip` 동작이 좀 이상했다"로 어물쩍 덮으면 안 된다. 이번 사고에는 세 겹의 통제 구멍이 뚫려 있었다.
+1. **첫 번째 통제 실패:** 운영 서버 반입 도중 외부 네트워크 패키지 조회를 허용하면서 기대하는 압축 파일 해시 지문을 못 박지 않았다.
+2. **두 번째 통제 실패:** 준비 완료 점검기가 원본 이미지 적층 겹만 믿었을 뿐, 초기화 변경이 끝난 뒤의 **최종 루트 파일 시스템(final root)**을 검사하지 않았다.
+3. **세 번째 통제 실패:** 백엔드 준비 점검이 파이썬 `import` 성공 여부만 보았을 뿐, 네이티브 부품의 내장 GPU 목표 아키텍처와 실제 선택된 연산자를 확인하지 않았다.
 
-**수정 검증은 파일 복구와 실행 경로 복구를 따로 증명한다.**
+한 사건 안에 세 가지 통제 공백이 겹쳐 있었으므로 수동으로 휠을 다시 깔아 주는 응급처치만으로는 재발을 막을 수 없다.
 
-Containment는 B pool의 신규 admission을 멈추고 R18의 승인 wheel `W18/N18a`를 content-addressed store에서 복원하는 것이다. 공유 writable extension volume은 격리하고, 이미 시작한 request는 generation별로 drain한다. 단순히 A의 volume을 B에 복사하지 않는다. 그 volume의 provenance와 completeness가 검증되지 않았고 stale JIT·partial install까지 옮길 수 있기 때문이다. 복원 대상은 provenance statement가 가리키는 exact wheel subject와 검증된 image child다.
+이어서 ELF 기계어 경계를 해부해 보면 왜 41%의 성능 저하가 생겼는지 인과 사슬이 끝까지 맞춰진다. 설치된 확장 모듈 경로에서 출발해 ELF 동적 섹션의 필수 라이브러리(`NEEDED`), 내장 탐색 경로(`RPATH`/`RUNPATH`)를 뽑고, 실제 실행 중인 프로세스의 메모리 지도(`/proc/<pid>/maps`)에서 로더가 최종 선택한 절대 경로를 확인한다(조사자가 별도 셸에서 친 `ldd` 한 줄은 그 셸의 환경 변수를 반영해 실행 중 프로세스와 다른 결과를 보여 줄 수 있으므로 반드시 실제 프로세스 매핑과 로더 진단 기록을 함께 보존한다). 분석 결과 A의 `N18a` 파일은 이미지 내부 CUDA 런타임과 `SM90` 전용 기계어(`cubin`) 코드를 품고 있었지만, B에 깔린 `N18b` 파일은 빌드 서버의 기본 설정값으로 구워지는 바람에 `SM80` `cubin`과 가상 중간어(`PTX`)만 들어 있었다. 파일 이름과 공유 라이브러리 신원 이름(`SONAME`)은 똑같았지만 그 속의 GPU 기계어 알맹이가 달랐던 것이다.
 
-Immutable fix는 init 단계의 network resolution을 제거하고 image build에서 hash-pinned wheel을 설치하는 것이다. 운영상 runtime plugin 교체가 반드시 필요하다면 plugin bundle을 별 signed subject로 만들고 deployment manifest에 digest를 넣으며 read-only mount한다. Readiness collector는 final root의 wheel member와 native digest를 expected manifest와 비교한다. Python metadata, wheel RECORD, filesystem bytes가 불일치하면 어느 하나를 권위값으로 골라 통과시키지 않고 admission을 실패시킨다.
+서버군 B의 H100(`SM90`) GPU 입장에서는 당장 실행할 `SM90` 전용 `cubin`이 없으니 내장된 `PTX`를 즉석 번역(JIT)할 수 있는지 따져 보아야 했다. 엔비디아 공식 호환성 문서가 이론적 JIT 가능성을 설명해 주기는 하지만 실제 내장 `PTX` 버전, 호스트 드라이버, 사내 운영 정책의 조합까지 대신 보증해 주지는 않는다. 마침 서버군 B의 드라이버는 해당 `PTX`를 번역할 능력은 있었지만, 사내 서빙 운영 정책이 첫 요청 지연 폭증을 막기 위해 런타임 실시간 JIT 컴파일을 금지해 두었고, 결국 백엔드 선택기는 조용히 느린 범용 프레임워크 경로로 내려앉았다. 그 결과 ① `최적화 확장 모듈 import 성공`, ② `CUDA 사용 가능`, ③ `GPU 아키텍처 SM90 정상 인식`이라는 세 가지 점검 항목이 모두 초록불인 상태에서도 정작 최적화 커널은 단 한 번도 실행되지 않았다. 진짜 실행 커널의 출처 이력은 확장 모듈 경로·지문, 내장 기계어 목표, JIT 허용 정책, 요청별 실제 선택 백엔드가 한 줄로 이어져야만 완성된다.
 
-ELF 검증은 expected `NEEDED`와 symbol version 목록, 허용된 library namespace, 실제 mapping digest/build ID를 비교한다. RPATH와 RUNPATH가 상대 경로나 writable directory를 포함하면 policy disposition이 필요하다. Host-mounted `libcuda`처럼 image에 넣을 수 없는 구성은 금지 대신 fleet predicate로 관리할 수 있다. 이 경우 node inventory의 driver package와 실제 mapped library digest, device/driver capability를 readiness generation에 묶는다. Node가 재이미징되거나 driver가 바뀌면 기존 pass를 재사용하지 않는다.
+현장 조사의 분기 규칙은 이처럼 짧고 명쾌하다.
+- 하위 이미지 명세서 지문이 다르면 → 컨테이너 저장소 승격 및 태그 해석 단계로 돌아간다.
+- 이미지는 같은데 최종 루트 파일 시스템이 다르면 → 초기화 컨테이너·마운트·쓰기 가능 계층을 조사한다.
+- 디스크의 네이티브 파일까지 같은데 메모리 적재 경로가 다르면 → `RPATH`/`RUNPATH`, 환경 변수, 호스트 드라이버·플러그인 마운트를 조사한다.
+- 적재 경로까지 같은데 GPU 기계어가 다르면 → 내장 `fatbinary` 추출 목록과 공유 JIT 캐시를 조사한다.
+- 이 모든 바이트가 완전히 똑같은데 선택된 백엔드만 다르면 → 그제야 장치 세부 기능, 요청 텐서 모양, 선택기 조건식으로 넘어간다.
 
-Device 검증은 archive 안에 `.so`가 존재하는지에서 멈추지 않는다. Approved lane마다 embedded cubin target, PTX ISA와 JIT 허용 여부를 inventory하고, representative fixture가 expected backend와 kernel code disposition을 실제로 선택했는지 기록한다. JIT가 일어나면 generated artifact digest, cache key materials, writer와 completion marker를 남긴다. Cache namespace는 release, extension digest, toolchain/JIT version, flags와 SM을 포함한다. 기존 cache hit만으로 검증하지 않고 cold namespace에서도 같은 output과 path가 나오는지 확인한다.
+이때 각 단계에서 `"동일함(same)"`이라고 적을 때는 반드시 비교한 해시 지문의 범위와 프로세스 세대 번호를 함께 적어야 한다.
 
-수정 뒤 A와 B는 image `I18`, wheel `W18`, native member `N18a`, loaded dependency closure `L18`이 일치했다. SM90 fixture에서는 embedded native target이 선택됐고 generic fallback 비율은 0으로 돌아왔다. Long-context prefill p99는 승인 envelope 안에 들어왔으며 boundary correctness fixture도 통과했다. 이 결과는 모든 workload에서 bug가 없다는 주장이 아니다. 이번 사건이 영향을 준 release·pool·shape lane에서 first divergence와 성능 증상이 제거됐다는 제한된 검증이다.
+**수정 검증은 '파일 원상 복구'와 '실제 실행 경로 복구'를 따로 증명한다.**
 
-**실행 가능한 manifest는 수집 명령보다 판정 관계가 중요하다.**
+초동 격리(containment)는 서버군 B로의 신규 트래픽 반입을 즉시 멈추고, `R18` 배포판에서 정식 승인된 휠 `W18`/`N18a`를 내용 주소화 저장소(content-addressed store, 해시 지문 자체를 주소로 쓰는 보관소)에서 꺼내 복원하는 것이다. 문제가 된 공유 쓰기 가능 볼륨은 격리하고 이미 들어와 처리 중이던 요청은 세대별로 안전하게 비운다. 이때 단순히 "서버군 A가 쓰던 볼륨 폴더를 B로 통째로 복사하자"는 지름길은 절대 쓰지 않는다. A 볼륨 역시 출처와 완전성이 검증된 원본이 아니며 철 지난 JIT 찌꺼기나 설치 도중 끊긴 파일까지 함께 옮겨 갈 수 있기 때문이다. 복원의 유일한 기준은 출처 증명서(provenance statement)가 정확히 가리키는 원본 휠 지문과 검증된 컨테이너 이미지다.
 
-현장 collector는 다음 최소 묶음을 만든다. Registry 단계에서는 tag를 server-side에서 digest로 resolve하고 platform별 child manifest와 config/layer digest를 저장한다. Python 단계에서는 distribution name/version, installer·direct URL metadata, archive digest와 RECORD member를 저장한다. Filesystem 단계에서는 installed native files의 content digest, owner, mode와 symlink target을 저장한다.
+근본적인 불변(immutable) 수리는 초기화 단계의 실시간 네트워크 패키지 설치를 완전히 걷어 내고, 이미지를 빌드하는 단계에서 해시 지문이 고정된 휠을 미리 구워 넣는 것이다. 만약 운영 구조상 실행 시점에 플러그인을 갈아 끼워야만 하는 불가피한 사정이 있다면, 플러그인 묶음 자체를 별도로 전자 서명된 배포 단위로 만들고 배포 명세서에 지문을 박아 **읽기 전용(read-only)**으로만 마운트한다. 준비 완료 수집기는 컨테이너가 다 뜬 뒤 최종 루트 파일 시스템의 휠 구성원과 네이티브 `.so` 지문을 배포 명세서 기대값과 대조한다. 파이썬 메타데이터, 휠 `RECORD`, 실제 디스크 바이트 세 가지 가운데 하나라도 어긋나면 어느 한쪽을 임의로 믿어 통과시키지 않고 반입을 즉시 거부한다.
 
-ELF 단계에서는 build ID, `NEEDED`, SONAME, RPATH/RUNPATH와 symbol version을 저장한다. CUDA 단계에서는 embedded cubin SM, PTX ISA, JIT artifact와 cache namespace를 저장한다. Runtime 단계에서는 process mapping과 request fixture가 선택한 backend/kernel을 저장한다.
+ELF 동적 연결 검증은 기대하는 `NEEDED` 및 심벌 버전 목록, 허용된 라이브러리 경로 공간, 실제 프로세스에 매핑된 파일 지문·빌드 ID를 대조한다. `RPATH`나 `RUNPATH`에 상대 경로나 누구나 쓸 수 있는 폴더가 들어 있으면 보안·안정성 정책 위반으로 걸러 낸다. 호스트에서 주입되는 `libcuda.so`처럼 컨테이너 이미지 안에 미리 구워 넣을 수 없는 부품은 무조건 금지하는 대신 **서버군 허용 조건식(fleet predicate)**으로 관리한다. 서버 자산 대장의 드라이버 패키지와 실제 매핑된 라이브러리 지문, 장치·드라이버 지원 능력을 준비 완료 세대 번호에 단단히 묶어 두고, 노드가 재설치되거나 드라이버가 업데이트되면 예전 합격증을 재사용하지 않고 다시 검증한다.
 
-명령 이름은 환경에 따라 달라도 manifest의 join key는 유지한다. 모든 관측에는 pod UID, container ID, process start time, node inventory generation, release generation과 수집 시각이 붙는다. 그렇지 않으면 restart 전 filesystem digest와 restart 후 process mapping을 한 실행의 증거처럼 합칠 수 있다. 파일 경로도 join key가 아니다. 같은 경로의 bytes가 바뀔 수 있고 동일 bytes가 다른 경로에서 load될 수 있다. Path, digest, build ID와 loader owner를 함께 쓴다.
+GPU 장치 코드 검증 역시 압축 파일 안에 `.so` 파일이 들어 있는지 확인하는 선에서 멈추지 않는다. 승인된 노선마다 내장 `cubin` 목표 `SM`, `PTX` 명령어 버전, JIT 허용 여부를 대장으로 만들고, 대표 시험 입력이 기대한 백엔드와 기계어 실행 방식을 실제로 골랐는지 기록한다. 만약 JIT 번역이 허용된 노선이라면 생성된 기계어 산출물 지문, 캐시 열쇠 재료, 기록 주체, 완료 표지를 함께 남기며, 캐시 이름공간에는 배포판 세대·확장 모듈 지문·툴체인 버전·컴파일 플래그·목표 `SM`을 모두 집어넣는다. 이미 채워진 캐시 적중만 보지 않고 텅 빈 새 이름공간에서도 똑같은 출력과 경로가 재현되는지 확인해야 완전하다.
 
-SBOM은 archive scan 결과와 final-root scan 결과를 분리한다. 각 component가 어느 file digest를 제공하는지, 그 파일이 wheel member인지 image layer인지 runtime mount인지 relation을 둔다. `libcuda.so`가 SBOM에 없다고 무조건 누락으로 단정하지 않는다. Host driver가 제공하는 runtime dependency라면 image SBOM 밖의 fleet component다. 반대로 SBOM에 extension이 있다고 loaded 증거로 승격하지 않는다. Static inventory와 runtime mapping을 별 주장으로 유지해야 한다.
+수리를 마친 뒤 서버군 A와 B는 컨테이너 이미지 `I18`, 휠 `W18`, 네이티브 부품 `N18a`, 적재된 동적 의존성 완결 묶음 `L18`까지 한 치의 오차 없이 일치했다. `SM90` 시험대에서는 내장 전용 `cubin`이 정확히 선택되었고 범용 우회 경로 탈락 비율은 `0%`로 돌아왔다. 긴 문맥 사전 채우기 `p99` 지연 시간은 승인된 목표 범위 안으로 들어왔고 경계 정확도 시험도 통과했다. 물론 이 결과가 세상의 모든 작업 부하에 버그가 없다는 만능 증명은 아니다. 이번 사고가 영향을 미친 배포판·서버군·텐서 모양 노선에서 최초의 바이트 분기와 성능 저하 증상이 완전히 제거되었다는 정밀하고 정직한 검증이다.
 
-Manifest admission은 다음 의사코드처럼 읽을 수 있다.
+**실행 가능한 배포 명세서는 수집 명령어보다 판정 연결 관계가 핵심이다.**
+
+현장 증거 수집기는 여섯 단계의 최소 묶음을 빚어낸다.
+1. **저장소 단계:** 이미지 태그를 서버 쪽에서 해시 지문으로 해석해 플랫폼별 하위 명세서와 설정·적층 겹 지문을 저장한다.
+2. **파이썬 단계:** 패키지 이름·버전, 설치 도구·직접 다운로드 URL 메타데이터, 원본 휠 지문, `RECORD` 구성원 목록을 저장한다.
+3. **파일 시스템 단계:** 실제 설치된 네이티브 파일들의 내용 지문, 소유자, 권한 모드, 심볼릭 링크가 가리키는 최종 대상을 저장한다.
+4. **ELF 단계:** 빌드 ID, `NEEDED`, `SONAME`, `RPATH`/`RUNPATH`, 요구 심벌 버전을 저장한다.
+5. **CUDA 단계:** 내장 `cubin` 목표 `SM`, `PTX` 버전, JIT 생성 산출물과 캐시 이름공간을 저장한다.
+6. **런타임 단계:** 실행 중 프로세스 메모리 매핑과 고정 시험 요청이 실제로 선택한 백엔드·커널을 저장한다.
+
+도구 명령어 이름은 운영체제나 컨테이너 환경마다 조금씩 달라도 이 여섯 층을 꿰는 **연결 열쇠(join key)**는 흔들리지 않게 유지해야 한다. 모든 관측 기록에는 파드 고유 번호(`UID`), 컨테이너 ID, 프로세스 시작 시각, 노드 자산 세대, 배포 세대, 수집 시각을 함께 찍는다. 그렇지 않으면 재시작 전 디스크 파일 지문과 재시작 후 프로세스 메모리 매핑을 마치 한 실행의 증거인 것처럼 잘못 이어 붙이는 착시가 생긴다. 단순 파일 경로 문자열 역시 안전한 연결 열쇠가 아니다. 같은 경로에 놓인 파일 내용이 도중에 덮어써질 수도 있고, 완전히 똑같은 바이트가 다른 경로에서 적재될 수도 있기 때문이다. 반드시 경로, 내용 지문, 빌드 ID, 적재 담당 주체를 한 묶음으로 적는다.
+
+부품 명세서(SBOM, Software Bill of Materials) 역시 빌드된 원본 압축 파일 스캔본과 실행 직전 최종 루트 파일 시스템 스캔본을 분리해 관리한다. 각 부품이 어느 파일 지문을 제공하는지, 그 파일이 파이썬 휠 구성원인지 컨테이너 적층 겹인지 런타임 외부 마운트인지 관계를 명시한다. 예컨대 이미지 SBOM에 `libcuda.so`가 적혀 있지 않다고 해서 무조건 누락 결함으로 몰아세우지 않는다. 호스트 드라이버가 실행 시점에 주입해 주는 부품이라면 이미지 SBOM 바깥의 서버군 자산으로 다루는 것이 맞다. 반대로 SBOM 목록에 최적화 확장 모듈 이름이 적혀 있다고 해서 실제 프로세스가 그 파일을 적재했다는 실행 증거로 격상시키지도 않는다. 정적 부품 목록과 런타임 실제 적재 기록은 끝까지 별개의 주장으로 분리해야 한다.
+
+배포 명세서 기반의 반입 심사는 다음 의사코드처럼 명확한 논리식으로 읽을 수 있다.
 
 ```text
 resolve(tag) == approved_child_digest
@@ -80,827 +96,518 @@ and selected_backend(fixture) == expected_backend
 and no_unknown_runtime_mutation
 ```
 
-한 항목이 false면 fail이고 관측하지 못했다면 unknown이다. Unknown을 false와 구분하는 이유는 대응이 다르기 때문이다. False는 불일치를 containment하고, unknown은 collector 권한·parser·coverage를 복구한다. 그러나 둘 다 production admission을 자동 통과하지 않는다. Exception이 필요하면 affected lane, compensating fixture, owner와 expiry를 서명된 override에 둔다.
+일곱 줄 가운데 단 한 항목이라도 거짓(`false`)이면 불합격(`fail`)이고, 수집기가 읽지 못해 값을 모르면 미확인(`unknown`)이다. 미확인을 불합격과 따로 구별해 기록하는 까닭은 후속 조치가 다르기 때문이다. 거짓이 뜨면 바이트 불일치가 발생한 파드를 즉시 격리하고, 미확인이 뜨면 수집기 권한·파서·관측 범위를 고친다. 하지만 **두 경우 모두 운영 트래픽 반입을 자동 통과시키지 않는다**는 점에서는 똑같이 단호하다. 불가피하게 예외 통과가 필요하다면 영향받는 노선, 보완 시험대, 책임자, 만료 시각을 전자 서명된 예외 승인서(override)로 남긴다.
 
-**SBOM과 rollback checklist를 운영자가 실제로 닫는 순서.**
+**부품 명세서(SBOM) 대장과 원상 복구 점검표를 운영자가 실제로 닫는 순서.**
 
-배포 전 checklist의 첫 묶음은 artifact다. Tag가 아닌 index/child digest를 승인했고, wheel archive와 설치 member digest가 provenance subject와 맞으며, source tree·patch·lock·builder materials가 닫혔는지 확인한다. Native inventory에는 ELF ABI와 device target이 production fleet를 덮는지 적는다. 같은 version의 다른 artifact를 repository가 허용한다면 digest 없는 resolver를 hard fail로 둔다.
+배포 전 점검표는 세 묶음으로 차례대로 닫는다.
+- **첫째 묶음은 산출물 봉인이다.** 바뀔 수 있는 태그가 아니라 인덱스·하위 이미지 지문을 승인했는지, 휠 압축 파일과 설치된 구성원 지문이 출처 증명서의 대상과 일치하는지, 소스 트리·패치·잠금 파일·빌드 도구 재료가 빈틈없이 닫혔는지 확인한다. 네이티브 부품 대장에는 ELF ABI와 내장 GPU 목표 아키텍처가 운영 서버군 전체를 덮는지 적는다. 만약 사내 패키지 저장소가 같은 버전 번호로 다른 파일을 다시 올리는 것을 허용하는 구조라면 해시 지문 없는 설치 명령은 즉시 오류로 멈추게 설정한다.
+- **둘째 묶음은 런타임 환경 봉인이다.** 초기화 컨테이너와 시작 스크립트가 파일 시스템을 건드리는지, 쓰기 가능한 마운트와 라이브러리 탐색 경로의 주인이 누구인지 확인한다. 프로세스 메모리 매핑이 허용된 ELF 완결 묶음과 일치하는지, 지연 적재(lazy plugin) 모듈을 실제로 깨우는 시험대가 돌았는지 본다. JIT 캐시 열쇠와 이름공간, 파일이 다 써진 뒤 한 번에 이름을 바꾸는 원자적 공개(atomic publish), 부속 메타데이터 파일(sidecar), 퇴거 정책을 점검한다. GPU 노선별 드라이버 매핑, `SM`, 선택된 커널 출처가 준비 완료 기록에 모두 들어 있어야 한다.
+- **셋째 묶음은 원상 복구 리허설이다.** 검증된 옛 컨테이너 이미지 이름만 적어 두지 않고 휠·플러그인·모델 묶음, 런타임 설정, 드라이버 호환 서버군, JIT 이름공간, 상태 세대를 통째로 하나의 복구 묶음으로 묶는다. 보관소에서 빈 상태로 내려받기·서명 검증·오프라인 설치를 리허설하고, 격리된 노선에서 초기화·마운트·로더 완결 묶음을 재구성해 본 뒤, 마지막으로 대표·경계 시험 입력을 돌려 기대한 백엔드와 정확도·성능 범위를 확인한다. 이 세 가지 리허설의 최근 통과 시각이 유효 기간 안에 들어 있어야 배포 대문이 열린다.
 
-두 번째 묶음은 runtime이다. Init와 entrypoint가 filesystem을 바꾸는지, writable mount와 library search path의 owner가 누구인지 확인한다. Process mapping이 allowed ELF closure와 일치하고 lazy plugin을 여는 fixture가 실행됐는지 본다. JIT cache key와 namespace, atomic publish, output sidecar와 eviction policy를 검토한다. GPU lane별 driver/library mapping, SM과 selected kernel provenance가 readiness record에 있어야 한다.
+`S76` 사건에서 올바른 원상 복구는 단순히 `R18` 태그를 다시 배포하는 명령이 아니었다. 바로 그 태그 아래에서 이미 서로 다른 휠 두 종류가 돌아가고 있었기 때문이다. 진짜 복구 목표는 `I17 + W17 + N17 + L17 + J17 + G17`처럼 모든 층위가 빈틈없이 닫힌 이전 세대 묶음이다. 라우터는 신규 요청 반입에 차단막을 치고 처리 중인 `R18` 요청을 비우며, 공유 JIT 이름공간을 새 요청에서 떼어 낸다. `R17`의 최종 루트 파일 시스템과 로더 매핑을 확인한 뒤 카나리를 열고, `R18`의 비승인 휠과 JIT 잔여물이 `0`이 되거나 명시된 격리 구역에 완전히 갇혔을 때만 복구 완료를 선언한다.
 
-세 번째 묶음은 복구다. Known-good image만 적지 않고 wheel/plugin/model bundle, runtime config, driver-compatible fleet, JIT namespace와 state generation을 rollback set으로 묶는다. Artifact store에서 cold pull·signature verification·offline install을 rehearsal한다. 격리 lane에서는 init/mount/loader closure를 재구성한다. 마지막으로 representative와 boundary fixture를 실행해 expected backend, correctness와 performance envelope를 확인한다. 세 rehearsal의 timestamp가 rollback window 안에 있어야 한다.
+사건 종결 보고서의 마지막 문장에는 원인과 증거 경계가 한눈에 들어와야 한다. **"동일 이미지 `I18`에서 출발한 서버군 B 복제본이 해시 고정 없이 초기화 단계 네트워크 설치를 수행해 동일 버전 문자열의 비승인 휠 `W18b`와 네이티브 부품 `N18b`를 깔았고, `SM90` 전용 `cubin` 부재와 런타임 JIT 금지 정책이 겹쳐 범용 우회 경로로 빠졌다. 초기화 네트워크 설치를 제거해 `W18`/`N18a`를 이미지에 고정한 뒤 최종 루트·ELF 매핑·장치 목표·시험대 커널 선택이 A/B 서버군에서 완전히 일치함을 확인했다. 검증된 `R17` 복구 묶음 역시 오프라인 산출물·런타임 완결성·커널 시험대 리허설을 모두 통과했다."** 이만큼 구체적으로 적어야 다음번 장애를 마주한 동료가 막연히 "같은 빌드인데요?"라고 말하는 대신 **"어느 층위의 바이트와 어느 실행 세대가 같았는가?"**라고 정확한 질문을 던질 수 있다.
 
-S76의 rollback은 R18 tag를 다시 deploy하는 명령이 아니었다. 그 tag 아래에서 이미 서로 다른 wheel이 실행됐기 때문이다. Rollback target은 `I17+W17+N17+L17+J17+G17`처럼 닫힌 generation이다. Router는 새 admission을 fence하고 R18 inflight를 drain하며 shared JIT namespace를 새 요청에서 분리한다. R17 final root와 loader mapping을 확인한 뒤 canary를 연다. R18 wheel과 JIT residue가 0이거나 명시한 quarantine bound에 들어왔을 때만 rollback terminal을 닫는다.
+**도구 출력 로그는 날것으로 쌓아 두지 말고 증거 단위로 정규화한다.**
 
-사건 종료 문장에는 원인과 증거 경계가 함께 들어간다. “동일 image `I18`의 B replica가 hash 없이 init resolution을 수행해 동일 version의 비승인 wheel `W18b`와 native payload `N18b`를 설치했고, SM90 cubin 부재와 JIT policy 때문에 generic fallback을 선택했다. Network resolution을 제거하고 `W18/N18a`를 고정했으며 final-root·ELF mapping·device target·fixture provenance가 A/B에서 일치했다. Known-good R17 rollback set은 cold artifact, runtime closure와 kernel fixture rehearsal을 통과했다.” 이 정도로 구체적이어야 다음 독자가 “같은 빌드”라는 말 대신 어느 bytes와 어느 실행 generation이 같았는지 질문할 수 있다.
+실제 조사 현장에서는 컨테이너 레지스트리 클라이언트, 파이썬 메타데이터 API, `readelf`, `objdump`, CUDA 바이너리 분석 도구, 프로세스 메모리 매핑을 두루 쓰게 된다. 이때 중요한 것은 개별 명령어 옵션을 달달 외우는 일이 아니라 **각 도구의 출력이 어느 층위의 주장을 뒷받침하는지** 칼같이 가르는 일이다. 레지스트리 조회는 태그가 가리킨 명세서와 플랫폼 하위 이미지를 증명한다. 파이썬 메타데이터는 패키지 선언과 설치 파일 목록을 보여 준다. ELF 도구는 파일에 적힌 정적 의존성과 탐색 힌트를 보여 주며, 실행 중 프로세스 매핑은 동적 로더가 실제로 골라 올린 공유 객체를 증명한다. 기계어 목록 도구는 파일 안에 포함된 후보들을 보여 주고, 시험대 추적 기록은 그 후보 가운데 실제로 선택되어 실행된 커널을 증명한다.
 
-**명령 출력은 그대로 붙이지 말고 증거 단위로 정규화한다.**
-
-실제 조사에서는 registry client, Python metadata API, `readelf`, `objdump`, CUDA binary inspection 도구와 process mapping을 사용하게 된다. 중요한 것은 특정 명령을 외우는 일이 아니라 각 출력이 어느 주장을 지지하는지 구분하는 일이다. Registry 조회는 tag가 가리킨 manifest와 platform child를 증명한다. Python metadata는 distribution 선언과 설치 파일 목록을 보여 준다. ELF 도구는 정적 dependency와 search hint를 보여 주며, 실행 중 mapping은 loader가 실제 선택한 object를 보여 준다. Device-code inventory는 포함된 후보를 보여 주고 fixture trace는 실제 선택을 보여 준다.
-
-예를 들어 다음과 같은 조사 순서를 runbook에 둘 수 있다.
+따라서 운영 지침서(runbook)에는 다음과 같은 일곱 단계 조사 순서를 표준으로 못 박아 둘 수 있다.
 
 ```text
-1. registry의 tag → index digest → platform child digest를 해석한다.
-2. pod UID·container ID·node generation을 고정하고 final root를 snapshot한다.
-3. distribution metadata → wheel subject → RECORD member → installed file digest를 잇는다.
-4. native file의 build ID·NEEDED·RPATH/RUNPATH·symbol version을 수집한다.
-5. 같은 process generation의 loaded mapping과 host mount owner를 수집한다.
-6. cubin/PTX target, JIT cache key·output digest와 GPU/driver inventory를 연결한다.
-7. boundary fixture의 selected backend·kernel과 correctness/performance 결과를 기록한다.
+1. 레지스트리의 태그 → 인덱스 지문 → 플랫폼별 하위 이미지 지문을 해석한다.
+2. 파드 UID·컨테이너 ID·노드 자산 세대를 고정하고 최종 루트 파일 시스템을 스냅샷 찍는다.
+3. 배포 메타데이터 → 원본 휠 지문 → RECORD 구성원 → 실제 설치된 파일 지문을 한 줄로 잇는다.
+4. 네이티브 파일의 빌드 ID·NEEDED·RPATH/RUNPATH·요구 심벌 버전을 수집한다.
+5. 동일한 프로세스 세대에서 실제 메모리에 적재된 매핑과 호스트 마운트 담당 주체를 수집한다.
+6. 내장 cubin/PTX 목표, JIT 캐시 열쇠·출력 지문과 실제 GPU·드라이버 자산 대장을 연결한다.
+7. 경계 시험대에서 실제 선택된 백엔드·커널과 정확도·성능 결과를 기록한다.
 ```
 
-각 단계는 이전 단계의 identifier를 입력으로 받아야 한다. 별도 시간에 사람이 복사한 package version과 node 이름만으로 join하지 않는다. Collector output은 raw evidence, normalized record와 판정을 분리한다. Raw output은 도구 버그나 parser 변경 때 재해석할 수 있도록 보존하고, normalized record에는 schema version을 둔다. 판정에는 required predicate, observed value, pass/fail/unknown과 근거 record digest를 넣는다.
+각 단계는 반드시 바로 앞 단계의 고유 식별자를 입력으로 이어받아야 한다. 서로 다른 시각에 사람이 손으로 복사해 적은 패키지 버전과 서버 이름만으로 두 기록을 엮어서는 안 된다. 수집기 결과물은 ① 날것의 원본 출력(raw evidence), ② 표준 규격으로 다듬은 정규화 기록, ③ 합격 판정을 세 겹으로 분리해 보관한다. 원본 출력은 나중에 분석 도구의 버그가 밝혀지거나 파서가 바뀔 때 다시 읽어 해석할 수 있도록 보존하고, 정규화 기록에는 규격 버전을 붙이며, 판정 칸에는 요구 조건식·실측값·합격/불합격/미확인·근거 기록 지문을 함께 넣는다.
 
-도구 실패도 결과다. 권한 부족으로 process mapping을 읽지 못했거나 fatbinary parser가 새로운 형식을 해석하지 못했다면 “차이 없음”이 아니다. 해당 edge를 unknown으로 표시하고 affected lane을 격리하거나 독립 도구와 canary로 보완한다. 반대로 여러 도구가 같은 basename을 출력했다고 동일성을 선언하지 않는다. 가능한 곳에서는 content digest와 build ID를 비교하고, driver처럼 변경 가능한 fleet component에는 관측 generation과 허용 predicate를 붙인다.
+분석 도구의 실행 실패 역시 중요한 조사 결과다. 권한이 부족해 프로세스 매핑을 읽지 못했거나 `fatbinary` 분석기가 최신 CUDA 바이너리 형식을 해독하지 못했다면 이는 "차이 없음"이 아니라 명백한 **미확인(`unknown`)**이다. 해당 경계를 미확인으로 표시하고 영향받는 노선을 격리한 뒤 독립된 보조 도구나 카나리 시험으로 보완해야 한다. 반대로 여러 도구가 똑같은 파일 기본 이름(basename, 예: `libcuda.so.1`)을 찍어 주었다고 해서 성급히 같은 파일이라 선언하지도 않는다. 가능한 모든 곳에서 바이트 내용 지문과 빌드 ID를 대조하고, 호스트 드라이버처럼 서버군에서 갱신될 수 있는 부품에는 관측 세대 번호와 허용 조건식을 붙인다.
 
-마지막 diff packet은 거대한 로그 묶음이 아니라 최초 불일치를 중심으로 구성한다. `I18 same`, `final-root different`, `wheel W18a/W18b different`, `native N18a/N18b different`, `SM90 target present/absent`, `selected optimized/generic`처럼 한 줄씩 내려간다. 각 줄은 원 raw record로 돌아갈 수 있다. 이 배열은 경영진에게는 원인과 영향 범위를 짧게 보여 주고, 엔지니어에게는 재현과 수정 검증의 정확한 시작점을 제공한다.
+최종 제출하는 차이 요약서(diff packet)는 수만 줄짜리 로그 뭉치가 아니라 **최초 불일치 지점**을 중심으로 한 페이지에 들어오게 꾸민다.
+`이미지 I18: 동일` → `최종 루트 파일 시스템: 불일치` → `휠 W18a / W18b: 불일치` → `네이티브 파일 N18a / N18b: 불일치` → `SM90 전용 코드: 존재 / 부재` → `실제 선택 경로: 최적화 커널 / 범용 우회`처럼 위에서 아래로 한 줄씩 짚어 내려간다. 각 줄을 누르면 언제든 원본 증거 기록으로 거슬러 올라갈 수 있어야 한다. 이 깔끔한 사다리 배열은 의사결정권자에게는 사고 원인과 영향 범위를 단숨에 보여 주고, 현장 엔지니어에게는 재현과 수리 검증의 정확한 출발선을 쥐여 준다.
 
-수집 시점도 계약에 넣는다. Image와 wheel은 admission 전, final root와 loader mapping은 init 완료 뒤 첫 요청 전, JIT와 selected kernel은 boundary fixture 직후 수집한다. Lazy load가 있는 서비스는 readiness 한 번으로 끝내지 않고 해당 feature의 first-use generation에 record를 추가한다. Autoscaling으로 새 pod나 node가 들어오면 기존 replica의 증거를 복사하지 않는다. 새 admission incarnation은 image pull, mount, driver mapping과 cache 상태가 다시 결정되는 별 사건이다.
+증거를 수집하는 **시점** 또한 계약에 못 박는다. 컨테이너 이미지와 휠 지문은 반입 승인 전에, 최종 루트 파일 시스템과 로더 매핑은 초기화 컨테이너가 모두 끝난 직후 첫 요청을 받기 전에, JIT 산출물과 실제 선택 커널은 경계 시험대 실행 직후에 수집한다. 요청을 처리하다 뒤늦게 모듈을 불러오는 지연 적재 기능이 있다면 시작 시점 준비 점검 한 번으로 끝내지 않고 해당 기능이 처음 깨어나는 순간에 기록을 추가한다. 오토스케일링으로 새 파드나 새 서버 노드가 투입되면 기존 복제본의 합격 증거를 복사해 붙여넣지 않는다. 새로 태어난 파드는 이미지 내려받기, 볼륨 마운트, 드라이버 매핑, 캐시 상태가 처음부터 다시 결정되는 독립된 새 사건이기 때문이다.
 
-보존 기간은 장애 회고 기간보다 rollback window와 release overlap을 기준으로 잡는다. Raw mapping과 환경에는 민감한 경로가 포함될 수 있으므로 접근을 제한하되, digest·owner·generation relation을 지워서는 안 된다. 개인정보나 secret value는 평문 대신 승인된 reference와 검증 가능한 digest로 남긴다. Evidence packet을 삭제할 때도 어떤 판정의 재현성이 사라지는지 기록한다. 이렇게 해야 운영 비용을 줄이면서도 다음 node pool에서 같은 drift가 발생했을 때 과거의 `same`과 현재의 `different`를 정확히 비교할 수 있다.
+증거 보존 기간은 단순 장애 회고 회의 일정이 아니라 **원상 복구 가능 기간과 구버전·신버전 공존 기간**을 기준으로 잡는다. 원본 메모리 매핑이나 환경 변수 목록에는 민감한 내부 경로가 섞일 수 있으므로 열람 권한은 엄격히 제한하되, 해시 지문·소유 주체·세대 연결 관계까지 지워 버려서는 안 된다. 개인정보나 비밀키 평문은 절대 기록하지 않고 승인된 참조 번호와 검증 가능한 해시 지문으로 대체하며, 보관 기한이 끝나 증거 꾸러미를 폐기할 때도 어느 배포 판정의 재현 근거가 함께 사라지는지 기록을 남긴다. 그래야 보관 비용을 아끼면서도 다음번 신규 서버군 증설 때 비슷한 불일치가 터졌을 때 과거의 `동일함`과 오늘의 `달라짐`을 정확히 맞대어 비교할 수 있다.
 
-마지막으로 collector 자체의 version과 digest도 packet에 넣는다. 서로 다른 parser가 같은 fatbinary나 ELF field를 다르게 해석할 수 있기 때문이다. Collector upgrade 전후 결과가 달라지면 artifact drift와 observation drift를 분리하고, 보존한 raw bytes를 양쪽 parser로 다시 읽어 first divergence를 판정한다.
+마지막으로 증거를 긁어모으는 **수집기 프로그램 자체의 버전과 해시 지문**도 증거 꾸러미에 함께 적어 넣는다. 파서 버전이 달라지면 똑같은 `fatbinary`나 ELF 헤더를 읽고도 다른 해석을 내놓을 수 있기 때문이다. 수집기를 업그레이드한 직후 결과가 달라졌다면 실제 산출물이 변한 것인지 관측 도구의 눈이 달라진 것인지 먼저 가르고, 보존해 둔 원본 바이트를 구버전·신버전 파서 양쪽으로 다시 읽어 진짜 분기점을 판정한다.
 
-## 76.1 배포 identity는 이름 하나가 아니라 폐쇄된 주장 집합이다
+## 76.1 배포 신원(deployment identity)은 이름표 하나가 아니라 닫힌 주장들의 집합이다
 
-### 76.1.1 tag와 version이 답하지 못하는 질문
+### 76.1.1 이미지 태그와 버전 문자열이 대답하지 못하는 질문
 
-`v0.27.1`, `cu13`, `latest`와 image tag는 사람이 찾기 좋은 label이다. Producer가 선언한 version은 release coordinate다.
-둘 다 bytes가 같은지 증명하지 않는다. 같은 version으로 wheel을 다시 올릴 수 있고, tag가 다른 manifest를 가리킬 수 있으며,
-local patch를 적용한 build도 원래 version 문자열을 유지할 수 있다. Incident 기록에서 label은 lookup 단서이지 identity
-terminal이 아니다.
+`v0.36.0`, `cu13`, `latest` 같은 이미지 태그와 버전 문자열은 사람이 부르고 찾기 편하도록 붙인 이름표다. 제작자가 선언한 버전 번호는 배포판의 대략적인 좌표를 알려 줄 뿐, 두 파일의 바이트 알맹이가 똑같은지는 전혀 증명하지 못한다. 똑같은 버전 이름으로 살짝 다시 구운 휠을 저장소에 덮어쓸 수도 있고, 어제와 같은 이미지 태그가 오늘은 다른 명세서를 가리킬 수도 있으며, 개발자가 로컬 패치를 덧대어 빌드하고도 버전 문자열은 원래 그대로 두었을 수도 있다. 장애 조사 장부에서 이름표와 버전은 첫 검색 단서일 뿐 신원 확인의 종착점이 아니다.
 
-Digest는 관측한 byte sequence의 identity를 강하게 묶는다. 그러나 그 bytes가 안전한지, 누가 만들었는지, 어떤 source와
-compiler가 들어갔는지는 말하지 않는다. Provenance는 build input과 process에 관한 주장이고 signature/attestation은 그
-주장을 subject digest와 인증 가능한 방식으로 묶는다. 검증자는 signer 신뢰와 predicate 의미까지 평가해야 한다.
+반면 암호학적 해시 지문(digest)은 우리가 관측한 바이트 열의 정체를 위조할 수 없게 단단히 묶어 준다. 하지만 지문만 쳐다봐서는 그 바이트가 안전한지, 누가 어디서 만들었는지, 어떤 소스 코드와 컴파일러 플래그가 들어갔는지 알 수 없다. 어떤 재료와 공정으로 만들었는지 밝히는 주장이 **출처 이력(provenance)**이고, 그 주장을 산출물 지문과 위변조할 수 없게 묶어 보증하는 장치가 **전자 서명 및 증명서(signature/attestation)**다. 검증자는 서명 열쇠가 믿을 만한지뿐 아니라 증명서 안의 조건식이 우리 운영 기준을 충족하는지까지 평가해야 한다.
 
-### 76.1.2 runtime evidence가 마지막 층인 이유
+### 76.1.2 실행 시점 증거(runtime evidence)가 마지막 퍼즐 조각인 이유
 
-SBOM에 `libfoo.so`가 있고 wheel 안에 extension이 있어도 process가 그것을 load했다고 증명되지 않는다. Lazy import가
-실행되지 않았거나 dynamic loader가 host-mounted 동명 library를 먼저 골랐거나 backend selector가 capability guard에서
-탈락할 수 있다. 마지막 질문은 “파일이 있나”가 아니라 “이 process generation의 이 request가 어느 path·build ID·symbol을
-선택했나”다.
+부품 명세서(SBOM)에 `libfoo.so`가 적혀 있고 휠 압축 파일 속에 최신 확장 모듈이 들어 있다고 해서, 현재 떠 있는 서버 프로세스가 실제로 그 파일을 메모리에 올려 쓰고 있다는 증명은 되지 못한다. 지연 불러오기 분기가 아직 한 번도 실행되지 않았을 수도 있고, 동적 로더가 호스트에서 마운트된 똑같은 이름의 다른 라이브러리를 먼저 집어 왔을 수도 있으며, 백엔드 선택기가 하드웨어 조건 검사에서 탈락시켜 버렸을 수도 있다. 따라서 공급망 감사의 마지막 질문은 언제나 "디스크에 그 파일이 깔려 있는가?"가 아니라 **"이 프로세스 세대의 이 요청이 실제로 어느 경로·빌드 ID·심벌을 선택해 실행했는가?"**여야 한다.
 
 ```mermaid
 flowchart LR
-  N[name/tag] --> V[declared version]
-  V --> D[subject digest]
-  D --> P[provenance claim]
-  P --> A[signature/attestation]
-  A --> R[runtime closure]
-  R --> E[effective GPU path]
+  N["이름표 / 태그"] --> V["선언된 버전 번호"]
+  V --> D["산출물 바이트 지문"]
+  D --> P["빌드 출처 이력 주장"]
+  P --> A["전자 서명 / 증명서"]
+  A --> R["런타임 적재 완결 묶음"]
+  R --> E["실제 선택된 GPU 실행 경로"]
 ```
 
-### 76.1.3 S76의 반증 가능한 질문
+### 76.1.3 S76 사건을 푸는 반증 가능한 질문
 
-“같은 image인데 왜 다르지?”를 “동일 manifest digest에서 어떤 admission mutation, mounted bytes, loader resolution,
-JIT namespace 또는 device predicate가 처음 갈렸는가?”로 바꾼다. Falsifier는 두 replica의 final filesystem digest,
-resolved shared-object build ID, JIT artifact와 GPU/driver predicate가 모두 같고 동일 request에서 operator도 같은 경우다.
-그때는 fallback label join 또는 workload 차이로 축을 옮긴다.
+막연한 탄식인 "같은 이미지인데 왜 서버마다 다르지?"를 과학적으로 검증 가능한 질문으로 바꾸면 이렇다. **"동일한 이미지 명세서 지문에서 출발한 두 복제본이 반입 시점 파일 변경, 외부 마운트 바이트, 동적 로더 연결, JIT 캐시 이름공간, 장치 지원 조건 가운데 어느 지점에서 처음으로 갈라졌는가?"** 이 가설을 기각할 반증 조건도 명확하다. 만약 두 복제본의 최종 루트 파일 시스템 지문, 적재된 공유 객체들의 빌드 ID, JIT 산출물, GPU·드라이버 조건이 모두 일치하고 똑같은 시험 요청에서 실행된 커널 연산자까지 똑같다면 공급망 불일치 가설을 닫고 모니터링 라벨 집계 오류나 입력 트래픽 차이 쪽으로 조사 축을 옮기면 된다.
 
-사건을 시작할 때 다섯 identity를 한 표에 놓는다. `claimed`는 deployment manifest가 약속한 값, `observed`는 replica에서
-수집한 값, `owner`는 그 값을 바꿀 수 있는 주체, `lifetime`은 값이 고정되는 구간이다. Image manifest는 registry/build
-owner가 만들고 pod lifetime 동안 고정되지만 host driver mount는 node/runtime owner가 pod admission 때 정한다. JIT
-artifact는 process가 첫 shape를 만났을 때 생길 수 있다. 모두 “배포 버전”이라는 한 열에 넣으면 first drift가 사라진다.
+사건 조사를 시작할 때는 아래 표처럼 다섯 겹의 신원 계층을 한자리에 펼쳐 놓는다. `약속된 증거(claimed)`는 배포 명세서가 보증한 값이고, `관측된 증거(observed)`는 실제 파드에서 긁어 온 값이며, `담당 주체와 수명(owner/lifetime)`은 누가 언제 그 값을 바꿀 수 있는지를 나타낸다. 컨테이너 이미지 명세서는 빌드·저장소 담당자가 확정해 파드가 살아 있는 내내 고정되지만, 호스트 드라이버 마운트는 서버 노드 런타임이 파드가 배치되는 순간에 결정하며, JIT 산출물은 프로세스가 처음 낯선 텐서 모양을 만나는 순간 실시간으로 태어날 수 있다. 이 서로 다른 수명 주기를 "배포 버전"이라는 한 칸에 뭉뚱그려 넣는 순간 최초의 분기점은 시야에서 사라진다.
 
-표의 비교 축은 artifact 종류가 아니라 claim이 고정되는 lifetime이다. 대표 행은 runtime closure다. Image 행이
-동일해도 pod admission에서 host mount와 init mutation이 달라지면 이 행에서 처음 갈리고, execution 행의 backend
-차이는 그 결과다. 반대로 runtime closure까지 같고 execution만 다르면 request shape나 selector predicate를 본다.
-이렇게 처음 달라진 행을 찾으면 “이미지가 같으니 option 문제”와 “fallback이니 wheel 누락”이라는 두 성급한
-가설을 모두 반증할 수 있다.
+아래 표의 비교 축은 파일 종류가 아니라 **약속이 고정되는 수명 구간**이다. 가장 눈여겨볼 대표 행은 네 번째 줄인 `런타임 완결 묶음(runtime closure)`이다. 세 번째 줄인 컨테이너 이미지가 100% 똑같더라도 파드 배치 순간 호스트 마운트나 초기화 스크립트 동작이 달라지면 바로 이 네 번째 줄에서 처음 값이 갈리고, 다섯 번째 줄인 실제 백엔드 선택 차이는 그 결과로 따라온다. 반대로 네 번째 줄까지 완벽히 똑같은데 다섯 번째 줄만 다르다면 요청 텐서 모양이나 선택기 조건식을 들여다보면 된다. 이렇게 처음으로 달라진 줄을 짚어 내면 "이미지가 같으니 설정 옵션 탓이다"라는 성급한 추측과 "우회 경로로 빠졌으니 휠 파일이 누락됐다"는 섣부른 단정을 동시에 막을 수 있다.
 
-| identity layer | claimed evidence | observed evidence | owner/lifetime |
+| 신원 계층 | 명세서에 약속된 증거 | 현장에서 관측한 증거 | 변경 담당 주체 / 고정 수명 구간 |
 |---|---|---|---|
-| source/build | revision·materials·provenance | subject digest binding | release/build run |
-| wheel/native | archive/member digest·target | installed path·build ID | environment creation |
-| image | index/manifest/layer digest | pulled child manifest | pod image lifetime |
-| runtime closure | mount·library·JIT policy | resolved path·artifact digest | node/process generation |
-| execution | allowed capability/path | selected backend/operator | request/shape generation |
+| 1. 소스 및 빌드 | 커밋·재료 목록·출처 증명서 | 산출물 해시 지문 결속 여부 | 배포 빌드 파이프라인 실행 시점 |
+| 2. 휠 및 네이티브 부품 | 압축본·내부 파일 지문·목표 `SM` | 설치된 절대 경로 및 빌드 ID | 파이썬 실행 환경 조립 시점 |
+| 3. 컨테이너 이미지 | 인덱스·명세서·적층 겹 지문 | 노드가 실제 내려받은 하위 명세서 | 파드 이미지 수명 구간 전체 |
+| 4. 런타임 완결 묶음 | 마운트·라이브러리·JIT 정책 | 로더가 연결한 실제 경로·산출물 지문 | 노드 배치 및 프로세스 세대 구간 |
+| 5. 실제 연산 실행 | 허용된 하드웨어 능력 및 목표 경로 | 실제 선택된 백엔드 및 커널 연산자 | 개별 요청 및 텐서 모양 처리 시점 |
 
-Digest 비교도 scope를 명시한다. OCI manifest digest와 unpacked root digest는 다른 bytes를 hash한다. Wheel archive digest와
-installed `.so` digest도 다른 subject다. 같은 SHA-256 문자열 형식을 쓴다고 상호 대체되지 않는다. Manifest에는 algorithm,
-canonicalization 또는 raw byte scope와 media type을 적는다. Directory hash를 자체 정의한다면 path normalization, metadata,
-symlink와 ordering 규칙을 versioned schema로 고정한다.
+해시 지문을 대조할 때도 **무엇을 해싱한 값인지(범위, scope)**를 반드시 밝혀 적는다. OCI 컨테이너 명세서 지문과 압축이 풀린 루트 파일 시스템 지문은 서로 전혀 다른 바이트 덩어리를 계산한 값이다. 원본 `.whl` 압축 파일 전체의 지문과 그 안에서 풀려 나온 `.so` 파일 하나의 지문 역시 서로 다른 대상이다. 둘 다 `sha256:...`으로 시작하는 64자리 16진수 문자열이라고 해서 서로 맞바꿔 비교할 수는 없다. 따라서 명세서에는 해시 알고리즘, 정규화 규칙 또는 원본 바이트 범위, 미디어 타입을 함께 적고, 만약 폴더 전체 해시를 자체 규칙으로 계산한다면 경로 정렬 순서·권한 메타데이터·심볼릭 링크 처리 규칙을 버전이 매겨진 규격으로 고정해야 한다.
 
-Threat-model recommendation과 specification fact를 구분한다. OCI가 descriptor digest를 정의한다는 것은 규격 사실이다.
-조직이 unapproved writable search path를 readiness에서 거부하는 것은 S76 위협 모델에 따른 정책이다. 둘을 섞으면 규격이
-보장하지 않는 security claim을 만들거나, 반대로 필요한 local control을 “표준에 없음”이라는 이유로 빼게 된다.
+또한 **표준 규격이 보장하는 사실**과 **우리 조직의 위협 모델에 따른 방어 정책**을 혼동하지 않고 구분한다. OCI 이미지 규격이 내용 지문으로 적층 겹을 가리킨다는 것은 객관적 규격 사실이다. 반면 승인되지 않은 쓰기 가능 폴더가 라이브러리 탐색 경로에 들어 있을 때 파드 준비 완료를 거부하는 것은 `S76` 같은 사고를 막기 위한 조직의 운영 정책이다. 둘을 뒤섞어 버리면 표준 규격만 지켰다고 모든 보안이 해결된 양 과장하거나, 반대로 꼭 필요한 현장 통제 장치를 "국제 표준 문서에 그런 말은 없다"는 이유로 빼버리는 실수를 저지르게 된다.
 
-## 76.2 container digest는 filesystem과 실행 기본값만 묶는다
+## 76.2 컨테이너 이미지 지문은 파일 시스템 초깃값과 기본 설정만 묶어 줄 뿐이다
 
-### 76.2.1 OCI descriptor가 보장하는 범위
+### 76.2.1 OCI 이미지 기술자(descriptor)가 실제로 보장하는 범위
 
-OCI Image Spec v1.1.1의 [descriptor·manifest 구조](https://github.com/opencontainers/image-spec/blob/147f9c13cedb47a0c4d9a11a222961073d585877/manifest.md#L18-L45)는
-content digest로 config와 layer를 참조한다. Manifest digest를 고정하면 그 descriptor graph의 bytes는 묶이지만 host
-driver, device, runtime mount와 admission-time download는 포함되지 않는다. Image index를 쓴다면 platform별 child manifest
-digest까지 deployment subject로 해석해야 한다.
+OCI 이미지 규격 `v1.1.1`의 [기술자 및 명세서(descriptor·manifest) 구조](https://github.com/opencontainers/image-spec/blob/147f9c13cedb47a0c4d9a11a222961073d585877/manifest.md#L18-L45)는 내용 기반 해시 지문으로 이미지 설정(`config`)과 파일 시스템 적층 겹(`layers`)을 가리킨다. 따라서 명세서 지문을 고정하면 그 그래프에 매달린 원본 이미지 바이트들은 한 치의 변형도 없이 묶인다. 하지만 호스트 서버의 커널 드라이버, 물리 GPU 장치, 실행 시점 외부 볼륨 마운트, 파드가 켜진 뒤 네트워크로 내려받는 파일은 이 지문 바깥에 있다. 또한 다중 아키텍처를 묶은 이미지 인덱스(image index)를 쓴다면, 인덱스 지문뿐 아니라 실제 실행 플랫폼별로 선택되는 하위 명세서 지문까지 배포 대상으로 못 박아야 한다.
 
-### 76.2.2 layer와 final filesystem을 함께 본다
+### 76.2.2 적층 겹 이력과 최종 병합 파일 시스템을 양쪽 다 본다
 
-Base image와 각 layer digest, package install·COPY 단계, entrypoint와 image environment를 기록한다. Layer history만 보면
-뒤 layer의 whiteout/overwrite를 놓칠 수 있으므로 final path digest inventory를 만든다. 반대로 final filesystem만 보면
-어느 build step이 unpinned download를 만들었는지 provenance를 잃는다. 두 view가 모두 필요하다.
+기반 이미지(base image)와 각 적층 겹 지문, 패키지 설치·파일 복사(`COPY`) 단계, 시작 명령과 기본 환경 변수를 모두 기록한다. 적층 겹이 쌓인 과거 이력만 보면 위쪽 겹이 아래쪽 겹의 파일을 지우거나(whiteout) 덮어쓴 결과를 놓칠 수 있으므로 최종 병합된 경로별 지문 대장을 만들어야 한다. 반대로 최종 병합된 파일 시스템만 쳐다보면 도대체 Dockerfile의 어느 빌드 단계에서 지문 고정 없는 외부 다운로드가 끼어들었는지 출처 이력을 잃어버린다. 두 가지 시야가 모두 필요한 까닭이다.
 
-### 76.2.3 S76의 image 동일성은 어디까지 참이었나
+### 76.2.3 S76 사건에서 '이미지 동일성'은 어디까지가 진실이었나
 
-두 pod의 manifest와 image layers는 같았다. 따라서 drift는 pull 이전 source/build가 아니라 runtime boundary에 있었다.
-이 negative evidence는 조사 범위를 줄인다. 그러나 init install이 writable layer를 바꿨으므로 readiness 시점의 final
-filesystem은 달랐다. Image ID를 다시 출력하는 것은 이 mutation을 관측하지 못한다.
+`S76`의 두 파드는 이미지 명세서도, 적층 겹들도 100% 똑같았다. 이 사실은 불일치가 이미지를 내려받기 이전의 소스·빌드 단계에서 일어난 게 아니라 **런타임 경계**에서 일어났음을 증명해 주었다. 이 음성 증거(negative evidence) 덕분에 애먼 빌드 서버를 뒤지는 헛수고를 즉시 덜 수 있었다. 하지만 초기화 컨테이너가 쓰기 가능 볼륨을 고쳐 놓았기 때문에 트래픽을 받기 직전의 최종 파일 시스템은 이미 달라져 있었다. 파드의 이미지 ID를 백 번 다시 출력해 봐야 이 실행 중 변형은 절대 보이지 않는다.
 
-OCI image index가 multi-platform child를 가리킬 때 “같은 tag”뿐 아니라 “같은 index digest”도 최종 filesystem 동일성을
-뜻하지 않는다. Runtime은 OS/architecture와 descriptor matching으로 child manifest를 선택한다. 배포 manifest에는 index
-digest와 expected platform→child digest mapping을 함께 둔다. GPU architecture는 OCI platform architecture와 별 predicate일
-수 있으므로 `linux/amd64` child 하나가 SM80·SM90 code coverage를 자동 표현하지 않는다.
+다중 플랫폼을 지원하는 OCI 이미지 인덱스를 쓸 때는 "같은 태그"뿐 아니라 "같은 인덱스 지문"조차 최종 파일 시스템의 동일성을 뜻하지 않는다. 컨테이너 런타임은 노드의 운영체제·CPU 아키텍처와 기술자를 대조해 하위 명세서 하나를 골라 온다. 게다가 GPU 아키텍처(`SM80`, `SM90` 등)는 OCI 표준 플랫폼 구분(`linux/amd64`, `linux/arm64`)과는 별개의 조건이므로, `linux/amd64` 하위 이미지 하나를 고정했다고 해서 그 안에 우리 서버군의 모든 GPU `SM`용 기계어 코드가 다 들어 있다는 보장은 되지 않는다.
 
-Layer digest와 `diff_id`도 같은 대상이 아니다. Registry가 운반하는 compressed layer blob의 digest, unpacked filesystem
-changeset identity와 final merged root는 구분한다. Incident에서 어떤 digest를 비교했는지 명시하지 않으면 “layer가
-같다”는 문장이 재현되지 않는다. Verification tool이 지원하는 규격 scope를 사용하고 임의 hash를 도입하면 schema version과
-canonicalization을 manifest에 넣는다.
+저장소가 네트워크로 실어 나르는 압축된 적층 겹의 지문(layer digest)과 압축을 푼 파일 시스템 변경분의 지문(`diff_id`), 그리고 여러 겹을 포개어 합친 최종 루트 파일 시스템 역시 서로 다른 대상이다. 감사 보고서에 어느 단계의 지문을 비교했는지 명시하지 않으면 "레이어가 똑같다"는 문장은 남이 재현할 수 없다. 검증 도구가 지원하는 표준 범위를 쓰고, 자체 해시 규칙을 도입할 때는 규격 버전과 정규화 방법을 명세서에 함께 적어 둔다.
 
-Image build 단계의 package install이 exact wheel digest를 썼더라도 apt/system package index가 floating이면 native closure가
-달라질 수 있다. Base image digest, OS repository snapshot과 selected package artifact를 material에 포함한다. Build cache가
-명령 문자열만 key로 삼고 remote repository state를 material로 보지 않으면 같은 Dockerfile에서 다른 layer가 생긴다.
-최종 layer digest가 차이를 잡지만 provenance가 없으면 원인을 찾기 어렵다.
+이미지를 빌드하는 단계에서 파이썬 휠 지문을 아무리 꼼꼼히 고정했더라도, 같은 Dockerfile 안의 운영체제 시스템 패키지 설치(`apt-get install`)가 최신 저장소를 떠돌며 받아 오는 구조라면 C/C++ 기반 라이브러리 완결 묶음이 빌드 시점마다 달라질 수 있다. 특히 빌드 캐시가 명령어 문자열(`RUN apt-get update && ...`)만 같으면 옛 캐시를 재사용하고 원격 저장소 상태 변화는 재료로 치지 않는다면 똑같은 Dockerfile에서도 빌드 서버마다 다른 적층 겹이 태어난다. 최종 적층 겹 지문이 달라진 사실 자체는 잡아내겠지만, 기반 이미지와 운영체제 저장소 스냅샷까지 재료 대장에 적어 두지 않으면 왜 달라졌는지 원인을 역추적하기 어렵다.
 
-Entrypoint와 environment도 실행 bytes를 바꿀 수 있다. Command override가 다른 launcher를 고르거나 environment가
-`LD_LIBRARY_PATH`, backend choice, JIT flags를 바꾸면 filesystem이 같아도 path가 갈린다. Image config의 default와 workload
-spec의 effective override를 별 generation으로 저장한다. Secret 값 자체를 노출하지 않으면서 behavior-affecting config의
-version과 approved hash를 비교한다.
+컨테이너의 시작 명령(entrypoint)과 환경 변수 덮어쓰기 역시 디스크의 파일 한 바이트 바꾸지 않고도 실제 실행되는 프로그램을 통째로 바꿀 수 있다. 쿠버네티스 매니페스트에서 실행 스크립트를 다른 것으로 덮어쓰거나 환경 변수로 `LD_LIBRARY_PATH`, 백엔드 강제 지정, JIT 컴파일 플래그를 바꾸면 파일 시스템이 완벽히 똑같아도 실행 경로가 두 갈래로 갈린다. 따라서 원본 이미지 설정에 박힌 기본값과 실제 워크로드 배포 설정이 덮어쓴 최종 유효 환경 변수를 별도 세대로 구분해 기록하며, 보안 비밀키 평문은 노출하지 않되 동작을 바꾸는 설정의 승인된 해시 지문을 대조한다.
 
 ```mermaid
 flowchart TD
-  I[image manifest digest] --> L[layers+config]
-  L --> F[unpacked filesystem]
-  F --> M[init/mount mutation]
-  M --> P[process namespace]
-  H[host driver/device] --> P
-  P --> X[resolved runtime closure]
+  I["컨테이너 이미지 명세서 지문"] --> L["적층 겹(layers) + 기본 설정"]
+  L --> F["압축 해제된 초기 파일 시스템"]
+  F --> M["초기화 컨테이너 및 볼륨 마운트 변형"]
+  M --> P["실행 프로세스의 이름공간"]
+  H["호스트 서버 드라이버 및 물리 GPU"] --> P
+  P --> X["최종 연결된 런타임 완결 묶음"]
 ```
 
-## 76.3 wheel은 ZIP 파일이 아니라 설치 계약과 native closure다
+## 76.3 파이썬 휠(wheel)은 단순 압축 파일이 아니라 설치 계약이자 기계어 완결 묶음이다
 
-### 76.3.1 filename tag와 archive digest를 분리한다
+### 76.3.1 파일 이름 꼬리표와 압축 파일 전체 지문을 분리한다
 
-Wheel filename은 distribution, version, 선택적 build tag, Python·ABI·platform tag를 담는다. Tag는 compatibility 후보를
-표현하지만 payload identity가 아니다. [Python wheel 규격](https://packaging.python.org/en/latest/specifications/binary-distribution-format/)에
-따라 archive whole-file digest, `WHEEL`, `METADATA`, `RECORD`와 member를 보존한다. `RECORD` 자신 등을 제외한 archive file은
-secure hash로 열거되지만, 설치 뒤 경로와 생성 파일은 다시 관측해야 한다.
+파이썬 휠 파일 이름(예: `pkg-1.2.0-cp311-cp311-manylinux_2_28_x86_64.whl`)에는 패키지 이름, 버전, 선택적 빌드 번호, 파이썬·ABI·플랫폼 호환 꼬리표가 순서대로 적혀 있다. 이 꼬리표는 "어느 환경에 깔릴 후보인가"를 알려 줄 뿐 파일 속 바이트 알맹이의 신원증명서가 아니다. 공식 [파이썬 휠 이진 배포 규격](https://packaging.python.org/en/latest/specifications/binary-distribution-format/)에 따라 `.whl` 압축 파일 전체의 해시 지문과 그 안의 `WHEEL`, `METADATA`, `RECORD` 및 내부 구성원 파일들을 함께 보존해야 한다. `RECORD` 파일 안에는 자기 자신을 제외한 모든 내부 파일의 암호학적 해시가 적혀 있어 원본 무결성 확인에 매우 유용하지만, 실제로 서버에 압축이 풀려 설치된 뒤의 경로와 새로 생성된 파일들은 설치 환경에서 다시 한 번 관측해 대조해야 한다.
 
-### 76.3.2 같은 version의 두 wheel drift
+### 76.3.2 버전과 파일 이름이 똑같은 두 휠의 내용 불일치
 
-Index A와 B가 같은 name/version/tag wheel을 제공해도 whole digest와 native member가 다를 수 있다. Drift diff는 filename,
-archive digest, member set, `.so` digest/build ID와 embedded target을 비교한다. Version만 같다는 이유로 mirror를 상호
-대체하지 않는다. Resolver lock은 index identity와 digest를 함께 고정한다.
+패키지 저장소 A와 미러 저장소 B가 글자 하나 안 틀리고 똑같은 이름·버전·플랫폼 태그의 휠 파일을 내려주더라도, 파일 전체 지문과 그 속의 `.so` 기계어 부품은 다를 수 있다. 불일치 대조표는 파일 이름, 압축본 전체 지문, 내부 파일 목록, `.so` 지문·빌드 ID, 내장 GPU 목표 아키텍처를 차례대로 맞대어 비교한다. 버전 문자열만 같다고 미러 저장소들을 아무 검증 없이 맞바꿔 쓰지 않으며, 의존성 잠금 파일에는 저장소 주소와 파일 해시 지문을 한 쌍으로 잠가 둔다.
 
-| 주장 | replica A | replica B | 첫 drift | 영향 |
+| 검증 주장 항목 | 복제본 A | 복제본 B | 최초 분기 지점 | 실제 실행에 미치는 영향 |
 |---|---|---|---|---|
-| package version | 동일 | 동일 | 아님 | 불충분한 label |
-| wheel digest | `wa` | `wb` | resolution | native bytes 미일치 |
-| extension member | 존재 | 누락/다름 | archive | import 또는 backend fallback |
-| device target | SM90 포함 | PTX만 | payload | JIT/driver predicate 변화 |
+| 패키지 버전 번호 | 동일함 | 동일함 | 분기 아님 | 신원 증명에 불충분한 겉이름표 |
+| 원본 휠 전체 지문 | `wa` | `wb` | 의존성 해결 단계 | 내부 네이티브 바이트 불일치 발생 |
+| 확장 모듈 `.so` 구성원 | 정상 존재 | 누락 또는 바이트 다름 | 압축 꾸러미 내부 | 모듈 `import` 실패 또는 우회 경로 탈락 |
+| 내장 GPU 목표 아키텍처 | `SM90` 전용 코드 포함 | `PTX`만 포함 | 기계어 알맹이 | JIT 번역 및 드라이버 요구 조건 변화 |
 
-### 76.3.3 install environment가 archive를 다시 변환한다
+### 76.3.3 파이썬 설치 환경이 원본 압축 파일을 한 번 더 변형한다
 
-Installer는 wheel을 unpack/spread하고 script path를 재작성하며 installed `RECORD`를 갱신할 수 있다. Installed file digest와
-origin wheel을 대조하고 interpreter·site-packages path를 기록한다. Editable install, `.pth` injection, namespace shadowing과
-runtime compile은 production closure를 깨므로 거부하거나 별 development lane으로 분리한다. `pip freeze`는 installed
-file origin과 native payload를 증명하지 않는다.
+패키지 설치 도구(`pip`, `uv` 등)는 휠 압축을 풀어 여러 폴더에 흩어 놓고 실행 스크립트의 인터프리터 경로를 고쳐 쓰며 설치된 `RECORD`를 갱신한다. 따라서 실제 설치된 파일 지문을 원본 휠과 대조하고 파이썬 실행기 및 `site-packages` 절대 경로를 기록해야 한다. 개발 편의를 위한 수정 가능 설치(`pip install -e`), 임의 경로를 끼워 넣는 `.pth` 파일 주입, 같은 이름의 모듈이 앞선 경로에서 가로채는 이름공간 가리기(shadowing), 실행 중 즉석 소스 컴파일은 운영 환경의 폐쇄성을 깨뜨리므로 반입 심사에서 거부하거나 개발 전용 노선으로 철저히 격리한다. `pip freeze` 출력 한 장으로는 실제 불러온 파일의 출처도, 네이티브 기계어 알맹이도 증명할 수 없다.
 
-Installed environment closure는 `sys.path` 순서와 import origin을 포함한다. 같은 distribution의 `.dist-info`가 하나 보여도
-앞선 path에 동명 top-level module이나 `.so`가 있으면 shadowing이 가능하다. `.pth`가 임의 경로를 삽입하거나 startup code를
-실행할 수도 있다. Production manifest는 허용 site directory, `.pth` member와 module→origin mapping을 보존한다. Unknown
-path가 나타나면 import 성공 여부와 상관없이 quarantine한다.
+설치된 파이썬 환경의 완결 묶음에는 **`sys.path` 탐색 순서와 실제 모듈 반입 출처**까지 포함된다. `site-packages` 안에 정식 `.dist-info` 폴더가 딱 하나만 보이더라도, `sys.path`의 더 앞선 자리에 똑같은 이름의 파이썬 폴더나 `.so` 파일이 놓여 있으면 파이썬은 아무 경고 없이 앞선 파일을 먼저 가로채 불러온다. 또한 `.pth` 파일 하나가 몰래 외부 경로를 끼워 넣거나 파이썬 시작 시점에 임의 코드를 실행할 수도 있다. 그러므로 운영 명세서는 허용된 패키지 설치 경로, `.pth` 파일 목록, `모듈 이름 → 실제 적재 파일 경로` 지도를 함께 보존하고, 정체를 알 수 없는 쓰기 가능 경로가 끼어들면 `import` 성공 여부와 상관없이 즉시 격리한다.
 
-Wheel `RECORD` 검증은 archive가 담은 member integrity에 강하지만 설치 뒤 모든 상태를 자동 증명하지 않는다. Installer가
-생성한 `.pyc`, script wrapper와 installed `RECORD`, 후속 package가 덮어쓴 shared namespace를 보아야 한다. Native library가
-wheel 밖 dependency를 동적으로 resolve하면 그 bytes는 wheel RECORD 범위 밖이다. 그래서 archive subject, installed file
-set과 runtime closure의 세 digest graph를 분리한다.
+휠 내부의 `RECORD` 해시 대조는 원본 꾸러미 속 파일들이 깨지지 않았음을 확인하는 데는 강력하지만, 설치가 끝난 뒤의 모든 상태를 자동으로 보증해 주지는 않는다. 설치 도구가 새로 만든 바이트코드(`.pyc`), 실행 래퍼 스크립트, 나중에 깔린 다른 패키지가 같은 폴더의 파일을 덮어쓴 흔적을 함께 살펴야 한다. 무엇보다 네이티브 `.so` 파일이 휠 바깥의 시스템 공유 라이브러리를 동적으로 찾아 연결할 때 그 바깥 바이트들은 휠 `RECORD`의 관할 범위 밖에 있다. 그래서 ① 원본 휠 지문, ② 설치된 파일 집합 지문, ③ 동적 로더 런타임 완결 묶음이라는 세 개의 지문 그래프를 분리해 이어 붙이는 것이다.
 
-Optional backend extra 누락 사건은 short smoke test를 통과하기 쉽다. Core import와 short decode는 built-in backend를 쓰고,
-long-context prefill에서만 optional extension selector가 필요할 수 있다. Fixture matrix는 import, first native load,
-short-decode, long-prefill, quantized/adapter lane을 갖는다. Static manifest는 각 lane이 요구하는 wheel member와 symbol을
-제시하고, 실제 canary는 별 승인 단계에서 effective path를 확인한다.
+선택적 백엔드 추가 패키지(`extras`)가 빠진 사고는 짧은 약식 구동 시험을 너무나 쉽게 통과해 버린다. 핵심 모듈 불러오기와 짧은 문장 생성은 기본 내장 백엔드로 잘 돌아가고, 오직 긴 문맥 사전 채우기 요청이 들어왔을 때만 비로소 선택적 확장 모듈을 찾기 때문이다. 따라서 시험대 행렬은 `기본 import`, `첫 네이티브 적재`, `짧은 디코딩`, `긴 사전 채우기`, `양자화·어댑터` 노선을 모두 갖추어야 한다. 정적 명세서는 각 노선이 요구하는 휠 내부 파일과 심벌을 미리 명시하고, 실제 카나리 배포 단계에서 그 경로가 선택되었는지 최종 확인한다.
 
-Rollback wheel도 현재 index에서 다시 resolve하지 않는다. 승인 당시 archive와 transitive artifacts를 content-addressed
-store에 보존한다. Index가 yanked metadata나 dependency를 바꾸면 같은 requirement command가 과거 closure를 재구성하지
-못한다. Isolated install rehearsal은 network가 아닌 보존 bundle만 사용하고 installed file digest가 reference manifest와
-일치하는지 확인한다.
+비상시 되돌릴 옛 버전 휠 역시 사고가 터진 그날 외부 패키지 저장소에 접속해 다시 검색해서 내려받지 않는다. 처음 배포를 승인했던 바로 그 시점의 원본 휠 파일들과 연쇄 의존성 산출물 전체를 사내 내용 주소화 보관소에 통째로 얼려 두어야 한다. 외부 저장소에서 옛 파일이 삭제(yank)되거나 하위 의존성 메타데이터가 바뀌어 있으면 똑같은 `pip install` 명령을 쳐도 과거의 완결 묶음을 절대 다시 조립할 수 없기 때문이다. 외부 네트워크를 완전히 끊은 격리 설치 리허설에서 오직 보관된 꾸러미만으로 환경을 재구성하고 설치 파일 지문이 기준 명세서와 일치하는지 확인해 두어야 진짜 복구 준비다.
 
-## 76.4 dynamic loader에서 실제 `.so`와 symbol을 확정한다
+## 76.4 동적 로더(dynamic loader) 단계에서 실제 `.so` 파일과 심벌을 확정한다
 
-### 76.4.1 `LD_LIBRARY_PATH`는 runtime dependency resolver다
+### 76.4.1 `LD_LIBRARY_PATH`는 실행 순간에 작동하는 의존성 해결기다
 
-ELF `NEEDED`, RPATH/RUNPATH, loader cache, `LD_LIBRARY_PATH`와 preload가 실제 path를 결정한다. Container의 `libcudart`,
-host-mounted `libcuda`, NCCL core와 network plugin, system libc를 소유자별로 가른다. Expected library basename만 비교하지
-않고 canonical path, device/inode 또는 content digest와 build ID를 관측한다.
+ELF 바이너리에 적힌 `NEEDED`, `RPATH`/`RUNPATH`, 운영체제 로더 캐시(`/etc/ld.so.cache`), 환경 변수 `LD_LIBRARY_PATH`, 강제 선적재(`LD_PRELOAD`)가 한데 어우러져 실행 순간 어느 디스크 파일을 메모리에 올릴지 최종 결정한다. 컨테이너 안에 들어 있는 `libcudart`, 호스트 서버에서 마운트해 넣어 준 `libcuda`, NCCL 본체와 네트워크 플러그인, 시스템 기본 `libc`를 각각의 소유 주체별로 갈라 적는다. 이때 `libcuda.so.1`처럼 파일 끝 이름(basename)만 비교하고 넘어가지 말고, 심볼릭 링크를 끝까지 따라간 실제 표준 경로(canonical path), 파일 고유 번호 또는 내용 지문, 그리고 ELF 빌드 ID를 직접 관측해 대조한다.
 
-### 76.4.2 drift diff 3: 같은 image, 다른 driver mount
+### 76.4.2 세 번째 불일치 사례: 같은 이미지인데 호스트 드라이버 마운트가 달랐던 사건
 
-Node pool A와 B의 image는 같지만 device plugin/runtime이 서로 다른 host user-mode driver library를 주입했다. Process가
-resolve한 `libcuda.so` path와 build ID에서 first drift가 나타난다. Toolkit runtime version 로그만으로는 이 차이를 못 본다.
-Allowed fleet predicate가 driver branch와 symbol requirement를 수용하는지 판정하고, 아니면 node admission을 거부한다.
+서버군 A와 B에 똑같은 컨테이너 이미지를 띄웠는데, 쿠버네티스 장치 플러그인과 컨테이너 런타임 설정 차이로 서로 다른 호스트 사용자 모드 드라이버 라이브러리가 컨테이너 안으로 주입되었다고 해 보자. 이때 최초의 불일치는 프로세스가 실제로 연결한 `libcuda.so`의 절대 경로와 빌드 ID에서 포착된다. 애플리케이션이 찍는 CUDA 툴킷 버전 로그만 쳐다봐서는 이 차이를 절대 볼 수 없다. 서버군 반입 조건식이 해당 드라이버 계열과 필수 심벌을 허용하는지 판정하고, 기준 미달이면 그 노드로의 파드 배치를 즉시 거부해야 한다.
 
-Actual bytes 비교는 host package version만 보지 않는다. Container namespace에서 process가 mapping한 canonical path,
-content digest/build ID와 kernel-mode driver generation을 수집한다. Node A는 expected host injection `dA`, node B는 stale
-compatibility path `dB`를 `LD_LIBRARY_PATH` 앞에서 선택할 수 있다. `nvidia-smi`가 보여 주는 한 version과 process mapping이
-가리키는 user-mode library는 같은 관측이 아니다.
+실제 바이트 대조는 호스트 운영체제의 패키지 관리자가 말하는 드라이버 버전 숫자만 믿지 않는다. 컨테이너 이름공간 안에서 실행 중인 프로세스가 실제로 매핑한 표준 경로, 파일 지문·빌드 ID, 그리고 호스트 커널에 올라간 커널 모드 드라이버 세대를 함께 수집한다. 서버 A는 의도한 호스트 주입 경로 `dA`를 물었는데, 서버 B는 `LD_LIBRARY_PATH` 앞자리에 끼어든 낡은 호환성 경로 `dB`를 먼저 집어 올 수 있다. 터미널에서 `nvidia-smi`가 출력하는 버전 숫자 하나와 실제 서빙 프로세스 메모리에 매핑된 사용자 모드 라이브러리는 결코 같은 관측이 아니다.
 
-최초 불일치는 pod spec보다 node runtime의 mount/resolution이다. Image child, final root와 Python wheel이 같다는 negative
-evidence로 build 축을 닫고, effective environment와 loader map에서 첫 차이를 찾는다. Extension selector가 fallback한 것은
-capability 영향이다. Containment는 dB node lane을 cordon/quarantine하고 해당 closure에서 이미 시작한 process를 drain하는
-것이다. Library 파일만 hot-swap하면 기존 process mapping은 바뀌지 않을 수 있어 재시작 generation을 요구한다.
+이 사건의 최초 불일치 지점은 파드 배포 명세서가 아니라 **서버 노드 런타임의 마운트·경로 해석**이다. 하위 이미지, 최종 루트 파일 시스템, 파이썬 휠이 양쪽에서 완전히 똑같다는 음성 증거로 빌드·패키징 축을 먼저 닫고, 실제 유효 환경 변수와 로더 매핑 지도에서 첫 차이를 짚어 낸다. 어텐션 선택기가 느린 우회 경로로 빠진 현상은 그로 인해 뒤따라온 결과일 뿐이다. 초동 격리는 `dB` 노드에 파드 배치 금지(cordon) 딱지를 붙여 격리하고 이미 잘못된 라이브러리 매핑으로 떠 있는 프로세스들을 비워 종료시키는 것이다. 디스크의 라이브러리 파일만 슬쩍 새것으로 바꿔치기(hot-swap)해 봐야 이미 떠 있는 프로세스의 메모리 매핑은 바뀌지 않으므로 반드시 새 프로세스 세대로 다시 띄워야 한다.
 
-Immutable fix는 driver branch라는 label이 아니라 allowed `(kernel driver generation, user-mode build ID, compat package,
-device SKU, required symbols/features)` predicate다. Node admission collector와 application readiness가 같은 inventory ID를
-참조한다. Rollback은 old image를 띄우는 일이 아니라 old image가 승인됐던 compatible driver lane을 확보하고 expected
-backend canary를 통과하는 일이다. Old compatible nodes가 모두 decommission됐다면 rollback set은 존재하지 않는다.
+근본적인 수리는 막연한 드라이버 버전 번호가 아니라 허용된 `(커널 드라이버 세대, 사용자 모드 빌드 ID, 호환 패키지, GPU 모델, 필수 심벌·기능)` 조건식을 명세화하는 것이다. 노드 반입 수집기와 애플리케이션 준비 완료 점검기가 똑같은 노드 자산 번호를 함께 참조하게 묶는다. 원상 복구 역시 단순히 옛 이미지를 띄우는 일이 아니라 옛 이미지가 승인받았던 호환 드라이버 노선을 확보하고 기대한 백엔드 카나리 시험을 통과시키는 일이다. 만약 구버전 이미지와 호환되는 옛 드라이버 노드들을 이미 모두 폐기해 버렸다면 되돌아갈 복구 묶음 자체가 존재하지 않는 셈이다.
 
-CUDA 12.x→13.x 전환에서는 최소 driver 경계만 통과했다고 끝내지 않는다. 13.x payload가 새 PTX ISA 또는 driver API를
-요구하는지, target cubin이 해당 SM을 포함하는지 확인한다. 12.x image rollback이 newer driver의 backward compatibility로
-가능한지 별 lane에서 검증한다. Compatibility 문서의 major family 표는 후보를 좁히지만 application symbol과 device path를
-대신 검증하지 않는다.
+특히 CUDA 12.x에서 13.x로 넘어가는 길목에서는 최소 드라이버 버전 숫자만 넘겼다고 안심하지 않는다. 13.x 기계어 부품이 새로운 `PTX` 명령어 버전이나 최신 드라이버 API 심벌을 요구하는지, 내장 `cubin`이 우리 GPU `SM`을 품고 있는지 확인하고, 반대로 비상시 새 드라이버 위에서 구버전 12.x 이미지로 되돌리는 하위 호환성이 멀쩡히 작동하는지도 별도 노선에서 미리 시험한다. 공식 호환성 문서의 주버전 표는 가능한 후보 범위를 좁혀 줄 뿐 우리 프로그램의 심벌과 실행 경로를 대신 검증해 주지 않는다.
 
-### 76.4.3 import success와 first native load를 분리한다
+### 76.4.3 파이썬 `import` 성공과 첫 네이티브 기계어 적재를 분리한다
 
-Python module import는 lazy extension을 load하지 않을 수 있다. Manifest에는 import origin path, extension load owner,
-expected shared object와 backend selector predicate를 넣는다. 실제 production fixture가 해당 feature를 처음 사용할 때 load된
-library와 symbol을 기록한다. 단, 이 장에서는 runtime을 실행하지 않고 수집 계약만 정의한다.
+파이썬에서 `import package`가 오류 없이 끝났다고 해서 그 밑의 무거운 C++/CUDA 확장 모듈까지 메모리에 다 올라왔다고 믿으면 안 된다. 첫 요청이 들어올 때 비로소 동적 적재(`dlopen`)하는 지연 로딩 구조가 흔하기 때문이다. 따라서 명세서에는 파이썬 모듈 반입 경로, 확장 모듈 적재 담당 주체, 기대하는 공유 객체 지문, 백엔드 선택 조건식을 따로 적고, 실제 운영 시험 입력이 해당 기능을 처음 깨우는 순간 적재된 라이브러리와 심벌을 기록하도록 수집 계약을 설계한다(이 장에서는 런타임을 직접 돌리지 않고 이 수집 계약 규격을 정의한다).
 
-Loader resolution을 static inventory와 runtime observation으로 나눈다. Static에는 extension의 `NEEDED`, RPATH/RUNPATH,
-symbol version requirement와 expected search policy가 있다. Runtime에는 process namespace에서 선택된 canonical path,
-build ID와 mapping generation이 있다. Static expectation이 같아도 mount와 environment가 다르면 runtime 결과가 갈린다.
-Runtime path가 같아도 파일이 bind-mount로 바뀌었을 수 있으므로 digest/build ID를 함께 본다.
+동적 로더 검증은 항상 **정적 부품 목록**과 **실행 중 실측 매핑** 두 겹으로 나눈다. 정적 목록에는 확장 모듈의 `NEEDED`, `RPATH`/`RUNPATH`, 요구 심벌 버전, 기대 탐색 규칙이 들어간다. 실행 중 실측에는 프로세스 이름공간 안에서 최종 선택된 표준 경로, 빌드 ID, 매핑 세대가 들어간다. 정적 목록이 똑같아도 마운트와 환경 변수가 다르면 실측 결과가 갈리고, 반대로 실측 경로 문자열이 똑같아도 바인드 마운트로 파일 알맹이가 바뀌었을 수 있으므로 반드시 지문·빌드 ID를 함께 대조한다.
 
-NCCL plugin은 특히 늦게 load될 수 있다. Core NCCL library가 같다는 사실은 network plugin과 transport path가 같다는 뜻이
-아니다. Rank별 loaded plugin, interface/topology predicate와 selected transport를 비교한다. 일부 rank만 plugin이 다르면
-collective는 fallback하거나 hang할 수 있다. 71장의 rank×sequence ledger로 넘길 때 supply-chain identity를 rank dimension에
-붙인다.
+분산 통신의 NCCL 네트워크 플러그인은 특히 더 늦게, 통신 그룹이 처음 초기화되는 순간에 적재된다. 핵심 `libnccl.so` 파일이 모든 서버에서 같다고 해서 네트워크 플러그인과 실제 전송 경로까지 같다는 보장은 없다. 랭크마다 실제로 적재된 플러그인 지문, 네트워크 인터페이스·토폴로지 조건, 선택된 전송 방식을 나란히 비교해야 한다. 여덟 개 랭크 중 단 한 랭크만 다른 플러그인을 집어 오면 집합 통신 전체가 느린 소켓 경로로 주저앉거나 영원히 멈춰 버린다. 71장에서 다룬 `랭크 × 통신 순번` 장부로 넘길 때도 바로 이 공급망 신원을 각 랭크 축에 꼬리표로 붙여 넘긴다.
 
-RPATH와 RUNPATH의 의미를 이름만 보고 단정하지 않는다. Loader 규칙, direct/transitive dependency와 environment override가
-어떻게 적용되는지 대상 libc/loader 규격에 맞춰 검증한다. 이 장의 manifest는 effective resolution을 저장하며 특정 ELF
-규칙을 모든 platform에 일반화하지 않는다. Static tool이 parse하지 못한 binary format은 unknown lane으로 남긴다.
+또한 `RPATH`와 `RUNPATH`의 작동 차이를 이름만 보고 어림짐작하지 않는다. 운영체제 `libc` 로더 버전에 따라 직접 의존성과 간접(전이적) 의존성 탐색 범위, `LD_LIBRARY_PATH`가 덮어쓸 수 있는지 여부가 달라지므로 실제 대상 환경의 로더 규격에 맞춰 최종 연결 결과를 실측해 저장하고, 정적 분석 도구가 해독하지 못한 낯선 바이너리 형식은 어물쩍 넘기지 않고 `미확인` 노선으로 남긴다.
 
-Driver library는 container image 밖에서 들어오는 대표 input이다. User-mode library path와 kernel-mode driver compatibility를
-구분한다. Forward compatibility package를 image에 넣었어도 loader path에 추가되지 않으면 소비되지 않는다. 반대로 path가
-선택됐어도 device가 지원하지 않으면 공식 error predicate에서 실패할 수 있다. “compat package installed”는 세대 사슬의
-중간 상태일 뿐이다.
+호스트 드라이버 라이브러리는 컨테이너 이미지 바깥에서 들어오는 가장 대표적인 외부 입력이다. 사용자 모드 라이브러리(`libcuda.so`) 경로와 호스트 운영체제 커널 모드 드라이버(`nvidia.ko`) 호환성을 구분해 살핀다. 컨테이너 이미지 안에 상위 호환(`cuda-compat`) 패키지를 잘 깔아 넣었더라도 동적 로더 탐색 경로 앞자리에 등록해 주지 않으면 프로세스는 그 파일을 거들떠보지도 않는다. 반대로 로더가 호환 패키지 경로를 잘 골랐더라도 물리 GPU 모델이 상위 호환 지원 대상이 아니면 초기화 API 호출에서 공식 오류 코드를 뱉으며 멈춘다. "호환 패키지 설치됨"이라는 기록 한 줄은 긴 검증 사슬의 중간 고리 하나일 뿐이다.
 
-## 76.5 JIT cache와 device code는 release namespace를 가져야 한다
+## 76.5 즉석 컴파일(JIT) 캐시와 GPU 기계어는 배포판별 전용 이름공간을 가져야 한다
 
-### 76.5.1 cubin·PTX·JIT는 서로 다른 compatibility path다
+### 76.5.1 전용 `cubin`, `PTX` 드라이버 번역, 런타임 소스 컴파일은 서로 다른 길이다
 
-Native payload가 target SM의 cubin을 가지면 그 code object path를, PTX만 있으면 driver JIT capability와 version을 본다.
-Framework가 runtime source compile을 수행하면 template/source, compiler flags와 toolchain도 material이다. “CUDA 13 지원”
-한 줄로 세 경로를 합치지 않는다.
+네이티브 부품 안에 현재 GPU `SM`용 전용 `cubin`이 들어 있으면 그 기계어 객체를 곧장 올리는 경로를 점검하고, `PTX`만 들어 있으면 호스트 드라이버에 내장된 JIT 컴파일러의 번역 능력과 버전을 점검한다. 나아가 프레임워크가 실행 도중 C++/CUDA/Triton 원본 소스나 템플릿을 실시간으로 컴파일해 `.so`를 빚어내는 구조라면, 그 소스 템플릿과 컴파일 플래그·툴체인 전체가 공급망의 핵심 재료가 된다. "CUDA 13 지원"이라는 한마디로 이 세 가지 전혀 다른 실행 경로를 한데 뭉뚱그리지 않는다.
 
-### 76.5.2 drift diff 4: 공유 JIT cache
+### 76.5.2 네 번째 불일치 사례: 여러 배포판이 함께 쓴 공유 JIT 캐시
 
-Release R2가 R1과 같은 cache key namespace를 사용해 R1 artifact를 읽었다. File은 존재하고 load도 성공했지만 source digest,
-toolkit, flags 또는 SM이 다르다. First drift는 cache lookup key가 material identity를 충분히 포함하지 않은 지점이다.
-Containment는 release별 namespace를 격리하고 stale entry를 읽지 않게 하는 것이다. 무조건 cache를 지우면 fleet 전체에
-compile storm이 생길 수 있어 staged warmup과 capacity를 준비한다.
+새 배포판 `R2`가 이전 배포판 `R1`과 똑같은 캐시 폴더와 허술한 열쇠 규칙을 공유하다가 `R1`이 만들어 놓은 옛 기계어 파일을 적중(hit)이라며 그대로 읽어 들였다고 해 보자. 파일도 멀쩡히 존재하고 동적 적재도 오류 없이 성공하지만, 그 안의 코드는 옛날 소스 지문·옛 툴킷·옛 컴파일 플래그로 구워진 엉뚱한 기계어다. 이 사건의 최초 불일치는 컴파일러 버그가 아니라 **캐시 조회 열쇠(lookup key)가 재료 신원을 충분히 담지 못한 설계 구멍**이다. 초동 격리는 배포판마다 캐시 이름공간을 분리해 철 지난 항목을 읽지 못하게 막는 것이다. 이때 공유 캐시 폴더 전체를 생각 없이 한꺼번에 삭제(`rm -rf`)해 버리면 수백 대의 서버가 동시에 처음부터 커널을 다시 컴파일하느라 CPU와 메모리가 마비되는 **컴파일 폭풍(compile storm)**이 덮칠 수 있으므로, 반드시 단계적 예열(staged warmup)과 여유 용량을 먼저 준비해야 한다.
 
-Actual artifact ledger에는 cache pathname보다 key schema version, full material digest, output digest, writer release/process와
-publish completion을 둔다. R2 expected key material은 source `s2`, toolkit `t2`, flags `f2`, SM90인데 observed sidecar가
-`s1/t1/f1/SM90`이면 stale reuse가 확정된다. Sidecar가 없으면 provenance unknown이며 성공적으로 load됐어도 admission
-evidence가 아니다.
+따라서 JIT 산출물 대장에는 단순 캐시 파일 경로보다 열쇠 규격 버전, 전체 재료 지문, 생성된 기계어 지문, 기록한 배포판·프로세스 신원, 쓰기 완료 표지를 기록한다. `R2`가 기대하는 열쇠 재료는 `소스 s2 / 툴킷 t2 / 플래그 f2 / SM90`인데 캐시 옆에 붙은 부속 메타데이터 파일(sidecar)에 `s1 / t1 / f1 / SM90`이 적혀 있다면 철 지난 캐시 오용이 그 자리에서 확정된다. 만약 부속 메타데이터 파일 자체가 없다면 출처 미확인이므로 적재에 성공했더라도 운영 반입 증거로 인정하지 않는다.
 
-처음 갈라지는 곳은 lookup code가 release/source/toolkit material을 key에 넣지 않은 지점이다. Kernel 결과가 틀리거나 느린
-것은 뒤의 impact다. Containment는 suspect namespace를 read-only quarantine하고 R2를 새 namespace에서 build하게 한다.
-Global cache delete는 R1 rollback artifact까지 없애고 모든 replica를 simultaneous compile로 몰 수 있어 피한다. Affected
-request와 loaded artifact digest를 evidence packet에 남긴다.
+결국 처음으로 길이 어긋난 곳은 캐시 조회 코드가 배포판·소스·툴킷 재료를 열쇠에 빠뜨린 지점이고, 커널 계산 결과가 틀리거나 느려진 현상은 그 뒤에 따라온 여파다. 의심스러운 기존 이름공간은 지우지 말고 읽기 전용 격리 구역으로 묶어 둔 채 `R2`는 깨끗한 새 이름공간에서 빌드하게 만든다. 기존 캐시를 함부로 날려 버리면 비상시 `R1`으로 되돌아갈 복구용 캐시까지 함께 증발해 버리기 때문이다.
 
-Immutable fix는 versioned key schema와 atomic publish, sidecar verification이다. Rollback terminal은 R1 namespace가 보존되고
-R1 manifest의 material/output digest가 맞으며, R2 writer가 그 namespace를 수정할 수 없고, old canary가 expected code path를
-선택하는 상태다. Cache capacity와 expiry는 rollback window보다 길어야 한다. Old namespace를 보존했다는 config만 있고
-artifact가 eviction됐다면 rollback proof가 아니다.
+근본적인 수리는 버전이 매겨진 열쇠 규격, 다 쓴 뒤 한 번에 이름을 바꾸는 원자적 공개, 그리고 조회 직후 부속 메타데이터 검증이다. 원상 복구의 완료 조건은 `R1` 전용 이름공간이 온전히 보존되어 `R1` 명세서의 재료·출력 지문과 일치하고, `R2` 프로세스가 그 공간을 절대 덮어쓸 수 없으며, 돌아온 구버전 카나리가 원래의 기계어 경로를 정확히 선택하는 상태다. 캐시 저장소 용량과 만료 기한은 반드시 원상 복구 가능 기간보다 넉넉하게 잡아야 한다. 설정 파일에 "옛 이름공간 보존"이라고 적어 두었더라도 용량 부족으로 옛 캐시 파일들이 이미 밀려나 삭제(eviction)되었다면 복구 보증은 깨진 것이다.
 
-세 incident의 containment가 다른 이유가 선명해진다. Init drift는 artifact resolution network를 닫고 pod bytes를 교체한다.
-Driver drift는 incompatible node lane과 process mapping을 제거한다. JIT drift는 shared mutable state의 key/publish ownership을
-격리한다. 모두 “재시작”으로 잠시 사라질 수 있지만 immutable boundary를 고치지 않으면 다음 rollout에서 재발한다.
+여기까지 살펴본 세 가지 현장 불일치 사건의 초동 격리법이 왜 저마다 다른지 또렷해진다.
+- **초기화 네트워크 재설치 사고:** 외부 패키지 조회 네트워크를 닫고 파드 파일 시스템을 승인된 바이트로 교체한다.
+- **호스트 드라이버 마운트 사고:** 호환되지 않는 노드 노선을 격리하고 잘못 매핑된 기존 프로세스를 비워 재시작한다.
+- **공유 JIT 캐시 사고:** 공유 가변 저장소의 열쇠 규칙과 쓰기 소유권을 세대별로 분리한다.
 
-### 76.5.3 cache key의 최소 구성
+세 사고 모두 파드를 무작정 재시작하면 증상이 잠시 숨을 수는 있지만, 가변 경계를 불변 계약으로 고치지 않는 한 다음 배포에서 어김없이 되살아난다.
 
-Key에는 generated source/template digest, compiler/toolkit/JIT version, flags, target SM, relevant framework/backend revision과
-ABI generation을 넣는다. Artifact sidecar에는 같은 metadata와 output digest를 저장하고 lookup 뒤 검증한다. Shared volume은
-writer ownership, atomic publish와 partial artifact cleanup을 가져야 한다.
+### 76.5.3 안전한 JIT 캐시 열쇠의 최소 필수 재료
 
-JIT cache hit를 성능 metric으로만 보면 stale reuse를 놓친다. Hit마다 full key material digest와 artifact sidecar match를
-검증하고 mismatch는 miss로 강등한 뒤 suspect entry를 quarantine한다. Partial write는 temp namespace에서 생성하고 fsync·
-rename 등 저장소가 제공하는 atomic publish contract를 따른다. Writer가 crash한 temp artifact와 published artifact를
-구분한다.
+JIT 캐시 열쇠에는 ① 생성된 소스·템플릿 지문, ② 컴파일러·툴킷·JIT 번역기 버전, ③ 컴파일 플래그, ④ 목표 `SM`, ⑤ 관련 프레임워크·백엔드 리비전, ⑥ ABI 세대 번호를 빠짐없이 넣는다. 캐시 파일 옆의 부속 메타데이터에는 똑같은 재료 정보와 출력 파일 지문을 적어 두고 캐시 적중 때마다 다시 대조한다. 여러 워커가 함께 바라보는 공유 볼륨이라면 쓰기 소유권 제어, 원자적 공개, 쓰다 죽은 미완성 임시 파일 청소 규칙까지 갖추어야 한다.
 
-Release R1과 R2의 backend source digest가 다르지만 cache key가 함수 이름과 SM만 포함했다고 하자. R2 첫 request가 R1
-artifact를 hit하면 first drift는 compiler가 아니라 key construction이다. Runtime operator symbol은 예상 이름과 같을 수
-있어 profiler만으로 드러나지 않는다. Sidecar source/flags digest와 loaded code digest를 expected manifest와 비교해야 한다.
+캐시 적중률(hit rate)을 오직 속도 지표로만 바라보면 철 지난 기계어 재사용을 놓치게 된다. 적중이 뜰 때마다 전체 재료 지문과 부속 메타데이터가 일치하는지 검증하고, 하나라도 어긋나면 즉시 미적중(miss)으로 강등한 뒤 수상한 항목을 격리한다. 새 파일을 쓸 때는 임시 폴더에서 다 구운 뒤 `fsync`와 원자적 이름 바꾸기(`rename`)로 한 번에 공개해, 컴파일 도중 프로세스가 죽어 반쯤 써진 파일과 완성된 파일이 절대 섞이지 않게 한다.
 
-Cache namespace를 새로 만들 때 capacity를 계산한다. 기존 cache 200 GiB, 새 release warm set 120 GiB, 동시 rollback을 위해
-old 200 GiB를 보존한다면 rollout 동안 최소 320 GiB와 temp headroom이 필요하다. Volume 300 GiB에서 무계획 namespace
-분리는 eviction 또는 build failure를 만든다. Warm set 우선순위, quota와 old namespace expiry를 rollback window에 맞춘다.
+예컨대 배포판 `R1`과 `R2`에서 백엔드 커널 소스 코드가 바뀌었는데 캐시 열쇠를 `함수 이름 + 목표 SM` 두 개로만 만들었다고 해 보자. `R2`의 첫 요청이 `R1`이 남겨 둔 캐시를 적중시켜 불러오면, 프로파일러 화면에는 우리가 기대한 커널 심벌 이름이 그대로 찍히기 때문에 겉으로는 아무 이상이 없어 보인다. 오직 부속 메타데이터의 소스·플래그 지문과 실제 적재된 기계어 지문을 배포 명세서 기대값과 맞대어 보아야만 이 조용한 오염을 잡아낼 수 있다.
 
-Graph cache, compiled extension cache와 model engine cache를 모두 “JIT cache”로 합치지 않는다. Key materials와 consumer,
-correctness impact가 다르다. Graph는 pointer/shape generation, extension은 source/toolchain/SM, autotune result는 device와
-shape·library version을 요구할 수 있다. Manifest의 cache 배열은 kind별 schema와 invalidation policy를 가진다.
+새 배포판마다 캐시 이름공간을 분리할 때는 **디스크 용량 산수**도 미리 해 보아야 한다. 기존 배포판 캐시가 `200 GiB`를 쓰고 있고 새 배포판 예열 묶음이 `120 GiB`를 차지하는데, 무중단 배포와 즉시 되돌리기를 위해 옛 캐시 `200 GiB`도 지우지 않고 남겨 두어야 한다면 배포 전환 기간에는 최소 `320 GiB`에 임시 빌드 여유 공간까지 더해져야 한다. 전체 볼륨 크기가 `300 GiB`뿐인 상태에서 아무 계산 없이 이름공간만 갈라 놓으면 옛 복구 캐시가 강제 퇴거되거나 새 빌드가 디스크 부족으로 실패한다. 예열 우선순위, 용량 할당량, 옛 이름공간 만료 시점을 복구 가능 기간에 맞춰 함께 설계해야 한다.
+
+또한 쿠다 그래프 캐시, 컴파일된 C++/Triton 확장 캐시, 모델 추론 엔진 최적화(autotune) 캐시를 뭉뚱그려 "JIT 캐시" 한 칸에 넣지 않는다. 저마다 요구하는 열쇠 재료와 소비자, 어긋났을 때의 파급 효과가 다르기 때문이다. 그래프 캐시는 메모리 포인터 주소와 텐서 모양 세대를, 확장 모듈 캐시는 소스·툴체인·`SM`을, 자동 튜닝 결과 캐시는 물리 장치 모델과 모양·라이브러리 버전을 요구한다. 따라서 배포 명세서의 캐시 목록은 종류별로 각기 다른 열쇠 규격과 무효화 정책을 갖는다.
 
 ```mermaid
 flowchart LR
-  S[source/template digest] --> K[JIT cache key]
-  T[toolchain+flags] --> K
-  G[SM+driver predicate] --> K
-  K --> H{verified hit?}
-  H -->|yes| C[cached code]
-  H -->|no| B[isolated build]
-  B --> U[atomic publish]
+  S["소스 / 템플릿 지문"] --> K["JIT 캐시 조회 열쇠"]
+  T["툴체인 버전 + 컴파일 플래그"] --> K
+  G["목표 SM + 드라이버 조건"] --> K
+  K --> H{"부속 지문까지 검증된 적중인가?"}
+  H -->|예| C["검증된 캐시 기계어 적재"]
+  H -->|아니오| B["격리된 임시 공간에서 새로 빌드"]
+  B --> U["원자적 공개(atomic publish)"]
 ```
 
-## 76.6 fleet compatibility는 digest가 아니라 predicate로 승인한다
+## 76.6 운영 서버군 호환성은 해시 지문이 아니라 조건식(predicate)으로 승인한다
 
-### 76.6.1 immutable subject와 mutable inventory를 가른다
+### 76.6.1 불변 산출물 지문과 가변 서버군 자산 대장을 가른다
 
-GPU UUID/SKU/SM, MIG mode, driver/kernel, PCI BDF·NUMA, NVLink/NIC topology와 peer capability는 image digest에 넣을 수 없다.
-대신 lane별 required predicate와 admission-time observed inventory를 분리한다. `H100 lane: SM90 cubin 또는 검증된 PTX/JIT,
-driver branch D 이상, required peer topology`처럼 실행 path까지 명시한다.
+물리 서버의 GPU 고유 번호·세부 모델·`SM`, MIG 분할 상태, 호스트 커널과 드라이버, PCIe 슬롯 주소(`BDF`)와 NUMA 노드, NVLink·네트워크 카드 연결 토폴로지, 피어 간 직접 메모리 접근 능력은 아무리 애를 써도 컨테이너 이미지 해시 지문 안에 구워 넣을 수 없다. 대신 실행 노선별로 **요구하는 허용 조건식(required predicate)**과 파드 배치 시점에 **실측한 서버 자산 대장(observed inventory)**을 나란히 분리해 다룬다. 예컨대 `H100 노선: SM90 전용 cubin 또는 검증된 PTX/JIT 보유 ∧ 드라이버 계열 D 이상 ∧ 필수 피어 연결 토폴로지 충족`처럼 실제 실행 경로가 성립할 조건을 명시하는 식이다.
 
-### 76.6.2 일부 replica fallback을 denominator 문제로 본다
+### 76.6.2 일부 복제본만 우회 경로로 빠지는 현상은 '비교 분모' 문제다
 
-Fleet coverage는 “지원 GPU 종류 수”가 아니라 production replica/traffic lane 중 predicate를 만족하는 비율이다. 100 nodes
-가운데 20개가 다른 driver mount라면 image coverage 100%와 runtime closure coverage 80%를 분리한다. Backend selected
-ratio도 model·shape cohort와 node lane을 denominator로 둔다.
+서버군 지원 범위(fleet coverage)는 "지원하는 그래픽카드 모델 종류가 몇 개인가"가 아니라 **"실제 운영 복제본과 트래픽 노선 가운데 허용 조건식을 온전히 만족하는 비율이 얼마인가"**로 재야 한다. 전체 100대의 서버 가운데 20대에 다른 호스트 드라이버가 마운트되어 있다면, '컨테이너 이미지 배포율 100%'와 '런타임 완결 묶음 충족률 80%'를 분리해서 보고해야 정직하다. 최적화 백엔드 선택 비율 역시 모델·텐서 모양 집단과 서버 노선을 결합한 값을 분모로 삼는다.
 
-### 76.6.3 새 node pool은 새 compatibility generation이다
+### 76.6.3 새 서버군 증설은 그 자체로 새로운 호환성 세대다
 
-Application image가 같아도 driver rollout, GPU SKU 추가, MIG 변경과 topology 변경은 새 generation이다. Canary fixture는
-native load, representative prefill/decode backend, collective/plugin과 correctness signature를 lane마다 검증한다. Runtime
-실행 승인은 별 deployment 단계에서 수행하며 이 장의 정적 manifest는 필요한 fixture와 expected path를 제공한다.
+애플리케이션 컨테이너 이미지를 글자 하나 바꾸지 않았더라도 호스트 드라이버 업그레이드, 신규 GPU 모델 투입, MIG 분할 변경, 네트워크 토폴로지 변경이 일어났다면 이는 완전히 새로운 호환성 세대다. 선발 시험(카나리) 시험대는 네이티브 모듈 적재, 대표 사전 채우기·디코딩 백엔드 선택, 집합 통신·플러그인, 정확도 지문을 노선마다 다시 검증해야 한다. 실제 런타임 구동 승인은 별도 배포 단계에서 수행하며, 이 장의 정적 명세서는 그때 실행할 시험대와 기대 경로를 빈틈없이 규정해 준다.
 
-Fleet predicate는 broad version range보다 feature requirement에서 출발한다. Required backend가 특정 SM instruction,
-driver API symbol, peer memory capability와 NCCL transport를 요구하면 각각 observed inventory에 대응시킨다. Driver number가
-범위 안이어도 feature가 disabled되거나 MIG/topology에서 peer path가 없을 수 있다. Admission은 number match 뒤 capability
-probe contract를 요구한다.
+서버군 조건식은 두루뭉술한 버전 숫자 범위보다 **구체적인 기능 요구 사항**에서 출발해야 한다. 주력 백엔드가 특정 `SM` 전용 명령어, 특정 드라이버 API 심벌, 피어 메모리 직접 접근, 특정 NCCL 전송 계층을 요구한다면 실측 자산 대장의 항목과 일대일로 짝지어 확인한다. 드라이버 버전 숫자가 허용 범위 안에 들어오더라도 바이오스·커널 설정에서 특정 기능이 꺼져 있거나 MIG·토폴로지 제약 때문에 피어 직접 통신 길이 막혀 있을 수 있다. 따라서 반입 심사는 버전 숫자 확인 뒤에 실제 기능 점검(capability probe) 통과를 함께 요구한다.
 
-Coverage matrix에는 `native`, `PTX/JIT`, `validated fallback`, `unsupported` 네 disposition을 둔다. Native는 target cubin과
-loader closure가 맞는 lane, JIT는 PTX/toolchain predicate를 검증한 lane, fallback은 성능·correctness envelope를 승인한 lane,
-unsupported는 traffic을 받지 않는 lane이다. Fallback을 지원으로 합산하면 S76처럼 일부 replica의 성능 drift를 정상
-coverage로 숨긴다.
+지원 상태 행렬은 모든 노선을 `전용 기계어(native)`, `PTX 즉석 번역(PTX/JIT)`, `검증된 우회(validated fallback)`, `미지원(unsupported)` 네 칸으로 뚜렷이 분류한다. 전용 기계어는 목표 `cubin`과 로더 묶음이 완벽히 맞는 노선, JIT는 `PTX`와 드라이버 번역 조건을 검증한 노선, 검증된 우회는 느려진 속도·정확도 범위를 알고도 공식 승인한 노선, 미지원은 아예 트래픽을 보내지 않고 막아 두는 노선이다. 우회 경로로 빠진 노선을 무턱대고 '정상 지원' 합계에 섞어 버리면 `S76` 사건처럼 일부 서버군의 41% 성능 저하가 전체 평균 속에 묻혀 버린다.
 
-Topology는 single-rank attention extension과 무관해 보여도 distributed backend selection에 영향을 준다. BDF/NUMA,
-NVLink/NVSwitch와 NIC mapping이 달라지면 communication plugin과 graph capture 조건이 갈릴 수 있다. Image가 동일한 node
-pool 추가를 application 변경이 아니라고 취급하지 않는다. Source→GPU manifest의 fleet predicate generation을 새로
-승인한다.
+서버 내부 연결 토폴로지는 단일 GPU 어텐션 확장 모듈과는 무관해 보이지만 분산 백엔드와 그래프 갈무리 선택에는 직접적인 영향을 미친다. PCIe·NUMA 배치, NVLink/NVSwitch, 네트워크 카드 연결 구조가 달라지면 통신 플러그인과 쿠다 그래프 갈무리 허용 조건이 갈릴 수 있다. 그러므로 "똑같은 이미지를 쓰는 서버 몇 대 더 붙였을 뿐이니 애플리케이션 변경은 없다"고 넘기지 말고, `소스 → GPU` 배포 명세서의 서버군 조건식 세대를 새로 승인받아야 한다.
 
-Canary denominator도 lane별로 둔다. 전체 1,000 request에서 fallback 1%라는 값은 새 pool 100 request 중 10% fallback을
-숨길 수 있다. `image child × wheel closure × driver build × GPU/MIG lane × request shape` cohort에서 selected backend와
-correctness/latency를 본다. Label cardinality가 크면 bounded inventory ID를 사용하고 상세 identity는 trace/evidence packet에
-둔다.
+카나리 모니터링의 분모 역시 노선별로 쪼개어 본다. 전체 1,000건의 요청 중 우회 경로 발생이 1%(10건)라는 평온해 보이는 전체 통계 뒤에는, 기존 서버군 900건에서는 우회 0%인데 **새로 증설한 서버군 100건에서만 우회 10%(10건)**가 터지고 있다는 진실이 숨어 있을 수 있다. 반드시 `하위 이미지 × 휠 묶음 × 드라이버 빌드 × GPU/MIG 노선 × 요청 모양` 집단별로 선택된 백엔드와 정확도·지연 시간을 들여다보아야 한다. 시계열 데이터베이스의 라벨 가짓수 폭발을 막으려면 짧은 자산 조합 번호(inventory ID)만 라벨로 붙이고 세부 신원은 추적 기록과 증거 꾸러미에 담아 연결한다.
 
-## 76.7 source commit에서 dependency closure까지 잠근다
+## 76.7 소스 커밋에서 의존성 완결 묶음까지 빈틈없이 잠근다
 
-### 76.7.1 commit은 repository working tree 전체가 아니다
+### 76.7.1 깃 커밋 해시 하나가 작업 트리 전체를 뜻하지는 않는다
 
-Core commit과 submodule/vendor commit, patch set, generated source, fetched archive와 build script를 각각 material로 둔다.
-`git rev-parse`가 같아도 dirty patch, untracked generated file, submodule checkout과 build-time download가 다르면 입력 bytes가
-다르다. Source archive를 subject로 삼으면 archive digest와 extraction policy까지 기록한다. 검사하지 못한 생성물은
-`absent`가 아니라 `unknown`이다.
+본체 저장소 커밋뿐 아니라 하위 모듈(submodule)·외부 포함 소스 커밋, 덧댄 패치 묶음, 빌드 도중 자동 생성된 소스 코드, 외부에서 내려받은 압축 파일, 빌드 스크립트 자체를 모두 별도의 빌드 재료(material)로 대장에 올린다. `git rev-parse HEAD`가 출력하는 커밋 해시가 똑같아도 커밋되지 않은 수정분(dirty patch), 추적되지 않는 자동 생성 파일, 하위 모듈 체크아웃 상태, 빌드 도중 인터넷에서 내려받은 파일이 다르면 컴파일러에 들어가는 입력 바이트는 달라진다. 소스 압축본을 배포 기준 대상으로 삼는다면 압축본 지문과 압축 해제 규칙까지 기록하고, 미처 검사하지 못한 자동 생성물은 '없음(`absent`)'이 아니라 '미확인(`unknown`)'으로 적는다.
 
-### 76.7.2 direct requirement보다 resolver 결과가 중요하다
+### 76.7.2 직접 적어 둔 요구 조건보다 의존성 해결기가 최종 선택한 결과가 중요하다
 
-Lock은 package 이름과 compatible range만 저장하지 않는다. 선택된 transitive artifact의 index namespace, URL, filename,
-version, wheel tag와 digest를 저장한다. Build dependency와 runtime dependency를 분리하고, optional backend extra가 어느
-production lane에 필요한지 연결한다. Floating VCS branch, mutable `latest`, 무제한 range와 hash 없는 remote artifact는
-release input에서 거부하거나 명시적 exception으로 남긴다.
+잠금 파일(lockfile)에는 패키지 이름과 호환 버전 범위(`>=1.2,<2.0`)만 적어 두지 않는다. 의존성 해결기가 연쇄적으로 골라낸 모든 하위 산출물의 저장소 주소, 다운로드 URL, 정확한 파일 이름, 버전, 휠 플랫폼 태그, 그리고 **파일 해시 지문**을 통째로 박아 넣는다. 빌드할 때만 쓰는 의존성과 실제 실행 시점에 쓰는 의존성을 분리하고, 선택적 백엔드 추가 패키지가 어느 운영 노선에 필수인지 연결한다. 시시각각 변하는 깃 브랜치 이름, `latest` 태그, 상한선 없는 버전 범위, 해시 지문 없는 외부 URL은 배포 빌드 입력에서 원천 거부하거나 서명된 명시적 예외로만 다룬다.
 
-Python packaging의 [version specifier 규격](https://packaging.python.org/en/latest/specifications/version-specifiers/)은 direct
-URL에 secure transport와 expected hash를 권고한다. 여기서 조직 정책은 더 강할 수 있다. Production resolution은
-“허용 범위 안의 아무 미래 artifact”가 아니라 검토된 exact digest set이어야 한다.
+공식 파이썬 패키징의 [버전 지정자(version specifier) 규격](https://packaging.python.org/en/latest/specifications/version-specifiers/) 역시 직접 URL 참조를 쓸 때 보안 전송(HTTPS)과 기대 해시 지문 명시를 강력히 권고한다. 실제 대규모 서빙 운영 정책은 여기서 한 발 더 나아가야 한다. 운영 빌드의 의존성 해결 결과는 "허용 범위 안에 들어오는 미래의 아무 파일"이 아니라 **"이미 감사를 마친 정확한 해시 지문들의 닫힌 집합"**이어야 한다.
 
-### 76.7.3 source distribution은 local build라는 새 사건을 만든다
+### 76.7.3 소스 배포판(`sdist`)이 섞여 들면 설치 서버에서 '즉석 로컬 빌드'라는 새 사건이 터진다
 
-Resolver가 wheel 대신 sdist를 선택하면 install host에서 build가 일어날 수 있다. 결과는 source version이 아니라 별 wheel
-subject다. Builder image, compiler, Python ABI, PyTorch/CUDA headers와 flags를 provenance에 넣고 결과 wheel digest를 artifact
-store에 올린다. Build가 admission 중 일어나면 replica마다 다른 artifact가 생길 수 있으므로 production lane에서는
-prebuild하거나 동일한 hermetic builder 정책을 요구한다.
+의존성 해결기가 미리 구워진 휠(`.whl`)을 찾지 못해 소스 배포판(`.tar.gz`, `sdist`)을 집어 오는 순간, 패키지를 설치하는 서버 한복판에서 즉석 C++/CUDA 컴파일이 벌어질 수 있다. 그렇게 태어난 결과물은 원래 소스 버전 하나로 퉁칠 수 없는 완전히 새로운 휠 산출물이다. 따라서 빌드 컨테이너 지문, 컴파일러, 파이썬 ABI, PyTorch·CUDA 헤더, 컴파일 플래그를 모두 출처 이력에 기록하고 완성된 휠 지문을 사내 보관소에 정식 등록해야 한다. 만약 파드가 켜지는 반입 도중에 이런 소스 빌드가 일어나게 내버려 두면 복제본마다 미세하게 다른 기계어가 만들어질 수 있으므로, 운영 노선에서는 반드시 사전에 휠로 구워 두거나 완전히 격리된 동일 빌드 환경(hermetic builder) 정책을 강제한다.
 
-첫 공급망 사건을 이 단계에서 닫아 보자. 두 build가 commit C를 출력했지만 wheel digest가 달랐다. Tree digest diff는
-generated version header 한 파일에서 처음 나타났고 그 값은 build timestamp를 포함했다. 이것은 곧바로 악성 변조를
-뜻하지 않는다. 그러나 bit-for-bit reproducibility가 없고 어떤 header가 payload behavior에 영향을 주는지 모른다.
-Containment는 두 wheel을 서로 다른 subject로 격리하고 production promotion을 멈추는 것이다. Immutable fix는 timestamp를
-정규화하거나 provenance에 byproduct로 보존하고, generated file producer와 input을 material graph에 넣는 것이다.
+여기서 공급망의 첫 번째 단골 사건을 깔끔하게 정리해 보자. 똑같은 커밋 `C`에서 두 번 빌드를 돌렸는데 완성된 두 휠의 해시 지문이 다르게 나왔다. 소스 트리 지문을 비교해 보니 자동 생성된 버전 헤더 파일 딱 하나가 달랐고, 그 안에 빌드 실행 시각(timestamp)이 찍혀 있었다. 이는 곧바로 누군가 악성 코드를 심었다는 뜻은 아니다. 하지만 비트 단위 재현성(bit-for-bit reproducibility)이 깨졌고, 그 외에 다른 헤더 차이가 기계어 동작에 영향을 주었는지 단번에 확신할 수 없다. 초동 조치는 두 휠을 서로 다른 별개 산출물로 격리하고 운영 승격을 멈추는 것이다. 근본 수리는 `SOURCE_DATE_EPOCH` 등으로 빌드 시각을 고정해 정규화하거나 출처 이력의 부산물로 분리하고, 자동 생성 파일의 제작 스크립트와 입력을 재료 그래프에 정식 편입하는 것이다.
 
-Dirty patch 사건은 더 직접적이다. Git commit C와 submodule SHA는 같지만 builder checkout의 diff digest `p1`과 `p2`가
-달랐다. Wheel member inventory에서 attention binding `.so`만 달라졌다면 first drift는 dependency resolver가 아니라 source
-material이다. `git status clean`이라는 boolean보다 tracked diff patch bytes와 untracked allowlist를 증거로 보존한다.
-Clean 정책이 pass해도 build script가 network fetch한 tarball이 다를 수 있으므로 resolved dependency closure까지 이어 간다.
+커밋되지 않은 로컬 수정분(dirty patch) 사건은 훨씬 더 직접적이다. 깃 커밋 `C`와 하위 모듈 해시는 똑같은데 빌드 작업 폴더의 수정 차이 지문이 `p1`과 `p2`로 달랐고, 완성된 휠 내부에서 어텐션 바인딩 `.so` 파일만 달라졌다면 최초 불일치 지점은 패키지 해결기가 아니라 **소스 재료 오염**이다. 단순히 `git status clean` 참/거짓 한 칸만 남기지 말고 추적 파일 차이 바이트와 허용된 비추적 파일 목록을 증거로 보존하며, 나아가 빌드 스크립트가 도중에 외부 네트워크에서 몰래 내려받는 압축 파일(`curl ... | tar`)이 없는지 의존성 완결 묶음까지 끝까지 추적한다.
 
-Lockfile이 완전한지 검토하는 reverse walk가 유용하다. Wheel member의 native library에서 시작해 어느 package artifact가
-제공했는지, resolver가 어느 index·marker·extra 때문에 골랐는지, direct requirement가 무엇이었는지 올라간다. Lockfile에
-최종 filename과 digest가 없거나 platform marker evaluation environment가 없으면 같은 lock이 다른 wheel을 선택할 수 있다.
-Python version, platform/ABI tag와 extra set은 resolver input이다.
+잠금 파일이 정말 빈틈없는지 감사할 때는 **거꾸로 거슬러 올라가는 역추적**이 아주 효과적이다. 완성된 휠 속 네이티브 `.so` 파일 하나를 집어 들고 → 어느 패키지 산출물이 이 파일을 제공했는지 → 해결기가 어떤 저장소와 환경 조건(marker)·추가 옵션(`extra`) 때문에 이 파일을 골랐는지 → 최초의 직접 요구 선언은 무엇이었는지 거슬러 올라가 본다. 잠금 파일에 최종 파일 이름과 해시 지문이 빠져 있거나 플랫폼 조건 평가 환경이 고정되어 있지 않으면, 똑같은 잠금 파일을 들고도 서버마다 다른 휠을 내려받게 된다. 파이썬 버전, 플랫폼·ABI 태그, 활성화한 `extra` 목록 역시 해결기에 들어가는 엄연한 입력 재료다.
 
-Index namespace도 identity 일부다. Public index와 internal mirror가 같은 filename을 제공한다고 믿지 않는다. Mirror가 upstream
-bytes를 content-addressed로 보존하는지, 재서명·repack하는지 정책을 적는다. Repack은 합법적일 수 있지만 upstream digest와
-mirror subject를 별 node로 두고 transformation provenance를 붙인다. Package 이름 선점이나 dependency confusion을 막으려면
-허용 namespace와 package별 source policy가 admission input이어야 한다.
+패키지 저장소의 이름공간(index namespace) 또한 신원의 일부다. 외부 공개 PyPI와 사내 미러 저장소가 똑같은 파일 이름을 준다고 해서 덮어놓고 같은 파일이라 믿지 않는다. 사내 미러가 원본 바이트를 지문 그대로 보존하는지, 아니면 자체 서명이나 재압축(repack)을 수행하는지 정책을 명시하고, 재압축을 한다면 원본 지문과 미러 산출물 지문을 별도 노드로 두어 변환 이력을 이어 붙인다. 외부 공개 저장소에 사내 패키지와 똑같은 이름을 선점해 악성 파일을 심는 의존성 혼동(dependency confusion) 공격을 막으려면 허용된 저장소 이름공간과 패키지별 출처 지정 정책을 반입 심사의 필수 입력으로 삼아야 한다.
 
-Dependency closure의 완성 조건은 “lock 생성 성공”이 아니다. Offline resolver가 저장된 artifact set만으로 동일 subject를
-선택하고, 모든 remote URL에 digest가 있으며, optional production lane의 extras가 포함되고, build-system requirement도
-고정되어야 한다. Model/tokenizer/template와 quantization converter가 network에서 별도로 내려오면 Python lock 밖의
-material로 추가한다.
+의존성 완결 묶음의 최종 완성 조건은 "`lock` 파일 생성 명령 성공"이 아니다. **외부 인터넷을 완전히 끊은 오프라인 해결기가 오직 보관소에 저장된 산출물 묶음만으로 똑같은 대상을 골라내고, 모든 원격 URL에 해시 지문이 박혀 있으며, 운영 노선의 선택적 추가 패키지와 빌드 시스템 요구 패키지까지 모두 고정되어 있는 상태**다. 모델 가중치·토크나이저·대화 템플릿·양자화 변환기가 파이썬 잠금 파일 바깥의 네트워크에서 따로 내려온다면 이들도 빠짐없이 별도 재료 항목으로 묶어 잠근다.
 
-## 76.8 build environment가 native payload의 가능 공간을 정한다
+## 76.8 빌드 환경이 네이티브 기계어의 가능 공간을 결정한다
 
-### 76.8.1 compiler 이름보다 full build recipe를 보존한다
+### 76.8.1 컴파일러 이름 한 줄보다 전체 빌드 조리법을 통째로 보존한다
 
-Builder image digest, OS/libc, compiler/binutils/CMake/Ninja, Python·PyTorch, CUDA toolkit의 nvcc·ptxas, NCCL, architecture
-targets와 feature flags를 기록한다. Environment variable과 command도 input이다. `native` architecture detection은 builder
-GPU에 의존할 수 있어 fleet의 다른 SM을 빠뜨린다. Production target은 명시적 SM/code target과 validated PTX fallback
-predicate로 표현한다.
+빌드 전용 컨테이너 이미지 지문, 운영체제와 `libc` 버전, C++ 컴파일러·`binutils`·CMake·Ninja 버전, 파이썬과 PyTorch 빌드본, CUDA 툴킷의 `nvcc`와 `ptxas`, NCCL 헤더, 목표 GPU 아키텍처 목록, 기능 활성화 플래그를 모두 기록한다. 빌드 시 주입한 환경 변수와 실행 명령어도 똑같은 입력 재료다. 특히 빌드 서버에 꽂힌 그래픽카드를 자동 감지해 컴파일하는 `native` 아키텍처 옵션은 빌드 서버의 GPU 모델에만 맞춰 코드를 굽느라 정작 실제 운영 서버군의 다른 `SM`을 통째로 빠뜨리는 단골 주범이다. 운영용 빌드는 반드시 명시적인 목표 `SM` 목록과 검증된 `PTX` 대체 조건식으로 지정해야 한다.
 
-### 76.8.2 CUDA 12.x와 13.x는 label 비교로 승인하지 않는다
+### 76.8.2 CUDA 12.x와 13.x는 버전 숫자 비교만으로 승인하지 않는다
 
-NVIDIA의 [minor-version compatibility 표](https://docs.nvidia.com/deploy/cuda-compatibility/minor-version-compatibility.html)는
-CUDA 12.x에 최소 driver 525, CUDA 13.x에 580을 제시하지만, 이것은 모든 symbol과 PTX가 자동 호환된다는 뜻이 아니다.
-새 driver 기능이 필요한 call, PTX JIT, 명시적 target architecture에는 제한이 있다. Toolkit label, host driver, embedded
-cubin/PTX target, JIT compiler와 실제 framework selector를 한 predicate로 묶는다.
+엔비디아 공식 문서의 [부버전 호환성(minor-version compatibility) 표](https://docs.nvidia.com/deploy/cuda-compatibility/minor-version-compatibility.html)는 CUDA 12.x 계열에 최소 드라이버 `525`, CUDA 13.x 계열에 최소 드라이버 `580`을 기준선으로 제시하지만, 이 숫자가 모든 심벌과 모든 `PTX`의 자동 호환을 보증한다는 뜻은 결코 아니다. 최신 드라이버 전용 기능을 부르는 API 호출, 최신 `PTX` 즉석 번역, 특정 아키텍처 전용 코드에는 별도의 제약이 따른다. 따라서 툴킷 이름표, 호스트 드라이버, 내장 `cubin`/`PTX` 목표, JIT 컴파일러, 실제 프레임워크 선택기를 하나의 결합 조건식으로 묶어 판정해야 한다.
 
-Forward compatibility도 “오래된 driver에서 무조건 실행”이 아니다. 공식 [forward compatibility 안내](https://docs.nvidia.com/deploy/cuda-compatibility/latest/forward-compatibility.html)는
-별 compatibility package와 지원 GPU 범위를 요구하고 library search path 설정도 별 문제라고 설명한다. Manifest에는
-compat package digest, resolved `libcuda` path와 device support를 넣는다.
+상위 호환성(forward compatibility) 역시 "오래된 드라이버 서버에서도 무조건 새 CUDA가 돈다"는 요술 방망이가 아니다. 공식 [상위 호환성 안내 문서](https://docs.nvidia.com/deploy/cuda-compatibility/latest/forward-compatibility.html)는 별도의 호환성 패키지와 지원 대상 GPU 제품군 범위를 엄격히 요구하며, 동적 로더가 그 패키지를 먼저 찾도록 탐색 경로를 잡아 주는 일도 별개 과제라고 분명히 설명한다. 따라서 배포 명세서에는 호환 패키지 지문, 실제로 연결된 `libcuda` 절대 경로, 물리 장치 지원 여부를 나란히 적어 넣는다.
 
-### 76.8.3 build 성공보다 output inventory를 검사한다
+### 76.8.3 "빌드가 오류 없이 끝났다"는 사실보다 완성된 산출물 내부 목록을 검사한다
 
-Wheel member와 `.so`별 imported/exported symbols, `NEEDED`, RPATH/RUNPATH, build ID, sidecar/embedded cubin·PTX, JIT source와
-template를 inventory한다. Architecture target과 feature flag가 production lane을 덮는지 확인한다. Tool이 fatbinary를
-해석하지 못했다면 target 없음으로 기록하지 않는다. `unknown coverage`로 admission을 멈추거나 격리된 validation lane으로
-보낸다.
+빌드가 끝난 뒤에는 휠 내부 구성원과 `.so` 파일마다 외부에서 빌려 쓰는 수입(imported) 심벌과 밖으로 내보내는 수출(exported) 심벌, `NEEDED`, `RPATH`/`RUNPATH`, 빌드 ID, 내장 및 부속 `cubin`·`PTX`, JIT 원본 소스와 템플릿을 샅샅이 조사해 부품 대장을 만든다. 목표 아키텍처와 기능 플래그가 우리 운영 노선을 빠짐없이 덮는지 대조하는 것이다. 만약 검사 도구가 최신 `fatbinary` 구조를 해독하지 못했다면 멋대로 "목표 코드 없음"이라고 적지 않고 `지원 범위 미확인(unknown coverage)`으로 분류해 운영 반입을 멈추거나 격리된 검증 노선으로 돌린다.
 
-Native payload inventory는 파일 하나를 한 행으로 끝내지 않는다. Host code ABI에는 ELF machine/class, SONAME, imported
-symbol version과 C++ ABI가 있고, device code에는 cubin target과 PTX ISA가 있다. Runtime compile template가 package data로
-들어 있으면 그 digest와 compiler entrypoint도 연결한다. Backend plugin이 `dlopen`으로 늦게 열리면 static `NEEDED`에
-없으므로 plugin registry와 first-load owner를 별도로 본다.
+네이티브 부품 대장은 `.so` 파일 하나를 한 줄로 대충 적고 끝내지 않는다. 호스트 CPU 쪽 ABI에는 ELF 머신 규격, `SONAME`, 요구 심벌 버전, C++ 표준 라이브러리 ABI가 있고, GPU 장치 쪽에는 `cubin` 목표 `SM`과 `PTX` 명령어 버전이 있다. 패키지 데이터 폴더 안에 런타임 컴파일용 소스 템플릿이 동봉되어 있다면 그 템플릿 지문과 컴파일러 호출 진입점도 함께 연결한다. 실행 도중 `dlopen`으로 뒤늦게 열리는 백엔드 플러그인은 정적 `NEEDED` 목록에는 전혀 나타나지 않으므로 플러그인 등록부와 최초 적재 담당 코드를 별도로 찾아 연결해야 한다.
 
-예를 들어 production fleet가 SM80 40%, SM90 60%이고 payload가 SM90 cubin과 PTX를 갖는다고 하자. Native cubin coverage는
-60%, 나머지 40%는 PTX/JIT predicate에 의존한다. “두 architecture 지원”이 아니라 traffic-weighted execution path를
-표시한다. Driver가 PTX ISA를 지원하지 않거나 JIT가 policy상 금지된 lane은 fallback이 아니라 admission fail이다. Validated
-fallback을 허용한다면 expected backend, latency/correctness envelope와 metric denominator를 별도로 둔다.
+구체적인 숫자로 따져 보자. 우리 운영 GPU 서버군이 `SM80`(A100 등) 40%와 `SM90`(H100 등) 60%로 이루어져 있는데, 새로 구운 확장 모듈 안에 `SM90` 전용 `cubin`과 공용 `PTX`가 들어 있다고 해 보자. 그렇다면 전용 기계어 직접 실행 비율은 60%이고, 나머지 40% 트래픽은 전적으로 호스트 드라이버의 `PTX`/JIT 번역 조건식에 매달리게 된다. 이를 두고 뭉뚱그려 "두 아키텍처 모두 지원 완료"라고 적는 대신 **트래픽 가중치가 반영된 실제 실행 경로 분포**를 적어야 한다. 만약 `SM80` 서버군의 드라이버가 해당 `PTX` 버전을 번역하지 못하거나 운영 정책상 JIT가 금지되어 있다면 그 40% 노선은 우회 경로가 아니라 반입 불합격이다. 검증된 우회 경로를 허용하기로 결정했다면 기대 백엔드, 늘어난 지연 시간·정확도 허용 범위, 모니터링 집계 분모를 별도로 분리해 둔다.
 
-Feature flag도 payload 차이를 만든다. Flash attention, NCCL plugin, FP8/FP4 kernel과 tracing이 compile-time exclusion될 수
-있다. Python package version과 CLI help가 기능을 보여도 extension에 symbol/code가 없으면 runtime selector가 탈락한다.
-Manifest는 build flag→native member/symbol→production feature lane을 연결한다. Flag를 켰다는 provenance만 있고 output
-symbol이 없으면 build system이 option을 소비하지 않았거나 capability gate가 build 때 false였을 수 있다.
+컴파일 시점의 기능 활성화 플래그 역시 산출물 알맹이를 크게 바꾼다. 빌드할 때 FlashAttention, NCCL 플러그인, `FP8`/`FP4` 양자화 커널, 추적 기능이 조건부로 빠져 버린 채 컴파일될 수 있다. 파이썬 패키지 버전 번호와 명령줄 도움말(`--help`)에는 그 기능이 버젓이 안내되어 있어도 정작 `.so` 안에 해당 심벌과 기계어가 빠져 있으면 런타임 선택기는 조용히 그 기능을 탈락시킨다. 따라서 배포 명세서는 `빌드 플래그 → 네이티브 파일 및 심벌 → 실제 운영 기능 노선`을 실선으로 이어 확인한다. 빌드 기록에는 분명 플래그를 켰다고 적혀 있는데 결과 파일에 심벌이 없다면, 빌드 스크립트가 옵션을 무시했거나 빌드 서버 환경 검사에서 조건이 거짓으로 평가되어 건너뛴 것이다.
 
-Builder reproducibility matrix는 적어도 동일 input/동일 builder 재실행, 동일 input/다른 허용 builder, clean-room rebuild의
-세 cell을 가진다. Digest가 다르면 file/member 수준 first drift와 behavior relevance를 분류한다. Reproducible하지 않아도
-release할 수 있다는 조직 결정을 내릴 수 있지만, 그 경우 trusted builder provenance와 output inventory가 더 중요해진다.
-“재현 실패니까 위험”과 “재현 성공이니까 안전” 어느 쪽도 자동 결론이 아니다.
+빌드 재현성 점검 행렬은 최소한 ① 같은 입력·같은 빌드 서버 재실행, ② 같은 입력·허용된 다른 빌드 서버 실행, ③ 완전히 초기화된 무균실(clean-room) 재빌드의 세 칸을 둔다. 결과 지문이 달라지면 어느 파일·어느 섹션에서 처음 갈렸는지와 실제 프로그램 동작에 영향을 주는지 분류한다. 완벽한 비트 재현성이 확보되지 않더라도 조직 판단에 따라 배포를 승인할 수는 있지만, 그럴수록 신뢰할 수 있는 빌드 서버의 출처 증명과 산출물 내부 부품 대장 검사가 한층 더 중요해진다. "재현 빌드가 일치하지 않으니 무조건 악성 파일이다"라는 단정도, "재현 빌드가 일치하니 코드가 100% 안전하다"는 맹신도 모두 틀린 지름길이다.
 
-## 76.9 runtime mutation을 readiness 전에 폐쇄한다
+## 76.9 실행 시점의 파일·환경 변형(runtime mutation)을 트래픽 반입 전에 완전히 닫는다
 
-### 76.9.1 init·mount·writable layer를 material로 승격한다
+### 76.9.1 초기화 컨테이너·마운트·쓰기 가능 계층을 정식 공급망 재료로 격상한다
 
-InitContainer download/install, ConfigMap·Secret·model volume, hostPath/device library injection과 writable JIT volume을
-열거한다. 각 input에 content digest 또는 generation, owner, read/write policy와 허용 predicate를 둔다. Secret은 평문을
-manifest에 넣지 않고 versioned reference와 필요한 policy evidence를 둔다. Network install은 exact artifact digest와
-offline mirror를 사용하거나 admission에서 거부한다.
+초기화 컨테이너(`initContainer`)의 다운로드 및 설치 작업, `ConfigMap`·`Secret`·모델 가중치 볼륨 마운트, 호스트 경로 및 드라이버 라이브러리 주입, 쓰기 가능한 공유 JIT 볼륨을 하나도 빠뜨리지 않고 재료 목록에 올린다. 각 입력마다 내용 지문 또는 세대 번호, 담당 주체, 읽기/쓰기 권한 정책, 허용 조건식을 못 박는다. 보안 비밀키는 평문을 명세서에 적지 않고 버전이 매겨진 참조 번호와 정책 검증 증거만 남기며, 초기화 단계의 외부 네트워크 설치는 정확한 해시 지문 고정과 사내 오프라인 미러를 강제하거나 반입 심사에서 아예 금지한다.
 
-### 76.9.2 drift diff 2: init install
+### 76.9.2 두 번째 불일치 사례 심층 해부: 초기화 단계 실시간 설치(init install)
 
-Image에는 backend core wheel만 있었고 init이 optional extension을 최신 compatible range로 받았다고 하자. Replica A는 wheel
-`e1`, B는 index 갱신 뒤 `e2`를 받는다. First drift는 process import가 아니라 init resolution이다. Containment는 rollout을
-멈추고 network mutation을 차단하며 affected replica를 digest로 격리하는 것이다. Immutable fix는 extension wheel을 image
-subject로 넣거나 signed bundle digest로 mount하는 것이다.
+앞서 본 `S76`의 초기화 설치 사고를 바이트 장부로 정밀하게 다시 그려 보자. 원본 이미지 안에는 서빙 본체 휠만 들어 있었고 초기화 컨테이너가 선택적 확장 모듈을 '호환 버전 범위 내 최신본' 조건으로 내려받았다. 복제본 A는 패키지 저장소가 갱신되기 전에 켜져 휠 `e1`을 받았고, 복제본 B는 저장소가 갱신된 뒤에 켜져 휠 `e2`를 받았다. 이 사고의 최초 불일치 지점은 파이썬 `import`가 아니라 **초기화 단계의 의존성 해결 순간**이다. 초동 조치는 신규 배포를 즉시 멈추고 초기화 네트워크 통신을 차단한 뒤 이미 떠 있는 복제본들을 파일 지문 기준으로 가려내 격리하는 것이다. 근본 수리는 선택적 확장 모듈 휠을 아예 원본 이미지 안에 함께 구워 넣거나 전자 서명된 읽기 전용 꾸러미 지문으로 마운트하는 것이다.
 
-이 사건의 actual-byte ledger는 네 시점을 가진다. Image build 완료 때 core wheel set `B0`, init 시작 전 unpacked root `R0`,
-init resolver가 받은 optional wheel `e1/e2`, application exec 직전 installed root `R1/R2`다. Pod image ID는 두 replica에서
-같지만 `R1 != R2`다. Import path에서 발견된 extension digest가 origin wheel member와 일치하는지 대조한다. 이 ledger가
-있으면 “init이 뭔가 바꿨다”가 아니라 어느 artifact가 어느 시점에 갈렸는지 말할 수 있다.
+이 사건의 바이트 추적 장부는 네 개의 뚜렷한 시점을 기록한다.
+1. 이미지 빌드가 끝난 시점의 핵심 휠 묶음 `B0`
+2. 초기화 컨테이너가 돌기 직전 압축이 풀린 초기 루트 `R0`
+3. 초기화 해결기가 네트워크에서 받아 온 선택적 휠 `e1` 대 `e2`
+4. 본 서빙 프로세스가 실행(`exec`)되기 직전의 최종 설치 루트 `R1` 대 `R2`
 
-최초 불일치는 index가 e2를 제공한 시각과 replica resolver event의 교차점이다. Application import는 결과가 처음
-드러난 곳이지 최초 drift가 아니다. Containment는 신규 init network egress를 차단하고 e1/e2 cohort를 digest로 분리하며
-fallback-heavy replica의 traffic을 격리한다. 이미 설치된 bytes를 같은 version e1으로 덮어쓰면 evidence와 process mapping이
-혼합되므로 새 pod generation을 만든다.
+두 파드의 이미지 ID는 똑같지만 최종 루트는 `R1 != R2`로 갈라졌다. 실제 파이썬 모듈 탐색 경로에서 발견된 확장 모듈 `.so` 지문을 원본 휠 `e1`/`e2`의 내부 파일 지문과 대조하면 누가 언제 바꿔치기했는지 한 치의 의심도 없이 입증된다. "초기화 스크립트가 뭔가를 건드린 것 같다"는 추측 대신 "어느 시각에 어느 산출물이 갈라졌다"고 정확히 지목할 수 있는 힘이다.
 
-Immutable fix 뒤 rollback terminal은 더 엄격하다. Optional wheel은 image manifest가 가리키는 layer 또는 별 signed bundle의
-subject이고, init은 digest verification만 수행하거나 사라진다. Rollback image는 old wheel closure를 자체 포함한다.
-Isolated pull에서 network index 없이 설치 root를 재구성하고, long-context fixture의 extension load와 backend path가 old
-reference와 맞아야 한다. Package version 문자열만 돌아온 것은 terminal이 아니다.
+최초 분기 시각은 사내 패키지 저장소가 `e2`를 게시한 시각과 각 파드 해결기가 조회를 실행한 시각이 교차하는 바로 그 점이다. 파이썬 `import`나 프로파일러 로그는 그 결과가 뒤늦게 겉으로 드러난 곳일 뿐 최초 분기점이 아니다. 격리를 할 때도 이미 떠 있는 `e2` 파드 안에 들어가 수동으로 `e1`을 덮어써 깔지 않는다. 살아 있는 프로세스의 메모리 매핑과 디스크 증거가 뒤엉켜 버리기 때문이므로, 반드시 깨끗한 새 파드 세대를 띄워 교체한다.
+
+근본 수리를 마친 뒤의 원상 복구 완료 조건은 한층 더 단단해진다. 선택적 휠은 이제 컨테이너 이미지 명세서가 직접 가리키는 적층 겹이거나 별도 서명된 꾸러미의 정식 대상이 되며, 초기화 컨테이너는 해시 지문 대조만 수행하거나 아예 사라진다. 복구용 구버전 이미지 역시 옛날 휠 완결 묶음을 자기 몸 안에 온전히 품고 있어야 한다. 외부 네트워크 저장소 연결을 완전히 끊은 격리 시험에서 초기 루트를 완벽히 재구성하고, 긴 문맥 시험대의 확장 모듈 적재와 백엔드 선택이 옛 기준선과 일치해야 비로소 복구 완료다. 패키지 버전 문자열만 옛 숫자로 돌아온 것은 완료가 아니다.
 
 ```mermaid
 sequenceDiagram
-  participant I as image B0/R0
-  participant X as mutable index
-  participant N as init resolver
-  participant P as process root
-  I->>N: same image digest
-  X-->>N: e1 before t / e2 after t
-  N->>P: install R1 or R2
-  P-->>P: first native load/fallback
-  Note over N,P: first drift=resolved wheel digest, not import log
+  participant I as 원본 이미지 (B0 / R0)
+  participant X as 갱신되는 패키지 저장소
+  participant N as 초기화 컨테이너 해결기
+  participant P as 서빙 프로세스 최종 루트
+  I->>N: 동일한 컨테이너 이미지 지문 전달
+  X-->>N: 시각 t 이전에는 e1 / 시각 t 이후에는 e2 반환
+  N->>P: 서로 다른 최종 루트 R1 또는 R2 설치
+  P-->>P: 첫 네이티브 적재 성공 또는 우회 경로 탈락
+  Note over N,P: 최초 불일치 = 해결된 휠 지문 (import 로그가 아님)
 ```
 
-### 76.9.3 final-root manifest gate
+### 76.9.3 최종 루트 파일 시스템 관문(final-root manifest gate)
 
-Readiness 직전에 allowlist path의 digest, mounted generation과 effective environment를 signed deployment manifest와
-비교한다. 전체 filesystem을 매번 hash해야 한다는 뜻은 아니다. Python/native search path, model/config, plugin과 JIT
-namespace처럼 execution을 결정하는 경계를 대상으로 한다. Unknown writable path가 import/loader search에 들어오면 fail
-closed한다.
+파드가 준비 완료(`Ready`) 신호를 올려 실제 고객 트래픽을 받기 바로 직전에, 허용 목록(allowlist)에 등록된 핵심 경로들의 파일 지문, 마운트 세대 번호, 최종 유효 환경 변수를 전자 서명된 배포 명세서와 대조한다. 컨테이너 안의 수십만 개 운영체제 파일을 매번 전수 해싱하라는 뜻이 아니다. 파이썬 및 네이티브 라이브러리 탐색 경로, 모델·설정 파일, 플러그인, JIT 캐시 이름공간처럼 **실제 실행 프로그램을 결정짓는 급소 경계들**이 검사 대상이다. 정체를 알 수 없는 쓰기 가능 폴더가 파이썬 `sys.path`나 동적 로더 탐색 경로에 끼어들어 있다면 즉시 안전 차단(fail-closed)한다.
 
-Readiness gate의 snapshot 시점은 모든 init과 mount가 끝난 뒤, application traffic을 받기 전이어야 한다. 너무 이르면
-후속 init mutation을 놓치고 너무 늦으면 unverified process가 이미 request를 처리한다. Application 자체가 first-use
-download/compile을 한다면 readiness만으로 closure를 끝낼 수 없다. Network deny, read-only root와 release-namespaced writable
-cache로 mutation 범위를 제한하고 first-use artifact verification을 runtime gate로 둔다.
+이 관문이 스냅샷을 찍는 타이밍은 모든 초기화 컨테이너와 볼륨 마운트가 끝난 직후이면서 애플리케이션이 첫 트래픽을 받기 전이어야 한다. 너무 일찍 찍으면 뒤따르는 초기화 스크립트의 파일 변형을 놓치고, 너무 늦게 찍으면 미검증 프로세스가 이미 고객 요청을 처리해 버린 뒤다. 만약 애플리케이션 자체가 첫 요청을 처리할 때 외부에서 파일을 내려받거나 실시간 컴파일을 수행하는 구조라면 시작 시점 관문 한 번만으로는 완결성을 닫을 수 없다. 이럴 때는 런타임 네트워크 송신 차단, 읽기 전용 루트 파일 시스템, 배포판 전용 캐시 이름공간으로 변형 가능 범위를 좁게 가두고, 첫 사용 시점에 생성된 산출물 지문을 검증하는 런타임 관문을 함께 세운다.
 
-Init install drift를 수치로 표현해 보자. 100 replica가 10분에 걸쳐 올라오고 index가 4분째 wheel digest `e1`에서 `e2`로
-바뀌면 균등 rollout 가정에서 약 40개와 60개가 서로 다른 bytes를 받을 수 있다. 실제 비율은 retry/cache에 달리므로 이
-계산은 예측 범위다. Replica별 resolved URL·digest와 install completion time을 수집하면 first changed replica와 index event를
-join할 수 있다. Package version histogram은 둘 다 동일해 drift를 숨긴다.
+초기화 단계 설치 불일치가 얼마나 순식간에 서버군을 반으로 쪼개 놓는지 간단한 산수로 확인해 보자. 파드 100개가 10분에 걸쳐 일정한 속도로 차례차례 켜지는 배포 도중, 시작 4분째에 누군가 패키지 저장소의 휠 파일을 지문 `e1`에서 `e2`로 갱신했다고 해 보자. 균등한 속도로 파드가 떴다면 앞선 4분 동안 켜진 약 **40개 파드**와 뒤이은 6분 동안 켜진 약 **60개 파드**가 서로 다른 기계어 바이트를 품고 같은 서비스 이름 아래 섞여 돌게 된다(실제 비율은 재시도와 로컬 캐시에 따라 조금씩 달라지므로 이는 예측 범위다). 복제본마다 실제 내려받은 URL·파일 지문·설치 완료 시각을 기록해 두면 최초로 바이트가 바뀐 파드와 저장소 게시 시각을 정확히 이어 붙일 수 있지만, 패키지 버전 번호 분포만 집계하면 100개 모두 똑같은 버전이라 이 반쪽짜리 분열이 감쪽같이 숨겨진다.
 
-Mount는 content만 아니라 propagation과 write ownership을 가진다. Read-only ConfigMap이라도 generation이 pod마다 다르면
-config drift다. Shared read-write model/plugin volume은 다른 release가 파일을 덮을 수 있다. Manifest는 mount source
-identity, subPath, read/write, writer principal과 atomic publish protocol을 기록한다. Symlink가 allowlist path 밖을 가리키는
-경우 canonical resolved target까지 검증한다.
+볼륨 마운트는 파일 내용뿐 아니라 변경 전파 방식과 **쓰기 소유권**까지 함께 살펴야 한다. 읽기 전용 `ConfigMap`이라도 파드마다 마운트된 세대 번호가 다르면 설정 불일치다. 여러 배포판이 함께 읽고 쓰는 공유 모델·플러그인 볼륨은 옆에서 도는 다른 배포판이 파일을 덮어써 버릴 위험이 있다. 따라서 명세서에는 마운트 원본 신원, 하위 경로(`subPath`), 읽기/쓰기 모드, 유일한 쓰기 주체(writer principal), 원자적 공개 절차를 기록하며, 심볼릭 링크가 허용 경로 바깥을 가리킬 때를 대비해 링크를 끝까지 따라간 최종 대상까지 검증한다.
 
-Containment은 증거를 파괴하지 않아야 한다. Drift replica를 즉시 삭제하기 전에 image child digest, final-root allowlist,
-mount generations, installed distribution origins, resolved loader path와 JIT cache metadata를 evidence packet으로 보존한다.
-Traffic은 격리하되 shared volume의 suspect entry를 overwrite하지 않는다. Cleanup은 evidence digest를 남긴 뒤 별 generation에서
-수행한다.
+격리 조치를 취할 때는 **현장 증거를 파괴하지 않는 원칙**을 지켜야 한다. 불일치가 발견된 파드를 보자마자 강제 삭제해 버리기 전에 하위 이미지 지문, 최종 루트 허용 경로 지문, 마운트 세대, 설치된 패키지 출처, 연결된 로더 경로, JIT 캐시 메타데이터를 먼저 증거 꾸러미로 떠 놓는다. 고객 트래픽만 즉시 끊어 격리하되 공유 볼륨에 남아 있는 의심 항목을 성급히 덮어쓰지 않으며, 청소는 증거 지문을 안전하게 박제한 뒤 별도 세대 작업으로 진행한다.
 
-## 76.10 provenance·signature·SBOM을 서로 대신 쓰지 않는다
+## 76.10 출처 이력(provenance)·전자 서명·부품 명세서(SBOM) 세 가지를 서로 대용하지 않는다
 
-### 76.10.1 subject와 predicate를 먼저 읽는다
+### 76.10.1 서명 유효성보다 '증명 대상(subject)'과 '조건 내용(predicate)'을 먼저 읽는다
 
-in-toto Attestation Framework v1.2는 [predicate, statement, envelope와 bundle의 층](https://github.com/in-toto/attestation/blob/df02077bf97218a8860a5c534eff1f1381f56984/spec/README.md#L7-L28)을
-분리한다. Statement subject digest가 배포 bytes와 일치하는지, predicate type과 내용을 verifier가 이해하는지 본다.
-Signature가 유효해도 다른 subject의 provenance거나 허용하지 않은 workflow claim이면 admission 근거가 아니다.
+공급망 증명 표준인 in-toto Attestation Framework `v1.2`는 [조건 내용(predicate), 진술문(statement), 서명 봉투(envelope), 묶음(bundle)의 네 계층](https://github.com/in-toto/attestation/blob/df02077bf97218a8860a5c534eff1f1381f56984/spec/README.md#L7-L28)을 엄격히 분리한다. 검증할 때 가장 먼저 볼 것은 서명 봉투에 초록불이 켜졌는지가 아니라, **진술문이 가리키는 대상(subject)의 해시 지문이 지금 배포하려는 바이트와 정확히 일치하는가**, 그리고 **그 안의 조건 종류(`predicateType`)와 세부 내용을 우리 검증기가 온전히 이해하는가**다. 암호학적 서명 자체가 아무리 진짜여도 어제 배포한 옛 파일에 대한 증명서이거나 승인되지 않은 개인 테스트 워크플로에서 찍은 서명이라면 운영 반입 근거가 될 수 없다.
 
-검증 순서는 envelope signature에서 멈추지 않는다. Payload type과 encoding을 확인하고 statement를 parse한 뒤 `_type`,
-subject name/digest set, `predicateType`과 predicate schema를 확인한다. 그다음 issuer/key가 조직이 허용한 builder identity와
-workflow 조건을 만족하는지 본다. Key가 유효하다는 사실과 그 key가 production wheel을 승인할 권한이 있다는 사실은
-다르다. Freshness, revocation과 transparency policy도 threat model에 따라 적용한다.
+올바른 검증 순서는 겉봉투 서명 확인에서 멈추지 않는다. ① 페이로드 형식과 인코딩을 확인해 진술문을 해석한 뒤 `_type`, 대상 이름 및 지문 집합, `predicateType`과 규격을 확인한다. ② 서명 발급자와 열쇠가 우리 조직이 승인한 공식 빌드 서버 신원 및 워크플로 조건을 만족하는지 확인한다(열쇠가 암호학적으로 유효하다는 사실과 그 열쇠에 운영용 휠 승인 권한이 있다는 사실은 전혀 별개다). ③ 마지막으로 위협 모델에 맞춰 증명서 발급 시각의 최신성, 폐기 목록(revocation), 투명성 로그 등재 여부를 적용한다.
 
-Subject name은 사람이 이해할 hint일 수 있지만 match의 중심은 digest와 digest scope다. Attestation이 wheel digest를
-subject로 하는데 admission이 image digest만 비교하면 binding이 없다. Image manifest에서 해당 wheel member까지 provenance
-graph를 잇거나 image 자체를 output subject로 한 build attestation을 추가한다. 여러 subject를 한 statement에 넣었다면
-predicate가 전체 집합에 대해 무엇을 주장하는지 schema 의미를 읽는다.
+진술문 속 대상 이름은 사람이 읽기 편한 힌트일 뿐 대조의 중심은 언제나 **해시 지문과 지문 계산 범위**다. 예컨대 증명서는 파이썬 휠 지문을 대상으로 찍혀 있는데 컨테이너 반입 심사기가 컨테이너 이미지 지문만 쳐다보고 있다면 두 증거 사이에는 아무런 연결 고리가 없다. 이미지 명세서에서 내부 휠 구성원까지 출처 그래프를 실선으로 잇거나, 컨테이너 이미지 자체를 최종 출력 대상으로 삼은 빌드 증명서를 함께 갖추어야 한다.
 
-Signature drift 사건을 구체화하자. Registry에는 image I가 배포됐고 verifier는 pass했지만 statement subject는 이전 image
-I0였다. Signer와 signature는 정상이어도 subject match가 fail이다. First drift는 admission이 tag로 attestation을 찾고 exact
-subject equality를 검사하지 않은 지점이다. Containment는 generation을 quarantine하는 것이다. Fix는 digest-keyed lookup과
-exact subject binding을 required check로 만든다.
+실제 현장에서 벌어진 서명 불일치 사고를 떠올려 보자. 저장소에 새 이미지 `I`가 올라왔고 서명 검증기도 통과(`PASS`) 신호를 냈는데, 알고 보니 증명서 진술문 속 대상 지문은 직전 이미지 `I0`를 가리키고 있었다. 서명자도 진짜고 서명값도 깨지지 않았지만 대상 일치 검사가 빠졌던 것이다. 최초의 구멍은 반입 심사기가 바뀔 수 있는 이미지 태그 이름으로 증명서를 조회한 뒤 정작 **정확한 대상 지문 일치(exact subject equality)**를 확인하지 않은 지점이었다. 수리는 항상 지문을 열쇠로 증명서를 찾고 대상 지문 일치를 필수 관문으로 못 박는 것이다.
 
-Predicate mismatch도 별 사건이다. SBOM reference attestation을 build provenance로 오해하면 source/material과 builder claim이
-없다. `predicateType`을 allowlist로만 보고 required field와 semantics를 검증하지 않으면 pass를 과대 해석한다. Admission
-policy는 lane별 required predicate type과 field-level predicate를 정의한다.
+조건 종류(`predicateType`) 오독 또한 별개의 단골 사고다. 단순히 "이 이미지의 SBOM 파일은 저기 있습니다"라고 가리키는 참조 증명서를 마치 "신뢰할 수 있는 빌드 서버에서 깨끗한 소스로 구웠습니다"라는 빌드 출처 증명서인 줄 착각하면, 정작 소스 재료와 빌드 공정 검증이 통째로 구멍 난다. `predicateType` 문자열만 허용 목록으로 통과시키지 말고 그 안의 필수 필드와 의미까지 꼼꼼히 대조해야 한다.
 
-### 76.10.2 SLSA provenance가 답하는 것과 답하지 않는 것
+### 76.10.2 SLSA 출처 증명이 대답해 주는 것과 대답해 주지 못하는 것
 
-[SLSA v1.2](https://slsa.dev/spec/v1.2/) provenance는 artifact가 어디서 언제 어떻게 생산됐는지를 검증 가능하게 기술하는
-틀을 제공한다. Builder identity, external/internal parameters, resolved dependencies와 output subject를 조직 policy에
-맞춰 검증한다. 이것은 runtime mount, loader path와 device predicate를 자동 포함하지 않는다. Deployment manifest가 build
-provenance와 runtime evidence를 연결해야 한다.
+공급망 보안 프레임워크인 [SLSA v1.2](https://slsa.dev/spec/v1.2/) 출처 증명 규격은 산출물이 어디서, 언제, 어떤 공정과 재료로 생산되었는지 검증 가능하게 기술하는 튼튼한 뼈대를 제공한다. 빌드 주체 신원, 외부 호출자가 넘긴 매개변수, 빌드 시스템 내부 설정값, 해결된 의존성 재료 목록, 최종 출력 산출물 지문을 우리 조직의 정책에 비추어 검증할 수 있다. 하지만 SLSA 빌드 증명서 한 장이 파드 배치 시점의 호스트 볼륨 마운트, 동적 로더 탐색 경로, 물리 GPU 조건식까지 자동으로 품어 주지는 않는다. 빌드 출처 증명과 실행 시점 런타임 증거를 하나의 사슬로 이어 붙이는 다리가 바로 이 장의 **배포 명세서**다.
 
-Build provenance에서 external parameters는 caller가 제어한 input, internal parameters는 builder가 관리한 값, resolved
-dependencies는 build가 실제 사용한 material을 표현한다. 조직은 behavior에 영향을 주는 parameter와 공개할 수 없는
-secret의 identity-relevant generation을 builder contract로 정한다. Builder ID 하나만으로 flags와 dependency가 고정됐다고
-추론하지 않는다.
+빌드 출처 기록에서 외부 매개변수(external parameters)는 빌드를 요청한 쪽이 건드린 입력이고, 내부 매개변수(internal parameters)는 빌드 플랫폼이 통제한 값이며, 해결된 의존성(resolved dependencies)은 빌드에 실제로 쓰인 재료다. 빌드 서버 ID 하나만 믿고 컴파일 플래그와 의존성까지 다 고정되었을 것이라 추론하지 않는다.
 
-Reproducible build와 provenance는 보완 관계다. 두 독립 build의 digest가 같으면 input/process claim에 대한 신뢰를
-강화하지만 source safety를 증명하지 않는다. Digest가 다르더라도 nondeterminism이 설명되고 trusted builder/output inventory
-policy를 만족하면 승인할 수 있다. 이 결정과 gap을 남긴다. “SLSA level” 숫자 하나로 모든 threat를 해결했다고 표현하지
-않는다.
+**재현 가능한 빌드(reproducible build)**와 **출처 증명(provenance)**은 서로를 대신하는 경쟁자가 아니라 서로를 단단히 받쳐 주는 보완재다. 서로 독립된 두 빌드 서버에서 구운 결과물의 지문이 비트 하나 안 틀리고 같다면 빌드 공정에 이상한 불순물이 끼어들지 않았다는 신뢰가 크게 높아지지만, 그것만으로 원본 소스 코드 자체에 버그나 백도어가 없다는 증명은 되지 못한다. 반대로 타임스탬프나 컴파일러 특성 때문에 지문이 조금 다르게 나오더라도 비결정성의 원인이 명확히 설명되고 신뢰할 수 있는 격리 빌드 서버의 출처 증명과 부품 대장 검사를 통과했다면 배포를 승인할 수 있다. "우리 시스템은 SLSA 레벨 몇 달성!"이라는 숫자 구호 하나로 세상의 모든 런타임 위협이 사라진 것처럼 포장하지 않는다.
 
-Runtime mount와 driver를 build provenance schema에 억지로 넣지 않는다. Build subject와 deployment manifest를 digest
-relation으로 연결하고 deployment record가 observed fleet/runtime closure를 소유하게 한다. Schema owner와 evidence collection
-time을 분리하면 누가 어떤 claim을 만들 수 있는지도 명확해진다.
+그렇다고 런타임 볼륨 마운트나 호스트 드라이버 정보를 억지로 빌드 출처 증명서 규격 안에 구겨 넣으려 애쓸 필요도 없다. 빌드 산출물 지문과 배포 명세서를 해시 연결 고리로 이어 붙이고, 배포 기록이 현장에서 실측한 서버군·런타임 완결 묶음을 책임지게 역할을 나누면 누가 어느 시점에 어떤 주장에 서명할 수 있는지가 한결 투명해진다.
 
-### 76.10.3 SBOM present는 loaded가 아니다
+### 76.10.3 부품 명세서(SBOM)에 적혀 있다는 말은 메모리에 적재되었다는 말이 아니다
 
-SBOM은 component inventory와 vulnerability/license 분석에 중요하지만 process selection 증거가 아니다. Reference
-attestation이라면 SBOM digest와 subject binding을 확인한다. Package가 SBOM에 있는데 installed file이 다르거나 loader가
-다른 path를 골랐을 수 있다. Build inventory, deployed bytes와 loaded closure 세 층을 분리한다.
+부품 명세서(SBOM) 대장은 어떤 오픈소스 구성 요소가 들어갔는지 파악하고 보안 취약점(CVE)이나 라이선스를 분석하는 데 꼭 필요한 장부지만, 실행 중인 프로세스가 실제로 그 파일을 선택해 적재했다는 증거는 아니다. 참조 증명서 형태라면 SBOM 자체의 지문과 배포 대상 산출물 결속을 먼저 확인하고, ① 빌드 시점 부품 목록, ② 실제 배포된 디스크 바이트, ③ 프로세스 메모리에 적재된 완결 묶음의 세 계층을 끝까지 분리해서 본다.
 
-Vulnerability 판정도 component name/version에만 의존하면 native vendoring을 놓칠 수 있다. Wheel `.so`가 정적으로 포함한
-library, copied source와 sidecar plugin을 SBOM에서 어떤 package/file relation으로 표현했는지 본다. Scanner가 인식하지 못한
-native blob은 취약점 없음이 아니라 coverage gap이다. File digest와 build material relation이 incident search의 fallback
-key다.
+보안 취약점 판정 역시 패키지 이름과 버전 번호만 쳐다보는 자동 스캐너에만 기대면 네이티브 기계어 속에 정적으로 합쳐진 코드(vendoring)를 통째로 놓치기 쉽다. 파이썬 휠 속 `.so` 파일이 정적 링크로 삼킨 C++ 라이브러리, 복사해 넣은 외부 커널 소스, 옆에 동봉된 플러그인이 SBOM 안에서 어떤 파일 지문 관계로 표현되어 있는지 확인해야 한다. 스캐너가 해독하지 못한 낯선 기계어 덩어리는 "취약점 0건"이 아니라 **스캔 사각지대(coverage gap)**다. 비상시 특정 취약점 코드가 우리 서버에 들어 있는지 역추적할 때 최후의 보루가 되어 주는 열쇠도 결국 파일 지문과 빌드 재료 연결 그래프다.
 
-SBOM freshness는 subject binding으로 판단한다. Image I0의 SBOM을 tag lookup으로 I에 붙이거나 wheel SBOM을 final image의
-모든 OS package inventory로 해석하지 않는다. Reference attestation이 가리키는 SBOM digest, 그 statement subject와 실제
-deployment subject를 모두 비교한다. SBOM producer와 scan mode도 provenance에 둔다.
+SBOM의 유효성 또한 배포 대상 지문 결속으로 판정한다. 어제 이미지 `I0`의 SBOM을 태그 이름으로 대충 찾아 오늘 이미지 `I`에다 붙여 놓거나, 파이썬 휠 하나만 스캔한 SBOM을 컨테이너 전체 운영체제 패키지 목록인 것처럼 읽으면 안 된다. 또한 특정 보안 취약점(CVE) 하나에 대해 임시 예외 승인을 받았다고 해서 지문 고정 없는 초기화 네트워크 설치까지 덩달아 허용해 주는 식으로 예외 범위를 넓혀서는 절대 안 된다. 정책 엔진은 신원 무결성, 출처 증명, 보안 취약점, 라이선스, 서버군 호환성, 원상 복구 가능성을 각각 독립된 검사 칸으로 보존한 뒤 마지막 승인 단계에서 결합한다.
 
-Known CVE exception이 있다고 unpinned init install을 허용하는 것은 scope 확장이다. Policy engine은 identity/integrity,
-provenance, vulnerability, license, fleet compatibility와 rollback availability 결과를 별 check로 보존한 뒤 최종 decision에서
-결합한다.
+## 76.11 반입 심사 정책(admission policy)은 서명 참/거짓 한 칸 검사가 아니다
 
-## 76.11 admission policy는 boolean 서명 검사가 아니다
+### 76.11.1 필수 심사 항목을 의미 순서대로 나란히 배치한다
 
-### 76.11.1 required checks를 의미별로 배열한다
+운영 반입 심사는 ① 필수 산출물 지문 일치, ② 신뢰할 수 있는 서명 발급자와 빌드 워크플로, ③ 소스·재료 완결성, ④ 떠도는 미고정 입력(floating input) 부재, ⑤ 네이티브 기계어 목표 범위 충족, ⑥ 서버군 하드웨어 지원 능력, ⑦ 설정·프로토콜 세대 일치, ⑧ 취약점·라이선스 정책 충족, ⑨ 즉시 실행 가능한 원상 복구 준비 상태의 아홉 고리를 차례대로 평가한다. 모든 항목은 `통과(pass) / 실패(fail) / 미확인(unknown)` 세 값 중 하나와 근거 기록을 가지며, 미확인을 슬그머니 통과로 접어 넣지 않는다.
 
-Admission은 required subject digests, trusted issuer/workflow, source/material closure, no-floating-input, native target coverage,
-fleet capability, config/protocol generation, vulnerability/license policy와 rollback availability를 평가한다. 각 check는
-`pass/fail/unknown`과 evidence를 가진다. Unknown을 pass로 접지 않는다.
+판정은 항상 가장 바닥인 '정확한 산출물 지문 결속'에서 시작해 빌드 재료 → 네이티브·이미지 완결 묶음 → 최종 루트 변형 유무 → 동적 로더·JIT → 서버군 실행 경로 → 취약점·라이선스 → 원상 복구 가능성 순서로 읽어 내려간다. 앞 단계에서 이미 바이트 신원이 어긋나 실패했다면 뒤따르는 카나리 속도 측정 결과가 아무리 눈부셔도 절대 승인하지 않는다.
 
-Decision은 exact subject binding에서 시작해 build materials, native/image closure, final-root mutation, loader/JIT, fleet path,
-vulnerability/license와 rollback 순으로 읽는다. 앞 단계가 fail이면 뒤의 성능 canary가 좋아도 승인하지 않는다. 각 check는
-단일 boolean 대신 expected predicate, observed evidence, collector와 timestamp를 가진다.
-
-| check | pass evidence | fail 예 | disposition |
+| 필수 심사 관문 | 통과(pass) 증거 | 실패(fail) 대표 사례 | 불합격 시 즉시 처분 |
 |---|---|---|---|
-| subject binding | deployed digest와 statement subject 동일 | tag만 동일 | quarantine |
-| build closure | materials·parameters policy match | floating fetch | rebuild |
-| runtime closure | root/mount/loader/JIT allowed set | shadow library | node reject |
-| fleet path | lane predicate·expected backend | unvalidated fallback | lane 제외 |
-| rollback | fresh isolated rehearsal | artifact/credential 누락 | rollout 중지 |
+| 산출물 지문 결속 | 배포된 바이트 지문과 증명서 대상 지문 일치 | 이미지 태그 이름만 같고 지문 다름 | 해당 세대 격리 차단 |
+| 빌드 재료 완결성 | 모든 재료·매개변수가 잠금 정책과 일치 | 빌드 중 해시 없는 외부 다운로드 | 깨끗한 환경에서 재빌드 |
+| 런타임 완결 묶음 | 최종 루트·마운트·로더·JIT가 허용 집합 안 | 엉뚱한 경로의 동명 라이브러리 가로채기 | 해당 서버 노드 배치 거부 |
+| 서버군 실행 경로 | 노선 조건식 충족 및 기대 최적화 백엔드 선택 | 검증되지 않은 느린 우회 경로로 탈락 | 해당 노선 트래픽 제외 |
+| 원상 복구 준비성 | 격리 환경에서 최근 복구 리허설 통과 | 복구용 옛 산출물 삭제 또는 인증키 만료 | 신규 단계적 배포 즉시 중지 |
 
-Unknown은 risk와 lane에 따라 disposition이 다를 수 있지만 production symbol path처럼 correctness와 code execution에 닿는
-경계는 fail closed가 기본이다. Low-risk metadata gap을 time-bounded override로 허용해도 owner와 expiry를 둔다. Unknown
-count를 합치지 않고 어느 execution lane과 traffic을 가리는지 impact를 표시한다.
+미확인(`unknown`) 항목의 처분은 위험도와 노선에 따라 세밀하게 나눌 수 있지만, 운영 커널 심벌 경로처럼 계산 정확도와 임의 코드 실행에 직접 닿는 경계는 **모르면 막는다(fail-closed)**가 철칙이다. 위험도가 낮은 부가 메타데이터 누락을 시한부 예외로 잠시 열어 주더라도 반드시 책임자와 만료 시각을 박아 두고, 단순히 "미확인 항목 2건"처럼 개수로만 합산하지 않고 어느 실행 노선과 얼마만큼의 트래픽이 사각지대에 놓이는지 영향 범위를 함께 표시한다.
 
-### 76.11.2 S76 readiness decision
+### 76.11.2 S76 사건에 반입 심사표를 적용한 판정 결과
 
-S76 image signature는 pass였지만 runtime mutation과 fleet closure가 fail이었다. Init network install, unapproved driver
-mount와 shared unnamespaced JIT volume 때문에 readiness를 거부한다. Fix 뒤에는 init mutation 0 또는 approved bundle match,
-resolved library allowed set, JIT namespace match와 effective backend expected path를 확인한다.
+`S76` 사건 당시 원본 컨테이너 이미지의 전자 서명 검사는 분명 `통과`였지만, 런타임 변형 관문과 서버군 완결성 관문은 명백한 `실패`였다. 초기화 단계의 해시 없는 네트워크 설치, 승인되지 않은 호스트 드라이버 마운트, 배포판 구분 없는 공유 JIT 볼륨 세 가지 때문에 준비 완료 신호를 거부하는 것이 옳았다. 수리를 마친 뒤에는 `초기화 임의 변경 0건(또는 서명된 꾸러미 일치)`, `적재된 라이브러리의 허용 집합 일치`, `JIT 전용 이름공간 일치`, `기대 최적화 백엔드 실제 선택` 네 가지를 모두 확인한 뒤에야 대문을 연다.
 
-Readiness record는 pod boolean보다 풍부하다. Deployment subject set, node inventory generation, final-root manifest digest,
-critical library build IDs, JIT namespace와 canary expected/observed path를 포함한다. Record에 collector identity, timestamp,
-pod UID와 process generation을 둔다. Node driver가 갱신되면 기존 readiness를 영구 재사용하지 않고 compatibility generation을
-무효화한다.
+따라서 파드의 준비 완료 기록은 단순한 `Ready = True` 한 줄보다 훨씬 풍부한 정보를 담는다. 배포 산출물 지문 집합, 노드 자산 세대 번호, 최종 루트 명세서 지문, 핵심 공유 라이브러리들의 빌드 ID, JIT 이름공간, 카나리 시험의 기대 경로와 실측 경로, 그리고 수집기 신원·시각·파드 고유 번호·프로세스 세대를 한 묶음으로 남긴다. 나중에 호스트 서버의 드라이버가 업데이트되면 예전에 받았던 준비 완료 합격증을 영구 재사용하지 않고 호환성 세대를 즉시 무효화해 다시 점검한다.
 
-S76의 세 drift는 서로 독립 제어가 필요하다. Init network install은 immutable artifact boundary, driver mount는 fleet
-admission, shared JIT cache는 namespaced key/publish policy로 막는다. Image rebuild 하나만으로 driver mount가 고쳐지지 않고,
-node label 하나만으로 init resolution이 고정되지 않는다. Root cause를 “환경 차이” 한 줄로 합치지 않는다.
+`S76`에서 드러난 세 갈래 불일치는 저마다 독립된 방어벽으로 막아야 한다. 초기화 네트워크 설치는 불변 산출물 봉인으로, 드라이버 마운트 차이는 서버군 반입 조건식으로, 공유 JIT 오염은 세대별 이름공간과 원자적 공개 정책으로 막는다. 컨테이너 이미지를 아무리 깨끗하게 다시 빌드해도 호스트 드라이버 마운트 문제는 저절로 고쳐지지 않고, 서버 노드에 라벨만 잘 붙인다고 초기화 컨테이너의 네트워크 다운로드가 잠기지 않는다. 근본 원인을 "서버 환경 차이"라는 두루뭉술한 한 줄로 뭉개지 말아야 하는 이유다.
 
-Canary에서 extension이 선택됐다는 사실도 전체 closure proof는 아니다. Long-context, decode, quantized와 graph lane에서
-서로 다른 optional symbol이 first-loaded될 수 있다. Manifest가 production traffic matrix에서 요구하는 symbol과 fixture
-coverage를 연결한다. 실행하지 않은 lane은 `unverified`이며 rollout percentage 또는 routing에서 제외한다.
+카나리 파드에서 최적화 확장 모듈이 한 번 선택되었다는 기록 역시 모든 경로의 완결성을 보증해 주지는 않는다. 긴 문맥 사전 채우기, 일반 디코딩, 양자화 연산, 쿠다 그래프 노선마다 처음 호출되어 깨어나는 네이티브 심벌이 저마다 다를 수 있기 때문이다. 명세서가 실제 운영 트래픽 행렬이 요구하는 심벌과 시험대 범위를 짝지어 주어야 하며, 아직 시험대가 밟지 않은 노선은 `미검증` 딱지를 붙여 라우팅 대상에서 빼 두어야 안전하다.
 
-### 76.11.3 emergency override도 만료되는 artifact다
+### 76.11.3 긴급 예외 승인(emergency override) 역시 만료 시한이 박힌 산출물이다
 
-Override에는 approver, 이유, subject·fleet scope, expiry, compensating monitoring과 removal proof를 둔다. “긴급”이 floating
-input을 영구 허용하는 label이 되지 않게 한다. Expiry 뒤 admission이 자동으로 fail closed하고 affected generation이
-drain됐음을 증명한다.
+새벽 장애 복구 등 불가피하게 심사 관문을 잠시 우회하는 긴급 예외 승인서에는 승인권자, 구체적 사유, 허용할 산출물 및 서버군 범위, 자동 만료 시각, 보완 감시 장치, 사후 제거 증명을 빠짐없이 적는다. "긴급 조치"라는 말 한마디가 미고정 외부 다운로드를 영구 허용하는 면죄부가 되지 못하게 막는 장치다. 약속한 만료 시각이 지나면 반입 심사는 사람 손을 거치지 않고도 자동으로 안전 차단 상태로 돌아가고, 예외 기간에 들어왔던 파드 세대가 모두 깨끗이 비워졌음을 증명해야 한다.
 
-Override가 허용하는 것은 특정 failed check와 scope뿐이다. Transparency service 장애 때문에 cached verification을 24시간
-허용한다고 subject mismatch나 unsigned init wheel까지 허용하지 않는다. Compensating control은 network deny, replica cap,
-enhanced fallback monitoring과 manual approver가 될 수 있다. Expiry 전에 정상 evidence를 회복하거나 generation을 drain한다.
+또한 예외 승인은 오직 명시한 특정 실패 항목과 좁은 범위에만 효력을 발휘해야 한다. 예컨대 외부 서명 투명성 로그 서버가 일시 장애를 일으켜 캐시된 검증 결과를 24시간 동안 한시 허용하기로 했다고 해서, 산출물 지문 불일치나 서명 없는 초기화 휠 설치까지 덩달아 통과시켜 주면 안 된다. 예외 기간에는 외부 네트워크 차단, 최대 파드 대수 제한, 우회 경로 감시 강화 같은 보완 통제를 함께 걸어 두고, 만료 전에 정상 증거를 회복하거나 해당 세대를 내린다.
 
-Override 사용률과 age를 metric으로 보되 subject digest를 고카디널리티 label로 넣지 않는다. 상세 record는 audit store에
-둔다. Override 삭제는 policy object 제거뿐 아니라 override로 admission된 workload가 모두 재검증 또는 종료됐다는 proof를
-요구한다.
+예외 승인 사용 비율과 경과 시간은 핵심 운영 지표로 감시하되 긴 해시 지문 문자열을 시계열 라벨로 직접 넣어 지표를 폭발시키지는 않는다. 상세 예외 기록은 감사 저장소에 보관하고, 예외 종료는 정책 문서에서 줄 하나 지우는 것으로 끝나지 않고 예외를 타고 들어왔던 모든 워크로드가 정식 재검증을 통과했거나 종료되었다는 증명을 요구한다.
 
 ```mermaid
 flowchart TD
-  S[subjects+attestations] --> A{admission}
-  F[fleet observed inventory] --> A
-  M[runtime mutations] --> A
-  R[rollback availability] --> A
-  A -->|pass| C[canary/readiness]
-  A -->|fail| Q[quarantine]
-  A -->|time-bounded override| O[extra monitoring+expiry]
+  S["산출물 지문 + 출처 증명서"] --> A{"운영 반입 심사(admission)"}
+  F["실측된 서버군 자산 대장"] --> A
+  M["런타임 파일·환경 변형 내역"] --> A
+  R["원상 복구 묶음 가용성"] --> A
+  A -->|모두 통과| C["카나리 배포 및 준비 완료 승인"]
+  A -->|하나라도 실패| Q["즉시 격리 차단(quarantine)"]
+  A -->|서명된 시한부 예외| O["보완 감시 가동 + 만료 시 자동 차단"]
 ```
 
-## 76.12 rollback set은 과거 image보다 크다
+## 76.12 원상 복구 묶음(rollback set)은 옛 컨테이너 이미지 하나보다 훨씬 크다
 
-### 76.12.1 세 rehearsal matrix
+### 76.12.1 세 가지 필수 복구 리허설 행렬
 
-| rehearsal | 보존 subject | 필요한 환경 | 성공 증거 |
+| 복구 리허설 종류 | 보존하고 있어야 할 대상 | 리허설에 필요한 환경 | 리허설 통과 증거 |
 |---|---|---|---|
-| isolated pull | image·wheel·model·plugin digest | registry credential·network policy | digest match와 manifest 재구성 |
-| runtime closure | library/JIT/config generation | compatible node lane | expected path·backend predicate match |
-| state rollback | protocol/cache/representation generation | drain·convert/recompute capacity | old/new 혼입 0, canary 정상 |
+| 1. 격리된 산출물 인출 | 이미지·휠·모델·플러그인 지문 원본 | 저장소 인증 정보 및 격리 네트워크 | 원본 지문 100% 일치 및 명세서 재구성 성공 |
+| 2. 런타임 완결 묶음 복원 | 라이브러리·JIT·설정 세대 묶음 | 드라이버가 호환되는 실제 서버 노선 | 기대 적재 경로 및 최적화 백엔드 선택 일치 |
+| 3. 저장·전송 상태 복구 | 프로토콜·캐시·데이터 표현 세대 | 요청 비우기 및 변환·재계산 여유 용량 | 구버전·신버전 상태 혼입 `0`건, 카나리 정상 |
 
-Image만 남아 있어도 registry credential이 만료됐거나 compatible node가 없으면 rollback할 수 없다. 정기 rehearsal은 artifact
-pull, signature verification, closure reconstruction과 canary contract를 검증한다. 실행은 승인된 별 환경에서 수행하며 여기서는
-절차와 terminal을 설계한다.
+보관소에 옛날 컨테이너 이미지 파일이 고스란히 남아 있더라도 저장소 접근 인증키가 만료되었거나 옛 이미지를 받아 줄 호환 드라이버 서버가 한 대도 남아 있지 않다면 비상시 원상 복구는 불가능하다. 따라서 정기적인 복구 리허설로 산출물 인출, 서명 재검증, 런타임 완결 묶음 재조립, 카나리 계약을 실제로 점검해야 한다(실제 구동은 승인된 격리 환경에서 수행하며 여기서는 그 절차와 완료 조건을 설계한다).
 
-첫 rehearsal은 artifact availability를 검증한다. Production registry cache가 없는 격리 환경에서 exact digest로 image,
-wheel, plugin과 model/config bundle을 가져오고 signature와 attestation subject를 재검증한다. Manifest reconstruction이
-원본과 일치하고 필요한 credential·trust root가 유효해야 한다. 최신 index에서 dependency를 다시 resolve하는 것은
-rehearsal이 아니다.
+**첫 번째 리허설은 산출물 가용성 검증이다.** 운영 서버의 로컬 캐시가 전혀 없는 깨끗한 격리 환경에서 오직 정확한 해시 지문만으로 옛 이미지, 휠, 플러그인, 모델·설정 꾸러미를 끌어오고 전자 서명과 증명서 대상 지문을 다시 검증한다. 재조립한 명세서가 옛 원본과 일치하고 인증키와 최상위 신뢰 인증서(trust root)가 모두 살아 있어야 합격이다. 이때 외부 공개 저장소에서 최신 의존성을 새로 검색해 설치하는 것은 복구 리허설이 아니다.
 
-둘째 rehearsal은 compatible fleet lane에서 runtime closure를 재구성한다. Final root/mount generation, loader path/build ID,
-JIT namespace와 expected backend fixture를 비교한다. 이 장에서는 실행하지 않지만 실제 운영 rehearsal은 대표 prefill/decode,
-quantized/adapter와 collective lane의 canary를 승인된 환경에서 수행한다. Expected path와 correctness envelope가 기록돼 있어야
-pass를 판정할 수 있다.
+**두 번째 리허설은 호환 서버 노선 위에서 런타임 완결 묶음을 실제로 다시 조립하는 시험이다.** 최종 루트와 마운트 세대, 동적 로더 연결 경로와 빌드 ID, JIT 이름공간, 기대 백엔드 시험대를 옛 기준선과 대조한다. 옛 이미지와 옛 휠 바이트가 한 치의 오차 없이 복원되었더라도, 동적 로더가 현재 호스트 서버의 새로 바뀐 드라이버 라이브러리를 집어 오는 바람에 옛 백엔드가 우회 경로로 주저앉을 수 있다. 그래서 옛 산출물 묶음뿐 아니라 허용된 드라이버 빌드 ID, 호환 패키지, 라이브러리 탐색 환경 변수, 노드 기능을 함께 재구성해 실제 적재 매핑과 선택된 커널 연산자가 옛 기준 기록과 정확히 포개지는지 확인해야 한다.
 
-이 rehearsal은 digest만 옛값으로 돌리는 시험이 아니다. Old image와 wheel이 정확해도 loader가 현재 host의 다른 driver
-library를 골라 old backend가 fallback할 수 있다. 그래서 old subject set과 함께 allowed driver build ID, compatibility
-package, library search environment와 node capability를 재구성한다. Loaded mapping과 selected operator가 old reference와
-합류해야 runtime closure rehearsal이 끝난다.
+JIT 캐시 역시 옛 컨테이너 이미지 바깥에 놓여 있는 경우가 많다. 옛 배포판 전용 캐시 이름공간이 지워지지 않고 보존되었는지, 열쇠 규격·소스·툴체인·`SM` 재료와 부속 출력 지문이 맞는지 확인한다. 만약 옛 캐시가 이미 비워진 상태(cache miss)라면 옛날 컴파일러·툴체인 이미지로 똑같이 다시 구워 낼 수 있어야 한다. 최신 컴파일러가 우연히 똑같은 파일 이름을 만들어 냈다고 해서 검증 없이 옛 산출물로 인정하지 않으며, 리허설 도중 운영 중인 프로세스가 공유 캐시를 건드리지 못하도록 읽기 전용 스냅샷이나 격리 볼륨을 쓴다.
 
-JIT도 old image 안에 들어 있지 않을 수 있다. Old namespace가 보존됐는지, key schema·source/toolchain/SM material과 output
-sidecar가 맞는지 확인한다. Cache miss라면 old builder/toolchain으로 재생성할 수 있어야 한다. Current compiler가 우연히
-같은 filename을 만들었다는 이유로 old artifact로 인정하지 않는다. Shared writer가 rehearsal 중 namespace를 바꾸지 못하도록
-read-only snapshot 또는 isolated volume을 사용한다.
+또한 서버 딱 한 대에서 성공했다고 해서 전체 서버군 복구 성공으로 부풀리지 않는다. 전용 `cubin` 노선, `PTX`/JIT 노선, 승인된 우회 노선을 각각 재구성해 보고 미지원 노선이 라우팅에서 정확히 빠지는지 살피며, 다중 GPU 랭크 시험대는 참여하는 모든 랭크의 드라이버·NCCL 플러그인·토폴로지를 함께 묶어 확인한다. 아무리 보관소에 파일이 완벽히 있어도 클라우드 할당량(quota)이나 오토스케일링 제약 때문에 옛 호환 서버군을 실제로 할당받을 수 없다면 현실의 복구 가용성은 '불가'다.
 
-Fleet rehearsal은 node 하나의 성공을 전체 rollback 성공으로 확대하지 않는다. Native cubin, PTX/JIT와 validated fallback
-disposition별 lane을 재구성하고 unsupported lane이 routing에서 제외되는지 본다. Multi-rank fixture는 모든 rank의 driver,
-NCCL/plugin closure와 peer topology를 묶는다. Old compatible node pool이 quota나 autoscaling policy 때문에 실제로 할당되지
-않으면 artifact availability와 무관하게 rollback unavailable이다.
+**세 번째 리허설은 상태(state) 복구 시험이다.** 신규 트래픽을 끊고 옛 프로세스를 띄우는 데 그치지 않고 외부 전송 연결기 프로토콜, KV·접두사 캐시 데이터 표현, 그래프·JIT 이름공간, 옵션 세대의 호환성을 검증한다. 요청 비우기(drain)·캐시 무효화(invalidate)·포맷 변환(convert)·재계산(recompute) 가운데 택한 절차에 실제로 몇 분이 걸리고 연산 용량이 얼마나 드는지 숫자로 잰다. 구버전 소비자와 신버전 소비자가 똑같은 공유 상태를 동시에 읽지 않는 완전한 분리가 이 리허설의 종착점이다.
 
-셋째 rehearsal은 state rollback이다. New traffic을 중단하고 old generation을 띄우는 것만 아니라 connector protocol,
-KV/cache representation, graph/JIT namespace와 option generation의 호환성을 검증한다. Drain·invalidate·convert·recompute 중
-선택한 절차의 시간과 capacity cost를 측정한다. Old/new consumer가 같은 shared state를 동시에 읽지 않는 것이 terminal이다.
+세 리허설은 실패했을 때 가리키는 책임 부서가 저마다 다르다. 격리 인출 실패는 바이트 보관·신뢰 인증서·인증키 관리 문제이고, 런타임 완결 묶음 실패는 로더·JIT·서버군 플랫폼 호환 문제이며, 상태 복구 실패는 프로토콜·데이터 표현·수명 주기 설계 문제다. 이를 "복구 테스트 실패" 한 줄로 뭉뚱그리지 않고 세 칸의 결과와 마지막 통과 시각을 반입 기록에 각각 따로 적어 두면 어디를 먼저 고쳐야 할지 즉시 드러난다.
 
-세 rehearsal의 실패 의미는 다르다. Isolated pull 실패는 bytes·trust root·credential 보존 문제다. Runtime closure 실패는
-loader/JIT/fleet capability 문제다. State rollback 실패는 protocol·representation과 lifecycle 문제다. 하나의 “rollback
-test failed”로 합치지 않으면 소유 팀과 복구가 즉시 정해진다. 세 결과와 마지막 성공 시각을 admission record에 각각 둔다.
+리허설 유효 기간 역시 단순히 달력 날짜만으로 따지지 않는다. 호스트 드라이버 업그레이드, 서명 신뢰 열쇠 교체, 저장소 이전, 보관 주기 정책 변경, JIT 열쇠 규격이나 캐시 데이터 표현 변경이 일어나는 순간 어제 통과한 리허설 증명은 즉시 효력을 잃는다. 산출물 인출을 매주 통과했더라도 새 GPU 서버군이 들어오면 두 번째 리허설을 다시 돌려야 하고, 캐시 저장 규격이 바뀌면 세 번째 리허설을 새로 통과해야 한다.
 
-Rehearsal freshness는 달력만으로 판단하지 않는다. Driver rollout, trust root rotation, registry migration, artifact retention
-변경, JIT key schema와 cache representation 변경은 즉시 기존 proof를 무효화한다. Artifact pull은 매주 성공했더라도 새
-GPU pool이 들어오면 runtime closure rehearsal을 다시 해야 한다. State schema가 바뀌면 full rollback rehearsal을 갱신한다.
+### 76.12.2 신버전이 남긴 상태 세대가 구버전과 호환되지 않을 때의 용량 산수
 
-### 76.12.2 state generation이 호환되지 않을 때
+신버전이 써 놓은 KV 캐시 표현, 연결기 프로토콜, JIT·그래프 캐시, 설정이 돌아온 구버전 소비자와 맞물리지 않을 때는 비우기, 무효화, 변환, 재계산 가운데 하나를 골라야 한다. 공유 캐시를 싹 비우는 무효화는 정답 보호 측면에서는 가장 안전하지만, 직후 밀려드는 모든 요청이 빈 캐시 폭풍(cold-start storm)을 맞을 수 있으므로 배포판별 독립 이름공간과 재계산 여유 연산 용량을 미리 확보해 두어야 한다.
 
-새 KV representation, connector protocol, JIT/graph cache와 config가 old consumer와 호환되지 않으면 drain, invalidate,
-convert 또는 recompute를 선택한다. Shared cache 삭제는 보수적 correctness fix지만 cold-start storm을 만들 수 있다.
-Release별 namespace와 fallback compute capacity를 미리 둔다.
+목표 복구 시간(RTO)은 막연한 다짐이 아니라 **바이트 전송량과 연산 속도로 직접 검산**해야 한다.
+- **네트워크 인출 하한 검산:** 서버 20대에 노드당 `40 GiB`짜리 복구 산출물을 빈 상태에서 내려받아야 하는데 노드당 유효 수신 대역폭이 `2 GiB/s`라면, 20대가 이상적으로 병렬 수신할 때의 이론 하한은 `20초`다. 하지만 중앙 컨테이너 저장소의 총 송신 출구(egress) 대역폭이 `10 GiB/s`로 묶여 있다면 전체 `800 GiB`를 내보내는 데 걸리는 물리적 하한은 단숨에 **`80초`**로 네 배 늘어난다. 여기에 압축 해제, 모델 가중치 적재, JIT 예열, 캐시 재계산 시간이 차례로 덧붙는다. "보관소에 옛 이미지가 남아 있다"는 사실만으로는 복구 목표 시간을 맞출 수 있다고 말할 수 없는 이유다.
+- **캐시 재계산 시간 검산:** 신버전 캐시를 무효화한 탓에 `10 TiB` 분량의 공통 접두사 KV 상태를 처음부터 다시 계산해야 하는데 우리 서버군의 유효 사전 채우기 처리 능력이 시간당 `2 TiB`라면, 캐시를 원래 수준으로 되채우는 데만 단순 하한으로 **`5시간`**이 걸린다. 계산 결과 자체는 정확하더라도 그 5시간 동안 서비스 응답 속도와 용량이 버티지 못하고 무너질 수 있다. 따라서 구버전·신버전 캐시 이름공간 병행 유지, 고객군(tenant) 단계적 이전, 빈 캐시 요청 유입 속도 제한을 복구 묶음 설계에 반드시 함께 넣어야 한다.
 
-Rollback time objective를 byte와 compute로 검산한다. 20 nodes에 node당 40 GiB artifact를 cold pull하고 effective bandwidth가
-node당 2 GiB/s라면 이상적 병렬 하한은 20초지만 registry egress가 총 10 GiB/s면 aggregate 하한은 80초다. 여기에 image
-unpack, model load, JIT warmup과 cache recompute가 붙는다. “image가 남아 있다”는 사실만으로 recovery objective를 만족한다고
-말할 수 없다.
+비우기(drain)와 무효화(invalidate)를 실행하는 **순서** 또한 엄격한 프로토콜이다. 신버전으로 향하는 신규 요청 반입을 막기도 전에 공유 캐시부터 덜컥 지워 버리면, 한창 계산 중이던 신버전 소비자가 갑자기 사라진 상태를 만나 재계산 폭증을 일으키거나 정합성 오류를 낼 수 있다. 반드시 ① 해당 세대의 신규 반입 차단 → ② 진행 중인 요청과 참조 횟수(`refcount`) 소진 확인 → ③ 이름공간 은퇴 순서로 진행하며, 제한 시간 초과로 강제 종료를 해야 할 때도 뒤늦게 깨어난 쓰기 스레드가 은퇴한 이름공간에 결과를 써넣지 못하도록 세대 차단막을 세운다.
 
-Old cache를 invalidate해 10 TiB prefix state를 recompute해야 하고 fleet effective compute가 시간당 2 TiB라면 단순 하한은
-5시간이다. Correctness에는 안전해도 service capacity가 버티지 못할 수 있다. Namespace 병존, staged tenant migration과
-cold-path rate limit을 rollback set 설계에 넣는다. Conversion을 택하면 converter binary와 source/target schema도 signed
-subject로 보존한다.
+포맷 변환(convert)을 택하면 저장 공간을 아낄 수 있지만 변환 프로그램 자체의 정확도 검증과 변환 시간이 든다. 항목마다 헤더·버전·자료형·메모리 배치·분할 축·체크섬을 대조하고 변환 도중의 반쪽짜리 파일을 소비자가 읽지 못하게 원자적 공개로 전환한다. 변환기 바이너리와 원본·목표 규격, 시험 벡터 역시 전자 서명된 정식 배포 대상으로 관리하며, 변환 실패 시 즉시 재계산 경로로 넘어갈 예비 용량도 마련해 둔다.
 
-Drain과 invalidate 순서도 protocol이다. New request admission을 멈추기 전에 shared cache를 지우면 실행 중 consumer가
-missing state를 만나 recompute 폭증이나 correctness gap을 만들 수 있다. 먼저 affected generation admission을 막고
-in-flight owner/refcount를 관찰한 뒤 namespace를 retire한다. Timeout 후 강제 종료가 필요하면 late writer가 retired
-generation에 publish하지 못하도록 generation guard를 둔다.
+재계산(recompute)을 택할 때는 **다시 계산할 원본 입력 재료가 남아 있는지**도 따져 보아야 한다. 접두사 원문 텍스트, 토크나이저, 대화 템플릿, 어댑터, 모델 리비전이 모두 있어야 옛 캐시 상태를 다시 빚어낼 수 있다. 만약 개인정보 보호 정책에 따라 원문 프롬프트를 즉시 파기해 보관하고 있지 않다면 서버가 스스로 옛 접두사 캐시를 미리 재계산해 채워 놓는 일은 불가능하다. 이처럼 산출물 보관 정책과 고객 데이터 보호 정책이 교차하며 생기는 공백까지 복구 명세서에 솔직하게 기록해 두어야 한다.
 
-Convert는 storage를 아끼지만 변환 correctness와 시간 비용이 있다. Header/version, dtype/layout, sharding과 checksum을
-item마다 검증하고 partial conversion을 consumer가 읽지 못하게 atomic publish한다. Converter binary와 source/target schema,
-test vector도 signed subject다. Failure 때 recompute로 빠질 capacity를 준비한다.
+### 76.12.3 S76 사건의 원상 복구 최종 승인 관문
 
-Recompute에는 입력 provenance가 필요하다. Prefix/tokenizer/template, adapter와 model revision이 old state를 다시 만들 수
-있는지 확인한다. Privacy retention 때문에 원 prompt가 사라졌다면 cache는 재계산할 수 없다. Artifact retention과 request
-data policy의 교차 gap을 rollback manifest에 남긴다. Graph/JIT는 material에서 다시 만들 수 있지만 old compiler image와
-startup capacity가 필요하다.
+`S76` 사건은 ① 초기화 네트워크 설치를 걷어 내 선택적 휠을 컨테이너 이미지 정식 구성원으로 편입하고, ② 서버 노선별 허용 드라이버 빌드 ID를 반입 심사에서 강제 검증하며, ③ 공유 JIT 캐시를 `배포판 / 툴킷 / SM` 이름공간으로 쪼개어 완전히 매듭지었다. 모든 복제본의 최종 루트 명세서와 적재된 라이브러리, 실제 선택된 백엔드가 기대 집합 안에 들어오고 비정상 우회 집단이 `0`(또는 명시 승인된 노선만 존재)이 되어야 하며, 복구 리허설이 옛 완결 묶음을 빈틈없이 재구성해야 비로소 사건 종결 도장을 찍는다.
 
-### 76.12.3 S76의 rollback acceptance gate
+최종 합격 판정에는 서로 합칠 수 없는 **세 개의 독립 종착점(terminal)**이 있다.
+1. **공급망 종착점:** 최종 루트의 휠·네이티브 파일·동적 라이브러리·JIT 산출물이 모두 승인된 지문과 재료 그래프에 속해 있고 떠도는 임의 변형이 `0`인 상태다.
+2. **정확도 종착점:** 대표 노선의 로짓·토큰 출력, 프로토콜·캐시 세대, 다중 랭크 동작이 기준 허용 범위 안에 있고 구버전·신버전 상태 혼입이 없는 상태다.
+3. **성능 종착점:** 기대 백엔드 선택 비율, 우회 발생률, `TTFT`·`ITL`·처리량, 빈 캐시 기동 용량이 모두 승인된 목표 범위 안에 들어온 상태다.
 
-S76은 init install을 제거해 optional wheel을 image subject로 포함하고, node lane별 allowed driver build ID를 admission에서
-검증하며, JIT cache를 release/toolkit/SM namespace로 분리해 닫는다. 모든 replica의 final-root manifest와 resolved library,
-effective backend가 expected set에 들어오고 fallback cohort가 0 또는 승인된 lane으로만 남아야 한다. Rollback rehearsal이
-old closure를 재구성해야 종료한다.
+이 세 종착점을 뭉뚱그려 하나의 점수로 합산하지 않는다. 바이트가 100% 정확히 복구되었어도 바뀐 서버군 토폴로지 때문에 속도가 느려질 수 있고, 속도가 아무리 빨라도 철 지난 JIT 캐시가 틀린 숫자를 내놓을 수 있으며, 지금 당장 답과 속도가 모두 맞아도 초기화 스크립트가 여전히 외부 저장소를 바라보고 있다면 내일 새로 뜨는 파드는 또다시 다른 코드를 깔게 된다. 따라서 세 종착점은 각각 독립된 증거와 책임자, 관측 기간을 갖는다.
 
-Acceptance에는 세 terminal이 있다. Supply-chain terminal은 final-root의 wheel/native/library/JIT artifact가 approved subject와
-material graph에 속하고 floating mutation이 0인 상태다. Correctness terminal은 representative lane의 logits/output,
-protocol/cache generation과 cross-rank behavior가 reference envelope 안이고 old/new state 혼입이 없는 상태다. Performance
-terminal은 expected backend disposition, fallback rate, TTFT·ITL·throughput과 cold-start capacity가 승인 범위인 상태다.
+관측 역시 배포 직후 한순간만 보고 끝내지 않는다. 지연 적재 모듈은 긴 문맥 요청이 처음 들어올 때야 깨어나고 철 지난 캐시는 특정 `SM`과 모양에서만 적중할 수 있으므로 운영 시험대 행렬 전체를 최소 한 바퀴 이상 통과시켜야 한다. 우회 발생률은 `노드 × 텐서 모양` 노선을 분모로 집계하고, 로더·JIT 증거 꾸러미를 표본 추출해 감시하며, 미승인 탐색 경로 쓰기나 초기화 네트워크 접속이 다시 고개를 들지 않는지 지켜본다.
 
-세 terminal을 합쳐 한 metric으로 만들지 않는다. Exact bytes가 복구돼도 current fleet topology에서 성능이 달라질 수 있고,
-성능이 좋아도 stale JIT가 잘못된 값을 낼 수 있다. Correctness가 맞아도 init이 floating index를 계속 참조하면 다음 replica가
-다시 drift한다. 각 terminal은 독립 evidence와 owner, observation window를 가진다.
+마지막으로 **이번 장애의 수리 종결**과 **다음 배포를 위한 복구 준비성**을 분리해 판정한다. 오늘 적용한 수리가 세 종착점을 모두 만족해 `S76` 장애를 닫았더라도, 만약 이전 세대로 되돌아가는 복구 리허설 기록이 낡았다면 다음번 신규 버전 배포 반입은 멈춰 세워야 한다. 앞의 판정은 오늘의 불일치가 사라졌음을 증명하고, 뒤의 판정은 내일 무슨 일이 생겨도 약속된 시간 안에 과거의 실행 폐쇄성을 완벽히 되살릴 능력이 살아 있음을 증명하기 때문이다.
 
-Observation은 rollout 직후 한 점이 아니다. Lazy load가 long-context에서 처음 일어나고 stale cache가 특정 SM/shape에서만
-hit할 수 있으므로 production fixture matrix를 한 번 이상 모두 통과한다. Fallback은 node·shape lane denominator로 보고,
-loader/JIT evidence packet을 sample한다. Unknown search-path write와 init network resolution이 다시 나타나지 않는지도
-관찰한다.
+## 76.13 배포 승인 판정을 단 세 문장으로 또렷이 요약한다
 
-마지막으로 incident closure와 future rollback readiness를 분리한다. Current fix가 세 terminal을 만족해 S76을 닫아도 old
-closure rehearsal이 stale하면 다음 rollout admission은 중지한다. 전자는 현재 drift가 제거됐음을, 후자는 정해진 시간 안에
-과거 실행 폐쇄성을 복원할 능력이 남아 있음을 증명한다.
+### 76.13.1 재현 가능성이란 바이트와 실행 환경의 경계를 끝까지 설명하는 능력이다
 
-## 76.13 배포 승인 판정을 세 문장으로 요약한다
+**최종 회고.** 같은 이미지 태그나 같은 패키지 버전 번호는 결코 같은 프로그램 실행을 보장하지 않는다. 심지어 똑같은 컨테이너 이미지 해시 지문조차 런타임 볼륨 마운트, 호스트 드라이버, 공유 JIT 캐시, 물리 GPU 장치를 자기 안에 품지 못한다. 그렇다고 해서 재현 가능한 배포가 세상의 모든 서버와 하드웨어를 화석처럼 영원히 안 바뀌게 얼려 놓아야만 가능한 일은 아니다. **바뀌지 말아야 할 배포 산출물은 암호학적 해시 지문으로 단단히 묶고, 시시각각 변하는 운영 서버군은 허용 조건식과 실측 자산 대장으로 표현한 뒤, 그 두 경계를 준비 완료 관문에서 빈틈없이 합류시키는 일**—그것이 현실 공학에서의 배포 폐쇄성이다.
 
-### 76.13.1 재현 가능성은 bytes와 환경의 경계를 설명하는 능력이다
+`S76` 사건에서 컨테이너 이미지 신원은 처음부터 끝까지 참이었지만 런타임 완결 묶음이 활짝 열려 있었다. 초기화 단계 네트워크 설치, 호스트 드라이버 마운트, 공유 JIT 이름공간이라는 세 군데 최초 분기점을 짚어 내자마자 유령 같던 41% 성능 저하는 미스터리가 아니라 원인과 해법이 명확한 공급망 사건으로 바뀌었다. 이로써 75장에서 승인한 코드 의미 변경은 이제 원본 소스에서 실제 GPU 커널 경로까지 흔들리지 않는 실물 지문으로 묶였고, 비상시 원상 복구 또한 막연히 옛 이미지를 다시 띄우는 일이 아니라 과거의 실행 폐쇄성 전체를 되살리는 정밀한 절차가 되었다.
 
-**최종 회고.** 같은 tag나 version은 같은 실행을 보장하지 않는다. 같은 image digest조차 runtime mount, driver, JIT cache와 device를 포함하지 않는다. 재현 가능한 배포는 모든 세상을 immutable하게 만드는 일이 아니다. Immutable subject는 digest로, 변하는 fleet은 allowed predicate와 observed inventory로 표현하고 두 경계를 readiness에서 합류시키는 일이다.
+이 장의 핵심은 무조건 해시 지문을 수백 개씩 긁어모으는 데 있지 않다. 어느 범위의 바이트를 계산한 것인지 적히지 않은 지문, 무슨 주장을 보증하는지 모르는 서명, 어느 프로세스가 적재했는지 모르는 SBOM은 아무리 많이 모아 놓아도 서로 한 줄로 이어지지 않는다. 산출물 대상과 입력 재료, 빌드 시점과 배포 시점, 정적 파일 목록과 런타임 적재 관측, 불변 꾸러미와 가변 하드웨어 능력 사이의 경계선을 먼저 반듯하게 세워야 모든 증거가 제자리에 맞물린다.
 
-S76에서 image identity는 맞았지만 runtime closure가 열려 있었다. Init resolution, driver mount와 JIT namespace의 first drift를 찾자 fallback은 미스터리가 아니라 검증 가능한 공급망 사건이 됐다. 75장에서 승인한 의미 변경은 이제 source에서 GPU path까지 concrete subject로 묶였고, rollback은 과거 image가 아니라 과거 실행 폐쇄성을 복원하는 절차가 됐다.
+CUDA 12.x와 13.x의 호환성 역시 똑같은 눈으로 다룬다. 주버전 숫자 딱지를 만능 합격증으로 쓰지 않고 `빌드 툴킷·컴파일러 → 내장 목표 아키텍처 → PTX/JIT → 사용자·커널 드라이버 → 세부 기능 조건식`을 하나의 검증 사슬로 잇는다. 컨테이너 이미지가 그대로여도 새 드라이버나 새 GPU 서버군이 들어오면 새로운 호환성 세대다. 엔비디아 공식 호환성 표로 가능한 후보 범위를 추리고, 우리의 배포 명세서와 카나리 시험대로 실제 심벌과 실행 경로를 최종 확정한다.
 
-이 장의 핵심은 digest를 많이 수집하는 것이 아니다. 무엇의 bytes인지 scope가 없는 digest, 어떤 claim인지 모르는 signature, 어느 process가 load했는지 모르는 SBOM은 서로 join되지 않는다. Subject와 material, build와 deployment, static inventory와 runtime observation, immutable artifact와 mutable capability의 경계를 먼저 세워야 한다.
+이제 독자는 현장에서 `S76`과 닮은 기묘한 사고를 만나더라도 터미널에 `pip list` 버전 번호를 열 번씩 반복해 찍으며 시간을 허비하지 않을 것이다. 먼저 컨테이너 이미지 그래프가 같은지 확인해 빌드 축을 깔끔하게 닫고, 최종 루트 변형·동적 로더 매핑·JIT 산출물·서버군 자산 대장을 시간 순서대로 맞대어 비교한다. 실제 바이트가 처음으로 갈라진 지점을 격리한 뒤 그 열린 구멍을 불변 산출물 지문이나 허용 조건식으로 메우고, 수리가 끝나면 영향받은 경로와 원상 복구 사슬을 함께 재검증하면 된다.
 
-CUDA 12.x와 13.x 차이도 이 관점에서 다룬다. Major label을 호환성 verdict로 쓰지 않고 toolkit/compiler, embedded target, PTX/JIT, user/kernel driver와 feature predicate를 chain으로 만든다. 새 driver나 GPU pool은 image가 같아도 새 compatibility generation이다. 공식 compatibility 표는 allowed 후보를 정하고 application manifest와 canary가 실제 symbol/path를 확정한다.
+한 가지 잊지 말아야 할 점은 **재현 가능성(reproducibility)**과 **안전성·무결함(safety/correctness)**을 같은 말로 쓰지 않는 것이다. 악성 코드가 심어진 파일도 100% 똑같이 재현될 수 있고, 반대로 믿을 수 있는 공식 빌드 서버도 타임스탬프 때문에 매번 조금씩 다른 지문을 낼 수 있다. 또한 공급망 증거가 100% 완벽하게 닫혀 있더라도 특정 텐서 모양에서 터지는 커널 산술 버그나 동시성 경쟁 상태까지 저절로 사라지지는 않는다. 배포 명세서는 "도대체 무슨 바이트가 어떤 환경에서 돌았는가"를 확정해 원인 탐색 공간을 획기적으로 줄여 줄 뿐, 로짓·메모리·프로토콜 정확도 시험을 대신하지 않는다.
 
-독자가 S76과 같은 사건을 만나면 package version을 반복 출력하는 데 시간을 쓰지 않는다. Image graph가 같은지 확인해 build 축을 닫고, final-root mutation, loader mapping, JIT artifact와 fleet inventory를 시간 순서로 diff한다. Actual bytes가 처음 갈린 곳을 containment하고 그 boundary를 immutable subject 또는 allowed predicate로 바꾼다. 수정 뒤에는 affected path와 rollback chain을 모두 재검증한다.
+거꾸로 정확도 카나리 시험이 통과했다고 해서 공급망 검증을 생략할 수도 없다. 짧은 카나리가 미처 깨우지 못한 지연 적재 모듈이나 특수 모양·랭크가 남아 있고, 열려 있는 초기화 다운로드나 공유 JIT 기록기는 바로 다음번에 뜨는 파드에서 엉뚱한 바이트를 만들어 낼 수 있기 때문이다. 속도·용량을 보는 성능 종착점 역시 독립적이다. 정확하고 깨끗한 정품 바이너리라도 우회 경로나 토폴로지 변화 때문에 서비스 지연 시간 목표를 어길 수 있다. 세 종착점을 `"배포 성공 = True"` 한 칸으로 접어 버리면 우리가 무슨 위험을 눈감아 준 것인지조차 알 수 없게 된다.
 
-마지막으로 재현 가능성과 안전성을 같은 말로 쓰지 않는다. 악성 artifact도 완벽히 재현될 수 있고 trusted builder도 nondeterministic output을 만들 수 있다. 이 장의 manifest는 provenance와 trust decision, byte identity, compatibility와 runtime evidence를 분리해 검토자가 각 주장을 정확히 승인하거나 거부하게 한다. 그래서 “같은 이미지”라는 짧은 문장이 어디까지 참인지, 어디서부터 추가 증거가 필요한지를 한눈에 볼 수 있다.
+그러므로 모든 배포의 최종 승인 기록은 언제나 세 문장으로 닫는다.
+1. **공급망 문장:** 배포 대상·입력 재료·런타임 완결 묶음과 모든 가변 입력이 승인된 범위 안에서 닫혔음을 선언한다.
+2. **정확도 문장:** 고정 시험대별 출력과 상태·프로토콜 불변식이 기준을 통과했음을 선언한다.
+3. **성능 문장:** 실행 노선별 선택 백엔드와 지연 시간·처리 용량이 목표 범위 안에 들어왔음을 선언한다.
 
-공급망 evidence가 완전해도 실행 정확성을 자동 보장하지 않는다는 한계가 남는다. 올바른 source와 compiler로 만든 exact artifact가 특정 shape에서 kernel bug를 가질 수 있고, 승인된 driver/device 조합에서도 concurrency와 stale state 때문에 잘못된 결과가 날 수 있다. Manifest는 실행한 bytes와 환경을 확정해 원인 공간을 줄이지만 logits·memory·protocol correctness test를 대신하지 않는다. Representative fixture와 first-wrong-value 관측은 별 terminal로 유지한다.
+원상 복구 리허설 역시 과거 세대 위에서 이 세 문장을 다시 성립시키는 작업이다. 이 세 줄의 분리가 또렷해야 새 이미지, 새 드라이버, 새 JIT 정책, 새 캐시 변경이 들어왔을 때 어느 문장의 효력이 깨지는지 단숨에 판정할 수 있다.
 
-반대로 correctness canary가 통과했다고 supply-chain terminal을 생략할 수 없다. Canary가 건드리지 않은 lazy extension, shape와 rank가 있고 floating init/JIT writer는 다음 replica에서 다른 bytes를 만들 수 있다. Performance terminal도 독립이다. Exact·correct artifact가 fallback이나 topology 변화로 service objective를 위반할 수 있다. 세 terminal을 한 “배포 성공” boolean으로 접으면 어떤 회귀를 승인했는지 알 수 없다.
+이 장은 정적 감사 설계를 다루므로 실제 모델 서버나 GPU 런타임을 직접 실행했다고 주장하지 않는다. 독자가 자신의 운영 클러스터에서 수집기와 카나리를 돌려 `관측값(observed)` 칸을 채우기 전까지 런타임 완결 묶음과 정확도·성능은 확인해야 할 '기대 계약'으로 남는다. 아직 확인하지 못한 `미확인(unknown)`을 슬그머니 `통과(pass)`로 분칠하지 않는 정직함, 그것이 전자 서명된 배포 명세서를 지탱하는 마지막 신뢰 조건이다.
 
-따라서 최종 record는 세 문장으로 닫는다. Supply-chain 문장은 subject/material/runtime closure와 mutable input이 승인됐음을, correctness 문장은 fixture별 output과 state/protocol invariant가 맞음을, performance 문장은 lane별 backend와 latency·capacity가 envelope 안임을 말한다. Rollback rehearsal도 세 문장을 과거 generation에서 다시 성립시킨다. 이 분리가 있어야 새 image, driver, JIT 또는 cache 변경이 어느 terminal을 무효화하는지 즉시 판단할 수 있다.
+다음 배포부터는 최초로 갈라진 양쪽 바이트의 지문, 해결기·마운트·로더·JIT의 결정 시각, 담당 주체, 프로세스·노드 세대 번호를 함께 박제해 두자. 파드가 재시작된 뒤에도 최초의 불일치 현장을 언제든 눈앞에 다시 복원해 낼 수 있는 것, 그것이 진짜 복구 가능한 공학 증거다.
 
-이 장은 정적 감사이므로 실제 model/server/CUDA path를 실행했다고 주장하지 않는다. 독자가 배포 환경에서 collector와 canary를 실행해 `observed` 칸을 채우기 전까지 runtime closure와 correctness/performance는 expected contract다. Unknown을 pass로 꾸미지 않는 정직성이 signed manifest의 마지막 신뢰 조건이다.
+## 76.14 실무 참고 도감 및 실습 — 전자 서명된 배포 명세서 작성하기
 
-다음 배포에서는 최초 불일치의 양쪽 bytes digest, resolver·mount·loader·JIT 결정 시각, owner와 process/node generation을 함께 보존해 재시작 뒤에도 first drift를 재구성할 수 있게 한다. 그것이 복구 가능한 증거다.
+아래의 전체 배포 명세서 양식을 처음부터 위에서 아래로 빈칸 없이 다 채우려 들지 말자. 먼저 우리 서비스에서 가장 중요한 **실제 운영 경로 딱 하나**를 고르고, 그 경로에서 GPU까지 실행되는 바이트들을 한 줄로 잇는 필드만 먼저 닫는다. 이 중심 줄기를 먼저 잡지 않으면 설치된 패키지 목록만 수백 줄 길어질 뿐 정작 어느 소스 코드가 어느 GPU 노선에서 돌았는지는 연결되지 않는다.
 
-## 76.14 Reference/workbook — signed deployment manifest
+예를 들어 '긴 문맥 사전 채우기의 FlashInfer 실행 경로'를 첫 목표로 골랐다고 해 보자. 우리가 실선으로 이어야 할 완성 사슬은 `소스 리비전·패치 → 본체 및 백엔드 휠 → 확장 모듈 .so 및 내장 목표 SM → 하위 컨테이너 이미지 → 초기화·마운트 → 실제 연결된 드라이버·런타임 라이브러리 → SM·드라이버 조건식 → 시험대에서 실제 선택된 백엔드`다. 아래 YAML의 `subjects.source`에서 출발해 `subjects.wheels` → `subjects.native_payloads` → `subjects.image` → `runtime_closure` → `fleet_predicates` → `admission` 순서로 내려가며 이 한 줄기 사슬을 먼저 빈틈없이 완성한다. 일반 디코딩, 양자화, 어댑터, 집합 통신 노선은 이 첫 사슬이 단단히 닫힌 뒤에 차례로 가지를 붙이면 된다.
 
-아래 manifest를 위에서 아래로 모두 채우지 않는다. 실제 production path 하나를 고르고, 그 path에서 실행된 bytes까지 이어지는 필드만 먼저 닫는다. 이 순서를 잡지 않으면 package 목록은 길어지지만 어느 source가 어느 GPU lane에서 실행됐는지는 남지 않는다.
+여기서 '완성했다'는 말은 모든 칸에 그럴듯한 글자가 채워져 있다는 뜻이 아니다. 선택한 FlashInfer 경로의 산출물, 재료, 런타임 담당 주체, 서버군 조건식, 반입 판정 결과가 끊어진 고리 없이 이어져 있고, 아직 확인하지 못한 값은 정직하게 맨 아래 `gaps`(공백) 배열에 적혀 있어야 한다는 뜻이다. 이 읽기 순서를 염두에 두고 전체 표준 양식을 펼쳐 보자.
 
-long-context prefill의 FlashInfer path를 골랐다고 하자. 완성 경로는 `source revision·patch → core/backend wheel → extension .so·code target → image child → init/mount → resolved driver/runtime library → SM/driver predicate → selected backend fixture`다. `subjects.source`에서 시작해 `subjects.wheels`, `subjects.native_payloads`, `subjects.image`, `runtime_closure`, `fleet_predicates`, `admission`으로 내려가며 이 한 사슬을 먼저 완성한다. decode·quantized·adapter·collective lane은 이 경로가 닫힌 뒤에 추가한다.
-
-이 예시에서 완성이란 모든 칸에 값이 있다는 뜻이 아니다. 선택한 FlashInfer path의 subject, 재료, runtime owner, fleet predicate와 admission 결과가 끊기지 않고 연결되며, 모르는 값은 `gaps`에 남아 있어야 한다. 이 읽는 순서를 고정한 뒤 전체 reference 양식을 펼쳐 본다.
-
-### 76.14.1 완성 양식
+### 76.14.1 전자 서명용 배포 명세서 표준 양식
 
 ```yaml
 subjects:
@@ -925,90 +632,52 @@ rollback_set: {subjects: [], generations: {}, fleet: {}, rehearsal: null}
 gaps: []
 ```
 
-`subjects`와 `materials`를 혼동하지 않는다. Build output wheel/image는 subject이고 compiler image, source와 fetched archive는
-material이다. 같은 artifact가 다음 build의 material이 될 수 있으므로 role은 relation별이다. `native_payloads`는 wheel과
-중복 inventory가 아니라 wheel member가 runtime library/device target과 어떻게 연결되는지를 담는다. Model/config bundle도
-tokenizer/template/quant converter provenance가 execution semantics에 영향을 주면 별 subject로 둔다.
+양식을 채울 때 `subjects`(배포 대상 산출물)와 `materials`(빌드 입력 재료)를 헷갈리지 않는다. 빌드 파이프라인이 구워 낸 최종 휠과 컨테이너 이미지는 `subjects`이고, 그것을 굽는 데 쓰인 빌드용 컨테이너·소스 코드·외부 압축 파일은 `materials`다. 물론 앞 단계 빌드의 출력 산출물이 다음 단계 이미지 빌드의 입력 재료가 될 수 있으므로 역할은 단계별 관계에 따라 정해진다. `native_payloads`는 `wheels` 목록을 똑같이 두 번 적는 칸이 아니라, 휠 속 `.so` 구성원이 어떤 동적 라이브러리 및 GPU 목표 아키텍처와 맞물리는지를 풀어 적는 칸이다. 모델 가중치와 설정 꾸러미 역시 토크나이저·대화 템플릿·양자화 변환기의 출처가 실제 추론 의미를 바꾸므로 독립된 배포 대상으로 올린다.
 
-Runtime library 행에는 basename만 쓰지 않는다. Expected owner, canonical namespace path, content digest/build ID, required
-symbol/version과 resolution evidence를 넣는다. Mount는 source generation과 write policy, init mutation은 before/after subject,
-JIT는 key schema와 writer/publish contract를 가진다. `effective_paths`는 fixture lane별 selected Python module, native object,
-device code disposition과 backend를 기록한다.
+`runtime_closure.libraries` 줄에는 `libcuda.so.1` 같은 짧은 파일 이름만 적지 않는다. 기대하는 소유 주체, 심볼릭 링크를 풀어낸 표준 경로, 내용 지문과 빌드 ID, 요구 심벌 버전, 로더 연결 증거를 함께 적는다. 마운트에는 원본 세대와 읽기/쓰기 정책을, 초기화 변형에는 변경 전후 산출물 지문을, JIT 캐시에는 열쇠 규격과 쓰기·공개 계약을 적으며, `effective_paths`에는 시험대 노선별로 실제 선택된 파이썬 모듈·네이티브 객체·기계어 실행 방식·백엔드를 기록한다.
 
-Fleet predicate의 `required`와 `observed`를 합치지 않는다. Required는 release approver가 서명한 정책이고 observed는 admission
-collector가 특정 node generation에서 수집한 사실이다. Collector가 required 값을 그대로 echo하면 증거가 아니다. Hardware,
-driver mapping과 capability를 독립 source에서 관측하고 inventory ID로 readiness record와 연결한다.
+`fleet_predicates` 안의 `required`(요구 정책)와 `observed`(실측 사실)는 절대 하나로 합치지 않는다. `required`는 배포 승인권자가 서명한 기준선이고, `observed`는 반입 수집기가 특정 서버 노드 세대에서 직접 긁어 온 물리적 사실이다. 만약 수집기가 서버를 실제로 검사하지 않고 정책 파일에 적힌 `required` 문자열을 그대로 복사해 메아리처럼 돌려준다면 그것은 증거가 아니라 속임수다. 하드웨어와 드라이버 매핑은 반드시 독립된 원천에서 관측해 자산 번호로 준비 완료 기록과 연결한다.
 
-Gap에는 “SBOM 미완” 같은 label 대신 boundary, unknown claim, affected lane, owner, next evidence와 disposition을 쓴다. 예를
-들어 `fatbinary parser가 SM target을 읽지 못함; FP8 lane affected; release engineering owner; trusted alternate inventory 또는
-canary required; production admission fail`처럼 쓴다. Unknown을 문서 끝으로 밀어 놓지 않고 admission decision에 연결한다.
+`gaps`(근거 공백) 칸에는 `"SBOM 미완성"` 같은 모호한 메모 대신 **경계 위치, 미확인 주장, 영향받는 노선, 담당자, 다음에 확보할 증거, 현재 반입 처분**을 한 문장으로 또렷이 적는다. 예컨대 `fatbinary 파서가 최신 SM 목표 헤더를 해독하지 못함; FP8 노선 영향받음; 배포 엔지니어링 팀 담당; 신뢰할 수 있는 대체 분석 도구 또는 격리 카나리 실측 필요; 해결 전까지 운영 반입 불합격`처럼 적는다. 모르는 공백을 문서 맨 구석에 숨겨 두지 않고 반입 차단 결정에 곧장 연결하는 것이다.
 
-다음 여덟 사건은 manifest review에서 사용하는 서로 다른 반증 probe다. 이 표는 전수 checklist가 아니라
-first drift의 위치에 따라 다음 probe를 고르는 역색인이다. 대표 행인 `host driver/plugin`은 image digest 동일
-가설과 runtime-loaded bytes 동일 가설을 가른다. 실제 mapping의 build ID와 rank plugin이 다르면 image rebuild보다
-node/runtime owner를 먼저 고치고, mapping까지 같으면 이 행을 닫아 init·JIT 또는 execution predicate로 이동한다.
+아래의 여덟 가지 사건표는 명세서 감사 현장에서 쓰는 반증 탐침(probe) 역색인이다. 처음부터 끝까지 기계적으로 체크하는 표가 아니라 **최초 불일치가 어느 층에서 냄새를 풍기는지에 따라 다음 탐침을 고르는 방향표**다. 가장 대표적인 네 번째 줄인 `호스트 드라이버 / 플러그인`을 보자. 이 탐침은 '컨테이너 이미지가 같다'는 사실과 '실제 메모리에 올라온 바이트가 같다'는 가설을 단칼에 가른다. 실행 중 프로세스 매핑의 빌드 ID나 랭크별 네트워크 플러그인이 다르다면 애먼 애플리케이션 이미지를 다시 빌드할 게 아니라 서버 노드·런타임 담당자를 먼저 불러야 하고, 매핑 빌드 ID까지 완전히 똑같다면 이 줄을 닫고 초기화·JIT·실행 조건식 쪽으로 발걸음을 옮기면 된다.
 
-| 사건 | first drift probe | 잘못된 shortcut | terminal evidence |
+| 공급망 불일치 사건 | 최초 분기 탐침(first drift probe) | 흔히 빠지는 잘못된 지름길 | 사건 종결 증거(terminal evidence) |
 |---|---|---|---|
-| dirty/generated source | tree·patch·generator output digest | commit SHA 동일 | clean material graph와 rebuild subject |
-| same-version wheel | index URL·archive/member digest | version/tag 동일 | exact bundle reinstall |
-| optional extra 누락 | lane→required member/symbol | core import 성공 | feature fixture native load |
-| host driver/plugin | process library build ID·rank plugin | image/NCCL version 동일 | allowed fleet mapping |
-| init install | before/after root와 resolver digest | pod image ID 동일 | network-free immutable subject |
-| stale JIT | key materials·sidecar/output digest | cache hit 성공 | namespaced verified artifact |
-| attestation mismatch | statement subject/predicate | signature valid | exact subject policy pass |
-| rollback closure 누락 | isolated reconstruction | old tag 존재 | three rehearsal terminal |
+| 오염되거나 자동 생성된 소스 | 소스 트리·패치·생성기 출력 지문 대조 | 깃 커밋 해시(`SHA`)만 같다고 안심함 | 깨끗한 재료 그래프 확립 및 산출물 재빌드 |
+| 같은 버전 번호의 다른 휠 | 저장소 URL 및 압축본·내부 파일 지문 | 패키지 버전·태그 문자열만 비교함 | 해시가 고정된 승인 꾸러미로 재설치 |
+| 선택적 추가 패키지(`extra`) 누락 | 운영 노선 → 필수 구성원 파일·심벌 대조 | 본체 모듈 `import` 성공만 확인함 | 해당 기능을 깨우는 시험대의 네이티브 적재 확인 |
+| 호스트 드라이버 / 플러그인 차이 | 프로세스 매핑 빌드 ID 및 랭크별 플러그인 | 이미지·NCCL 버전 로그만 비교함 | 허용된 서버군 매핑 조건식 충족 확인 |
+| 초기화 단계 실시간 설치 | 변경 전후 루트 스냅샷 및 해결기 지문 | 파드에 찍힌 이미지 ID만 확인함 | 네트워크 설치가 제거된 불변 산출물 고정 |
+| 철 지난 공유 JIT 캐시 오용 | 열쇠 재료 및 부속 메타데이터·출력 지문 | 캐시 적중(`hit`) 성공만 보고 넘어감 | 전용 이름공간 분리 및 검증된 산출물 적재 |
+| 증명서 대상·조건 불일치 | 진술문 속 대상 지문 및 조건 규격 대조 | 겉봉투 전자 서명 유효(`valid`)만 확인함 | 정확한 대상 지문 결속 및 정책 통과 |
+| 원상 복구 완결 묶음 누락 | 네트워크를 끊은 격리 재구성 리허설 | 저장소에 옛 이미지 태그가 보인다고 안심함 | 3종 복구 리허설(인출·완결성·상태) 모두 통과 |
 
-이 표는 보안 checklist가 아니라 검색 방향표다. 각 사건은 bytes가 처음 달라지는 층, trust/capability impact와 rollback
-terminal이 다르다. 실제 evidence가 다른 first drift를 가리키면 사건 이름에 맞추려고 억지로 끼우지 않는다.
+이 표는 판에 박힌 보안 체크리스트가 아니라 실전 탐색 나침반이다. 여덟 사건은 바이트가 처음 달라지는 계층도, 신뢰와 기능에 미치는 여파도, 복구 완료 조건도 모두 다르다. 현장에서 수집한 실측 증거가 다른 층위의 최초 불일치를 가리킨다면 기존 사건 이름에 억지로 꿰맞추지 말고 바이트가 가리키는 곳을 따라간다.
 
-### 76.14.2 검토자가 거꾸로 읽는 법
+### 76.14.2 감사 검토자가 명세서를 거꾸로 거슬러 읽는 법
 
-Effective GPU path에서 시작해 loaded library/build ID, final filesystem과 mount, image/wheel digest, build provenance와 source
-material로 돌아간다. Forward chain과 reverse chain이 같은 subject·generation에서 만나야 한다. Gap은 숨기지 않고 owner,
-impact, 다음 검증과 admission disposition을 둔다.
+노련한 검토자는 배포 명세서를 위에서 아래로 읽지 않고 **가장 아래쪽의 실제 GPU 실행 경로에서 출발해 거꾸로 거슬러 올라간다.** 실제 선택된 커널에서 시작해 → 적재된 공유 라이브러리와 빌드 ID → 최종 루트 파일 시스템과 볼륨 마운트 → 컨테이너 이미지와 휠 지문 → 빌드 출처 증명서 → 원본 소스 코드와 입력 재료까지 거슬러 올라갔을 때, 위에서 내려온 순방향 사슬과 아래에서 올라간 역방향 사슬이 정확히 같은 산출물 지문과 세대 번호에서 딱 만나야 합격이다.
 
-Reverse review의 첫 질문은 “이 operator가 선택됐다는 evidence가 어느 process/request generation에 속하는가?”다. 그
-operator를 제공한 code object와 host `.so`, loader mapping, installed wheel member와 archive subject로 올라간다. Wheel을
-넣은 image layer와 child manifest, build provenance output, source/material까지 이어 간다. 중간에 name/version만 있고 digest
-relation이 없으면 그 edge가 gap이다.
+역방향 검토는 세 가지 날카로운 질문으로 이루어진다.
+1. **"이 커널 연산자가 선택되었다는 증거는 어느 프로세스·요청 세대에 속하는가?"** 그 연산자를 제공한 기계어 객체와 호스트 `.so` 파일, 로더 매핑, 설치된 휠 구성원, 원본 휠 지문으로 한 칸씩 올라간다. 이어서 그 휠을 품은 이미지 적층 겹과 하위 명세서, 빌드 출처 증명서의 출력, 소스·재료까지 사다리를 탄다. 도중에 해시 지문 연결 고리가 끊기고 패키지 이름과 버전 번호만 덩그러니 적힌 구간이 나타나면 바로 그 마디가 보완해야 할 공백이다.
+2. **"어떤 가변 입력이 이 사슬을 옆에서 흔들 수 있는가?"** 환경 변수 덮어쓰기, 초기화 스크립트, 볼륨 마운트, 호스트 드라이버·플러그인, JIT 기록기, 물리 장치 대장을 옆가지로 붙여 본다. 가변 요소라고 해서 무조건 다 금지할 필요는 없지만, 각각에 허용 조건식·실측 증거·담당 주체·유효 수명이 적혀 있지 않다면 배포 폐쇄성은 아직 열려 있는 상태다.
+3. **"만약 지금 당장 장애가 터지면 이전 세대의 사슬을 오늘 다시 조립해 띄울 수 있는가?"** 보관된 옛 산출물 바이트, 유효한 서명 신뢰 열쇠와 저장소 인증 정보, 호환되는 서버군 노선, 옛 설정·프로토콜·캐시 이름공간과 재계산 여유 용량을 확인한다. 리허설 통과 시각이 유효 기간을 넘겼거나 서버군이 이미 물갈이되었다면 명세서가 아무리 정교해도 현실의 원상 복구는 불가능하다.
 
-두 번째 질문은 “어떤 mutable input이 이 chain을 바꿀 수 있는가?”다. Environment, init, mount, driver/plugin, JIT writer와
-device inventory를 side branch로 붙인다. 각 branch는 allowed predicate와 observed evidence를 가진다. Mutable하다는 이유로
-모두 금지할 필요는 없지만 owner와 lifetime이 없으면 closure가 아니다.
+명세서 검토 기록은 객관적 사실과 조직의 정책 권고를 색깔이 아니라 명확한 필드로 구분한다. `evidence`(증거) 칸에는 표준 규격·고정 소스·실측 지문을 적고, `policy`(정책) 칸에는 우리 조직의 위협 모델과 반입 처분 규칙을 적는다. 예컨대 휠 `RECORD`가 내부 파일 해시를 담는다는 것은 객관적 규격 사실이고, 운영 환경에서 `.pth` 파일 주입을 금지한다는 것은 이 책이 권고하는 방어 정책이다. 각 조직의 플러그인 구조나 운영 요구에 맞춰 정책의 수위는 조정할 수 있지만, **비어 있는 증거 공백을 정책 선언으로 덮어 통과로 바꿀 수는 없다.**
 
-세 번째 질문은 “old chain을 오늘 다시 만들 수 있는가?”다. Artifact bytes, trust root/credential, compatible fleet lane,
-old config/protocol/cache namespace와 capacity를 확인한다. Rehearsal timestamp가 rollback window보다 오래됐거나 node fleet이
-바뀌었다면 proof를 갱신한다. Manifest가 정교해도 복구 자원이 사라졌다면 rollback unavailable이다.
+검토 종료 조건 역시 세상에 존재하는 모든 패키지를 다 파악했다는 뜻이 아니다. 운영 시험대 노선마다 `소스 → 산출물 → 런타임 → GPU 장치` 사슬이 끊김 없이 닫혀 있고, 모든 가변 옆가지가 허용 조건식과 실측값으로 판정되며, 미확인 공백마다 명확한 차단·보완 처분이 붙어 있고, 원상 복구 리허설이 유효 기간 안에 살아 있으면 충분하다. 쓰지 않는 개발용 부가 패키지는 범위 밖으로 빼 두되, 운영 중에 지연 적재로 몰래 불려 나올 가능성이 없다는 사실만 등록부와 최초 적재 코드에서 반증해 두면 된다.
 
-Review는 source-backed fact와 recommendation을 색으로가 아니라 field로 구분한다. `evidence`에는 규격·고정 source와
-observed digest를, `policy`에는 threat model과 admission disposition을 둔다. 예컨대 wheel RECORD hash 규칙은 specification
-fact이고 `.pth`를 production에서 금지하는 것은 이 책이 제안하는 policy다. 독자는 조직의 plugin·development 요구에 맞춰
-policy를 바꿀 수 있지만 evidence gap을 policy pass로 바꿀 수는 없다.
+독자는 명세서 감사 결과를 네 장의 깔끔한 차이 비교표(diff)로 제출한다.
+- **소스·빌드 차이:** 소스 트리·패치·해결된 재료와 빌드 출력 산출물 대조
+- **산출물 차이:** 휠 구성원·네이티브 목표 아키텍처·하위 컨테이너 이미지 대조
+- **런타임 차이:** 최종 루트·마운트·동적 로더 매핑·JIT 캐시 대조
+- **서버군 차이:** 물리 장치·드라이버·토폴로지와 실제 선택된 백엔드 경로 대조
 
-검토 종료 조건은 모든 package가 알려졌다는 뜻이 아니다. Production fixture lane마다 source→subject→runtime→device path가
-닫히고, mutable branch가 allowed/observed predicate로 판정되며, unknown이 명시적 disposition을 갖고, rollback rehearsal이
-fresh하면 된다. 사용하지 않는 development extra는 scope 밖으로 둘 수 있지만 production에 lazy load될 가능성을 registry와
-first-load owner에서 반증한다.
+네 장 각각에는 최초 분기점, 파급 영향, 초동 격리, 근본 불변 수리, 원상 복구 완료 조건을 적고, 변화가 없는 장에는 `"동일함(same)"`을 보증한 지문 범위를 적는다. `S76` 사건에서는 첫째·둘째 장(소스·빌드와 컨테이너 이미지)이 `동일함`으로 일찌감치 닫혔고, 셋째 장(런타임)이 초기화 휠·드라이버 매핑·JIT 메타데이터 세 곳에서 갈라졌으며, 넷째 장(서버군)이 신규 노드군과 우회 집단을 이어 주었다. 이 질서 정연한 분리 덕분에 애먼 소스를 다시 빌드하거나 서빙 설정 옵션을 마구잡이로 건드리는 헛발질을 피할 수 있었다. '달라지지 않았다'는 음성 증거 역시 원인 축을 닫아 주는 강력한 적극적 증거다.
 
-독자는 manifest review 결과를 네 개의 diff로 제출한다. Source/build diff는 tree·patch·resolved materials와 output subject,
-artifact diff는 wheel member·native target·image child, runtime diff는 final root·mount·loader·JIT, fleet diff는 device·driver·
-topology와 effective path를 비교한다. 각 diff에는 first divergence, impact, containment, immutable fix와 rollback terminal이
-있다. 변화가 없으면 `same`의 근거 scope를 적는다.
+산출물 신원을 긁어모으는 **수집기(collector) 자체도 엄연한 보안 신뢰 경계**다. 컨테이너 안에서 이미 오염되었을지 모르는 서빙 프로세스에게 "네가 적재한 라이브러리 경로를 스스로 보고해 봐"라고만 맡겨 두지 않고, 호스트 노드·컨테이너 런타임 자산 대장과 파일 시스템 지문, 반입 기록을 외부의 독립된 수집기에서 교차 검증한다. 수집기 실행 파일과 정책 규격 또한 버전이 매겨진 관리 대상이며 최소 권한만 부여하고, 권한 제약으로 읽지 못한 영역은 정직하게 `미확인`으로 남긴다.
 
-S76 예에서 source/build와 image diff는 same으로 닫혔다. Runtime diff는 init wheel, driver mapping과 JIT sidecar에서 세 번
-갈렸고 fleet diff는 node pool과 fallback cohort를 연결했다. 이 배열 덕분에 같은 source를 다시 build하거나 application
-option을 무작정 바꾸는 우회를 피한다. Negative evidence도 원인 축을 닫는 적극적 증거다.
+민감한 보안 정보 보호도 놓치지 않는다. 저장소 접속 비밀번호, 비밀키 내용, 고객사 전용 모델 경로를 증거 꾸러미에 평문으로 적어 넣지 않고 버전이 매겨진 비밀 참조 번호와 제한된 소유 주체, 필요한 경우 키 기반 해시(keyed digest)를 쓴다. 민감 정보를 가린(redaction) 뒤에도 두 환경의 값이 같은지, 최신 세대인지, 정책과 맞는지를 검증할 수 있어야 한다. 보안을 핑계로 모든 런타임 변형 내역을 통째로 가려 버리면 배포 폐쇄성은 영영 증명할 수 없다.
 
-Artifact identity를 수집하는 collector 자체도 신뢰 경계다. Container 안의 compromised process가 자신의 loaded path를
-보고하게만 두지 않고 node/runtime inventory, filesystem digest와 admission record를 독립 collector에서 교차 검증한다.
-Collector binary와 policy schema도 versioned subject이며 권한은 필요한 namespace와 metadata로 제한한다. 관측 도구가
-읽지 못한 영역은 unknown으로 남긴다.
-
-민감 정보도 구분한다. Registry credential, secret content, tenant model path를 evidence에 평문으로 넣지 않는다. 대신
-versioned secret reference, bounded owner와 필요하면 keyed digest를 사용한다. Redaction 뒤에도 equality, freshness와 policy
-match를 검증할 수 있어야 한다. 보안을 이유로 모든 runtime mutation을 숨기면 closure를 증명할 수 없다.
-
-마지막 승인 문장은 구체적이어야 한다. `image I와 wheel W, native N은 provenance P의 subject이고 final root F에서 loader
-closure L, JIT namespace J를 사용하며 fleet lane G의 predicate를 만족해 fixture Q에서 backend B를 선택했다. Rollback set
-R은 세 rehearsal을 시각 T에 통과했다.` 어느 기호가 unknown이면 approver는 affected lane과 exception을 즉시 알 수 있다.
+최종 배포 승인 문장은 기호 하나하나가 살아 움직이듯 구체적이어야 한다. **"컨테이너 이미지 `I`와 파이썬 휠 `W`, 네이티브 부품 `N`은 출처 증명서 `P`의 정식 대상이며, 최종 루트 `F` 위에서 동적 로더 완결 묶음 `L`과 전용 JIT 이름공간 `J`를 사용하고 서버군 노선 `G`의 허용 조건식을 만족하여 고정 시험대 `Q`에서 최적화 백엔드 `B`를 정확히 선택했다. 원상 복구 묶음 `R`은 3종 복구 리허설을 시각 `T`에 모두 통과했다."** 이 문장 속 기호 가운데 단 하나라도 `미확인`으로 비어 있다면, 승인권자는 어느 노선이 위험에 노출되어 있고 어떤 예외 조치가 필요한지 단 1초 만에 꿰뚫어 볼 수 있다.

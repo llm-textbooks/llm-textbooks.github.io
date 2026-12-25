@@ -1,6 +1,11 @@
 # 14장. 저정밀과 학습 커널
 
-저정밀 학습은 dtype 이름을 바꾸는 일이 아니다. 더 정확히 말하면 **한 update가 어떤 표현으로 저장되고, 어떤 표현으로 읽혀 어느 커널에서 누산되며, 어떤 조건을 만족해야 optimizer state에 커밋되는지를 정하는 일**이다. 이 장의 중심 질문도 “BF16과 FP8 가운데 무엇이 빠른가”가 아니다. `TensorID` 하나를 골랐을 때 다음 상태 사슬을 끊김 없이 복원할 수 있는가가 중심 질문이다.
+> **이 장의 킥** — BF16·FP8·NVFP4 저정밀 학습은 단순히 숫자 자릿수를 깎아 속도를 사는 거래가 아니라, **‘좁아진 눈금 바깥에 배율표(scale)와 최댓값 이력(`amax history`), 고정밀 마스터 가중치와 합산기(accumulator)를 한 세트로 묶어 관리하는 회계 프로토콜’**이다.
+>
+> - **왜 읽는가:** FP8이나 `torch.compile`을 켰는데 기대한 속도 향상이 안 나오거나(조용한 폴백), 수천 스텝 뒤에 갑자기 `NaN`이 터지거나, CUDA 버전 업그레이드 뒤 수치가 갈라지는 원인을 커널과 스케일 상태 수준에서 분리해 준다.
+> - **읽기 가이드:** **꼭 읽을 때** — BF16/FP16 혼합 정밀도에서 FP8·합쳐진(fused) 커널로 학습을 가속하거나 CUDA·Transformer Engine 마이그레이션을 검증할 때 정독한다. · **건너뛰어도 될 때** — 기본 BF16 환경에서 멀티 GPU 분산 전략부터 파악하고 싶다면 15장으로 바로 넘어가도 좋다.
+
+저정밀(low-precision) 학습은 설정 파일에서 `fp32`를 `bf16`이나 `fp8`로 고쳐 적는 단순한 글자 바꾸기가 아니다. 왜 굳이 숫자의 자릿수를 절반이나 4분의 1로 깎아서 쓸까? 트럭 한 대에 실을 수 있는 짐 상자의 크기를 줄이면 같은 도로(메모리 대역폭)로 한 번에 두네 배 많은 짐을 실어 나르고 GPU 내부의 전용 고속 연산기(Tensor Core)를 가동할 수 있지만, 그만큼 눈금이 거칠어져 아주 작은 수정량이 0으로 증발하거나 큰 숫자가 상자 밖으로 넘칠(overflow) 위험이 함께 따라온다. 따라서 저정밀 학습의 본질은 **“한 번의 업데이트가 어떤 눈금으로 저장되고, 어떤 눈금으로 읽혀 어느 커널의 합산기(accumulator)에서 더해지며, 어떤 안전 검사를 통과해야 최종 장부(optimizer state)에 기록되는가”**를 정하는 정교한 회계 규칙이다. 이 장의 핵심 질문 역시 막연하게 “BF16과 FP8 중 무엇이 더 빠른가”가 아니라, 특정 텐서(`TensorID`) 하나를 집었을 때 아래의 상태 바통 터치를 끊김 없이 복원할 수 있는가이다.
 
 `FP32 master/storage → autocast가 선택한 compute input → kernel accumulator·epilogue → output storage → scaled backward → unscale → rank 간 finite 합의 → clip → optimizer moment·master update → 저정밀 model view 재생성 → FP8 scale·cache version 갱신 → UpdateID 커밋`
 
@@ -16,9 +21,9 @@
 
 **범위와 정밀도의 교환**
 
-FP16은 BF16보다 fraction bit가 많지만 exponent가 좁아 overflow에 취약하다. BF16은 FP32와 비슷한 exponent 범위를 가져 gradient scaling 부담을 줄인다. 여기서 “범위가 넓다”와 “작은 차이를 잘 보존한다”는 다른 성질이다. 같은 입력으로 큰 값 fixture와 서로 가까운 값 fixture를 따로 만들지 않으면 FP16의 overflow와 BF16의 거친 반올림을 한 문장으로 뭉개게 된다.
+한정된 비트 수로 실수를 표현하는 일은 **‘자의 전체 길이(지수부, exponent)’**와 **‘눈금의 촘촘함(가수부, fraction/mantissa)’**을 맞바꾸는 줄다리기다. 같은 16비트라도 **FP16**은 눈금은 더 촘촘하지만 자의 길이가 짧아 약 65,504를 넘기면 곧장 무한대(`Inf`, overflow)로 터져 버린다. 반대로 **BF16**은 FP32와 맞먹는 아주 긴 자 길이를 확보해 기울기 스케일링 부담을 크게 덜어 주지만, 대신 눈금이 거칠어 비슷한 크기의 두 숫자를 더할 때 작은 차이가 반올림으로 뭉개지기 쉽다. 즉 “표현 범위가 넓다”는 장점과 “미세한 차이를 잃지 않는다”는 장점은 별개의 성질이므로, 아주 큰 값을 넣는 실험과 서로 엇비슷한 값을 더하는 실험을 따로 두어야 FP16의 넘침 문제와 BF16의 반올림 손실을 정확히 구분할 수 있다.
 
-TF32는 FP32 tensor를 받되 Tensor Core matmul 내부 정밀도를 바꾸는 실행 모드다. parameter storage를 TF32로 바꾼다는 뜻이 아니다. FP8은 더 나아가 E4M3/E5M2 code만으로 실수값을 복원할 수 없고 scale이 필요하다. delayed scaling이라면 amax history와 history cursor까지 다음 cast의 의미를 결정한다. 그러므로 checkpoint의 최소 단위도 `tensor bytes`가 아니라 `bytes + scale + history + recipe + version`이다.
+**TF32**는 텐서를 저장하는 파일 형식이 아니라, FP32 텐서를 받아 Tensor Core 행렬 곱셈을 수행할 때 내부 곱셈 눈금만 살짝 줄여 속도를 높이는 실행 모드다. 여기서 한 발 더 내려간 **FP8**(8비트 부동소수점)이나 **NVFP4**(4비트 계열 블록 부동소수점)로 가면 8칸·4칸짜리 짧은 비트 코드만으로는 원래 실수 크기를 온전히 담을 수 없어 반드시 지도 축척 같은 **배율값(scale)**을 짝지어 붙여야 한다(순전파처럼 정밀도가 더 아쉬운 곳엔 주로 `E4M3`, 역전파 기울기처럼 범위가 더 아쉬운 곳엔 `E5M2` 등을 조합한다). 특히 직전 몇 스텝 동안 관측된 최댓값 기록(`amax history`)을 보고 다음 스텝의 축척을 미리 정하는 **지연 스케일링(delayed scaling)**에서는 그 최댓값 기록장과 커서 위치까지 다음 변환 결과를 좌우한다. 따라서 저정밀 체크포인트의 최소 단위는 더 이상 `텐서 바이트` 하나가 아니라 `바이트 + 스케일 + 최댓값 이력 + 레시피 + 버전`을 묶은 한 꾸러미가 된다.
 
 독자는 dtype을 다음 원장으로 기록한다.
 
@@ -2376,11 +2381,11 @@ certificate에는 unsupported/NotRun cell, tolerance와 invalidation keys가 있
 
 **14장을 다른 장과 왕복시키는 진단 경로**
 
-7~10장의 embedding/norm/attention/MLP/model graph는 이 장에 TensorID와 operator shape를 준다. 이 장은 actual dtype, scale/history, kernel/accumulator와 error를 되돌린다. model output 이상은 source 함수와 precision edge를 양방향 비교한다.
+7–10장의 embedding/norm/attention/MLP/model graph는 이 장에 TensorID와 operator shape를 준다. 이 장은 actual dtype, scale/history, kernel/accumulator와 error를 되돌린다. model output 이상은 source 함수와 precision edge를 양방향 비교한다.
 
-11~13장의 optimizer/scheduler는 master/moment/scaler와 committed clock을 준다. 이 장의 overflow/stochastic cast/FP8 cache가 update를 바꾸면 같은 UpdateID로 돌아간다. 15~17장은 process group, collective, checkpoint/reshard와 복구를 소비한다.
+11–13장의 optimizer/scheduler는 master/moment/scaler와 committed clock을 준다. 이 장의 overflow/stochastic cast/FP8 cache가 update를 바꾸면 같은 UpdateID로 돌아간다. 15–17장은 process group, collective, checkpoint/reshard와 복구를 소비한다.
 
-21장의 multimodal outlier, 20장의 rollout/generation과 24~26장의 evaluation/monitoring은 precision sensitivity와 운영 지표를 연결한다. 28~30장의 GoldenRun은 precision ladder와 export/serving parity를 실행한다.
+21장의 multimodal outlier, 20장의 rollout/generation과 24–26장의 evaluation/monitoring은 precision sensitivity와 운영 지표를 연결한다. 28–30장의 GoldenRun은 precision ladder와 export/serving parity를 실행한다.
 
 장간 링크는 “참조하라”로 끝나지 않는다. 입력 artifact, join key, expected invariant와 되돌아와 확인할 state를 적는다. 예를 들어 resume NaN은 17장 checkpoint root→이 장 history/scale→10장 first layer output→11장 optimizer delta로 왕복한다.
 

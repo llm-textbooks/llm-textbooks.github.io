@@ -1,10 +1,15 @@
 # 17장. 세 명이 같은 답을 말해도 증거가 세 개는 아니다
 
+> **이 장의 킥** — 똑같은 오보 신문 한 장을 돌려 읽은 목격자 세 명이 입을 모아 똑같은 진술을 했다고 해서 독립된 증거가 세 개 생긴 것은 아니다. 멀티 에이전트 토론(`debate`)과 다수결 투표(`vote`), 조건 검증기(`verifier`), 외부 확정(`commit`)을 철저히 갈라놓아야 유창한 만장일치 착각이 보안 게이트와 수신자 영수증을 대신하는 사고를 막을 수 있다.
+>
+> - **왜 읽는가:** 에이전트 셋을 붙여 투표를 시키고 심판 모델(`judge`)이 `0.97`의 높은 확신도를 주었다며 안심했다가, 셋이 모두 똑같은 구식 색인 스냅샷을 읽고 만장일치로 오답을 실행하는 집단 환각 장애를 해결한다.
+> - **읽기 가이드:** **꼭 읽을 때** — 에이전트 다중 토론(`Multi-agent Debate`), 자기 일관성(`Self-Consistency`) 다수결, 심판·검증기(`LLM-as-a-Judge` / `Verifier`) 패턴을 설계하고 있을 때 · **건너뛰어도 될 때** — 투표와 검증기 설계보다 여러 작업자가 공용 칠판(`blackboard`)에 동시에 읽고 쓸 때의 덮어쓰기 충돌 제어가 급하다면 [18장](./18-blackboard-shared-state.md)으로 넘어가도 좋다.
+
 ## 17.0 한 실행에서 ‘찬성 세 표’가 멈추는 자리
 
-운영자가 "지금 배포를 중단해야 하는가"를 묻는다. 하나의 AgentRun이 `run-incident-17`로 시작하고, 조사 branch 셋이 같은 장애 보고서 snapshot을 읽는다. 세 branch는 모두 중단을 권한다. 화면은 곧바로 결론을 낼 수 있어 보인다. 그러나 실행기는 아직 어느 branch에도 결정을 확정할 권한을 주지 않았다. 셋의 문장, 셋의 vote, 실제로 확인할 수 있는 근거는 서로 다른 객체이기 때문이다.
+새벽 장애 회의에서 운영자가 에이전트 시스템에 “지금 진행 중인 배포를 즉시 중단해야 하는가?”라고 물었다고 해 보자. 실행 번호 `run-incident-17`이 열리고 세 개의 조사 갈래가 동시에 똑같은 장애 보고서 스냅샷을 읽어들인다. 잠시 뒤 세 갈래 모두 “즉시 중단해야 한다”고 입을 모은다. 화면만 보면 3대 0 만장일치이니 당장 중단 버튼을 눌러도 될 것처럼 보인다. 하지만 안전한 실행기는 이 세 갈래 가운데 누구에게도 아직 실제 중단 명령을 확정할 권한을 내주지 않는다. 세 에이전트가 지어낸 주장 문장, 세 장의 찬성 투표용지, 그리고 실제로 대조해 볼 수 있는 원본 근거는 완전히 서로 다른 객체이기 때문이다.
 
-이 장에서는 매번 같은 좌표를 사용한다. `run_id`는 전체 요청, `branch_id`는 조사 경로, `state_generation`은 branch가 읽은 입력 묶음, `decision_authority`는 결론을 채택할 주체, `attempt_id`는 실제 확인 작업, `receipt_id`는 그 확인 또는 외부 효과를 나중에 다시 찾게 하는 기록이다. 이 좌표가 없으면 "세 agent가 합의했다"는 문장은 재현할 수 없는 요약이 된다.
+이 장에서는 흔들리지 않는 여섯 개의 좌표를 일관되게 따라간다. `run_id`는 전체 사용자 요청, `branch_id`는 개별 조사 갈래, `state_generation`은 그 갈래가 읽은 입력 세대, `decision_authority`는 결론을 최종 채택할 결정 주체, `attempt_id`는 실제 확인 및 실행 시도, `receipt_id`는 그 확인이나 외부 변화를 나중에 다시 증명해 줄 영수증 번호다. 이 좌표들이 빠져 있으면 “세 에이전트가 토론 끝에 합의했습니다”라는 보고는 다시 검증할 길이 없는 그럴듯한 감상문에 그친다.
 
 ```mermaid
 flowchart LR
@@ -20,9 +25,9 @@ flowchart LR
   T --> X[receipt 또는 reconcile]
 ```
 
-vote는 후보를 좁히는 입력이 될 수 있다. 다만 `decision_authority`가 `state_generation`, source cohort, 검사 predicate를 다시 묶기 전에는 effect를 시작할 수 없다.
+다수결 투표는 흩어진 후보를 좁히는 참고 신호는 될 수 있다. 하지만 결정 권한자(`decision_authority`)가 입력 세대, 출처 코호트(`source cohort`), 명시적 검증 조건(`predicate`)을 다시 묶어 확인하기 전에는 바깥세상을 건드리는 어떤 외부 효과도 출발할 수 없다.
 
-세 agent가 ‘승인되어도 된다’고 답하고 judge가 0.97 confidence를 준다. 실제로는 셋이 같은 오래된 문서, 같은 prompt template, 같은 정책 누락을 공유했을 수 있다. 이 장의 출발점은 단순하다. 말의 수와 독립 증거의 수는 다르다. debate, vote, verifier, commit을 한 덩어리로 부르면 다수결이 사실 검증처럼 보이고, fluent judge가 receiver의 receipt를 대신하게 된다.
+세 에이전트가 나란히 “승인해도 안전합니다”라고 답하고 마지막 심판 에이전트(`judge`)가 확신도 `0.97`점을 매겼다고 해 보자. 뚜껑을 열어 보면 셋 다 똑같이 지난달에 멈춘 문서, 똑같은 프롬프트 틀, 똑같은 정책 누락 구멍을 공유한 쌍둥이였을 수 있다. 이 장을 여는 첫 원칙은 간명하다. **찬성하는 목소리의 머릿수와 서로 독립된 증거의 개수는 전혀 다르다.** 토론·투표·검증기·확정을 한 뭉치로 섞어 부르는 순간, 인기투표가 사실 검증으로 둔갑하고 말 잘하는 심판 모델이 상대 서버의 완료 영수증 자리까지 찬탈하게 된다.
 
 ## 17.1 네 가지를 분리하면 무엇을 측정할지 보인다
 
@@ -33,9 +38,9 @@ vote는 후보를 좁히는 입력이 될 수 있다. 다만 `decision_authority
 |verifier|predicate와 evidence|pass/fail/unknown+reason|새로운 권한 발급|
 |commit|authorized digest|receiver receipt|사실성 평가|
 
-Self-consistency는 여러 reasoning path를 샘플링해 answer를 고르는 접근이고, [Self-Consistency](https://arxiv.org/abs/2203.11171v4)는 이 선택의 조건을 다룬다. [Multiagent Debate](https://arxiv.org/abs/2305.14325v1)는 debate가 factuality·reasoning에 미칠 수 있는 영향을 연구한다. 이는 어떤 production 요청에서도 agent 수를 늘리면 정확해진다는 보장이 아니다. model revision, sampling temperature, prompts, judge, task split, evidence access가 바뀌면 결과의 의미도 바뀐다.
+여러 추론 경로를 확률적으로 뽑아 가장 많이 나온 답을 고르는 [Self-Consistency](https://arxiv.org/abs/2203.11171v4) 연구나, 에이전트들이 서로의 답을 비평하며 추론 정확도를 높이는 조건을 분석한 [Multiagent Debate](https://arxiv.org/abs/2305.14325v1) 논문은 다중 추론의 가능성과 한계를 함께 보여 주는 중요한 출발점이다. 하지만 이 논문들이 “어떤 운영 서비스에서든 에이전트 머릿수만 늘리면 정답률이 저절로 올라간다”고 보증해 주지는 않는다. 모델 버전, 샘플링 온도, 프롬프트 구성, 심판 규칙, 무엇보다 각 에이전트가 손에 쥔 근거 자료의 출처가 바뀌면 토론 결과의 의미도 완전히 달라진다.
 
-Jikji의 고정 revision debate orchestrator는 proposal round, [`AGREE` 접두 파싱 기반 consensus 투표](https://github.com/jikji-labs/jikji/blob/d0cb4997e1882f9f5fc28b0b601ddf97317baf43/jikji/internal/forme/debate_orchestrator.go#L135-L174), [`WINNER:` 라인 추출](https://github.com/jikji-labs/jikji/blob/d0cb4997e1882f9f5fc28b0b601ddf97317baf43/jikji/internal/forme/debate_orchestrator.go#L323-L332) 같은 control flow를 제공한다. 이 사실은 parsing과 turn loop가 있다는 뜻이다. 그것이 factual predicate, calibrated uncertainty, 독립 evidence, durable decision record를 자동으로 만든다는 뜻은 아니다. 특히 `strings.HasPrefix(upper, "AGREE")`로 판정되는 텍스트 `AGREE`는 surface token일 뿐, vote로 볼 수 없다.
+실제 공개 코드로 이 경계를 확인해 보자. Jikji 고정 커밋의 토론 오케스트레이터는 제안 라운드 진행, [`AGREE` 접두 파싱 기반 consensus 투표](https://github.com/jikji-labs/jikji/blob/d0cb4997e1882f9f5fc28b0b601ddf97317baf43/jikji/internal/forme/debate_orchestrator.go#L135-L174), [`WINNER:` 라인 추출](https://github.com/jikji-labs/jikji/blob/d0cb4997e1882f9f5fc28b0b601ddf97317baf43/jikji/internal/forme/debate_orchestrator.go#L323-L332) 같은 깔끔한 진행 루프를 구현해 두었다. 코드가 직접 증명하는 사실은 “라운드제 대화 제어와 문자열 접두어 파싱 흐름이 있다”는 점이다. 그 루프가 돌아간다고 해서 사실 검증 조건문, 보정된 불확실성 수치, 독립된 출처 확보, 영구 판정 장부가 마법처럼 생겨나지는 않는다. 특히 코드 속에서 `strings.HasPrefix(upper, "AGREE")`로 검사하는 대문자 `AGREE` 다섯 글자는 모델이 출력한 표면 문자열 조각일 뿐, 독립된 근거를 보증하는 투표권으로 읽을 수 없다.
 
 ```mermaid
 flowchart LR
@@ -52,22 +57,22 @@ flowchart LR
 
 ## 17.2 실패 장면: poisoned cohort의 만장일치
 
-세 proposer가 같은 corpus snapshot에서 ‘배포가 rollback되었다’는 문장을 읽는다. 실제 revision에는 rollback 취소가 추가됐지만 index ingest가 늦었다. debate는 서로의 같은 인용을 강화하고 judge는 consensus를 본다. 이때 consensus coefficient를 아무리 계산해도 source cohort가 하나면 독립 관찰은 하나다.
+세 명의 제안자 에이전트가 똑같은 문서 색인 스냅샷을 열어 “어제 배포는 이미 롤백되었다”는 문장을 읽었다고 하자. 사실 10분 전에 원본 운영 일지에는 “롤백을 취소하고 현행 유지함”이라는 정정 기록이 추가되었는데 검색 색인 갱신이 늦어진 상황이었다. 세 에이전트는 토론방에 모여 서로가 찾아온 똑같은 옛 문장을 인용하며 확신을 북돋우고, 심판 에이전트는 만장일치 합의가 이루어졌다며 박수를 친다. 이때 합의 계수를 아무리 정교한 통계 공식으로 계산해 봤자 세 에이전트의 출처 코호트(`source cohort`)가 단 하나뿐이므로 실제 독립 관측 횟수는 여전히 `1`이다.
 
-correlation cohort는 agent 이름이 아니라 `(model revision, prompt template, retriever/index generation, corpus snapshot, credential scope)`로 기록한다. voter 셋이 서로 다른 seed를 써도 tuple의 대부분이 같으면 오류가 함께 움직일 수 있다. ‘3표 중 3표’는 count일 뿐 confidence calibration이 아니다.
+그래서 상관 코호트를 기록할 때는 에이전트에게 붙인 역할 이름(‘비평가 A’, ‘분석가 B’)을 적는 대신 `(모델 버전, 프롬프트 템플릿, 검색기·색인 세대, 문서 스냅샷, 인증 범위)` 다섯 요소의 묶음을 적어야 한다. 세 투표자가 난수 시드를 제각기 다르게 썼더라도 이 다섯 요소 대부분이 겹쳐 있다면 틀릴 때도 한 몸처럼 똑같이 틀린다. ‘3표 중 3표 찬성’은 득표 숫자일 뿐 사실일 확률이 아니다.
 
 \[
 N_{effective} \leq \text{number of distinct evidence cohorts}.
 \]
 
-이 식은 통계적 estimator가 아니라 운영 경고다. downstream gate는 같은 source revision만 반복한 표를 independent corroboration으로 가산하지 않아야 한다. 독립성을 요구하면 source family·retriever generation·model provider·tool receiver를 의도적으로 다양화하고, 각 결과에 그 provenance를 남긴다.
+위 부등식은 복잡한 학술 추정식이 아니라 현장의 과신을 막는 안전 경고등이다. 뒤단 검문소는 똑같은 원본 버전만 세 번 되풀이해 읽은 세 표를 독립된 교차 검증(`independent corroboration`)으로 가산해서는 절대 안 된다. 진짜 교차 검증이 필요한 고위험 판단이라면 문서 원천 계열(예: 배포 로그 vs 실제 서버 상태 조회), 검색 색인 세대, 모델 제공자, 확인 도구를 의도적으로 서로 다르게 찢어 배치하고 각 결과에 출처 계보를 붙여야 한다.
 
 ## 17.3 verifier는 말 잘하는 마지막 agent가 아니다
 
-검증기는 가능한 한 predicate를 갖는다. 예를 들어 ‘승인됨’은 `principal`, `resource`, `action`, `policyRevision`, `asOf`, `approvalReceipt`가 모두 맞는지를 검사한다. ‘문서가 뒷받침함’은 source revision과 span이 claim을 실제로 포함하는지를 검사한다. ‘배포가 끝남’은 deployment log가 아니라 receiver-side receipt와 target revision을 요구한다.
+튼튼한 검증기(`verifier`)는 유창한 자연어 감상평을 쓰는 또 하나의 언어 모델이 아니라, 가능한 한 참·거짓·미확정을 명확히 가리는 **조건 함수(`predicate`)**를 가진 심판관이어야 한다. 예를 들어 ‘적법하게 승인됨’이라는 주장은 호출 주체, 대상 자원, 행동, 정책 버전, 기준 시각, 실제 승인 영수증 여섯 칸이 장부와 정확히 맞아떨어지는지로 검사한다. ‘문서가 이 주장을 뒷받침함’은 해당 문서 버전의 인용 구간(`span`) 안에 정말 그 사실이 들어 있는지 대조한다. ‘배포가 완료됨’은 배포 스크립트의 출력 문자열이 아니라 수신자 서버의 영수증과 대상 버전을 요구한다.
 
 ```python
-> **의사코드다.** `receipts`와 `policy`의 조회·판정 계약을 설명하려는 예제다.
+# 의사코드다. receipts와 policy의 조회·판정 계약을 설명하려는 예제다.
 def verify_approval(claim, policy, receipts, as_of):
     if claim.as_of != as_of:
         return Unknown("time mismatch")
@@ -79,11 +84,11 @@ def verify_approval(claim, policy, receipts, as_of):
     return Pass(receipt.digest)
 ```
 
-여기서 `Pass`도 effect가 일어났다는 뜻이 아니다. 그것은 commit gate에 전달할 approval이다. receiver가 idempotency key를 적용하고 durable receipt를 돌려준 뒤에야 committed다. 자연어 judge가 ‘도구 호출은 옳다’고 말하는 것은 verifier의 후보 input일 수 있지만 authority decision은 아니다.
+위 함수가 `Pass`(통과)를 돌려주었다고 해서 외부 작업이 이미 끝났다는 뜻은 아니다. 확정 문지기(`commit gate`)로 넘어가도 좋다는 검증 통과표일 뿐이며, 상대방 수신자가 중복 방지 열쇠를 처리하고 영구 영수증을 돌려주어야 비로소 `committed`가 된다. 자연어 심판 모델이 “제가 보기에도 이 도구 호출이 타당합니다”라고 코멘트하는 것은 검증기에 넣을 보조 힌트는 될 수 있어도 권한 결정권을 대신할 수 없다.
 
 ## 17.4 언제 debate를 멈출 것인가
 
-max turn만으로 멈추면, agent들은 새 evidence 없이 서로의 문장을 다시 쓰며 token을 태운다. 종료 조건은 information gain에 연결한다. 새 source revision/span이 없고, open predicate가 줄지 않으며, disagreement set이 두 turn 동안 변하지 않으면 `stagnation`이다. 이때 더 길게 토론하는 것보다 unknown을 반환하거나 evidence acquisition task를 여는 편이 낫다.
+토론 종료 조건을 ‘최대 5라운드 반복’처럼 횟수로만 걸어 두면, 에이전트들은 아무런 새 증거도 없이 서로의 문장만 화려하게 바꿔 쓰며 비싼 토큰을 허공에 태운다. 똑똑한 종료 규칙은 라운드 횟수가 아니라 **새로운 정보 이득(`information gain`)**에 묶여 있어야 한다. 새로 추가된 원본 문서 버전이나 인용 구간이 하나도 없고, 미해결 검증 조건 개수가 줄어들지 않으며, 핵심 쟁점 목록이 두 라운드 연속 제자리걸음이라면 그 토론은 이미 고인 물(`stagnation`, 정체)이다. 그때는 말싸움을 한 바퀴 더 돌리는 대신 정직하게 `unknown`으로 멈추거나 부족한 증거를 밖에서 새로 수집해 오는 조사 작업을 여는 편이 백번 낫다.
 
 |상태|다음 행동|
 |---|---|
@@ -95,16 +100,18 @@ max turn만으로 멈추면, agent들은 새 evidence 없이 서로의 문장을
 
 ## 17.5 실습: vote를 깨뜨리는 네 반례
 
-1. 세 proposer에 같은 stale source를 넣는다. 만장일치여도 source freshness verifier는 reject해야 한다.
-2. 서로 다른 문장에 같은 hidden prompt injection을 넣는다. vote count는 policy allowlist를 우회하지 못해야 한다.
-3. judge가 높은 confidence를 내지만 source span이 없다. output은 `unknown`이어야 한다.
-4. award 뒤 receiver를 중단한다. selection success가 effect success로 기록되면 안 된다.
+내 다수결·토론 파이프라인이 진짜 안전한지 아래 네 가지 함정을 넣어 시험해 보자.
 
-관측은 `proposal_total`, `distinct_evidence_cohort`, `verifier_unknown_total`, `stagnation_stop_total`, `judge_override_total`, `receipt_missing_total`을 함께 본다. proposal token과 verifier token, source acquisition latency를 분리하면 debate가 실제로 새 근거를 가져왔는지 알 수 있다.
+1. 세 제안자 모두에게 똑같이 철 지난 구식 문서를 쥐여 준다. 3대 0 만장일치가 나와도 최신성 검증기가 칼같이 거절해야 한다.
+2. 겉문장은 서로 다르지만 안에 똑같은 숨은 프롬프트 주입 명령을 심어 넣는다. 찬성표가 아무리 많아도 정책 허용 목록(`allowlist`)을 뚫지 못해야 한다.
+3. 심판 모델이 확신도 `0.99`를 외치지만 정작 연결된 원문 인용 좌표(`source span`)를 비워 둔다. 최종 판정은 통과가 아니라 `unknown`이어야 한다.
+4. 투표로 최종안이 뽑힌 직후 수신자 서버를 멈춰 세운다. ‘안건 채택 성공’ 지표가 ‘외부 반영 성공’ 지표에 섞여 올라가면 불합격이다.
+
+운영 지표 역시 제안 총수(`proposal_total`) 옆에 고유 근거 코호트 수(`distinct_evidence_cohort`), 검증 미확정 수(`verifier_unknown_total`), 정보 정체 조기 중단 수(`stagnation_stop_total`), 사람에 의한 심판 번복 수, 영수증 누락 수를 나란히 띄워야 토론이 실제로 새 증거를 보탰는지 헛돌았는지 한눈에 드러난다.
 
 ## 17.6 비교표: 어떤 질문에 어느 기제를 쓰는가
 
-debate는 해석이 갈리는 가설을 드러내는 데 적합하다. 예를 들어 서로 다른 incident timeline을 읽은 조사자에게 ‘어떤 event가 누락됐는가’를 묻게 할 수 있다. 이때 산출물은 답이 아니라 쟁점 목록이어야 한다. vote는 제한된 후보 중 사용자 선호나 형식 적합성을 고를 수 있다. verifier는 URL allowlist, JSON schema, source digest, role scope처럼 외부에서 판정 가능한 predicate에 적합하다. consensus는 여러 storage replica가 같은 command order를 적용해야 할 때의 문제다. 하나가 다른 하나보다 높은 단계라는 뜻은 아니다. 질문의 타입이 다르다.
+토론·투표·검증기·분산 합의는 어느 하나가 다른 것의 상위 호환이 아니라 저마다 풀 수 있는 질문의 종류 자체가 다르다. **토론(`debate`)**은 서로 다른 로그를 읽은 조사자들이 빠진 연결 고리나 해석의 빈틈을 쟁점 목록으로 끄집어낼 때 빛난다. **투표(`vote`)**는 이미 안전이 확인된 여러 문안 가운데 어조나 우선순위를 고를 때 알맞다. **검증기(`verifier`)**는 허용 URL 목록, JSON 스키마, 원본 해시, 권한 범위처럼 밖에서 참·거짓을 딱 부러지게 판정할 수 있는 조건에 쓴다. 마지막으로 **합의 프로토콜(`consensus`)**은 여러 대의 복제 저장소 서버가 똑같은 명령 순서를 어긋남 없이 기록해야 할 때 쓰는 분산 저장소 기술이다.
 
 |상황|주 기제|반드시 붙일 것|피해야 할 오독|
 |---|---|---|---|
@@ -116,39 +123,37 @@ debate는 해석이 갈리는 가설을 드러내는 데 적합하다. 예를 �
 
 ### 독립성은 스위치가 아니라 조사 항목이다
 
-서로 다른 system prompt를 썼다고 independent라고 쓰기에는 부족하다. model weights, decoding sampling, retrieval snapshot, tool source, human rater, task seed가 모두 error correlation을 만든다. 반대로 전부 다른 provider를 썼다고 independent라는 보장도 없다. 같은 웹 문서나 같은 vendor API의 outage를 공유할 수 있기 때문이다. 운영에서 독립성은 boolean feature보다 `cohortDigest`와 overlap report로 다루는 편이 안전하다. verifier가 세 proposal의 source span hash가 모두 같음을 발견하면 세 표를 한 evidence family로 축소한다.
+에이전트 세 마리에게 시스템 프롬프트 말투만 서로 다르게 적어 주었다고 해서 ‘독립 에이전트’라고 부르기에는 턱없이 부족하다. 기저 모델 가중치, 디코딩 설정, 검색 스냅샷, 호출 도구, 작업 시드가 겹치면 오류도 한 방향으로 쏠린다. 심지어 서로 다른 회사의 모델 세 개를 섞어 썼더라도 셋 다 똑같이 잘못 쓰인 위키 문서 한 페이지를 읽거나 같은 외부 API 장애를 동시에 겪고 있다면 여전히 독립이 아니다. 따라서 운영 환경에서는 독립성을 참·거짓 스위치로 찍지 말고 코호트 해시(`cohortDigest`)와 출처 중복 보고서로 다루어야 한다. 검증기가 세 제안서의 원문 인용 해시를 대조해 똑같은 출처임을 발견하면 세 표를 즉시 하나의 근거 계열로 접어 계산해야 한다.
 
-이 접근은 ensemble을 포기하자는 말이 아니다. ensemble의 이득은 실수의 상관이 충분히 낮고, 선택 비용이 이득보다 작고, verifier가 승격을 통제할 때에만 나타난다. 따라서 실험은 average accuracy만 보고 끝내지 않는다. 동일 task·동일 총 token budget에서 single proposer, correlated three proposer, intentionally diverse proposer, proposer+predicate verifier를 비교하고 raw generation·source cohort·stop reason을 보관한다. 그래야 좋은 평균이 독립 근거 때문인지 더 많은 token 때문인지 구별된다.
+이는 앙상블 기법이 무용하다는 뜻이 아니다. 앙상블의 진짜 이득은 실수들의 상관관계가 충분히 낮고, 검산 비용이 얻는 이득보다 작으며, 결정론적 검증기가 최종 승격 문을 지킬 때에만 비로소 나타난다. 그러므로 실험을 할 때도 똑같은 총 토큰 예산 안에서 ‘단일 에이전트 1회 깊게 파기’와 ‘쌍둥이 셋 투표’, ‘출처를 찢어 놓은 다양화 셋’, ‘제안자 + 조건 검증기’ 네 조합을 공정하게 맞붙여 보아야 점수가 진짜 독립 근거 덕분인지 단순히 토큰을 세 배 더 태운 덕분인지 가려진다.
 
 ### verifier failure도 관찰해야 한다
 
-verifier는 false positive만 낸다고 생각하기 쉽다. 그러나 schema가 너무 좁으면 정확한 관찰을 버리고, source parser가 revision 변경을 못 따라가면 fresh evidence를 missing으로 분류하며, policy cache가 오래되면 올바른 request를 deny한다. verifier가 `unknown`을 많이 반환하는 것은 언제나 품질 저하가 아니라 해당 predicate의 data inventory가 부족하다는 신호일 수 있다. 이 때문에 pass rate 외에 `unknown by reason`, `source parser drift`, `policy revision age`, `manual override outcome`을 기록한다.
+검증기는 위험한 것을 놓치는 오류만 낼 것 같지만, 거꾸로 너무 빡빡하게 짠 스키마 때문에 옳은 관찰을 버리거나 문서 파서가 새 양식을 못 따라가 멀쩡한 최신 근거를 누락 처리하고, 낡은 정책 캐시 때문에 정당한 요청을 막아 서기도 한다. 또한 검증기가 `unknown`을 자주 내놓는 현상은 검증기가 고장 났다는 뜻이 아니라 그 질문을 판정할 사내 데이터 재고 자체가 비어 있다는 건강한 신호일 때가 많다. 그래서 단순 통과율 옆에 사유별 `unknown` 비율, 파서 오류율, 정책 캐시 경과 시간, 사람의 수동 번복 결과를 함께 기록해야 검증기 자체를 건강하게 조율할 수 있다.
 
-사람 review도 magic verifier가 아니다. reviewer에게 보여 준 source revision, time budget, approval scope, 선택지를 남기지 않으면 사람이 무엇을 승인했는지 재현할 수 없다. human-in-the-loop은 권한의 주체를 명확히 할 수 있지만, receipt 없이 외부 효과의 성공을 증명하지 않는다.
+사람 검수자(`human reviewer`) 역시 전지전능한 마법의 검증기는 아니다. 검수자에게 그 순간 어떤 버전의 근거 화면과 얼마의 검토 시간, 어떤 선택지를 보여 주었는지 함께 남기지 않으면 나중에 사람이 정확히 무엇을 보고 허락했는지 복원할 수 없다.
 
 ### 수직 사건 기록 예시
 
-한 claim의 ledger에는 claim ID, proposer attempt, prompt/model cohort, input corpus snapshot, source span digest, verifier predicate revision, verdict/reason, selection rule, approval ID, action digest, receiver receipt를 시간순으로 남긴다. 이 구조가 있으면 ‘왜 이 답을 채택했는가’와 ‘왜 외부 변경이 일어났는가’를 다른 질문으로 복원할 수 있다. 반증도 같은 수준으로 남긴다. source contradiction, scope deny, timeout, inventory incompleteness는 서로 다른 reason이다. timeout을 disagreeing vote로 세면 시스템은 network failure를 epistemic disagreement로 오해한다.
-
-judge threshold를 바꿀 때는 holdout과 shadow traffic에서 precision/recall, unknown rate, human override, latency·token cost, cohort diversity를 함께 본다. threshold revision도 claim과 연결한다. 그래야 거절률 변화가 model drift인지 verifier policy 변화인지 구별된다.
+주장(`claim`) 한 건의 원장에는 주장 ID, 제안 시도 번호, 모델·프롬프트 코호트, 입력 문서 스냅샷, 인용 구간 해시, 검증 조건문 버전, 판정 결과와 사유, 선택 규칙, 승인 번호, 행동 해시, 수신자 영수증을 시간순으로 한 줄에 꿴다. 이 기록이 서 있으면 나중에 “왜 이 결론을 믿었는가?”와 “왜 실제 서버 변경이 일어났는가?”를 두 개의 또렷한 질문으로 분리해 답할 수 있다. 특히 응답 시간 초과(`timeout`)로 답을 못 낸 갈래를 ‘반대표 1표’로 잘못 집계하지 않도록 주의해야 한다. 통신 장애를 의견 불일치로 착각하면 시스템 판단이 엉뚱한 곳으로 튄다.
 
 ### 실무 설계의 순서
 
-처음부터 debate prompt를 다듬기보다 verifier가 읽을 evidence envelope를 먼저 정한다. claim type마다 required evidence를 표로 만들고, source revision과 span이 없는 proposal은 debate room에 들어와도 commit 후보가 되지 못하게 한다. 그 뒤에 proposer diversity를 늘리고, 마지막에 turn budget과 stop rule을 조정한다. 이 순서는 fluent consensus를 먼저 만든 뒤 나중에 근거를 찾는 역전을 막는다.
+멀티 에이전트 토론을 붙일 때 처음부터 에이전트들의 말투와 반박 프롬프트부터 다듬지 말자. **가장 먼저 검증기가 읽을 증거 봉투(`evidence envelope`) 규격부터 못 박아야 한다.** 주장 종류마다 꼭 따라붙어야 할 필수 근거표를 정의하고, 원본 버전과 인용 좌표가 비어 있는 제안서는 토론방에서 아무리 화려한 연설을 펼쳐도 절대 최종 확정 후보석에 앉지 못하게 막는다. 그 바닥이 단단해진 뒤에야 제안자들의 출처 다양성을 넓히고 마지막에 라운드 예산과 정체 중단 규칙을 조율한다. 이 순서를 지켜야 말만 매끄러운 가짜 합의를 먼저 지어 놓고 뒤늦게 근거를 끼워 맞추는 본말전도를 피할 수 있다.
 
-운영자는 disagreement 자체를 버그로 보지 않는다. 서로 다른 source revision, as-of, entity resolution이 발견되면 disagreement는 조사해야 할 input이다. 반대로 identical cohort가 같은 문장을 반복하면 agreement도 정보가 아닐 수 있다. 좋은 dashboard는 agreement rate 옆에 unique source family, verifier pass/unknown, stale-source rejection, post-selection receipt rate를 함께 보인다.
+운영 대시보드에서도 의견 일치율(`agreement rate`) 숫자만 덩그러니 보지 않는다. 의견이 갈렸다는 사실은 버그가 아니라 서로 다른 문서 버전이나 기준 시각 차이를 찾아냈다는 귀한 단서일 수 있고, 반대로 쌍둥이 코호트의 100% 만장일치는 아무 정보 가치가 없을 수 있기 때문이다. 일치율 바로 옆에 고유 출처 계열 수, 검증 통과 및 `unknown` 비율, 구식 출처 거절 수, 선택 후 실제 영수증 확보율을 나란히 세워 두자.
 
 ### review 질문
 
-“judge가 틀렸다면 누가 멈추는가?”, “verifier source parser가 실패하면 false인가 unknown인가?”, “각 proposer가 사용한 evidence가 같은 것임을 어떻게 아는가?”, “winner가 선택된 뒤 policy가 바뀌면 무엇을 재검사하는가?”에 코드와 ledger field로 답할 수 있어야 한다. 답이 prompt 문장뿐이라면 protocol은 아직 구현되지 않은 것이다.
+설계 검토 자리에서 “심판 모델이 틀리면 누가 브레이크를 밟는가?”, “검증기의 문서 파서가 에러를 내면 `false`가 되는가 `unknown`이 되는가?”, “세 제안자가 사실은 똑같은 문서 한 줄을 읽었다는 걸 시스템이 어떻게 알아채는가?”, “투표로 승자가 뽑힌 직후 보안 정책이 바뀌면 어디서 다시 막는가?”라는 네 질문에 프롬프트 문장이 아니라 실제 코드 줄과 장부 필드로 답할 수 있어야 비로소 프로토콜이 완성된 것이다.
 
 ### 배포 전 최소 rehearsal
 
-새 debate flow를 배포하기 전에는 같은 task를 single-agent baseline과 비교한다. total token과 wall deadline을 맞추고, source retrieval을 고정한 뒤 debate가 실제로 verifier pass claim을 늘렸는지 본다. 다음에는 source snapshot을 일부러 stale로 바꾸고, proposer 수가 늘어도 stale rejection이 작동하는지 본다. 마지막으로 receiver를 failure injection하여 selection event가 commit metric에 섞이지 않는지 확인한다. 이 rehearsal의 목적은 최고 점수를 만드는 것이 아니라 protocol의 거짓 성공 경로를 찾는 데 있다.
+새 토론 파이프라인을 운영에 올리기 전에는 반드시 총 토큰 예산과 제한 시간을 똑같이 맞춘 단일 에이전트 기준선과 맞대결 리허설을 치른다. 첫째, 실제로 검증기를 통과한 유효 주장 건수가 단일 에이전트보다 늘었는지 본다. 둘째, 입력 문서 스냅샷을 일부러 구식으로 바꿔 놓고 에이전트 머릿수를 다섯으로 늘려도 최신성 검증기가 흔들림 없이 퇴짜를 놓는지 본다. 셋째, 수신자 서버에 고장을 주입해 ‘투표 승자 선정’ 이벤트가 ‘외부 반영 완료’ 통계에 섞여 들어가지 않는지 확인한다.
 
 ### 표 수가 아니라 독립 proof 수를 센다
 
-세 agent가 같은 검색 결과와 같은 prompt를 읽었다면 3표가 아니라 하나의 evidence cohort일 수 있다. proof identity를 `(source digest, extraction span, retrieval snapshot, verifier predicate)`로 만들고 동일 identity의 표는 한 번만 센다.
+세 에이전트가 같은 검색 결과와 같은 프롬프트를 읽고 낸 3표는 사실상 한 묶음의 증거 코호트다. 근거 신원(`proof identity`)을 `(원본 해시, 추출 인용 구간, 검색 스냅샷, 검증 조건문)` 네 쌍으로 정의하고, 똑같은 근거 신원에서 나온 표는 아무리 여러 번 외쳐도 딱 한 번만 센다.
 
 \[
 N_{\text{effective}}=\left|\{\operatorname{proofId}(v_i)\}\right|,
@@ -156,7 +161,7 @@ N_{\text{effective}}=\left|\{\operatorname{proofId}(v_i)\}\right|,
 \text{accept}=N_{\text{effective}}\ge k \land \bigwedge_j P_j(e).
 \]
 
-verifier가 candidate를 만든 모델의 hidden state, 같은 summary, 같은 retrieval top-k를 공유하면 오류도 공유한다. 독립성은 agent 이름이 아니라 입력·모델·도구·근거 경로의 분리로 측정한다. judge가 답을 선택하는 권한과 외부 effect를 승인하는 권한도 분리한다.
+검증기 또한 후보를 만든 제안자 모델의 내부 상태나 똑같은 요약본, 똑같은 상위 `k`개 검색 결과만 그대로 넘겨받아 읽으면 똑같은 착각에 빠진다. 진정한 독립성은 에이전트 이름표가 아니라 입력·모델·도구·근거 조회 경로의 물리적 분리에서 나온다.
 
 ```mermaid
 flowchart TD
@@ -171,35 +176,33 @@ flowchart TD
   S -. requires separate authority .-> E[effect admission]
 ```
 
-fault 주입에서는 동일 source를 표현만 바꿔 5표로 만들기, verifier timeout, inventory truncation, stale source, judge와 candidate의 prompt 공유를 시험한다. MCP 성공 응답과 A2A artifact 개수는 proof 독립성 지표가 아니다.
+고장 주입에서는 똑같은 문서 한 줄을 말투만 다섯 가지로 바꾸어 5표 만들기, 검증기 타임아웃, 재고 목록 잘림, 구식 출처, 심판과 제안자의 프롬프트 공유를 차례로 넣어 방어력을 확인한다.
 
 ## 17.7 실행: vote가 아니라 판정 기록을 시험한다
 
-앞의 장면을 모델 호출 없이 먼저 고정한다. 이 책의 동반 fixture `research/agents/fixtures/test_debate_verifier_wave7.py`는 network나 LLM을 호출하지 않는 결정적 반례다. 그러므로 이 실습이 debate 품질·token 비용·judge calibration을 측정한다고 읽으면 안 된다. 대신 **같은 cohort의 만장일치가 독립 확인으로 승격되지 않는가**, 그리고 **confidence만 높은 판정이 receipt 없이 통과하지 않는가**를 실패-폐쇄 방식으로 검사한다.
+비싼 언어 모델을 한 번도 부르지 않고 판정 규율부터 먼저 코드로 고정해 보자. 이 책과 짝을 이루는 픽스처 `research/agents/fixtures/test_debate_verifier_wave7.py`는 네트워크나 LLM 호출 없이 순수 결정론적 반례를 시험한다. 따라서 이 테스트가 토론 문장의 품질이나 토큰 가성비를 재어 준다고 읽으면 안 되고, **같은 코호트에서 나온 만장일치가 독립 교차 검증으로 둔갑하지 않는지**, **확신도 점수만 높은 판정이 영수증 없이 문을 통과하지 못하는지**를 검증하는 안전장치로 읽어야 한다.
 
 ```bash
 uv run --with pytest --with rdflib \
   pytest -q research/agents/fixtures/test_debate_verifier_wave7.py
 ```
 
-통과 oracle은 다섯 test다. 그중 `test_unanimous_correlated_votes_are_not_independent_confirmation`은 `(False, "correlated-evidence-cohort")`를, `test_verifier_requires_predicate_and_receipt_not_confidence_alone`은 predicate 없는 0.99 confidence를 거절해야 한다. `test_stopping_is_an_explicit_disposition`은 두 round 동안 새 독립 근거가 0이면 `stopped-information-stagnation`을 요구한다. 즉 성공 메시지가 아니라 `run_id`, `branch_id`, `evidence_cohort`, `predicate revision`, `stop disposition`이 이 실습의 관측값이다.
+합격 기준은 다섯 개의 단위 테스트다. 그중 `test_unanimous_correlated_votes_are_not_independent_confirmation`은 같은 코호트의 만장일치에 대해 `(False, "correlated-evidence-cohort")`를 돌려주어야 하고, `test_verifier_requires_predicate_and_receipt_not_confidence_alone`은 조건 검증 없는 `0.99` 확신도를 칼같이 거절해야 하며, `test_stopping_is_an_explicit_disposition`은 두 라운드 연속 새 독립 근거가 `0`건일 때 `stopped-information-stagnation` 종료 처분을 요구한다.
 
-실제 구현의 debate control flow를 읽을 때도 같은 규율을 적용한다. 어떤 코드든 한 구현의 제어 흐름을 보여 줄 뿐, 위 fixture의 cohort gate나 receipt 규칙을 자동으로 제공하지 않는다. 코드가 보장하는 범위와 우리가 추가하는 결정 계약을 분리하는 것이 중요하다.
-
-표 수와 독립 근거 수가 왜 다른지는 provenance graph에서 가장 선명하게 보인다. 세 답의 공통 조상을 접어 실질 evidence 수를 세고, 그 값을 effect admission의 입력으로 쓰는 방법은 [45장](./45-ontology-agent-control-plane.md)에서 다룬다.
+득표 숫자와 실질 독립 근거 숫자가 왜 갈라지는지는 출처 계보 그래프(`provenance graph`)를 그려 보면 가장 선명하게 드러난다. 세 답변의 뿌리를 거슬러 올라가 공통 조상 문서를 하나로 접어 실질 증거 개수를 세고, 그 숫자를 외부 효과 허가의 정식 입력으로 연결하는 설계는 [45장](./45-ontology-agent-control-plane.md)에서 완성한다.
 
 ### 복구: 결론을 재생성하지 말고 판정부터 재개한다
 
-verifier가 timeout이면 `approved`로 바꾸지도, 반대 vote로 세지도 않는다. `verification_unknown`을 branch terminal로 남기고, 같은 `state_generation`과 같은 predicate를 가진 새 `attempt_id`를 만든다. branch가 stale generation을 읽었다면 새 조사 branch를 만들되, 이전 답을 새 evidence로 재사용하지 않는다. 외부 중단 command가 이미 보내졌다면 decision record와 receiver receipt를 먼저 조회한다. receipt가 없을 때 재시도할 수 있는지는 13장에서 다룬 idempotency contract의 질문이며, debate의 자신감이 답해 주지 않는다.
+검증기가 시간 초과로 멈췄을 때 이를 멋대로 ‘승인 통과’로 처리해서도 안 되고 ‘반대표’로 세어서도 안 된다. 갈래 종료 상태에 `verification_unknown`을 또렷이 남기고, 같은 입력 세대와 같은 조건문을 대상으로 새 확인 시도(`attempt_id`)만 다시 연다. 만약 조사 갈래 자체가 이미 철 지난 세대를 읽고 있었다면 새 세대 기준으로 조사 갈래를 다시 띄우되 옛 답변을 새 근거인 양 재활용하지 않는다. 이미 바깥으로 중단 명령이 나간 뒤라면 토론방의 자신감 점수 대신 13장에서 세운 중복 방지 계약에 따라 결정 레코드와 수신자 영수증부터 먼저 조회해야 한다.
 
 ### 장을 닫기 전 체크리스트
 
-- [ ] vote count와 independent evidence cohort를 따로 기록하는가?
-- [ ] verifier predicate가 source·time·scope·receipt를 명시하는가?
-- [ ] judge confidence가 commit authority로 승격되지 않는가?
-- [ ] 새로운 근거 없는 debate의 stop rule이 있는가?
-- [ ] negative claim은 complete inventory 없이는 unknown인가?
-- [ ] 선택, approval, receiver receipt가 별 상태인가?
+- [ ] 표면적인 찬성표 수와 독립된 근거 코호트 수를 별도 칸에 나누어 기록하는가?
+- [ ] 검증기의 조건문(`predicate`)이 원본 출처·기준 시각·권한 범위·영수증을 명시적으로 대조하는가?
+- [ ] 심판 모델의 확신도 점수가 외부 쓰기 확정 권한으로 무단 승격되지 않는가?
+- [ ] 새 독립 근거가 더 이상 나오지 않는 정체 상태의 토론 중단 규칙이 있는가?
+- [ ] 완결된 전체 재고 보증 없이 내리는 부정 주장(“이상이 없다”)을 `unknown`으로 정직하게 유지하는가?
+- [ ] 후보 채택, 사람 승인, 수신자 영수증 확인이 서로 다른 세 상태로 분리되어 있는가?
 
 ### 원전
 

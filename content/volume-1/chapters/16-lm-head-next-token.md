@@ -1,8 +1,13 @@
 # 16장. 마지막 hidden state가 다음 token이 되는 경계
 
-모델의 마지막 decoder layer가 끝났다고 다음 token이 이미 나온 것은 아니다. 그 시점에 있는 값은 여전히 hidden width `D`를 가진 연속 벡터다. 이를 final normalization이 정돈하고, LM head가 vocabulary 크기 `V`의 score로 투영한다. processor가 허용 규칙과 반복 제약을 적용하고, sampler가 하나의 token ID를 선택한다. 분산 서버라면 그 선택을 모든 rank와 다음 scheduler step이 같은 사실로 받아들여야 한다.
+> **이 장의 킥** — 마지막 디코더 레이어를 빠져나온 값은 아직 단어가 아니라 연속된 숫자 벡터(`[T,D]`)일 뿐이다. 이것이 ‘다음 토큰 ID 하나’로 확정되려면 필요한 위치의 행만 추려(`selected row`) 15만 개 어휘 채점표(`LM head`)에 투영하고, 여러 GPU에 쪼개진 지역 번호(`local index`)를 패딩 더미 칸을 걷어낸 **전국 통합 번호(`global token ID`)로 다시 합의해 모든 GPU에 똑같이 도장(`commit`)**을 찍어야 한다.
+>
+> - **왜 읽는가:** 모든 레이어의 은닉 상태(`hidden state`) 체크섬이 완벽히 일치하는데도 `TP=4`에서만 엉뚱한 단어가 튀어나오거나, `logprobs` 옵션 하나를 켰을 뿐인데 메모리와 지연 시간이 수십 배로 치솟는 이유를 어텐션이 아닌 `LM head`·어휘 병렬화·샘플러 합의 경계에서 즉시 찾아내게 해 준다.
+> - **읽기 가이드:** **꼭 읽을 때** — `weight tying`의 실제 메모리 공유 조건, `ParallelLMHead`의 패딩 마스킹과 로컬→글로벌 토큰 ID 변환, 또는 `prompt_logprobs`의 행 선택 비용을 검증할 때 · **건너뛰어도 될 때** — `LM head` 투영과 분산 토큰 합의 구조가 이미 명확하고 `softmax`·`logsumexp` 확률 정규화 수식이 궁금하다면 17장으로 넘어가도 좋다.
 
-세 장의 소유권은 score의 생애로 나눈다. 이 장은 hidden row를 vocabulary logits로 만들고 분산 shard를 한 logical vocabulary 좌표로 복원하는 경계를 소유한다. 17장은 logits의 정규화와 logprob 의미를, 18장은 ordered processor·constraint·RNG·stop을 거쳐 token을 visible commit하는 정책을 소유한다.
+모델의 마지막 디코더 레이어가 끝났다고 해서 화면에 찍힐 ‘다음 토큰’이 이미 손에 쥐어진 것은 아니다. 그 시점에 우리 손에 있는 값은 여전히 은닉 폭 `D`(예: `4096` 또는 `8192`)를 가진 실수 벡터일 뿐이다. 비유하자면 30여 개의 회의실을 거치며 다듬어진 **‘최종 결론 요약본’**이 막 완성된 상태다. 이 요약본으로 실제 단어 하나를 고르려면 먼저 마지막 정규화(`final normalization`)로 눈금을 정돈하고, `LM head`라는 거대한 사전 대조표에 통과시켜 15만 개 어휘 후보 각각의 점수(`logits`)를 매겨야 한다. 이어서 금지어·반복 억제 규칙(`processor`)이 점수를 손질하고, 샘플러(`sampler`)가 최종 당선 번호(`token ID`) 하나를 뽑는다. 특히 GPU 여러 장을 묶은 분산 서버라면, 그렇게 뽑힌 당선 번호를 모든 GPU와 다음 스케줄러 스텝이 한 치의 어긋남도 없이 똑같은 사실로 전달받아야(`broadcast & commit`) 다음 글자 생성이 무너지지 않는다.
+
+16장부터 18장까지 세 장의 역할은 이 ‘점수의 일생’을 따라 깔끔하게 나뉜다. **16장(이 장)**은 은닉 벡터를 어휘 점수(`logits`)로 뽑아내고 여러 GPU에 흩어진 조각을 하나의 전역 어휘 좌표로 합쳐 다음 스텝 입력으로 확정하는 물리적 경계를 다룬다. 이어지는 **17장**은 이 점수가 언제 확률(`softmax`, `logsumexp`)로 정규화되어야 하는지를, **18장**은 온도·`top-k`/`top-p`·문법 제약·난수(`RNG`)·종료 조건(`stop`)이 어떤 순서로 적용되어 사용자 화면에 글자로 확정되는지를 파헤친다.
 
 이 경계가 흐리면 이상한 진단이 나온다. 모든 layer hidden은 같은데 출력 token만 다르다는 이유로 attention kernel을 의심한다. TP rank마다 가진 vocab shard를 global token ID처럼 읽는다. logprobs 요청이 LM head 전체 비용을 바꾼다는 사실을 놓친다. rank 0만 sampling한 token을 다른 rank에 늦게 전달해 다음 decode의 input과 cache length가 갈라진다.
 
@@ -24,7 +29,7 @@
 
 10장의 residual ledger를 마지막 layer `L-1`까지 가져오면 `H ∈ R[T,D]`가 있다. prefill에서 T는 prompt의 여러 token row일 수 있고 decode에서는 active request당 한 row인 경우가 많다. 생성에 필요한 것은 모든 row가 아니라 각 request의 다음 token을 예측할 selected row다. dense padded batch에서는 마지막 array row가 아니라 마지막 유효 token row이고, packed serving에서는 runner가 request→row mapping을 제공한다.
 
-`T=9`, request A가 row 0~5, B가 row 6~8을 소유한다고 하자. A와 B의 logits source row는 5와 8이다. 모든 9 row를 vocab projection하면 `[9,V]`를 만들지만 생성에는 `[2,V]`만 필요하다. LM head 전에 selected rows를 gather하면 projection FLOP과 logits memory를 줄일 수 있다. 그러나 prompt logprobs나 speculative verification은 더 많은 row가 필요하므로 항상 마지막 row 두 개만 선택할 수는 없다.
+`T=9`, request A가 row 0–5, B가 row 6–8을 소유한다고 하자. A와 B의 logits source row는 5와 8이다. 모든 9 row를 vocab projection하면 `[9,V]`를 만들지만 생성에는 `[2,V]`만 필요하다. 비유하자면 2,000쪽짜리 책을 다 읽고 다음 첫마디를 이을 때 2,000쪽마다 일일이 15만 개 단어 사전을 대조할 필요 없이 **마지막 2,000번째 쪽 요약본 하나만 사전과 대조하면 충분한 것**과 같다. LM head 전에 필요한 행만 먼저 골라내면(`selected rows` gather) 거대한 행렬 곱셈 연산량(FLOP)과 `logits` 메모리 사용량을 수백–수천 배 아낄 수 있다. 다만 프롬프트 자체의 확률을 채점하는 `prompt logprobs`나 여러 후보를 한꺼번에 검증하는 추측 디코딩(`speculative verification`)에서는 마지막 행보다 더 많은 행이 필요하므로 무조건 마지막 행만 남길 수는 없다.
 
 ### final norm은 마지막 layer norm과 다른 checkpoint다
 
@@ -68,23 +73,23 @@ argmax는 vocab row 2다. temperature 1의 softmax를 꼭 만들지 않아도 gr
 
 Transformers Llama의 [tied weight와 LM head 선언](https://github.com/huggingface/transformers/blob/550d7b3834670483a4df436541272c055dc364bf/src/transformers/models/llama/modeling_llama.py#L422-L437), Gemma3의 [tied/TP/PP plan](https://github.com/huggingface/transformers/blob/550d7b3834670483a4df436541272c055dc364bf/src/transformers/models/gemma3/modeling_gemma3.py#L583-L599)을 source 기준점으로 삼는다.
 
-vLLM Qwen2 MoE는 [LM head 생성과 tie assignment](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/model_executor/models/qwen2_moe.py#L418-L489)에서 serving parallel head와 embedding weight를 연결한다. tied model에서 embedding shard와 output vocab shard의 padding/loader mapping이 같아야 한다. 별도 LM head artifact가 존재하는 untied model에 tie를 강제하면 logits가 틀린다.
+vLLM Qwen3 MoE(`Qwen3MoeForCausalLM`)는 [LM head 생성과 tie assignment](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/model_executor/models/qwen3_moe.py#L541-L642)에서 serving parallel head와 embedding weight를 연결한다. tied model에서 embedding shard와 output vocab shard의 padding/loader mapping이 같아야 한다. 별도 LM head artifact가 존재하는 untied model에 tie를 강제하면 logits가 틀린다.
 
 ### vocab padding은 실제 token ID가 아닌 행을 만든다
 
 TP와 kernel alignment 때문에 vocab size를 divisible/aligned 크기로 pad할 수 있다. 원래 V=100003인데 padded Vp=100096일 수 있다. extra 93 row는 사용자 tokenizer의 valid token이 아니다. local shard GEMM에는 포함될 수 있지만 global sampling 전에 mask하거나 제거해야 한다. padded row가 큰 임의 logit을 가지면 invalid token이 선택될 수 있다.
 
-vLLM의 [ParallelLMHead 선언](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/model_executor/layers/vocab_parallel_embedding.py#L518-L579)과 [vocab shard indices](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/model_executor/layers/vocab_parallel_embedding.py#L70-L180)는 original/padded/adaptor vocab 좌표를 읽는 출발점이다. local column index와 global token ID를 구분한다.
+vLLM의 [ParallelLMHead 선언](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/model_executor/layers/vocab_parallel_embedding.py#L600-L665)과 [vocab shard indices](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/model_executor/layers/vocab_parallel_embedding.py#L81-L195)는 original/padded/adaptor vocab 좌표를 읽는 출발점이다. local column index와 global token ID를 구분한다.
 
 **dtype는 final hidden과 LM head에서 다시 갈라진다**
 
 Z가 BF16이고 head weight가 BF16이어도 accumulator 또는 output logits를 FP32로 만들 수 있다. quantized model이 모든 weight를 같은 format으로 저장하는 것도 아니다. LM head는 accuracy 또는 kernel 지원 때문에 unquantized로 남을 수 있다. `enable_fp32_lm_head` 같은 option은 단순 return cast가 아니라 projection compute와 weight conversion 비용을 바꿀 수 있다.
 
-vLLM [LogitsProcessor의 head dtype 경로](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/model_executor/layers/logits_processor.py#L23-L139)는 quant method, FP32 head와 matrix multiplication 선택을 보여 준다. option이 true라는 사실보다 constructed head dtype, weight storage, output logits dtype을 확인한다. 매 step weight 전체를 변환하면 큰 비용이므로 source가 conversion lifetime을 어떻게 다루는지 본다.
+vLLM [LogitsProcessor의 head dtype 경로](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/model_executor/layers/logits_processor.py#L58-L186)는 quant method, FP32 head와 matrix multiplication 선택을 보여 준다. option이 true라는 사실보다 constructed head dtype, weight storage, output logits dtype을 확인한다. 매 step weight 전체를 변환하면 큰 비용이므로 source가 conversion lifetime을 어떻게 다루는지 본다.
 
 ## 16.3 vocabulary tensor parallel은 local score를 global token 좌표로 되돌린다
 
-V가 매우 크면 LM head weight와 logits를 TP rank에 vocab row 방향으로 나눈다. TP=2, V=8이면 rank 0이 token 0~3, rank 1이 4~7을 소유할 수 있다. 각 rank는 같은 normalized hidden z와 local weight shard로 네 logit을 만든다. local index 1은 rank 0에서는 global token 1, rank 1에서는 token 5다.
+어휘 사전 크기 `V`(예: 15만 개)가 너무 크면 `LM head` 가중치 행렬과 출력 `logits`까지 여러 GPU(`TP rank`)에 어휘 행 방향으로 쪼개어 나눠 갖는다. 마치 전국 후보 15만 명의 투표용지를 4개 지역 개표소에 3만 8천 명씩 나눠 채점하는 것과 같다. 예를 들어 `TP=2`, `V=8`이면 `rank 0`이 토큰 `0–3`을, `rank 1`이 토큰 `4–7`을 소유한다. 각 GPU는 똑같은 정규화 은닉 벡터 `z`를 자기 몫의 가중치 조각과 곱해 점수 4개씩을 만든다. 이때 **지역 기호 1번(`local index 1`)은 `rank 0`에서는 전국 기호 1번(`global token 1`)이지만, `rank 1`에서는 전국 기호 5번(`global token 5`)**이라는 점이 핵심이다.
 
 greedy sampling의 단순 방법은 logits shard를 all-gather해 `[B,V]`를 만들고 global argmax를 구하는 것이다. 다른 방법은 rank마다 local max `(value,global_id)`를 구하고 distributed max reduction으로 승자를 정한다. top-k/top-p와 logprobs는 더 많은 global ordering 정보가 필요해 communication 계약이 복잡하다. implementation이 어떤 방법을 쓰는지 source를 확인한다.
 
@@ -92,11 +97,11 @@ greedy sampling의 단순 방법은 logits shard를 all-gather해 `[B,V]`를 만
 
 batch selected rows B=64, V=128000, FP32 logits라면 full tensor는 `64×128000×4=32,768,000 bytes`, 약 31.25 MiB다. 매 decode step 모든 rank에 gather하면 network traffic과 GPU memory가 반복된다. prompt logprobs로 T=2048 row를 projection/gather하면 약 0.98 GiB다. selected-row optimization과 distributed logits가 중요한 이유다.
 
-vLLM [LogitsProcessor forward](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/model_executor/layers/logits_processor.py#L63-L99), [TP gather와 vocab trim](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/model_executor/layers/logits_processor.py#L140-L199)은 local projection 뒤 padded/adaptor vocab을 어떻게 다루는지 읽는 좌표다. gather 결과가 모든 rank에 있는지 driver rank에만 있는지도 caller까지 본다.
+vLLM [LogitsProcessor forward](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/model_executor/layers/logits_processor.py#L98-L141), [TP gather와 vocab trim](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/model_executor/layers/logits_processor.py#L217-L261)은 local projection 뒤 padded/adaptor vocab을 어떻게 다루는지 읽는 좌표다. gather 결과가 모든 rank에 있는지 driver rank에만 있는지도 caller까지 본다.
 
-SGLang은 [ParallelLMHead](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/layers/vocab_parallel_embedding.py#L591-L669), [LogitsProcessor forward](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/layers/logits_processor.py#L300-L470),
+SGLang은 [ParallelLMHead](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/layers/vocab_parallel_embedding.py#L561-L641), [LogitsProcessor forward](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/layers/logits_processor.py#L856-L1026),
 
-[Sampler entry](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/layers/sampler.py#L71-L180)을 이어 본다. TP LM-head all-to-all 또는 DP LM-head option이 있으면 default resolution과 validation까지 추적한다.
+[Sampler entry](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/layers/sampler.py#L122-L252)을 이어 본다. TP LM-head all-to-all 또는 DP LM-head option이 있으면 default resolution과 validation까지 추적한다.
 
 **pipeline parallel에서는 마지막 stage만 vocab weight를 소유할 수 있다**
 
@@ -122,9 +127,9 @@ raw logits `[1000,1001,999]`에 naive exp를 적용하면 FP32에서도 overflow
 
 greedy는 softmax 없이 argmax할 수 있다. 그러나 logprobs 반환은 normalization을 요구한다. raw logits output, processed logits, logprobs를 같은 이름 `scores`로 섞지 않는다. observability schema에 stage를 붙인다. processor 전 top token과 후 top token이 다르면 model bug가 아니라 요청 정책이 작동했을 수 있다.
 
-SGLang sampler의 [forward와 probability preparation](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/layers/sampler.py#L98-L249), [probability sampling path](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/layers/sampler.py#L250-L415),
+SGLang sampler의 [forward와 probability preparation](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/layers/sampler.py#L145-L346), [probability sampling path](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/layers/sampler.py#L328-L528),
 
-[logits/logprobs sampling variants](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/layers/sampler.py#L416-L470)을 의미 좌표로 읽는다. source에 여러 path가 있어도 effective backend와 request mode를 확인한다.
+[logits/logprobs sampling variants](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/layers/sampler.py#L635-L695)을 의미 좌표로 읽는다. source에 여러 path가 있어도 effective backend와 request mode를 확인한다.
 
 ### RNG state는 seed 숫자 하나보다 넓다
 
@@ -146,13 +151,13 @@ Llama의 [causal LM class와 forward](https://github.com/huggingface/transformer
 
 Gemma3의 [language model head](https://github.com/huggingface/transformers/blob/550d7b3834670483a4df436541272c055dc364bf/src/transformers/models/gemma3/modeling_gemma3.py#L583-L649)를 같은 축에 놓는다. tied key, TP plan, logits row selection과 output dtype을 비교한다.
 
-vLLM model class는 hidden 계산과 `compute_logits`를 분리하는 경우가 많다. Qwen2 MoE의 [compute_logits](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/model_executor/models/qwen2_moe.py#L480-L495)는 model-specific wrapper에서 common LogitsProcessor로 handoff하는 예다. runner가 어떤 hidden rows를 넘기는지, sampler가 어느 worker에서 실행되는지는 caller로 올라가 확인한다.
+vLLM model class는 hidden 계산과 `compute_logits`를 분리하는 경우가 많다. Qwen3 MoE(`Qwen3MoeForCausalLM`)의 [`compute_logits`](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/model_executor/models/qwen3_moe.py#L643-L658)는 model-specific wrapper에서 common LogitsProcessor로 handoff하는 예다. runner가 어떤 hidden rows를 넘기는지, sampler가 어느 worker에서 실행되는지는 caller로 올라가 확인한다.
 
-vLLM [ParallelLMHead forward](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/model_executor/layers/vocab_parallel_embedding.py#L520-L580)는 vocab shard projection의 owner다. [LogitsProcessor](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/model_executor/layers/logits_processor.py#L23-L199)는 head dtype, gather, original/adaptor vocab trim을 담당한다. 이름이 processor라고 sampling policy까지 모두 소유한다고 오해하지 않는다.
+vLLM [ParallelLMHead forward](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/model_executor/layers/vocab_parallel_embedding.py#L601-L665)는 vocab shard projection의 owner다. [LogitsProcessor](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/model_executor/layers/logits_processor.py#L58-L262)는 head dtype, gather, original/adaptor vocab trim을 담당한다. 이름이 processor라고 sampling policy까지 모두 소유한다고 오해하지 않는다.
 
-SGLang도 model wrapper의 LM head, logits processor, sampler, runner state를 분리한다. [Qwen3 model wrapper](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/models/qwen3.py#L435-L560), [vocab parallel head](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/layers/vocab_parallel_embedding.py#L591-L669),
+SGLang도 model wrapper의 LM head, logits processor, sampler, runner state를 분리한다. [Qwen3 model wrapper](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/models/qwen3.py#L722-L847), [vocab parallel head](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/layers/vocab_parallel_embedding.py#L561-L641),
 
-[logits processor](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/layers/logits_processor.py#L300-L470), [sampler](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/layers/sampler.py#L71-L470)를 순서대로 잇는다.
+[logits processor](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/layers/logits_processor.py#L856-L1026), [sampler](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/layers/sampler.py#L122-L695)를 순서대로 잇는다.
 
 llama.cpp는 architecture graph가 output norm과 output weight multiplication node를 만들고, sampling chain이 logits를 소비한다. [model graph builder](https://github.com/ggml-org/llama.cpp/blob/bb4caa7540188872173c44d161602d9271386413/src/llama-model.cpp#L2461-L2550)에서 architecture별 graph로 내려가 `result_output` 의미를 찾는다. sampling 구현 파일은 vendored revision에서 symbol을 검색해 token data array, softmax, top-k/p, dist sampling chain을 연결한다. PyTorch의 `[B,V]` 표기를 ggml `ne[]`와 바로 동일시하지 않는다.
 
@@ -172,7 +177,7 @@ llama.cpp는 architecture graph가 output norm과 output weight multiplication n
 
 TP=2, V=8에서 rank 0 local logits `[1,3,0,2]`, rank 1 `[4,1,0,-1]`이라고 하자. rank 1 local argmax index 0은 global token 4다. global argmax는 token 4 score 4다. local index 0을 그대로 broadcast하면 token 0을 잘못 선택한다. pair `(score,global_id)` 또는 correct offset gather가 필요하다.
 
-vocab padding으로 rank 1에 invalid rows 8~11이 있고 그중 score 100이 남아 있다면 trim/mask 전에 argmax하면 invalid token이 이긴다. projection weight padding 초기화가 0이라고 영원히 가정하지 않는다. quant loader나 uninitialized buffer 문제를 막기 위해 semantic vocab boundary에서 명시적으로 제외한다.
+vocab padding으로 rank 1에 invalid rows 8–11이 있고 그중 score 100이 남아 있다면 trim/mask 전에 argmax하면 invalid token이 이긴다. projection weight padding 초기화가 0이라고 영원히 가정하지 않는다. quant loader나 uninitialized buffer 문제를 막기 위해 semantic vocab boundary에서 명시적으로 제외한다.
 
 ### logprobs만 느린 사건
 
@@ -282,7 +287,7 @@ V=152064가 TP=4로 정확히 나뉜다면 rank당 38016 vocab row와 약 594 Mi
 
 original vocab V=151936이고 padded Vp=152064라면 128 invalid row가 있다. rank별 shard range를 original과 padded 좌표로 적는다. adapter가 extra vocab을 추가하면 original, added, padded range가 더 복잡해진다. tokenizer가 반환할 수 있는 global token IDs와 output head가 가진 row mapping이 일치해야 한다.
 
-rank 0은 global 0~38015, rank 1은 38016~76031처럼 offset을 가진다. local top token `(score=12.3,index=10)`은 rank 2에서 global 76042다. distributed top-k merge는 score와 global ID를 함께 운반한다. tie score의 deterministic ordering도 구현 계약이다. score가 정확히 같을 때 작은 ID를 택할지 reduction order를 따를지 정하지 않으면 rank topology에 따라 greedy가 달라질 수 있다.
+rank 0은 global 0–38015, rank 1은 38016–76031처럼 offset을 가진다. local top token `(score=12.3,index=10)`은 rank 2에서 global 76042다. distributed top-k merge는 score와 global ID를 함께 운반한다. tie score의 deterministic ordering도 구현 계약이다. score가 정확히 같을 때 작은 ID를 택할지 reduction order를 따를지 정하지 않으면 rank topology에 따라 greedy가 달라질 수 있다.
 
 ### all-gather를 피하는 distributed greedy를 손으로 계산한다
 
@@ -388,7 +393,7 @@ flat distribution fixture는 실제 language model 없이 synthetic logits tenso
 
 특정 vocab 범위에서만 오답이 나면 global/local ID와 shard weight mapping을 본다. added token에서만 그러면 adapter vocab과 tokenizer range를 본다. TP=1은 맞고 TP>1만 틀리면 padding/collective/distributed sampler를 본다. greedy는 맞고 stochastic만 다르면 processor와 RNG를 본다.
 
-모든 token ID는 같은데 text만 다르면 이 장을 빠져나가 tokenizer/output processor로 간다. raw logits부터 다르고 final hidden은 같다면 head로 돌아온다. final hidden부터 다르면 12~15장의 first divergence로 돌아간다. 이 분기가 있어야 모든 생성 차이를 sampler 탓이나 model 탓으로 뭉개지 않는다.
+모든 token ID는 같은데 text만 다르면 이 장을 빠져나가 tokenizer/output processor로 간다. raw logits부터 다르고 final hidden은 같다면 head로 돌아온다. final hidden부터 다르면 12–15장의 first divergence로 돌아간다. 이 분기가 있어야 모든 생성 차이를 sampler 탓이나 model 탓으로 뭉개지 않는다.
 
 logprobs만 느리면 필요한 hidden rows와 vocab operation을 계산한다. LM head time은 같고 API latency만 느리면 D2H, detokenization, serialization과 backpressure를 본다. TP를 늘렸는데 더 느리면 head weight shard 이득과 collective/작은-batch 비효율을 함께 본다.
 
@@ -510,7 +515,7 @@ vocab revision도 비교 identity다. tokenizer vocab size가 같아도 token ID
 
 ### 독자가 직접 해 볼 마지막 손계산
 
-TP=2, original vocab 6, padded vocab 8을 가정한다. rank 0은 global 0~3, rank 1은 4~7을 소유한다. token 6과 7은 invalid padding이다. rank 0 logits `[0,1,2,3]`, rank 1 `[4,5,100,90]`이면 trim 전 argmax는 invalid token 6이다. original range로 trim하면 valid argmax는 token 5다.
+TP=2, original vocab 6, padded vocab 8을 가정한다. rank 0은 global 0–3, rank 1은 4–7을 소유한다. token 6과 7은 invalid padding이다. rank 0 logits `[0,1,2,3]`, rank 1 `[4,5,100,90]`이면 trim 전 argmax는 invalid token 6이다. original range로 trim하면 valid argmax는 token 5다.
 
 token 5에 grammar mask가 0이고 allowed set이 {1,4}라면 processed argmax는 token 4 score 4다. temperature와 top-p를 적용하기 전에 invalid/banned mask가 들어가는 계약이라고 가정한 계산이다. 실제 processor order는 18장과 implementation source를 따른다. 이 작은 예는 순서가 결과를 바꾼다는 사실을 보여 준다.
 
@@ -550,15 +555,15 @@ LM head는 종종 attention과 MLP 뒤에 붙은 단순 linear로 취급된다. 
 
 고정한 vLLM 소스의 `VocabParallelEmbeddingShardIndices`는 이 문제를 단순한 `start`, `end` 두 값으로 축약하지 않는다. 원래 vocabulary와 추가 vocabulary 각각에 대해 padded 범위와 실제 범위를 나눈다. 생성자는 원래 크기를 `pad_vocab_size`로 올린 뒤 TP rank별 구간을 계산하고, 실제 끝은 `min(..., org_vocab_size)`로 잘라 낸다. 이어지는 `ParallelLMHead`는 같은 분할 정보를 물려받는다.
 
-즉 padding은 커널에 좋은 행렬 모양을 만들기 위한 저장 좌표이고, 실제 token 공간은 tokenizer가 의미를 부여한 의미 좌표다. [vLLM vocabulary 분할과 실제 범위 계산](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/model_executor/layers/vocab_parallel_embedding.py#L198-L377)
+즉 padding은 커널에 좋은 행렬 모양을 만들기 위한 저장 좌표이고, 실제 token 공간은 tokenizer가 의미를 부여한 의미 좌표다. [vLLM vocabulary 분할과 실제 범위 계산](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/model_executor/layers/vocab_parallel_embedding.py#L213-L436)
 
 SGLang의 대응 클래스도 원본, 추가, padded 범위를 별도 필드로 보존한다. 특히 입력 embedding에서 token이 원래 구간에 속하는지 추가 구간에 속하는지 mask를 만들고, 유효한 local offset을 계산한다. output head만 읽고 “rank 번호 곱하기 local size를 더하면 끝”이라고 생각하면 adapter가 붙인 extra vocabulary에서 틀릴 수 있다. 원본 vocabulary 뒤에 padding hole이 있고 그 뒤에 추가 token이 배치되는 구현에서는 물리 행 번호와 의미 token ID 사이에 한 번 더 번역이 필요하기 때문이다.
 
-[SGLang shard index와 입력 mask 계산](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/layers/vocab_parallel_embedding.py#L80-L188), [SGLang padded·added 범위 구성](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/layers/vocab_parallel_embedding.py#L263-L383)
+[SGLang shard index와 입력 mask 계산](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/layers/vocab_parallel_embedding.py#L84-L192), [SGLang padded·added 범위 구성](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/layers/vocab_parallel_embedding.py#L285-L402)
 
 ### 열세 개 token을 네 rank에 나누는 손계산
 
-의미 있는 token이 13개, TP가 4이고, 구현이 전체 행 수를 16으로 padding한다고 하자. 설명을 위해 각 rank가 연속된 네 행을 가진다고 놓는다. rank 0의 물리 구간은 0~3, rank 1은 4~7, rank 2는 8~11, rank 3은 12~15다. 실제 token ID는 0~12뿐이다. 따라서 마지막 rank의 local row 0만 token 12이고 local row 1~3은 계산 편의를 위한 빈 행이다.
+의미 있는 token이 13개, TP가 4이고, 구현이 전체 행 수를 16으로 padding한다고 하자. 설명을 위해 각 rank가 연속된 네 행을 가진다고 놓는다. rank 0의 물리 구간은 0–3, rank 1은 4–7, rank 2는 8–11, rank 3은 12–15다. 실제 token ID는 0–12뿐이다. 따라서 마지막 rank의 local row 0만 token 12이고 local row 1–3은 계산 편의를 위한 빈 행이다.
 
 한 decode row에서 local logits가 다음과 같다고 하자.
 
@@ -571,7 +576,7 @@ SGLang의 대응 클래스도 원본, 추가, padded 범위를 별도 필드로 
 
 물리 tensor에 그대로 `argmax`를 적용하면 padding row가 이긴다. “padding weight는 보통 0이니 괜찮다”는 주장은 안전 계약이 아니다. checkpoint loader가 쓰지 않은 행을 어떤 값으로 초기화하는지, quantization scale이나 uninitialized buffer가 무엇을 남기는지, fused kernel이 그 행을 계산하는지는 별개의 문제다. 올바른 계약은 실제 vocabulary 밖의 score를 선택 이전에 후보에서 제거하는 것이다.
 
-vLLM의 고정 소스는 all-gather 경로에서 logits를 `org_vocab_size`까지 자르고, 별도 distributed 경로에서는 shard의 원본 끝을 기준으로 padding entry를 mask한다. [vLLM global trim과 shard padding mask](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/model_executor/layers/logits_processor.py#L63-L200)
+vLLM의 고정 소스는 all-gather 경로에서 logits를 `org_vocab_size`까지 자르고, 별도 distributed 경로에서는 shard의 원본 끝을 기준으로 padding entry를 mask한다. [vLLM global trim과 shard padding mask](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/model_executor/layers/logits_processor.py#L98-L263)
 
 padding을 제거하면 네 rank 후보는 `(2.0,1)`, `(3.0,4)`, `(4.0,9)`, `(3.7,12)`가 되고 global greedy 결과는 token 9다. 여기서 reduction payload가 score 하나뿐이면 winning rank는 알 수 있어도 token을 확정할 수 없다. 적어도 score와 global ID의 쌍, 또는 score와 rank-local ID 뒤의 별도 owner 전달이 필요하다. 동점도 정의해야 한다. rank 2 token 9와 rank 3 token 12의 score가 모두 4.0이라면, 작은 global ID를 고르는지 rank reduction 순서를 따르는지 정하지 않으면 TP topology나 collective 구현이 바뀔 때 greedy 출력도 바뀔 수 있다.
 
@@ -581,7 +586,7 @@ padding을 제거하면 네 rank 후보는 `(2.0,1)`, `(3.0,4)`, `(4.0,9)`, `(3.
 
 가장 이해하기 쉬운 구현은 각 rank의 local logits를 vocabulary 축으로 모두 모아 `[rows, padded_vocab]`을 만들고, 실제 vocabulary 크기로 자른 뒤 일반 sampler를 실행하는 것이다. vLLM의 `LogitsProcessor`는 platform 선택에 따라 all-gather를 사용하고, 모은 뒤 원래 vocabulary 크기로 trim한다. SGLang은 `skip_all_gather`, TP 크기, attention DP 크기를 보고 gather 여부와 group을 결정하며, DP-attention 경로에서는 tensor를 모은 뒤 permute와 reshape로 global vocabulary 배열을 만든다. “두 엔진 모두 logits를 모은다”는 요약은 너무 거칠다.
 
-어느 group이, 어떤 row 배치로, 어느 단계에서 모으는지를 알아야 trace와 메모리를 해석할 수 있다. [vLLM logits gather 경로](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/model_executor/layers/logits_processor.py#L56-L152), [SGLang gather 선택과 global tensor 구성](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/layers/logits_processor.py#L283-L328)
+어느 group이, 어떤 row 배치로, 어느 단계에서 모으는지를 알아야 trace와 메모리를 해석할 수 있다. [vLLM logits gather 경로](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/model_executor/layers/logits_processor.py#L91-L202), [SGLang gather 선택과 global tensor 구성](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/layers/logits_processor.py#L646-L701)
 
 비용을 요청 모양으로 계산해 보자. 원래 vocabulary 151,936, padded vocabulary 152,064, decode row 64개, logits가 FP32라면 한 rank가 최종 full tensor를 보관하는 크기는 `64×152064×4 = 38,928,384 byte`, 약 37.1 MiB다. TP=4라면 각 rank local tensor는 약 9.28 MiB다.
 
@@ -595,7 +600,7 @@ full gather의 장점도 명확하다. grammar, repetition penalty, arbitrary lo
 
 greedy는 각 rank의 유효 local maximum 하나를 모으면 된다. rank r의 시작 token을 `s_r`라 하고 local winner index를 `j_r`라 하면 후보는 `(m_r, s_r+j_r)`다. 전역에서 score 최대를 고르면 exact greedy가 된다. padding mask와 deterministic tie-break가 먼저 정의돼 있어야 한다. vLLM 고정 소스의 distributed greedy 쪽은 local maximum과 index를 pair로 만들고 gather한 뒤, shard의 `org_vocab_start_index`를 global ID 계산에 사용한다.
 
-이 코드는 “full vocabulary가 없어도 greedy는 exact할 수 있다”는 구현 증거다. [vLLM distributed greedy pair와 global offset](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/model_executor/layers/logits_processor.py#L168-L203)
+이 코드는 “full vocabulary가 없어도 greedy는 exact할 수 있다”는 구현 증거다. [vLLM distributed greedy pair와 global offset](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/model_executor/layers/logits_processor.py#L233-L266)
 
 하지만 사용자가 선택 token의 정확한 logprob를 요구하면 score 최대 하나로는 부족하다. global log probability는 `z_t - log(sum_j exp(z_j))`다. 안정적으로 계산하려면 먼저 모든 shard의 local maximum에서 global maximum `m`을 구하고, 각 rank가 `sum exp(z_j-m)`을 계산한 뒤 그 합을 all-reduce한다. 마지막에 `log Z = m + log(global_sum)`을 얻는다. selected token의 logit은 그 token owner가 제공하거나 후보 결과에 이미 포함한다. 이 방법은 full logits 없이 선택 token의 exact logprob를 계산할 수 있지만 collective가 적어도 global max와 global sum이라는 두 reduction 의미를 가진다. fused reduction이더라도 수학적 소유권은 사라지지 않는다.
 
@@ -621,7 +626,7 @@ collective metric은 group identity가 중요하다. TP group, attention-TP grou
 
 둘째는 원래 vocabulary 크기를 누가 아는가다. model config, tokenizer, embedding/head layer, logits processor가 서로 다른 필드로 가질 수 있다. adapter가 추가 token을 붙이면 `num_embeddings`, `org_vocab_size`, `num_embeddings_padded`가 모두 달라진다. 이 값들이 artifact revision과 함께 일치하는지 확인한다. tokenizer가 13개 token을 내는데 head는 12개만 실제로 로드했거나, head는 extra row를 가지는데 output processor가 원래 크기로 너무 일찍 자르면 정상 token이 사라진다.
 
-셋째는 global tensor가 언제 생기는가다. SGLang 고정 소스는 `do_tensor_parallel_all_gather`를 `skip_all_gather`, TP/attention TP 크기와 함께 결정한다. 실제 gather helper는 DP-attention이면 global buffer를 만들고 rank 축과 row 축을 재배열한다. 따라서 line profiler에서 `forward`만 보면 통신이 projection 내부처럼 보일 수 있고, memory snapshot에서는 permute 뒤 contiguous 여부가 추가 비용을 만들 수 있다. [SGLang logits gather 구현](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/layers/logits_processor.py#L672-L803)
+셋째는 global tensor가 언제 생기는가다. SGLang 고정 소스는 `do_tensor_parallel_all_gather`를 `skip_all_gather`, TP/attention TP 크기와 함께 결정한다. 실제 gather helper는 DP-attention이면 global buffer를 만들고 rank 축과 row 축을 재배열한다. 따라서 line profiler에서 `forward`만 보면 통신이 projection 내부처럼 보일 수 있고, memory snapshot에서는 permute 뒤 contiguous 여부가 추가 비용을 만들 수 있다. [SGLang logits gather 구현](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/layers/logits_processor.py#L1838-L2002)
 
 넷째는 sampler가 local 또는 global 중 무엇을 반환하는가다. caller가 offset을 더하는지, processor가 이미 global pair를 만드는지 읽는다. 이름이 `token_id`라는 이유로 global이라고 단정하지 않는다. 반환 dataclass와 다음 embedding 호출까지 따라가야 계약이 닫힌다. token stream serializer가 정상 문자열을 만들었다고 해서 안전한 것도 아니다. 잘못된 global ID가 우연히 유효 범위 안이면 전혀 다른 정상 token으로 decode되며 예외가 나지 않는다.
 
@@ -637,11 +642,11 @@ collective metric은 group identity가 중요하다. TP group, attention-TP grou
 
 vLLM의 고정 Llama 구현은 output head를 만든 뒤 `tie_word_embeddings`가 참이면 `lm_head.tie_weights(model.embed_tokens)`의 반환값을 다시 head에 대입한다. `ParallelLMHead.tie_weights`는 quantization method에 위임한다. 즉 단순한 `head.weight = embed.weight` 한 줄로 일반화할 수 없다. quantization 방식이 alias, wrapper 또는 별도 표현을 어떻게 연결하는지가 계약의 일부다. loader는 tied 상태에서 별도 `lm_head.weight`가 checkpoint에 없을 수 있는 naming 상황도 처리해야 한다.
 
-[vLLM Llama head 생성과 tie](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/model_executor/models/llama.py#L485-L495), [vLLM ParallelLMHead tie 위임](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/model_executor/layers/vocab_parallel_embedding.py#L520-L578)
+[vLLM Llama head 생성과 tie](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/model_executor/models/llama.py#L499-L509), [vLLM ParallelLMHead tie 위임](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/model_executor/layers/vocab_parallel_embedding.py#L601-L665)
 
 SGLang의 고정 Llama 구현은 tied config에서 `self.lm_head = self.model.embed_tokens`로 module 객체 자체를 연결하고, untied일 때 `ParallelLMHead`를 새로 만든다. 같은 파일의 loader에는 checkpoint와 실행 표현이 다를 때 embedding weight를 head 쪽 이름으로 복사해 로드하는 분기가 있다. 따라서 “SGLang은 항상 alias, vLLM은 항상 복사”처럼 한 문장으로 끝내면 틀린다. model class의 구성 단계, quantization path, loader 분기를 함께 읽어야 한다.
 
-[SGLang Llama tied head 구성](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/models/llama.py#L529-L541), [SGLang Llama weight loader 분기](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/models/llama.py#L706-L792)
+[SGLang Llama tied head 구성](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/models/llama.py#L584-L596), [SGLang Llama weight loader 분기](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/models/llama.py#L707-L793)
 
 ### 세 개의 “공유”를 구분한다
 

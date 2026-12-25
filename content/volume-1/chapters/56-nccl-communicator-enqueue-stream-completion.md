@@ -1,8 +1,15 @@
 # 56장. `ncclAllReduce`는 언제 끝나는가: communicator에서 stream completion까지
 
-TP rank 네 개가 각자 만든 partial output을 합치는 코드는 한 줄이다. 그러나 host API가 반환한 순간, group end가 성공한 순간과 다른 CUDA stream의 consumer가 결과를 안전하게 읽는 순간은 같지 않다. 이 장은 BF16 16개 원소 all-reduce 하나를 NCCL v2.30.7-1 commit `73cf112295c33aee2b895f329f592f2a9b4b0f97`의 수명으로 끝까지 추적한다.
+> **이 장의 킥** — 호스트 코드에서 `ncclAllReduce`나 `ncclGroupEnd`가 리턴됐다는 것은 택배 창구에 송장을 접수하고 돌아선 순간일 뿐이며, **GPU 통신 커널과 네트워크 프록시 스레드가 모든 채널의 전송·합산을 마치고 다음 소비자 CUDA 스트림이 완료 이벤트(`event wait`)를 확인한 순간**에야 비로소 결과를 읽어도 안전하다.
+>
+> - **왜 읽는가:** 멀티 GPU 서빙에서 가장 골치 아픈 간헐적 멈춤(hang), 첫 통신만 400 ms씩 튀는 지연, 다른 스트림 소비자가 아직 합쳐지지 않은 옛 값을 읽어버리는 레이스를 막연한 `NCCL_*` 환경변수 주술 대신 정확한 실행 수명표로 해결할 수 있다.
+> - **읽기 가이드:** **꼭 읽을 때** — NCCL 타임아웃, rank 간 호출 순서·개수 불일치, 스트림 간 동기화 누락, 알고리즘·프로토콜·채널 튜닝 문제를 근본부터 진단해야 할 때 · **건너뛰어도 될 때** — 단일 노드 내부 NCCL 수명보다 멀티 노드 네트워크 토폴로지(NVLink·PCIe·RDMA)의 물리 배선이 먼저 궁금하다면 57–58장과 함께 읽으면 더욱 입체적으로 연결된다.
 
-rank `r`의 입력은 모든 원소가 `r+1`이다. rank 0은 1, rank 1은 2, rank 2는 3, rank 3은 4다. sum 결과는 모든 rank에서 10이어야 한다. logical count는 16, input/output payload는 BF16이므로 rank당 32 bytes다. algorithm chunk, protocol transaction, link bytes와 HBM traffic은 이 32 bytes와 같은 숫자가 아니다.
+텐서 병렬(TP)로 묶인 GPU 네 대가 각자 계산한 부분합 출력을 하나로 합치는 코드는 딱 한 줄이면 끝난다. 하지만 택배 접수창구에 송장을 내밀고 영수증을 받아 나오는 순간과, 실제 물건이 상대방 창고에 도착해 포장까지 풀리는 순간이 전혀 다르듯, **호스트의 `ncclAllReduce` 함수가 리턴한 시점, 묶음 접수인 `ncclGroupEnd`가 성공한 시점, 그리고 다른 CUDA 스트림에 있는 다음 커널이 그 합산 결과를 안전하게 읽을 수 있는 시점은 완전히 다르다.**
+
+이 장은 16개짜리 BF16 숫자 배열 하나를 합산하는 가장 단순한 `all-reduce` 요청을 손에 들고, NCCL v2.30.7-1 커밋 `73cf112295c33aee2b895f329f592f2a9b4b0f97`의 실제 코드 경로를 따라 통신기(communicator) 생성부터 최종 스트림 완료까지 한 걸음씩 추적한다.
+
+실험 규칙은 암산할 수 있을 만큼 간단하다. `r`번 GPU(rank `r`)는 16칸 모두 `r+1`로 채운 배열을 내놓는다. 즉 0번 GPU는 `1`, 1번은 `2`, 2번은 `3`, 3번은 `4`를 제출하므로 네 대가 모두 합산을 정상적으로 마치면 어느 GPU에서 출력 버퍼를 열어 보든 16칸 모두 정확히 `10`이 들어 있어야 한다. 논리 원소 수는 16개이고 BF16(2바이트)이므로 앱이 내민 순수 데이터 크기는 GPU당 딱 32바이트다. 하지만 이 32바이트가 알고리즘 조각(chunk), 프로토콜 헤더(`Simple`/`LL`/`LL128`), 채널 분할, 실제 링크 전송 바이트, 그리고 HBM 읽기·쓰기 트래픽으로 내려가면 더 이상 32바이트와 같은 숫자가 아니게 된다.
 
 ## 56.1 대표 all-reduce 하나를 host 호출부터 consumer까지 계산한다
 
@@ -835,7 +842,7 @@ canonical fixture를 byte 단계로 다시 펼친다. producer가 rank별 BF16 1
 
 postmortem에는 `first_failure=rank2/seq42/transport`, `first_observation_delay`, `derivative_wait_ranks`, `cleanup_generation`을 적는다. startup environment dump 수백 줄보다 이 causal tuple이 중요하다. 원본 logs/trace hash와 manifest를 연결해 source evidence를 재검증할 수 있게 한다.
 
-반대 사건도 본다. rank 2 async error는 없고 all ranks device/proxy progress가 완료됐지만 rank 0 consumer output만 777이다. collective root cause 가설은 약하다. rank 0 AR_done wait가 consumer stream에 없고 rank 1~3에는 있다면 first divergence는 local ordering이다. communicator abort/recreate는 불필요하며 event graph를 고친다.
+반대 사건도 본다. rank 2 async error는 없고 all ranks device/proxy progress가 완료됐지만 rank 0 consumer output만 777이다. collective root cause 가설은 약하다. rank 0 AR_done wait가 consumer stream에 없고 rank 1–3에는 있다면 first divergence는 local ordering이다. communicator abort/recreate는 불필요하며 event graph를 고친다.
 
 또 다른 사건은 all ranks output이 9다. signature는 같고 producer checkpoint에서 rank 3 input이 3으로 stale했다면 NCCL은 입력을 정확히 합쳤다. producer→collective event가 누락된 것이다. all-reduce output만 보면 reduction arithmetic bug처럼 보이지만 pre-collective checkpoint가 owner를 가른다.
 
@@ -911,7 +918,7 @@ protocol의 low-latency 이름을 모든 size에서 더 빠르다는 뜻으로 �
 
 새 collective 장애를 만나면 algorithm environment부터 바꾸지 않는다. communicator identity, sequence/signature, task/plan, device/proxy progress, stream completion, async error와 cleanup 순서로 좁힌다. 같은 BF16 sum fixture를 유지하면 경계마다 expected value와 owner가 명확하다.
 
-40~70분에는 group tasks, selected algorithm/protocol/channels와 transport edge를 확인한다. 70~90분에는 device/proxy last progress와 CUDA stream event graph를 잇는다. 마지막 30분에는 async error 관찰 delay, cleanup owner와 retry generation을 닫고 small fixture를 만든다.
+40–70분에는 group tasks, selected algorithm/protocol/channels와 transport edge를 확인한다. 70–90분에는 device/proxy last progress와 CUDA stream event graph를 잇는다. 마지막 30분에는 async error 관찰 delay, cleanup owner와 retry generation을 닫고 small fixture를 만든다.
 
 teardown fixture는 enqueue 전, group end 직후, proxy progress 중, stream completion 직후를 주입한다. output publish, buffer lease, proxy thread와 communicator reference가 정확히 닫히는지 본다. double abort/destroy와 old graph replay도 검사한다.
 

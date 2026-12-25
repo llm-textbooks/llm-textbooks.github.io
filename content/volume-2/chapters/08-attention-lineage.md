@@ -1,8 +1,13 @@
 # 8장. attention 계보
 
-7장의 hidden·position 좌표가 Q/K/V와 mask로 변환되는 지점을 해부하고, 14장에서 그 수식이 FlashAttention·fused backward의 tile·dtype 계약으로 내려간다. 15장은 head·sequence·context 축을 rank에 나눌 때 어느 score·gradient·denominator를 collective해야 하는지 소유권을 결정한다.
+> **이 장의 킥** — MHA·GQA·MLA·FlashAttention·희소 어텐션·순환 어텐션(Gated DeltaNet)은 제각기 다른 마법 주문이 아니라, **‘누가 누구를 볼 수 있는가(허용 그래프)’와 ‘과거 참고 도서관(KV 상태)을 얼마나 압축·공유하고 역전파 때 누구에게 기울기를 합산하는가’**에 대한 다섯 가지 설계 선택이다.
+>
+> - **왜 읽는가:** FlashAttention을 근사 계산으로 오해하거나, GQA 공유 헤드의 기울기를 합산 대신 평균 내거나, MLA 모델인데 런타임이 비압축 캐시로 폴백해 메모리 절감 효과를 날리는 함정을 정확히 가려낸다.
+> - **읽기 가이드:** **꼭 읽을 때** — 최신 모델의 어텐션 변종(GQA·MLA·DSA·선형 순환) 차이와 KV 캐시·역전파 비용을 코드 수준에서 비교하거나 장문 어텐션 `NaN`을 디버깅할 때 정독한다. · **건너뛰어도 될 때** — 표준 어텐션 구조만 쓰면서 피드포워드·MoE 라우팅 구조가 더 궁금하다면 9장으로 넘어가도 좋다.
 
-attention을 “Q와 K를 곱해 softmax한 뒤 V를 더한다”로만 기억하면 구현을 읽는 순간 길을 잃는다. 실제 함수는 어떤 위치가 어떤 위치를 볼 수 있는지 정하는 그래프, 그 edge에 붙는 점수, 확률 질량을 안정적으로 합치는 reduction, 선택된 값을 운반하는 경로, backward에서 공유 상태로 되돌아가는 합산으로 이루어진다. MHA·GQA·MLA·sparse attention·recurrent state는 이 다섯 요소 가운데 무엇을 저장하고 공유하며 생략하는지가 다르다.
+7장에서 준비한 은닉 벡터와 회전 위치 좌표가 쿼리·키·밸류(`Q/K/V`)와 허용 마스크로 바뀌는 순간을 해부하고, 14장에서는 그 수식이 FlashAttention과 합쳐진 역전파 커널의 타일·숫자 정밀도 계약으로 어떻게 내려가는지 이어받는다. 15장은 헤드·시퀀스·문맥 축을 여러 GPU에 쪼개 담을 때 어느 점수와 기울기, 분모를 서로 통신으로 합쳐야 하는지 소유권을 가른다.
+
+어텐션을 단순히 “`Q`와 `K`를 곱해 소프트맥스한 뒤 `V`를 더한다”는 한 줄 공식으로만 외우면 실제 코드를 여는 순간 길을 잃는다. 회의실에서 여러 참석자의 발언 노트를 참고해 내 메모를 정리하는 장면을 떠올려 보자. 실제 어텐션 함수는 다섯 단계의 맞물림으로 돌아간다. 첫째, 누가 누구의 노트를 들여다볼 수 있는지 시야 규칙을 정하는 **허용 그래프(마스크)**, 둘째, 내 질문(`Q`)과 상대방 색인표(`K`)가 얼마나 잘 맞는지 매기는 **상대 점수**, 셋째, 큰 숫자에서도 터지지 않고 비율 합을 1로 맞추는 **안정된 집계(reduction)**, 넷째, 그 비율대로 상대방의 알맹이(`V`)를 끌어오는 **내용 합성**, 다섯째, 역전파 때 여러 질문이 함께 참고한 공용 노트로 수정 신호를 빠짐없이 되돌려 합치는 **소유권 환산**이다. MHA·GQA·MLA·희소 어텐션(sparse attention)·순환 상태(recurrent state)라는 수많은 변종 이름은 결국 이 다섯 부품 가운데 무엇을 아껴 쓰고, 무엇을 여러 헤드가 나눠 쓰며, 무엇을 아예 생략하는지의 차이일 뿐이다.
 
 ## 8.1 attention을 projection·score·state 변환으로 읽는다
 
@@ -21,7 +26,7 @@ attention을 한 식으로 뭉개지 않고 q/k/v projection, score normalizatio
 | prefill | query/key 길이, causal·segment graph, tile·split 결합 | decode kernel의 성능이 긴 prefill에도 그대로 난다 |
 | decode/cache | physical K/V 또는 latent layout, block table, append generation | GQA·MLA라는 모델 이름이 cache byte를 보장한다 |
 
-softmax attention의 의미도 행렬 이름보다 상태로 보면 단순해진다. query 위치 `t`는 허용된 key 집합에서 score를 만들고, 공통 상수를 빼도 변하지 않는 확률 분포를 만든다. `1/√D`는 내적 분산이 head dimension과 함께 커지는 효과를 줄이고, row maximum을 빼는 log-sum-exp 계산은 같은 수학을 overflow 없이 구현한다. FlashAttention은 이 함수를 근사하는 것이 아니라 tile마다 `(maximum, exponential sum, output numerator)`를 갱신해 전체 score 행렬을 HBM에 쓰지 않는 구현이다. 반면 top-k sparse attention은 edge 집합을 바꾸므로 일반적으로 다른 함수다. recurrent attention은 edge별 확률 행렬 대신 과거를 압축한 state를 갱신하므로 또 다른 함수다.
+소프트맥스 어텐션이 하는 일도 행렬 기호 대신 상태의 이동으로 보면 훨씬 직관적이다. 현재 단어 위치 `t`의 쿼리는 볼 수 있도록 허락된 앞쪽 키들에게 점수를 매기고, 모든 점수에 같은 상수를 빼도 비율이 바뀌지 않는 확률 분포를 만든다. 이때 `1/√D`로 나누어 주는 이유는 벡터 차원 `D`가 길어질수록 내적 점수의 흔들림(분산)이 커져 소프트맥스가 한쪽으로 너무 쏠리는 현상을 진정시키기 위해서이고, 행마다 최댓값을 빼는 로그-합-지수(log-sum-exp) 계산은 똑같은 확률을 오버플로 없이 안전하게 구하기 위해서다. 흔히 오해하듯 **FlashAttention**은 어텐션 수식을 대충 흉내 내는 근사 기법이 아니다. 문장 길이가 길어질 때 거대한 `[T, T]` 전체 점수표를 느린 메인 메모리(HBM)에 통째로 적어 두는 대신, 빠른 칩 내부 메모리에 작은 조각(타일)씩 불러와 `(현재까지 최고점, 지수 합계, 출력 분자)` 세 가지 중간 장부만 갈아 끼우며 **원래 수식과 똑같은 결과**를 내는 메모리 절약 계산법이다. 반면 상위 `k`개 단어만 골라 보는 희소 어텐션(top-k sparse attention)은 아예 참고할 연결선 집합 자체를 바꾸므로 수학적으로 다른 함수가 되고, 순환형(recurrent) 어텐션은 단어별 점수표 대신 지나간 문맥을 한 장의 요약 상태판에 계속 덮어쓰며 갱신하므로 또 다른 계약을 따르는 함수가 된다.
 
 독자는 각 구현을 다음 다섯 질문으로 해부한다.
 
@@ -98,7 +103,7 @@ head 수 이름보다 q와 k/v의 shape, repeat 또는 grouped reduction과 grad
 
 ### MHA·MQA·GQA
 
-MHA에서는 Q/K/V에 각각 `H`개 head가 있다. MQA는 K/V 한 세트를 모든 query head가 공유하고, GQA는 `H_q` query head를 `H_kv` group에 묶는다. 학습에서는 projection parameter와 gradient shape가, 추론에서는 KV cache 크기가 달라진다. `H_q % H_kv == 0`은 reshape 전에 확인해야 할 불변식이다.
+조사관(`Query` 헤드)과 참고 도서관(`Key/Value` 헤드)의 배치로 세 구조를 비교해 보자. 기본형인 **MHA(Multi-Head Attention)**에서는 `H`명의 조사관이 각자 자기만의 전용 참고 도서관을 하나씩 따로 갖는다. 반면 **MQA(Multi-Query Attention)**는 참고 도서관을 단 한 곳만 두고 모든 조사관이 그 한 도서관을 함께 열람하며, 오늘날 가장 널리 쓰이는 **GQA(Grouped-Query Attention)**는 `H_q`명의 조사관을 몇 개 조로 묶어 조마다 공용 도서관(`H_kv`개)을 하나씩 배정한다. 이 선택 하나로 학습할 때는 투영 행렬 파라미터와 기울기 모양이 바뀌고, 서비스 추론을 할 때는 매 토큰마다 메모리에 쌓아 두어야 할 도서관 서가(**KV 캐시**)의 용량이 몇 배씩 줄어든다. 물론 조사관을 각 도서관에 똑같이 나누어 배정해야 하므로 `H_q % H_kv == 0`(나누어떨어짐) 조건은 텐서 모양을 쪼개기 전에 가장 먼저 확인해야 할 필수 규칙이다.
 
 score는 `QKᵀ/√D`, causal mask 뒤 row softmax, 출력은 `PV`다. 미래 token의 K/V를 바꿔도 이전 위치 출력이 변하지 않아야 한다. 이 반례는 mask 방향과 broadcast 오류를 즉시 잡는다.
 
@@ -132,7 +137,7 @@ KV latent projection과 token selector가 무엇을 저장하고 버리며 어�
 
 ### MLA·DSA
 
-MLA는 KV 표현을 낮은 차원의 latent로 압축하고 필요한 성분을 복원하여 cache와 bandwidth를 줄인다. DSA류 sparse attention은 모든 key를 보지 않고 선택한다. FLOP 절감만 볼 수 없다. selector의 학습 신호, 선택 index, load balance, backward 경로가 새로운 상태가 된다.
+GQA가 여러 조사관에게 도서관을 공동으로 쓰게 해 서가 수를 줄였다면, **MLA(Multi-Head Latent Attention)**는 아예 도서관 서가에 두꺼운 원본 책(`K`, `V`)을 꽂아 두는 대신 핵심만 추린 얇은 **압축 요약 카드(저차원 잠재 벡터, latent)**만 보관해 두고 조사관이 읽을 때 필요한 항목으로 펼쳐 복원함으로써 KV 캐시 용량과 메모리 전송량을 한층 더 줄인다. 여기에 **DSA류의 희소 어텐션(sparse attention)**은 지나간 모든 페이지를 다 뒤지지 않고 색인기(indexer)가 골라 준 유망한 몇 페이지만 펼쳐 읽는다. 이때 단순히 “곱셈 횟수(FLOPs)가 줄었다!”고만 좋아할 수는 없다. 어느 페이지를 고를지 판단하는 색인기가 어떤 학습 신호를 받는지, 골라낸 페이지 번호표(선택 index), 특정 구역으로의 쏠림, 그리고 끊어진 선택 경계를 넘어 역전파가 어떻게 흐르는지가 모두 새로 관리해야 할 시스템 상태가 되기 때문이다.
 
 **MLA의 두 key 성분.** DeepSeek 계열 MLA는 hidden state에서 compressed KV latent `c_KV∈R^{r_kv}`를 만들고, positional 관계를 위한 작은 RoPE key 성분을 분리한다. head별 non-positional key와 value는 latent에서 projection된다. cache가 latent와 RoPE component만 저장할 수 있다면 일반 K/V의 `H_kvD` 대신 대략 `r_kv+d_rope` 폭을 저장한다. 그러나 projection을 언제 흡수하고 어느 kernel이 compressed cache를 직접 읽는지 맞아야 이론적 절감이 현실이 된다.
 
@@ -168,9 +173,9 @@ quadratic score matrix 대신 scan state를 갱신하는 구조의 함수, memor
 
 ### Gated DeltaNet
 
-선형 recurrent attention은 과거 모든 token의 score matrix 대신 state를 순차 갱신한다. gate와 decay가 무엇을 보존하고 지울지 결정한다. 긴 sequence에서 메모리를 줄이지만 state reset, chunk boundary, scan 병렬화, resume가 attention mask와 같은 의미를 가져야 한다.
+문장이 수만 토큰으로 길어질 때 지나간 모든 단어를 일일이 돌아보는 `[T, T]` 점수표 대신, 한 장짜리 **기억 칠판(상태 행렬 `S_t`)**을 들고 다니며 새 단어가 들어올 때마다 칠판을 조금씩 고쳐 쓰는 방식이 선형 순환 어텐션(linear recurrent attention)이다. 이때 게이트와 감쇠율(decay)이 옛 기억 중 무엇을 남기고 무엇을 지울지 조절한다. 아무리 긴 문장이 들어와도 칠판 크기가 일정해 메모리가 크게 절약되지만, 문서가 바뀔 때 칠판 지우기(state reset), 긴 문장을 토막 내 병렬로 스캔(chunk scan)할 때의 경계 처리, 그리고 체크포인트 복구가 일반 어텐션의 마스크 규칙과 정확히 같은 뜻을 유지해야 한다.
 
-**Delta rule의 직관.** 단순 선형 attention state가 key/value outer product를 계속 더하면 같은 key에 새 value가 와도 과거 기록이 남는다. delta update는 현재 state가 key `k_t`에서 예측하는 값 `S_{t-1}k_t`와 새 `v_t`의 오차를 계산해 그 방향만 고친다. 개념적으로 `S_t=α_tS_{t-1}+β_t(v_t-S_{t-1}k_t)k_tᵀ`이고 output은 `q_tᵀS_t`다. `α`는 과거 decay, `β`는 write strength다. 실제 구현의 normalization과 orientation은 source shape에 맞춰 읽는다.
+**Delta rule의 직관.** 만약 칠판에 새 메모가 들어올 때마다 옛 글씨 위에 무조건 덧쓰기만 하면(단순 외적 누적), 같은 주제(`k_t`)에 대해 정정된 새 정보(`v_t`)가 들어와도 옛날 기억이 겹쳐 남아 글씨가 뭉개진다. **델타 규칙(Delta rule)**은 훨씬 영리하게 칠판을 관리한다. 먼저 지금 내 칠판에 적힌 지식만으로 해당 주제에 대해 예상되는 값(`S_{t-1}k_t`)을 읽어 본 뒤, 새로 들어온 실제 값 `v_t`와의 **차이(오차 `v_t - S_{t-1}k_t`)만큼만** 골라 고쳐 적는 것이다. 수식으로 쓰면 `S_t=α_tS_{t-1}+β_t(v_t-S_{t-1}k_t)k_tᵀ`이고 읽을 때의 출력은 `q_tᵀS_t`가 된다. 여기서 `α`는 옛 글씨를 얼마나 흐리게 지울지 정하는 감쇠 계수이고, `β`는 새 수정 사항을 얼마나 진하게 적어 넣을지 정하는 쓰기 강도다. 실제 코드에서의 정규화와 행렬 방향은 고정 소스의 텐서 모양에 맞추어 확인한다.
 
 `α=1,β=0`이면 state는 쓰지 않고 유지된다. `α=0`이면 이전 기억이 지워진다. `β`가 너무 크고 key norm이 제어되지 않으면 update가 진동하거나 폭주할 수 있다. q/k normalization, gate parameterization, recurrent accumulation dtype가 수치 안정성의 일부다.
 

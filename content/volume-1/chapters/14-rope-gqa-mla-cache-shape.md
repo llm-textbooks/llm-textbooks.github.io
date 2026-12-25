@@ -1,14 +1,25 @@
 # 14장. RoPE·GQA·MLA가 cache shape를 바꾸는 법
 
-긴 문맥에서 메모리가 갑자기 모자라거나 첫 prefill은 맞는데 decode부터 답이 갈릴 때 사람들은 흔히 “KV cache 문제”라고 말한다. 그러나 이 표현에는 서로 다른 세 질문이 뭉쳐 있다. token은 어떤 논리 위치를 갖는가. 그 위치를 반영한 K와 V는 어떤 feature shape로 저장되는가. 그 logical row는 어느 physical page와 slot에 기록되는가. 셋 중 하나만 틀려도 shape는 멀쩡한데 내용이 틀릴 수 있다.
+> **이 장의 킥** — 서빙 현장에서 말하는 “KV 캐시 크기”는 단 하나의 숫자가 아니다. `RoPE`는 벡터 폭을 늘리지 않고 2차원 바늘 쌍을 시계바늘처럼 회전시켜 상대 거리를 새기고, `GQA`는 보관용 바인더(`KV head`) 수를 줄이며, `MLA`는 아예 `K·V`를 얇은 핵심 요약본(`latent`)과 별도 위치 도장(`rotary key`)으로 압축해 저장 모양과 프리픽스 재사용 조건 자체를 뿌리부터 바꿔 놓는다.
+>
+> - **왜 읽는가:** `prefill` 첫 글자는 맞는데 `decode` 두 번째 글자부터 답이 틀어지거나, `TP`를 2배로 늘렸는데도 `KV cache` 메모리가 절반으로 줄지 않고, `RoPE` 장문 확장 옵션을 바꾼 롤링 배포 중에 프리픽스 캐시 히트가 조용히 오답을 만드는 사건을 정확한 바이트·세대(generation) 원장으로 해결해 준다.
+> - **읽기 가이드:** **꼭 읽을 때** — 모델 설정 파일(`config.json`)만으로 실제 GPU당 캐시 용량 하한을 계산하거나, `RoPE`/`mRoPE`·슬라이딩 윈도우·`MLA` 모델의 긴 문맥 메모리 및 정합성 문제를 디버깅할 때 · **건너뛰어도 될 때** — 캐시 텐서의 모양과 바이트 계산이 이미 손에 익었고 어텐션 뒷단의 `MLP`·`MoE`·`GDN/SSM` 연산 병목이 궁금하다면 15장으로 바로 넘어가도 좋다.
 
-12장에서 Q·K·V와 query head/KV head의 좌표를 만들었고, 13장에서 score·mask·softmax·PV가 그 좌표를 소비하는 법을 보았다. 이 장은 그 사이에 시간축을 넣는다. RoPE는 Q와 K가 위치 차이를 표현하도록 회전한다. GQA와 MQA는 여러 query head가 더 적은 KV head를 공유하게 해 저장 shape를 줄인다. MLA는 K/V의 비위치 성분을 저차원 latent로 압축하고 위치 성분을 별도로 다루므로 단순히 “KV head가 하나”라고 설명할 수 없다.
+긴 문맥 요청에서 갑자기 메모리가 바닥나거나 첫 `prefill`은 맞는데 이어지는 `decode`부터 답이 이상하게 갈라질 때, 사람들은 흔히 “KV 캐시 문제”라고 뭉뚱그려 말한다. 그러나 그 한마디 속에는 사실 완전히 다른 세 가지 질문이 뒤엉켜 있다.
+1. **시간 좌표:** 지금 이 토큰은 문장 속에서 몇 번째 **논리적 위치(`logical position`)**에 서 있는가?
+2. **저장 모양:** 그 위치 정보를 반영한 `K`와 `V`(또는 압축 상태)는 **어떤 모양(`feature shape`)과 자료형**으로 빚어지는가?
+3. **물리 주소:** 그렇게 빚어진 한 줄의 데이터는 실제 GPU 메모리 블록의 **어느 페이지·어느 슬롯(`physical page & slot`)**에 꽂히는가?
+이 셋 중 단 하나만 어긋나도 텐서 크기 검사는 멀쩡히 통과한 채 저장된 내용물의 의미만 조용히 뒤틀린다.
 
-독자가 장을 마칠 때는 `max_model_len` 하나로 cache 용량을 말하지 않아야 한다. layer family, logical committed length, physical resident rows, KV 또는 latent width, storage dtype, quant scale, page metadata, rank ownership을 한 원장에 적어야 한다. cache policy와 eviction·분산 전송은 33~39장에서 확대한다. 여기서는 model이 요구하는 shape와 position invariant를 정확히 만든다.
+12장에서 `Q·K·V`와 질문 헤드/보관 헤드의 좌표를 세웠고, 13장에서 점수·마스크·소프트맥스가 그 좌표를 읽는 법을 보았다. 이 장은 그 한가운데에 **시간과 공간의 압축 규칙**을 끼워 넣는다. `RoPE`는 벡터에 숫자를 더하는 대신 `Q`와 `K`를 각도만큼 회전시켜 두 토큰 사이의 거리 차이가 내적 점수에 자연스럽게 드러나게 만든다. `GQA`와 `MQA`는 여러 질문 헤드가 소수의 `KV head`를 공유하게 해 저장 부피를 줄인다. 나아가 `MLA`(Multi-head Latent Attention)는 `K·V`의 내용 성분을 저차원 잠재 벡터(`latent`)로 꾹 눌러 압축하고 위치 회전 성분만 따로 떼어 보관하므로, 단순히 “KV 헤드가 1개인 모델”이라고 설명하면 계산식이 완전히 틀어진다.
+
+이 장을 마칠 때쯤이면 `max_model_len` 숫자 하나만으로 캐시 용량을 어림잡지 않게 될 것이다. 레이어 종류(전역/슬라이딩/순환), 논리적으로 확정된 길이(`committed length`), 물리적으로 상주하는 행 수(`resident rows`), `KV` 또는 `latent` 폭, 저장 자료형과 양자화 스케일, 페이지 여백(`slack`), GPU별 복제(`TP ownership`)를 한 장의 회계 원장에 정확히 적어 넣을 수 있기 때문이다. 캐시 축출(eviction)과 계층 이동·분산 전송 정책은 33–39장에서 본격적으로 확장하고, 여기서는 모델 구조가 요구하는 저장 모양과 위치 불변식을 단단히 고정한다.
 
 소유 경계를 먼저 고정하자. 이 장은 RoPE·GQA·MLA가 **무엇을 저장해야 하는지**를 정한다. 33장은 그 logical component를 byte와 capacity로 환산하고, 36장은 full·sliding·recurrent group이 그 state를 어느 physical address에 놓고 언제 재사용하는지를 소유한다. 뒤의 두 장이 같은 shape 이름을 다시 쓰더라도 질문은 계산과 주소 수명으로 바뀐다.
 
 ## 14.1 RoPE는 위치를 더하지 않고 2차원 쌍을 회전한다
+
+9장에서 잠깐 맛보았듯, `RoPE`(Rotary Position Embedding)의 가장 우아한 점은 토큰 벡터에 별도의 위치 벡터를 덧셈으로 섞어 원래 의미 값을 흐리지 않는다는 것이다. 대신 `Q`와 `K` 헤드 벡터 안의 숫자들을 두 개씩 짝지어 2차원 평면 위의 시계바늘로 만든 뒤, **토큰의 위치 `p`에 비례하는 각도 `θ`만큼 시계바늘을 돌려 버린다.** 두 시계바늘을 각각 위치만큼 돌린 뒤 내적(방향 유사도)을 구하면, 각자의 절대 위치는 상쇄되고 **“두 바늘 사이의 벌어진 각도 차이(상대 거리)”**만 깔끔하게 남기 때문이다.
 
 head vector의 두 성분 `(x0,x1)`을 각도 θ만큼 회전하면 다음과 같다.
 
@@ -51,13 +62,13 @@ off-by-one 오류가 prefill 마지막 position을 4로 만들거나 첫 decode�
 
 ### chunked prefill은 호출 횟수가 position을 reset하지 않는다
 
-8-token prompt를 3,3,2 token chunk로 처리한다고 하자. 첫 chunk position은 0~2, 둘째는 3~5, 셋째는 6~7이어야 한다. 각 forward의 local row index 0,1,2를 position으로 쓰면 chunk boundary마다 RoPE가 reset된다. tensor shape와 causal mask는 정상이고 cache row 수도 8이지만 cached K의 회전이 틀린다.
+8-token prompt를 3,3,2 token chunk로 처리한다고 하자. 첫 chunk position은 0–2, 둘째는 3–5, 셋째는 6–7이어야 한다. 각 forward의 local row index 0,1,2를 position으로 쓰면 chunk boundary마다 RoPE가 reset된다. tensor shape와 causal mask는 정상이고 cache row 수도 8이지만 cached K의 회전이 틀린다.
 
 ledger에는 `logical_start`, `query_length`, `committed_before`, `positions`, `write_slots`, `committed_after`를 둔다. 둘째 chunk라면 `committed_before=3`, positions `[3,4,5]`, successful commit 뒤 6이다. 실패하거나 취소되면 committed length가 부분 update와 어떤 transaction contract를 갖는지 확인한다. 단순히 allocated rows 수를 logical committed length로 쓰면 rollback에서 어긋난다.
 
 ### speculative decoding은 scheduled와 accepted position을 분리한다
 
-position 20에서 draft가 token 네 개를 제안해 20~23을 검증했지만 앞 두 개만 accept했다고 하자. 다음 committed position은 22다. 검증용 temporary K/V 네 row를 모두 permanent cache length로 세면 rejected token 두 개가 ghost state가 된다. 구현은 rollback하거나 accepted prefix만 commit하거나 별도 staging buffer를 사용할 수 있다.
+position 20에서 draft가 token 네 개를 제안해 20–23을 검증했지만 앞 두 개만 accept했다고 하자. 다음 committed position은 22다. 검증용 temporary K/V 네 row를 모두 permanent cache length로 세면 rejected token 두 개가 ghost state가 된다. 구현은 rollback하거나 accepted prefix만 commit하거나 별도 staging buffer를 사용할 수 있다.
 
 원장에는 proposed, executed, accepted, committed token count를 나눈다. allocator가 네 slot을 예약했다가 두 slot을 free해도 logical length가 24에 남아 있으면 틀리고, logical length는 22인데 stale page-table entry가 read set에 남아도 틀린다. 다음 decode의 position, mask KV length, physical read slots가 모두 accepted count에 합의해야 한다.
 
@@ -81,7 +92,7 @@ scaling 설정이 바뀌면 같은 position의 cos/sin과 회전된 K가 바뀐�
 
 multi-head attention에서 query head 수 `Hq`와 KV head 수 `Hkv`가 같으면 MHA다. GQA는 `Hkv < Hq`이고 여러 query head가 한 KV head를 공유한다. MQA는 흔히 `Hkv=1`인 극단이다. query head h가 읽는 KV head는 균등 group일 때 `floor(h / (Hq/Hkv))`로 매핑할 수 있다. 구현은 repeat view, broadcast 또는 kernel 내부 mapping으로 표현한다.
 
-`Hq=8`, `Hkv=2`라면 query 0~3은 KV head 0, query 4~7은 KV head 1을 읽는다. K/V를 물리적으로 네 번 repeat하면 attention input은 MHA 같은 shape로 보이지만 cache는 원본 두 KV head만 저장하면 된다. optimized backend는 repeat tensor를 materialize하지 않고 head mapping으로 읽는다. profiler에서 repeat kernel이 없다고 GQA가 적용되지 않았다고 판단하면 안 된다.
+`Hq=8`, `Hkv=2`라면 query 0–3은 KV head 0, query 4–7은 KV head 1을 읽는다. K/V를 물리적으로 네 번 repeat하면 attention input은 MHA 같은 shape로 보이지만 cache는 원본 두 KV head만 저장하면 된다. optimized backend는 repeat tensor를 materialize하지 않고 head mapping으로 읽는다. profiler에서 repeat kernel이 없다고 GQA가 적용되지 않았다고 판단하면 안 된다.
 
 ### dense KV byte 하한을 계산한다
 
@@ -101,9 +112,9 @@ TP=4이고 Hkv=8이면 rank마다 KV head 두 개를 shard할 수 있다. rank l
 
 replication factor `R`을 쓰면 cluster data는 `dense_global_bytes × R`로 볼 수 있다. 여기서 R은 무조건 TP가 아니다. Hkv와 TP의 gcd/grouping, backend 구현에 따라 달라진다. rank-local byte를 계산하려면 각 rank의 `local_Hkv`와 replica group을 source에서 읽는다. 옵션 `tensor_parallel_size`를 늘리면 weight는 줄어도 KV가 같은 비율로 줄지 않을 수 있다.
 
-vLLM의 Qwen attention construction과 KV head partition은 [Qwen2 attention](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/model_executor/models/qwen2.py#L111-L235), Qwen3 layer는 [Qwen3 decoder](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/model_executor/models/qwen3.py#L173-L263)에서 출발한다.
+vLLM의 Qwen attention construction과 KV head partition은 [`Qwen3Attention`](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/model_executor/models/qwen3.py#L128-L221), Qwen3 layer는 [Qwen3 decoder](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/model_executor/models/qwen3.py#L231-L315)에서 출발한다.
 
-SGLang의 대응 경계는 [Qwen3 attention/layer](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/models/qwen3.py#L180-L434)다. line span은 fixed revision symbol과 함께 검산한다.
+SGLang의 대응 경계는 [Qwen3 attention/layer](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/models/qwen3.py#L431-L721)다. line span은 fixed revision symbol과 함께 검산한다.
 
 ### quantized cache는 data 이외에 scale과 metadata를 가진다
 
@@ -113,7 +124,9 @@ K와 V가 서로 다른 scale을 쓰는지, scale이 layer와 head마다 있는�
 
 ## 14.4 MLA는 K/V head를 공유하는 대신 latent와 위치 성분을 저장한다
 
-MLA를 “더 강한 MQA”라고 부르면 중요한 구조를 잃는다. DeepSeek 계열 MLA의 기준 그림에서는 input hidden에서 compressed KV latent `c_KV`를 만들고, 이를 나중에 key의 non-positional component와 value에 필요한 representation으로 사용한다. key의 rotary positional component `k_R`은 별도로 만든다. query도 non-positional `q_C`와 rotary `q_R`로 나뉜다. cache는 full per-head K/V 대신 compressed latent와 shared positional component를 저장할 수 있다.
+`MLA`(Multi-head Latent Attention)를 단순히 “`MQA`보다 조금 더 아끼는 버전”이라고 부르면 핵심 설계를 놓치게 된다. 비유하자면 `GQA`/`MQA`가 원본 참고 바인더 권수를 줄여 여러 조사관이 돌려 보는 방식이라면, `MLA`는 **두꺼운 바인더 내용 전체를 한 줄짜리 고밀도 암호 요약 카드(`compressed KV latent`, `c_KV`)로 압축해 서랍에 넣어 두고, 위치 시계바늘 도장(`rotary key`, `k_R`)만 요약 카드 옆에 따로 떼어 붙여 두는 방식**이다. 왜 위치 도장을 따로 떼어 둘까? 요약 카드를 다시 원래 헤드 크기로 펼치는 행렬 곱셈과 `RoPE` 회전이 뒤섞이면 매번 과거 전체 요약을 무겁게 펼쳐야 하지만, 위치가 없는 순수 내용 요약(`c_KV`)과 위치 회전 조각(`k_R`)을 분리해 두면 복원 가중치를 질문(`query`) 쪽으로 미리 흡수(`weight absorption`)해 과거 캐시를 통째로 펼치지 않고도 점수를 계산할 길이 열리기 때문이다.
+
+DeepSeek 계열 MLA의 기준 그림에서는 input hidden에서 compressed KV latent `c_KV`를 만들고, 이를 나중에 key의 non-positional component와 value에 필요한 representation으로 사용한다. key의 rotary positional component `k_R`은 별도로 만든다. query도 non-positional `q_C`와 rotary `q_R`로 나뉜다. cache는 full per-head K/V 대신 compressed latent와 shared positional component를 저장할 수 있다.
 
 Transformers DeepSeek V3 config의 [kv_lora_rank와 RoPE head dimension](https://github.com/huggingface/transformers/blob/550d7b3834670483a4df436541272c055dc364bf/src/transformers/models/deepseek_v3/configuration_deepseek_v3.py#L70-L126), attention의 [compressed KV projection](https://github.com/huggingface/transformers/blob/550d7b3834670483a4df436541272c055dc364bf/src/transformers/models/deepseek_v3/modeling_deepseek_v3.py#L362-L422),
 
@@ -169,13 +182,13 @@ sequence length](https://github.com/huggingface/transformers/blob/550d7b38346704
 
 ## 14.6 logical append는 page write·read metadata로 번역된다
 
-수학에서는 새 K/V를 sequence 축 뒤에 붙인다고 말한다. serving engine은 매 step tensor를 concat하면 복사와 fragmentation이 커지므로 고정 크기 block/page를 할당하고 logical token을 physical slot에 쓴다. block size가 16이면 logical positions 0~15가 한 block에 들어갈 수 있지만 prefix sharing과 eviction 때문에 block ID는 연속일 필요가 없다.
+수학에서는 새 K/V를 sequence 축 뒤에 붙인다고 말한다. serving engine은 매 step tensor를 concat하면 복사와 fragmentation이 커지므로 고정 크기 block/page를 할당하고 logical token을 physical slot에 쓴다. block size가 16이면 logical positions 0–15가 한 block에 들어갈 수 있지만 prefix sharing과 eviction 때문에 block ID는 연속일 필요가 없다.
 
 write metadata는 새 token row마다 destination slot을 정한다. read metadata는 request별 block table, context length, last-page valid count로 과거 K/V를 모은다. logical order는 block table 순서와 slot offset으로 복원된다. physical memory 주소 순서가 sequence order라고 가정하지 않는다.
 
-vLLM의 paged cache 관리와 runner input은 [KV cache manager](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/v1/core/kv_cache_manager.py#L1-L220)와 [GPU model runner](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/v1/worker/gpu_model_runner.py#L1-L260)에서 owner를 찾는다.
+vLLM의 paged cache 관리와 runner input은 [KV cache manager](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/v1/core/kv_cache_manager.py#L1-L280)와 [GPU model runner](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/v1/worker/gpu/model_runner.py#L1-L260)에서 owner를 찾는다.
 
-정확한 write kernel은 selected attention backend로 더 내려가야 한다. SGLang의 radix/pool 구조는 [token-to-KV pool](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/mem_cache/memory_pool.py#L1-L260)과 model runner metadata를 연결한다.
+정확한 write kernel은 selected attention backend로 더 내려가야 한다. SGLang의 radix/pool 구조는 [token-to-KV pool](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/mem_cache/memory_pool.py#L1-L498)과 model runner metadata를 연결한다.
 
 ### prefix sharing은 logical owner가 둘이고 physical data가 하나다
 
@@ -262,7 +275,7 @@ token 좌표, multimodal axes, cache update index와 physical slot을 섞지 않
 Hkv·Dh 또는 Rkv·Dr와 scale granularity를 보존한다. Lifetime 열은 allocated, written, committed,
 shareable, reclaimable을 generation과 event로 잇는다.
 
-이 장이 답한 것은 model shape 계약이다. 33~39장은 이 계약을 받아 block allocation, prefix identity, eviction, CPU/NVMe 계층, LMCache·Mooncake와 P/D 전송에서 state가 어떻게 이동하는지 다룬다. 그때도 RoPE가 적용된 K와 logical position, MLA latent/rotary component, recurrent state를 모두 “KV bytes”라는 한 상자로 뭉개지 않는다.
+이 장이 답한 것은 model shape 계약이다. 33–39장은 이 계약을 받아 block allocation, prefix identity, eviction, CPU/NVMe 계층, LMCache·Mooncake와 P/D 전송에서 state가 어떻게 이동하는지 다룬다. 그때도 RoPE가 적용된 K와 logical position, MLA latent/rotary component, recurrent state를 모두 “KV bytes”라는 한 상자로 뭉개지 않는다.
 
 고정 source를 다시 찾을 때는 Transformers [Cache.update와 layer dispatch](https://github.com/huggingface/transformers/blob/550d7b3834670483a4df436541272c055dc364bf/src/transformers/cache_utils.py#L1262-L1600), [QuantizedCache](https://github.com/huggingface/transformers/blob/550d7b3834670483a4df436541272c055dc364bf/src/transformers/cache_utils.py#L1877-L1939), DeepSeek MLA [attention
 
@@ -344,7 +357,7 @@ text token 두 개, 2×2 image grid 네 개, 뒤 text token 세 개를 단순 fi
 
 image resize나 patch merge가 달라 grid가 2×2 대신 1×4가 되면 placeholder token 수는 같아도 H/W 좌표가 다르다. token IDs만 비교해서는 찾지 못한다. vision embedding이 같아도 mRoPE부터 layer output이 갈릴 수 있다. 반대로 prefill부터 vision embedding이 다르면 position보다 processor/model input을 먼저 조사한다.
 
-decode step에서 image grid를 다시 전달하지 않는 구현은 saved delta/state에 의존할 수 있다. request migration이나 P/D 분리에서 KV만 옮기고 delta를 빼면 destination decode가 잘못된 position을 만든다. transfer manifest에 model-specific auxiliary state가 포함되는지 60~65장 P/D 경로와 연결한다.
+decode step에서 image grid를 다시 전달하지 않는 구현은 saved delta/state에 의존할 수 있다. request migration이나 P/D 분리에서 KV만 옮기고 delta를 빼면 destination decode가 잘못된 position을 만든다. transfer manifest에 model-specific auxiliary state가 포함되는지 60–65장 P/D 경로와 연결한다.
 
 **사례 G: source에서 option→effective cache shape를 따라간다**
 
@@ -394,7 +407,7 @@ model 사례 판정은 Gemma local/global layer별 resident length와 Qwen multi
 
 운영 판정은 position off-by-one, rotation layout, TP replication, prefix identity, speculative rollback, MLA fallback incident마다 증상→관측→분기→원인→검증을 닫아야 한다. dashboard 숫자 하나로 원인을 확정하면 미통과다. cache data를 실행 허가 없이 덤프하거나 사용자 입력을 노출하는 절차도 미통과다.
 
-이 원장을 통과하면 독자는 cache를 단순 메모리 절약 장치로 보지 않는다. position semantics를 다음 step으로 운반하고, model architecture의 head/latent/state shape를 물리 tier에 보존하며, scheduler의 commit/rollback과 allocator의 lifetime을 연결하는 시스템으로 본다. 이 관점이 있어야 33~39장의 eviction·reuse·offload·분산 cache를 정확히 읽을 수 있다.
+이 원장을 통과하면 독자는 cache를 단순 메모리 절약 장치로 보지 않는다. position semantics를 다음 step으로 운반하고, model architecture의 head/latent/state shape를 물리 tier에 보존하며, scheduler의 commit/rollback과 allocator의 lifetime을 연결하는 시스템으로 본다. 이 관점이 있어야 33–39장의 eviction·reuse·offload·분산 cache를 정확히 읽을 수 있다.
 
 ## 14.10 종합 사건: 32K에서만 느리고 두 번째 decode부터 간헐 오답이다
 
@@ -432,7 +445,7 @@ block size control은 logical values가 같은지 먼저 본다. 16에서는 맞
 
 배포가 TP=4였다고 해서 변경 전후 local KV mapping이 같다고 보장할 수 없다. backend upgrade가 local head layout이나 cache ABI를 바꿀 수 있다. model의 Hkv와 TP를 적고 rank별 local head와 replica group을 복원한다. 각 global KV head가 어느 rank storage에 있는지 표를 만든다.
 
-rank 0~3의 replicated K가 write 직후 같아야 하는 설계인데 한 rank만 scale이 다르면 그 rank에서 attention output이 갈리고 collective 뒤 모두에게 퍼질 수 있다. 반대로 shard여야 할 head가 중복 mapping되면 일부 query group이 잘못된 K/V를 읽는다. global head order로 재조립한 digest를 reference와 비교한다.
+rank 0–3의 replicated K가 write 직후 같아야 하는 설계인데 한 rank만 scale이 다르면 그 rank에서 attention output이 갈리고 collective 뒤 모두에게 퍼질 수 있다. 반대로 shard여야 할 head가 중복 mapping되면 일부 query group이 잘못된 K/V를 읽는다. global head order로 재조립한 digest를 reference와 비교한다.
 
 TP=1 control이 맞고 TP=4만 틀리면 replication/shard/backend parallel path 가능성이 커진다. 그러나 TP 변경은 batch capacity와 scheduler shape도 바꾸므로 performance 비교에는 동일 token composition을 고정한다. correctness의 teacher-forced fixture와 서비스 latency experiment를 분리한다.
 
@@ -496,7 +509,7 @@ attention output이 residual width로 돌아온 뒤에는 10장의 checkpoint로
 
 ### 독자가 다음 장에서 유지할 세 개의 질문
 
-33~39장의 cache policy를 읽을 때 첫 질문은 “무엇을 저장했는가”다. dense rotated K/V인지, quantized data와 scale인지, MLA latent와 rotary component인지, hybrid recurrent state인지 답한다. 둘째는 “누가 언제까지 소유하는가”다. request 전용인지 prefix 공유인지, prefill node에서 decode node로 이동하는지, window 밖에서 reclaim 가능한지 적는다.
+33–39장의 cache policy를 읽을 때 첫 질문은 “무엇을 저장했는가”다. dense rotated K/V인지, quantized data와 scale인지, MLA latent와 rotary component인지, hybrid recurrent state인지 답한다. 둘째는 “누가 언제까지 소유하는가”다. request 전용인지 prefix 공유인지, prefill node에서 decode node로 이동하는지, window 밖에서 reclaim 가능한지 적는다.
 
 셋째는 “어떤 identity가 같아야 재사용 가능한가”다. token prefix만으로 끝나지 않고 model/adapter, processor, logical positions와 RoPE/mRoPE config, dtype/scale, layer state contract, tenant policy를 포함한다. 이 세 질문이 닫히지 않으면 hit율, offload bandwidth, eviction 정책을 최적화해도 saved work의 의미를 알 수 없다.
 
@@ -542,7 +555,7 @@ factor도 가질 수 있다. Transformers의
 validation은 factor뿐 아니라 original maximum과 beta 경계를 소비한다.
 
 vLLM의
-[`get_rope`](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/model_executor/layers/rotary_embedding/__init__.py#L33-L101)는
+[`get_rope`](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/model_executor/layers/rotary_embedding/__init__.py#L30-L83)는
 normalized `rope_type`을 읽고, linear·dynamic·yarn 등의 concrete class로 분기한다. Parser가 dict를
 받았다는 사실에서 kernel-compatible cos/sin까지 건너뛰지 않는다.
 
@@ -591,15 +604,15 @@ MLA가 token·layer마다 latent 512와 shared rotary 64만 저장하면 다음�
 FP8로 저장하거나 scale을 추가하면 분모가 달라진다.
 
 SGLang의 고정 source는 이 저장 표현을 직접 드러낸다.
-[`DeepseekV2AttentionMLA`](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/models/deepseek_v2.py#L1708-L1925)는
+[`DeepseekV2AttentionMLA`](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/models/deepseek_v2.py#L2428-L2683)는
 `kv_lora_rank + qk_rope_head_dim` 폭의 cache-facing representation을 만들고, forward 경로의
 
-[`latent_cache` pack`](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/models/deepseek_v2.py#L2234-L2253)은
+[`latent_cache` pack`](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/models/deepseek_v2.py#L2805-L2819)은
 앞 slice에 non-positional latent, 뒤 slice에 rotary key component를 둔다.
 
-Page-major layout의
-[`mla_entry_bytes`](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/mem_cache/layout/page_major.py#L112-L119)는
-layer 수, cache dimension과 item size를 곱해 한 physical token slot의 byte를 계산한다.
+메모리 풀 계층으로 통합된
+[`MLATokenToKVPool`](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/mem_cache/memory_pool.py#L5240-L5350)은
+layer 수, `kv_lora_rank + qk_rope_head_dim` 폭과 item size를 곱해 한 physical token slot의 byte와 page-major 버퍼 모양을 결정한다.
 
 이 source walk에서 중요한 mutation은 `latent_cache[..., :Rkv]`와 `[..., Rkv:]`의 slice boundary다.
 Model config, projection output, cache spec, page view와 attention backend가 모두 같은 Rkv·Dr에
@@ -611,7 +624,7 @@ producer generation이 들어간다.
 
 기준 경로는 compressed `kv_a`를 normalize한 뒤 `kv_b_proj`로 per-head non-positional K와 V를
 만들 수 있다. vLLM 고정 source의
-[`DeepseekV2Attention.forward`](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/model_executor/models/deepseek_v2.py#L568-L615)는
+[`DeepseekV2Attention.forward`](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/model_executor/models/deepseek_v2.py#L594-L638)는
 
 Q를 non-positional/rotary로 나누고, `kv_a_proj_with_mqa`, normalization, `kv_b_proj`, rotary 적용 뒤
 K/V를 attention에 전달한다. 이는 계산 의미를 확인하는 좋은 기준이지만 optimized serving backend가

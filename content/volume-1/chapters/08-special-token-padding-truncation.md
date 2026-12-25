@@ -1,10 +1,15 @@
 # 8장. special token, padding과 truncation의 함정
 
-7장에서 채팅 템플릿은 role과 tool, reasoning, multimodal 자리를 모델이 읽을 문자열로 직렬화했다. 그러나 그 문자열이 곧 model input은 아니다. tokenizer는 delimiter와 BOS·EOS 같은 표지를 정수 ID로 바꾸고, 서로 길이가 다른 요청은 padding으로 한 tensor에 놓이며, context 상한을 넘는 입력은 truncation을 거친다. 이 세 단계는 모양만 다듬는 후처리가 아니라 모델이 실제로 보는 token과 position을 정한다.
+> **이 장의 킥** — 혼자 보낼 때는 멀쩡하던 질문이 다른 길이의 요청과 한 배치로 묶이자마자 첫 글자부터 달라지는 까닭은 대개 커널 부동소수점 오차가 아니라, 패딩 방향·어텐션 마스크·위치 번호·마지막 유효 토큰 선택 행(row) 중 하나가 빈칸(`PAD`)을 실제 문맥이나 출력 자리로 착각했기 때문이다.
+>
+> - **왜 읽는가:** 특수 토큰 추가 뒤 터지는 GPU 인덱스 오류, `PAD=EOS` 공유로 인한 마스크 모호성, 무심코 켠 자동 잘라 내기(`auto-truncate`)가 시스템 지시문과 도구 스키마 절반을 조용히 날려 버리는 운영 사고를 입구에서 차단해 준다.
+> - **읽기 가이드:** **꼭 읽을 때** — 단독 실행과 배치 실행의 결과가 다르거나, 특수 토큰 추가·문맥 길이 초과 절단·빈 문자열 응답 문제를 디버깅할 때 · **건너뛰어도 될 때** — 입력 토큰 ID와 위치 배열이 이미 완벽히 검증되었고 이제 이 정수가 모델 가중치 행과 위치 벡터로 바뀌는 첫 신경망 연산을 보고 싶다면 9장으로 넘어가도 된다.
 
-이 장의 중심 질문은 **“tokenizer가 만든 ID 배열이 어떻게 의미를 잃지 않은 model input이 되는가?”**다. 답을 얻기 위해 special token을 특수한 문자열이 아니라 tokenizer·model config·embedding·generation 사이의 ID 계약으로 본다. padding은 빈칸 채우기가 아니라 attention과 position의 유효 영역을 표시하는 일로, truncation은 배열 길이 자르기가 아니라 protocol의 어떤 부분을 포기할지 결정하는 정책으로 읽는다.
+7장에서 채팅 템플릿은 역할(role)과 도구(tool), 추론 구간, 멀티모달 자리를 모델이 읽을 문자열로 직렬화했다. 그러나 그 문자열이 곧바로 GPU에 올라가는 최종 입력은 아니다. 토크나이저는 문장 시작(**BOS**, Beginning of Sequence)과 끝(**EOS**, End of Sequence) 같은 특수 표지를 정수 ID로 바꾸고, 길이가 서로 다른 여러 요청을 한 직사각형 텐서에 나란히 담으려고 빈칸 채우기(**padding**)를 넣으며, 모델이 감당할 수 있는 최대 문맥 길이를 넘긴 입력은 잘라 내기(**truncation**)를 거친다. 이 세 단계는 겉모양만 다듬는 사소한 후처리가 아니라 모델이 실제로 바라보는 토큰과 위치 번호를 결정하는 핵심 공정이다.
 
-고정 source는 Transformers 5.15.1 commit `550d7b3`, vLLM 0.27.1 commit `6e448d0`, SGLang 0.5.18 commit `71de97b`, llama.cpp commit `bb4caa7`이다. 이 장은 source에서 상태·분기·오류 경계를 복원하지만 model이나 server를 실행하지 않는다. 성능 수치나 특정 model의 출력 결과를 주장하지 않는다.
+이 장의 중심 질문은 **“토크나이저가 만든 ID 배열이 어떻게 원래 의미를 잃지 않고 정확한 모델 입력 텐서가 되는가?”**다. 이를 이해하기 위해 특수 토큰(**special token**)을 단순한 특수 문자열이 아니라 토크나이저·모델 설정·임베딩 표·생성 루프 네 부품이 똑같은 번호로 약속한 **ID 계약**으로 읽는다. 또한 패딩은 그저 빈칸을 메우는 일이 아니라 어텐션과 위치 번호에서 ‘진짜 글자가 있는 유효 구간’을 가리키는 좌석표 작성으로, 잘라 내기는 무조건 배열 끝을 싹둑 자르는 일이 아니라 대화 문법을 깨뜨리지 않으면서 무엇을 먼저 포기할지 정하는 편집 정책으로 살펴본다.
+
+고정 source는 Transformers 5.15.1 commit `550d7b3`, vLLM 0.36.0 commit `770a0d5`, SGLang 1.0.1 commit `48602b7`, llama.cpp commit `bb4caa7`이다. 이 장은 source에서 상태·분기·오류 경계를 복원하지만 model이나 server를 실행하지 않는다. 성능 수치나 특정 model의 출력 결과를 주장하지 않는다.
 
 6장은 문자열을 token 경계로 나누는 원리를 설명했고 7장은 구조화 messages를 prompt protocol로 바꾸었다. 이 장은 그 출력에 special ID, padding, truncation을 적용해 최종 `[B,S]` 입력을 만든다. 9장은 여기서 만들어진 ID와 position을 embedding으로 바꾸고, 10장은 마지막 hidden state가 logits가 되는 과정을 이어받는다.
 
@@ -12,7 +17,7 @@
 
 한 요청을 단독으로 보냈을 때는 정상인데 길이가 다른 요청과 batch로 묶었더니 첫 token부터 달라진다고 하자. model weight, prompt text, sampling 설정은 같다. 운영자는 scheduler나 floating-point reduction을 의심하기 쉽다. 그러나 먼저 보아야 할 것은 batch의 `input_ids`, `attention_mask`, `position_ids`와 마지막 유효 token 위치다.
 
-길이 5와 길이 8인 두 sequence를 폭 8에 맞추는 방법은 두 가지다. 오른쪽 padding은 짧은 sequence 뒤에 PAD 세 개를 붙인다.
+길이 5칸짜리 짧은 열차와 길이 8칸짜리 긴 열차를 똑같이 8칸짜리 승강장 틀에 맞추어 세우는 방법은 두 가지다. **오른쪽 패딩(right padding)**은 짧은 요청의 뒤쪽에 빈 상자(`PAD`, 아래 그림의 `P`) 세 칸을 붙인다. 함께 따라붙는 **어텐션 마스크(`attention_mask`)**는 어느 칸이 실제 글자(`1`)이고 어느 칸이 투명 인간처럼 무시해야 할 빈칸(`0`)인지를 알려 주는 좌석표다.
 
 ```text
 request A ids : [a0 a1 a2 a3 a4 P  P  P ]
@@ -71,7 +76,7 @@ Transformers generation은 input IDs가 없을 때 BOS를 이용해 시작 배�
 
 EOS(end of sequence)는 generation stopping criterion에서 사용된다. 그러나 prompt history 안에 과거 turn 종료 marker로 EOS-like token이 있을 수 있고, 여러 EOS ID를 허용하는 config도 있다. `input_ids`에 EOS가 있다는 사실과 새로 생성된 token이 EOS라는 사실을 구분해야 한다.
 
-vLLM의 `SamplingParams`는 engine이 primary EOS를 설정하고 generation config의 추가 EOS ID를 stop set에 합칠 수 있다. 고정 source의 [`update_from_generation_config`](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/sampling_params.py#L649-L683)는 primary EOS와 additional IDs를 다루는 상태 변화를 보여 준다. `ignore_eos`나 stop token 설정이 있다면 실제 종료 집합은 tokenizer field 하나보다 넓거나 좁을 수 있다.
+vLLM의 `SamplingParams`는 engine이 primary EOS를 설정하고 generation config의 추가 EOS ID를 stop set에 합칠 수 있다. 고정 source의 [`update_from_generation_config`](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/sampling_params.py#L821-L856)는 primary EOS와 additional IDs를 다루는 상태 변화를 보여 준다. `ignore_eos`나 stop token 설정이 있다면 실제 종료 집합은 tokenizer field 하나보다 넓거나 좁을 수 있다.
 
 EOS가 선택되면 finished sequence의 이후 batch step을 어떻게 채울지도 필요하다. Transformers generation loop는 unfinished mask를 갱신하고 finished row에 PAD를 쓸 수 있다. [`generation loop의 PAD/EOS 처리`](https://github.com/huggingface/transformers/blob/550d7b3834670483a4df436541272c055dc364bf/src/transformers/generation/utils.py#L2826-L2935)는 stop criterion과 output fill이 연결되는 좌표다. EOS와 PAD가 같더라도 “종료 사건”과 “tensor를 채우는 값”의 의미는 구별한다.
 
@@ -197,7 +202,7 @@ server option이 “자동 잘라내기 허용”을 켠다고 하자. 입력 �
 역할별 고정 좌표와 판정 범위는 다음과 같다.
 
 - SGLang scheduler source에는 `allow_auto_truncate`와 untruncated fill IDs를 소비하는 경계가 있다.
-- 고정 source의 [`scheduler.py` request preparation 구간](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/managers/scheduler.py#L2580-L2625)과 [untruncated IDs·matched prefix를 다루는 구간](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/managers/scheduler.py#L2680-L2720)을 함께 읽으면 truncation이 cache/scheduler state와 만나는 지점을 찾을 수 있다.
+- 고정 source의 [`scheduler.py` request preparation 구간](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/managers/scheduler.py#L4177-L4250)과 [untruncated IDs·matched prefix를 다루는 구간](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/managers/scheduler.py#L4425-L4475)을 함께 읽으면 truncation이 cache/scheduler state와 만나는 지점을 찾을 수 있다.
 
 exact behavior는 surrounding function과 request type을 확인해야 한다.
 
@@ -275,15 +280,15 @@ token을 추가하는 순간에는 tokenizer와 model이 서로 다른 객체임
 
 vLLM을 Transformers와 비교할 때 가장 흔한 오해는 GPU batch라면 반드시 `[batch, max_len]` 모양의 PAD-filled input이 존재할 것이라는 가정이다. continuous batching engine은 서로 다른 길이의 sequence가 가진 logical token block과 scheduler metadata를 묶어 실행할 수 있다. kernel 내부의 block/table layout과 API에서 보이는 padding side는 같은 개념이 아니다. 따라서 batch-only divergence를 조사할 때 먼저 실제 engine이 dense padding을 만들었는지 확인해야 한다.
 
-OpenAI-compatible chat request에는 tokenizer와 출력 표현을 바꾸는 option이 함께 들어온다. [`ChatCompletionRequest의 관련 필드`](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/entrypoints/openai/chat_completion/protocol.py#L274-L328)는 `skip_special_tokens`, prompt truncation, 허용 token ID, special-token 추가 같은 요청 표면을 정의한다. 이 필드가 존재한다는 사실보다 중요한 질문은 어느 것이 prompt compiler에 전달되고 어느 것이 sampling/output processor에 전달되는가다.
+OpenAI-compatible chat request에는 tokenizer와 출력 표현을 바꾸는 option이 함께 들어온다. [`ChatCompletionRequest의 관련 필드`](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/entrypoints/openai/chat_completion/protocol.py#L323-L380)는 `skip_special_tokens`, prompt truncation, 허용 token ID, special-token 추가 같은 요청 표면을 정의한다. 이 필드가 존재한다는 사실보다 중요한 질문은 어느 것이 prompt compiler에 전달되고 어느 것이 sampling/output processor에 전달되는가다.
 
-예를 들어 prompt truncation은 text를 보기 좋게 자르는 formatter option이 아니다. request가 tokenizer 단계에서 몇 ID까지 남길지를 제한하여 cache key, prefill work, usage count를 동시에 바꾼다. [`API utility의 길이 제한 경로`](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/entrypoints/serve/utils/api_utils.py#L176-L179)는 명시된 truncate limit이 허용 범위를 넘는지 검사한다. limit이 유효하다는 것과 system/tool grammar를 보존한다는 것은 다른 보장이다. 전자는 숫자 validation이고 후자는 application policy다.
+예를 들어 prompt truncation은 text를 보기 좋게 자르는 formatter option이 아니다. request가 tokenizer 단계에서 몇 ID까지 남길지를 제한하여 cache key, prefill work, usage count를 동시에 바꾼다. [`API utility의 길이 제한 경로`](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/entrypoints/serve/utils/api_utils.py#L237-L240)는 명시된 truncate limit이 허용 범위를 넘는지 검사한다. limit이 유효하다는 것과 system/tool grammar를 보존한다는 것은 다른 보장이다. 전자는 숫자 validation이고 후자는 application policy다.
 
-`allowed_token_ids`도 special token 문제를 우회하는 만능 열쇠가 아니다. [`SamplingParams 검증`](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/sampling_params.py#L861-L883)은 전달된 ID 집합을 validation하고 logits processing에 사용할 상태로 만든다. tokenizer에 없는 ID의 의미를 창조하거나 model embedding을 resize하지 않는다. vocabulary 범위와 model artifact가 먼저 일치해야 그 위에서 sampling constraint가 의미를 갖는다.
+`allowed_token_ids`도 special token 문제를 우회하는 만능 열쇠가 아니다. [`SamplingParams 검증`](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/sampling_params.py#L1212-L1241)은 전달된 ID 집합을 validation하고 logits processing에 사용할 상태로 만든다. tokenizer에 없는 ID의 의미를 창조하거나 model embedding을 resize하지 않는다. vocabulary 범위와 model artifact가 먼저 일치해야 그 위에서 sampling constraint가 의미를 갖는다.
 
-EOS 처리도 request 입력을 그대로 보존하는 수동적 과정이 아니다. [`SamplingParams의 종료 상태 갱신`](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/sampling_params.py#L649-L683)은 model/tokenizer에서 온 EOS 정보를 internal stop-token set과 연결한다. 그래서 장애 bundle에는 사용자가 보낸 JSON만 저장해서는 부족하다. validation과 generation-config merge 뒤의 effective EOS set, `ignore_eos`, stop IDs를 함께 남겨야 한다.
+EOS 처리도 request 입력을 그대로 보존하는 수동적 과정이 아니다. [`SamplingParams의 종료 상태 갱신`](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/sampling_params.py#L821-L856)은 model/tokenizer에서 온 EOS 정보를 internal stop-token set과 연결한다. 그래서 장애 bundle에는 사용자가 보낸 JSON만 저장해서는 부족하다. validation과 generation-config merge 뒤의 effective EOS set, `ignore_eos`, stop IDs를 함께 남겨야 한다.
 
-출력에서는 [`skip_special_tokens와 공백 보존 필드`](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/sampling_params.py#L295-L297)가 detokenization 표현을 바꾼다. 이 option을 토글해 답변 text가 달라졌다고 logits가 달라졌다고 말할 수 없다. raw output token IDs가 동일한지 먼저 비교하고, 동일하다면 차이는 decode layer에 있다. 반대로 IDs부터 다르면 prompt IDs, sampling state, scheduler 실행을 위로 거슬러 올라간다.
+출력에서는 [`skip_special_tokens와 공백 보존 필드`](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/sampling_params.py#L392-L394)가 detokenization 표현을 바꾼다. 이 option을 토글해 답변 text가 달라졌다고 logits가 달라졌다고 말할 수 없다. raw output token IDs가 동일한지 먼저 비교하고, 동일하다면 차이는 decode layer에 있다. 반대로 IDs부터 다르면 prompt IDs, sampling state, scheduler 실행을 위로 거슬러 올라간다.
 
 vLLM 검증의 핵심 fixture는 padding side를 무작정 바꾸는 것이 아니라 request isolation이다. 짧은 prompt A를 단독으로 실행한 trace와, 훨씬 긴 prompt B와 같은 scheduler window에 들어간 A의 trace를 비교한다. A의 final prompt IDs, computed-token count, first-step selected logits identity, output IDs가 같다면 dense-padding 가설은 약해진다. 다르면 prefix cache hit, multimodal placeholder, speculative path, sampling seed 등 scheduler가 공유하거나 변형한 상태를 차례로 좁힌다.
 
@@ -291,19 +296,19 @@ vLLM 검증의 핵심 fixture는 padding side를 무작정 바꾸는 것이 아�
 
 SGLang은 long-input 처리와 cache-aware scheduling을 함께 읽어야 한다. tokenizer manager에서 입력을 만들고 scheduler가 prefix/cache 상태를 계산하며 detokenizer manager가 incremental output을 조립한다. “자동 truncation을 켰다”는 한 문장만으로는 어느 시점의 어느 배열이 잘렸는지 알 수 없다.
 
-요청 표면의 `allow_auto_truncate`는 [`tokenizer manager의 요청 전달 경로`](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/managers/tokenizer_manager.py#L1207-L1228)를 거쳐 실제 입력 처리 정책이 된다. [`long input utility`](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/managers/utils.py#L194-L207)는 길이 초과 때 허용 여부에 따라 오류 또는 절단을 선택한다. 이 분기는 availability와 semantic integrity 사이의 정책 결정이다.
+요청 표면의 `allow_auto_truncate`는 [`tokenizer manager의 요청 전달 경로`](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/managers/tokenizer_manager.py#L2131-L2146)를 거쳐 실제 입력 처리 정책이 된다. [`long input utility`](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/managers/utils.py#L412-L429)는 길이 초과 때 허용 여부에 따라 오류 또는 절단을 선택한다. 이 분기는 availability와 semantic integrity 사이의 정책 결정이다.
 
 자동 절단이 서비스 성공률을 높일 수는 있다. 그러나 가장 오래된 token을 버리는 행위가 system policy, few-shot delimiter, tool call의 여는 marker를 제거하면 정상 HTTP 응답이 더 위험한 오답을 만든다. 그러므로 production default를 정할 때는 “긴 요청을 거부하면 UX가 나쁘다”와 “조용히 의미를 바꾸면 audit가 불가능하다”를 함께 평가해야 한다. 대화 요약이나 구조 단위 제거가 가능한 application compiler가 engine의 blind truncation보다 먼저 개입하는 편이 대개 낫다.
 
-scheduler는 실행용으로 축약된 sequence만 보고 끝나지 않을 수 있다. [`Req의 전체·절단 전 ID 상태`](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/managers/schedule_batch.py#L831-L869)와 [`full untruncated IDs 유지 경로`](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/managers/schedule_batch.py#L1269-L1303)를 읽으면 cache와 grammar 같은 후속 기능 때문에 원본 identity가 왜 필요한지 보인다.
+scheduler는 실행용으로 축약된 sequence만 보고 끝나지 않을 수 있다. [`Req의 전체·절단 전 ID 상태`](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/managers/req.py#L348-L394)와 [`full untruncated IDs 유지 경로`](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/managers/req.py#L1125-L1159)를 읽으면 cache와 grammar 같은 후속 기능 때문에 원본 identity가 왜 필요한지 보인다.
 
 debugger는 `origin_input_ids`, 실행 시점 IDs, cache prefix 이후 남은 IDs를 섞지 않아야 한다.
 
-EOS 판정은 scheduler request 상태에 붙는다. [`EOS match 경로`](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/managers/schedule_batch.py#L1500-L1501)처럼 작은 비교도 어떤 EOS 집합과 어떤 token을 비교하는지 주변 상태를 읽어야 의미가 드러난다. 추가 special EOS, stop IDs, grammar termination이 서로 다른 finish reason으로 합쳐질 수 있으므로 단일 boolean만 로그에 남기면 원인을 잃는다.
+EOS 판정은 scheduler request 상태에 붙는다. [`EOS match 경로`](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/managers/req.py#L1321-L1322)처럼 작은 비교도 어떤 EOS 집합과 어떤 token을 비교하는지 주변 상태를 읽어야 의미가 드러난다. 추가 special EOS, stop IDs, grammar termination이 서로 다른 finish reason으로 합쳐질 수 있으므로 단일 boolean만 로그에 남기면 원인을 잃는다.
 
-detokenization은 batch 안에서도 option별로 실행군을 나눌 수 있다. [`detokenizer manager의 grouping`](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/managers/detokenizer_manager.py#L233-L280)은 skip-special과 space cleanup 같은 설정이 같은 요청을 묶어 decode하는 조건임을 보여 준다.
+detokenization은 batch 안에서도 option별로 실행군을 나눌 수 있다. [`detokenizer manager의 grouping`](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/managers/detokenizer_manager.py#L218-L265)은 skip-special과 space cleanup 같은 설정이 같은 요청을 묶어 decode하는 조건임을 보여 준다.
 
-[`incremental decode 경로`](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/managers/detokenizer_manager.py#L328-L355)는 streaming text가 전체 ID 배열의 단순한 매 step decode가 아닌 이유를 드러낸다.
+[`incremental decode 경로`](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/managers/detokenizer_manager.py#L333-L347)는 streaming text가 전체 ID 배열의 단순한 매 step decode가 아닌 이유를 드러낸다.
 
 따라서 SGLang에서 “마지막 글자가 사라졌다”는 신고를 받으면 sampling부터 의심하지 않는다. raw IDs가 존재하는지, decode window와 read offset이 어디인지, unfinished byte가 보류됐는지, special skipping group이 맞는지 확인한다. raw IDs가 없다면 scheduler/stop으로, IDs는 있는데 text만 없다면 detokenizer state로 조사 범위를 좁힐 수 있다.
 
@@ -355,7 +360,7 @@ vLLM이나 SGLang에서 dense PAD tensor가 관측되지 않으면 같은 처방
 
 관측된 prompt가 context limit을 넘었고 auto truncation이 켜져 있다. 서버는 200을 반환했지만 model은 존재하지 않는 tool name을 호출하거나 JSON 중간에서 일반 문장을 생성한다. 단순 token tail을 보면 출력 문제처럼 보일 수 있다. compiler trace를 복원하면 tool schema의 여는 부분이나 이전 tool result의 role marker가 잘린 채 closing marker만 남아 있는 경우가 있다.
 
-재현은 limit보다 2~3 token 작은 fixture에서 시작해 한 token씩 늘린다. 각 단계마다 message와 template segment가 차지한 token span을 표시하고, 잘린 뒤 남은 atom의 완전성을 검사한다. system block, tool declaration, assistant tool-call, tool result, generation suffix는 내부 일부만 남길 수 없는 원자 단위로 취급한다. multimodal이면 placeholder count와 image/video feature count도 함께 assert한다.
+재현은 limit보다 2–3 token 작은 fixture에서 시작해 한 token씩 늘린다. 각 단계마다 message와 template segment가 차지한 token span을 표시하고, 잘린 뒤 남은 atom의 완전성을 검사한다. system block, tool declaration, assistant tool-call, tool result, generation suffix는 내부 일부만 남길 수 없는 원자 단위로 취급한다. multimodal이면 placeholder count와 image/video feature count도 함께 assert한다.
 
 숫자 budget은 다음처럼 역산한다. model context를 `C`, 예약할 generation을 `G`, template와 mandatory system/tool overhead를 `H`, safety margin을 `M`이라 하면 보존 가능한 대화 budget은 `B = C - G - H - M`이다. `H`를 평균값으로 두면 tool schema가 커질 때 다시 넘친다. 실제 요청을 render/tokenize한 값으로 계산하고, 제거 후 다시 render하여 길이를 검증한다. 문자열 글자 수의 비례 추정은 multibyte와 tokenizer merge 때문에 경계에서 실패한다.
 
@@ -588,7 +593,7 @@ artifact에는 원문 전체가 필요하지 않은 경우에도 재현 가능�
 
 ## 8.11 처음 보는 batch 오류를 30분 안에 분류하는 실전 절차
 
-첫 5분에는 재현 조건을 축소한다. 실패 요청 하나와 가장 가까운 성공 요청 하나를 고른다. text, template, tokenizer, sampling을 고정하고 single 실행과 two-row mixed-length batch만 비교한다. 실행이 금지된 정적 조사라면 test fixture와 call path에서 두 shape가 만들어지는 분기를 찾는다. 이 단계에서 GPU kernel을 먼저 바꾸지 않는다. final IDs부터 다르면 6~8장 경계이고, IDs가 같은데 first logits가 다르면 mask·position·row selection 이후다.
+첫 5분에는 재현 조건을 축소한다. 실패 요청 하나와 가장 가까운 성공 요청 하나를 고른다. text, template, tokenizer, sampling을 고정하고 single 실행과 two-row mixed-length batch만 비교한다. 실행이 금지된 정적 조사라면 test fixture와 call path에서 두 shape가 만들어지는 분기를 찾는다. 이 단계에서 GPU kernel을 먼저 바꾸지 않는다. final IDs부터 다르면 6–8장 경계이고, IDs가 같은데 first logits가 다르면 mask·position·row selection 이후다.
 
 다음 5분에는 네 tensor 장부를 채운다. row별 raw length, physical length, `input_ids`, `attention_mask`, `position_ids` 또는 그 생성 규칙, sampler가 읽은 logical row를 기록한다. 배열 전체가 너무 크면 최초·마지막 16개와 digest, min/max, nonzero count를 남긴다. 단, 실패가 경계에 있으므로 suffix를 생략하지 않는다. PAD=EOS인지, left/right인지, explicit mask인지 inferred mask인지도 적는다.
 
@@ -652,8 +657,8 @@ adapter와 quantization도 manifest 열에 들어가지만 8장의 owner로 성�
 
 Transformers의 기준 revision은 `550d7b3834670483a4df436541272c055dc364bf`다. tokenizer side validation, `_pad`, special-token 추가, embedding resize, generation mask와 right-padding 검사를 같은 revision에서 읽었다. 문서 option 설명보다 이 호출 흐름을 우선한 이유는 config 값이 실제 배열과 generation state를 어디서 바꾸는지 고정하기 위해서다.
 
-vLLM의 기준 revision은 `6e448d0ea9bf3d88d898b65449ca6dc2aec170ac`다. OpenAI protocol의 입력 표면, `SamplingParams`의 EOS/출력 상태, prompt length validation을 연결했다. vLLM의 continuous batching을 Transformers식 dense padding과 동일시하지 않았으며, 실제 logical request와 scheduler trace를 확인하도록 범위를 제한했다.
+vLLM의 기준 revision은 `770a0d5eab903ce8c34f7fd24334cb190dabae94`다. OpenAI protocol의 입력 표면, `SamplingParams`의 EOS/출력 상태, prompt length validation을 연결했다. vLLM의 continuous batching을 Transformers식 dense padding과 동일시하지 않았으며, 실제 logical request와 scheduler trace를 확인하도록 범위를 제한했다.
 
-SGLang의 기준 revision은 `71de97b264b04dcd514cf904003028aefe9775c8`다. tokenizer manager와 long-input utility, schedule batch의 원본·실행 IDs와 EOS, detokenizer manager의 grouping/incremental decode를 따라갔다. 자동 truncation이 grammar-aware 보존을 자동 보장한다는 주장은 하지 않았다.
+SGLang의 기준 revision은 `48602b700b00aab999a28a1925c8012bec4c604a`다. tokenizer manager와 long-input utility, schedule batch의 원본·실행 IDs와 EOS, detokenizer manager의 grouping/incremental decode를 따라갔다. 자동 truncation이 grammar-aware 보존을 자동 보장한다는 주장은 하지 않았다.
 
 llama.cpp의 기준 revision은 `bb4caa7540188872173c44d161602d9271386413`다. GGUF metadata key, vocabulary의 BOS/EOS 처리, common tokenize/detokenize helper, saver와 speculative compatibility 경로를 사용했다. 파일/줄 링크는 해당 revision의 의미를 고정하며, 이후 revision에서는 이름과 책임 경계가 이동할 수 있다.

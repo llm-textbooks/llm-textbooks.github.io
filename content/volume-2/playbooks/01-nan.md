@@ -1,5 +1,10 @@
 # Playbook 01. loss NaN
 
+> **이 장의 킥** — 학습 도중 `loss = NaN`이 찍혔을 때 그것은 사고가 시작된 자리가 아니라 이미 온 파이프라인에 불이 번진 뒤의 연기다. 자동 재시작부터 멈춰 문제 배치와 직전 체크포인트를 얼려 두고, `all-reduce`로 오염이 모든 GPU에 퍼지기 직전에 **어느 rank의 어느 층(순전파·손실 분모·역전파·AMP 스케일·옵티마이저)에서 처음으로 유한하지 않은 숫자가 태어났는지** 반씩 쪼개어(이분 탐색) 찾아야 한 번에 고칠 수 있다.
+>
+> - **왜 읽는가:** 문제 배치를 슬쩍 버리거나 `FP32 + 단일 GPU + 커널 끄기`를 한꺼번에 켜서 NaN만 감췄다가 며칠 뒤 다시 터지는 악순환, 그리고 AMP에서 `found_inf` 때문에 옵티마이저 업데이트는 건너뛰었는데 학습률 시계(scheduler)만 혼자 앞으로 가 버리는 2차 사고를 막아 준다.
+> - **읽기 가이드:** **꼭 읽을 때** — 학습 손실이나 기울기 norm에 `NaN`/`Inf`가 뜨거나 AMP loss scale이 계단식으로 추락하며 스텝이 계속 건너뛰어질 때 · **건너뛰어도 될 때** — 숫자가 터지지는 않고 손실 곡선이 수평으로 멈춰 서 있다면 [Playbook 02 학습 정체](02-plateau.md)로 바로 넘어가도 좋다.
+
 ## 실행 순서
 
 ### 격리
@@ -19,7 +24,7 @@
 
 최초 nonfinite를 발견한 worker가 즉시 다음 step으로 넘어가면 원인을 가리키는 상태가 사라질 수 있다. `RunID`, `UpdateID`, `CheckpointID`, global rank, data-parallel rank, microbatch index, sample ID, token 수, valid-label 분모, optimizer step과 accumulation index를 한 묶음으로 고정한다. 모델·optimizer·scheduler·scaler state의 checksum과 RNG state, autocast dtype, TF32 허용 여부, 활성화된 kernel backend도 남긴다. 민감한 원문은 공용 log에 복사하지 말고, 권한이 있는 sample resolver로 조회한다.
 
-rank별로 `loss`, `logits_absmax`, activation finite ratio, gradient finite ratio, pre/post-unscale norm, loss scale, skipped-step flag를 수집한다. 평균만 보지 말고 min/max와 최초 실패 rank를 남긴다. 한 rank의 NaN이 all-reduce 후 전 rank로 퍼지면 집계 후 log만으로는 발원지를 찾을 수 없다. collective 직전에 지역 finite flag를 남겨야 한다.
+rank별로 `loss`, `logits_absmax`, 활성값 유한 비율(activation finite ratio), 기울기 유한 비율(gradient finite ratio), 스케일 해제(unscale) 전후 norm, loss scale, 스텝 건너뛰기 표식(skipped-step flag)을 수집한다. 전체 평균만 보지 말고 최솟값·최댓값과 최초로 깨진 rank 번호를 반드시 남긴다. 잉크 한 방울이 물통 전체를 물들이듯, 한 rank에서 생긴 NaN 하나가 `all-reduce` 통신을 타는 순간 모든 rank의 기울기가 한꺼번에 NaN으로 덮여 버린다. 합산 뒤의 로그만 보면 어디가 발원지인지 영영 찾을 수 없으므로, 집합 통신(collective)에 들어가기 바로 직전에 각 rank의 로컬 유한성 표식을 남겨야 한다.
 
 ### 최초 불일치를 찾는 이분 탐색
 

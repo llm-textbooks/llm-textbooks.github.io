@@ -1,173 +1,192 @@
-# 58장. 주소를 건넸는데 왜 전송되지 않는가: RDMA 등록과 GPU network lifetime
+# 58장. 주소를 건넸는데 왜 전송되지 않는가: RDMA 등록과 GPU 네트워크 수명주기
 
-prefill 서버가 만든 KV cache를 decode 서버로 보내는 장면을 떠올려 보자. 두 서버에는 GPU와 RDMA NIC가 있고, NIXL backend도 정상적으로 초기화됐다. 첫 요청은 성공한다. 그런데 부하가 높아지면 어느 요청은 remote access error로 끝나고, 어느 요청은 전송 완료 뒤에도 이전 token의 KV를 읽는다. 재시작 직후에는 첫 요청만 유난히 느리며, GPU와 NIC가 서로 가까운 슬롯에 있는데도 host pinned memory가 갑자기 늘어난다. 이 네 증상을 모두 “RDMA 문제”라고 부르면 조사할 수 있는 정보가 거의 사라진다.
+> **이 장의 킥** — GPU 메모리 포인터 주소를 상대 서버에 알려 주는 것만으로는 바이트가 한 톨도 건너가지 않는다. 메모리 방을 배정받는 일(`A17`)과 네트워크 카드가 직접 드나들 수 있는 임시 출입증을 발급하는 일(`M17`), 그 출입증을 건너편에 건네는 일(`D17`), 실제 데이터를 실어 나르는 일(`T17`)은 서로 다른 세대 번호로 굴러가며, 전송이 완전히 잠잠해진 뒤 역순으로 출입증을 거두지 않으면 가장 조용하고 위험한 데이터 오염이 터진다.
+>
+> - **왜 읽는가:** 프리필 서버와 디코드 서버 사이에서 KV 캐시를 고속으로 넘길 때 부하만 올라가면 터지는 `remote access error`, 재시작 직후 유독 느린 첫 요청, 이전 요청의 낡은 토큰을 읽는 유령 버그, 알 수 없는 호스트 고정 메모리 폭증을 한 장의 수명주기 원장으로 해결해 준다.
+> - **읽기 가이드:** **꼭 읽을 때** — `GPUDirect RDMA`, `NIXL`, `vLLM`, `SGLang`, `Mooncake` 환경에서 GPU 간 네트워크 전송 지연이나 등록 캐시 고갈, 해제 후 재사용 경합을 뿌리부터 잡고 싶을 때 · **건너뛰어도 될 때** — 단일 통신 그룹 내부에서 여덟 GPU가 다 함께 멈춰 선 집합 통신 타임아웃(`all-reduce hang`) 원인이 당장 급하다면 59장으로 바로 넘어가도 좋다.
 
-이 장은 64 MiB KV buffer 하나를 끝까지 따라간다. allocator가 만든 주소를 A17, memory registration을 M17, peer에게 보낸 descriptor를 D17, 실제 transfer를 T17이라고 부른다. A17이 page-backed range로 존재하고, M17이 그 범위를 transport에 등록하고, D17이 현재 세대의 접근 정보를 안전한 control plane으로 전달하고, T17이 정확한 source와 destination에 submit된다. completion과 quiescence가 확인된 뒤 D17을 폐기하고 M17을 deregister해야 마지막으로 A17을 재사용할 수 있다. 이 순서가 이 장의 문법이다.
+프리필(prefill) 서버가 방금 계산해 낸 따끈따끈한 KV 캐시를 건너편 디코드(decode) 서버로 보내는 장면을 떠올려 보자. 양쪽 서버에는 모두 GPU와 고속 RDMA 네트워크 카드(NIC)가 꽂혀 있고, 전송 미들웨어인 `NIXL` 백엔드도 아무 오류 없이 초기화됐다. 첫 번째 손님 요청은 매끄럽게 성공한다. 그런데 요청이 몰리기 시작하자 이상한 일들이 잇따라 벌어진다. 어떤 요청은 원격 접근 오류(`remote access error`)를 뱉으며 멈추고, 어떤 요청은 전송 완료 신호가 떴는데도 직전 요청이 남긴 옛 토큰의 KV 값을 읽는다. 서버를 재시작한 직후에는 유독 첫 요청만 거북이처럼 느리고, GPU와 네트워크 카드가 가까운 슬롯에 나란히 꽂혀 있는데도 호스트 CPU의 고정 메모리(pinned memory) 사용량이 갑자기 치솟는다. 이 네 가지 증상을 뭉뚱그려 “RDMA 네트워크 문제”라고 부르는 순간, 현장에서 조사할 수 있는 단서는 거의 사라지고 만다.
 
-RDMA, GPUDirect RDMA, NIXL, vLLM, SGLang과 Mooncake는 같은 추상화 층에 있지 않다. verbs는 memory region과 work request의 기본 계약을 제공한다. NVIDIA GPUDirect RDMA 문서는 제3자 device가 GPU memory에 접근할 때의 pinning, BAR mapping과 CUDA ordering 조건을 설명한다. NIXL은 여러 memory/storage backend 위에 descriptor와 transfer API를 둔다. serving framework는 KV layout과 request lifetime을 알고 그 API를 호출한다. 한 층의 성공을 다른 층의 성공으로 확대하지 않는 것이 첫 번째 원칙이다.
+물류 창고의 개인 보관함에 비유하면 구조가 한눈에 들어온다. 창고 관리자에게 17번 보관함을 배정받는 일(메모리 할당, `A17`)은 방의 소유권을 얻는 일이다. 하지만 외부 화물 기사가 관리실을 거치지 않고 그 보관함 문을 직접 열어 짐을 싣고 내리려면, 보안 시스템에 그 방 번호를 등록하고 임시 출입 카드키(메모리 등록과 `lkey`·`rkey`, `M17`)를 따로 발급받아야 한다. 이어 건너편 지점 기사에게 그 카드키 사본과 보관함 칸 안내표를 등기로 보내고(기술자 공개, `D17`), 비로소 화물차가 짐을 옮긴다(실제 전송, `T17`). 만약 화물 기사가 아직 짐을 싣고 있는 도중에 성급하게 카드키를 폐기하고 같은 위치의 보관함을 다음 손님(`A18`)에게 내주면 어떻게 될까? 경비 경보(`remote access error`)가 울리거나, 더 나쁜 경우 다음 손님의 짐이 엉뚱한 트럭에 실려 나가는 대형 사고가 터진다.
 
-## 58.1 96 KiB를 register→descriptor→submit→complete→deregister한다
+이 장은 64 MiB짜리 KV 버퍼(그리고 손검산용 96 KiB 축소 모형) 하나를 탄생부터 소멸까지 끝까지 따라간다. 메모리 할당기가 내준 주소를 `A17`, 네트워크 전송 계층에 올린 메모리 등록을 `M17`, 상대방(peer)에게 건넨 접근 명세표(기술자, descriptor)를 `D17`, 실제 데이터 이동 작업을 `T17`이라고 부르자. 먼저 `A17`이 실제 물리 페이지가 뒷받침된 메모리 구간으로 존재하고, `M17`이 그 구간을 전송 계층에 등록하며, `D17`이 현재 세대(generation)의 접근 권한 정보를 안전한 제어 평면(control plane)으로 전달하고, `T17`이 정확한 출발지와 목적지 범위로 제출(submit)된다. 전송 완료와 진행 중이던 작업이 완전히 잠잠해진 상태(정적 상태, quiescence)까지 확인한 뒤에야 `D17`을 폐기(revoke)하고 `M17`을 등록 해제(deregister)할 수 있으며, 맨 마지막에야 비로소 `A17` 공간을 다음 요청에 재사용할 수 있다. 이 엄격한 순서가 이 장을 관통하는 문법이다.
 
-대표 fixture는 32 KiB 세 range, 합계 96 KiB다. 세 range를 각각 GPU allocation generation에 묶어 register하고, lkey/rkey와 NIXL descriptor generation을 만들고, 하나의 transfer로 submit한 뒤 completion을 확인하고, ACK 이후 descriptor revoke와 deregister를 수행한다. 주소가 같아도 generation이 다르면 다른 권한이다. 기존 64 MiB 예제는 pool 압력을 보는 stress reference로 남기고 수명 설명의 기준은 이 96 KiB fixture로 통일한다.
+또한 `RDMA`, `GPUDirect RDMA`, `NIXL`, 그리고 서빙 엔진인 `vLLM`, `SGLang`, `Mooncake`는 모두 같은 추상화 층위에 놓여 있지 않다. 가장 바닥의 `verbs` 계층은 메모리 영역(Memory Region, MR)과 작업 요청(Work Request, WR)의 기본 계약을 제공한다. 그 위의 NVIDIA `GPUDirect RDMA` 공식 문서는 제3자 PCIe 장치가 GPU 메모리에 직접 접근할 때 필요한 페이지 고정(pinning), `BAR` 주소 매핑, CUDA 메모리 순서 보장(ordering) 조건을 규정한다. `NIXL`은 여러 메모리·스토리지 백엔드 위에 통합된 명세표(descriptor)와 전송 API를 얹어 주며, 맨 위의 서빙 프레임워크는 모델의 KV 캐시 구조와 손님 요청의 수명을 알고 그 API를 호출한다. 어느 한 층에서 성공했다는 신호를 다른 층까지 모두 성공했다는 보증서로 부풀리지 않는 것이 첫 번째 원칙이다.
 
-### 58.1.1 `RDMA error`는 결론이 아니라 마지막 표지다
+## 58.1 96 KiB 모형으로 등록 → 명세표 → 제출 → 완료 → 등록 해제까지 밟아 본다
 
-오류 문자열부터 고치려 들면 driver, cable, firewall과 framework option을 한꺼번에 바꾸게 된다. 먼저 실패 요청의 세대 원장을 만든다. allocation A17의 base address, length, memory type과 allocator owner를 적는다. registration M17의 protection domain 또는 backend identity, access flags, local key와 remote key의 비식별 digest, 등록 시각과 state를 적는다. descriptor D17이 어느 peer에게 언제 publish됐는지, peer cache generation과 revoke 여부를 적는다. transfer T17은 source/destination descriptor, operation, submit handle, completion status와 마지막 progress 시각을 가진다.
+이 장의 대표 수명주기 모형은 32 KiB짜리 구간 세 개를 합친 총 96 KiB 버퍼다. 세 구간을 각각 GPU 메모리 할당 세대에 묶어 등록(`register`)하고, 로컬 열쇠(`lkey`)·원격 열쇠(`rkey`)와 `NIXL` 명세표 세대를 만든 뒤, 하나의 전송 작업으로 제출(`submit`)해 완료(`completion`)를 확인하고, 상대방의 수신 확인(`ACK`) 이후 명세표 회수(`revoke`)와 등록 해제(`deregister`)를 차례로 수행한다. 메모리 주소 숫자가 어제와 똑같더라도 세대 번호가 달라지면 전혀 다른 출입 권한이다. 앞서 언급한 64 MiB 예제는 메모리 풀(pool) 용량 압박을 계산하는 부하 기준점(stress reference)으로 함께 활용하고, 정밀한 수명주기 추적은 이 96 KiB 모형을 기준으로 통일한다.
 
-이 원장에서 첫 모순을 찾는다. M17이 A17의 64 MiB 전체가 아니라 32 MiB만 포함할 수 있다. D17이 이미 폐기된 M16의 remote key를 담을 수 있다. T17이 submit된 뒤 request timeout handler가 M17을 먼저 deregister할 수 있다. completion은 성공했지만 decode stream이 NIC write와 GPU read 사이의 필요한 ordering을 닫지 않았을 수 있다. 같은 `remote access error`나 wrong answer라도 처음 달라진 칸은 전혀 다르다.
+### 58.1.1 `RDMA error`는 원인 결론이 아니라 맨 끝에 찍힌 경고등이다
 
-관측 시각도 구분한다. `register_memory`가 반환된 시각, descriptor를 control plane에 보낸 시각, transfer submit가 반환된 시각, backend가 terminal status를 보고한 시각, remote application이 KV를 읽어도 된다고 선언한 시각은 하나가 아니다. 장애 보고서에는 가장 늦게 보인 오류만 아니라 가장 먼저 모순된 generation과 edge를 쓴다.
+화면에 찍힌 오류 문자열 하나만 보고 성급하게 고치려 들면 드라이버, 광케이블, 방화벽 설정과 서빙 프레임워크 옵션을 한꺼번에 뒤흔들게 된다. 그 대신 먼저 실패한 요청의 **세대 원장(generation ledger)**부터 한 줄로 펼친다.
+- **할당(`A17`)**: 시작 주소(base address), 길이, 메모리 종류(VRAM인지 DRAM인지), 할당 주체(owner)를 적는다.
+- **등록(`M17`)**: 보호 도메인(Protection Domain, PD)이나 백엔드 신원, 허용된 접근 권한 플래그, 로컬·원격 열쇠의 비식별 요약 해시, 등록 시각과 현재 상태를 적는다.
+- **명세표(`D17`)**: 어느 상대방에게 언제 공개(publish)됐는지, 상대방 캐시 세대 번호와 권한 회수 여부를 적는다.
+- **전송(`T17`)**: 출발지·목적지 명세표, 연산 종류(읽기·쓰기), 제출 핸들, 완료 상태와 마지막 전진(progress) 시각을 적는다.
 
-### 58.1.2 64 MiB fixture는 pool 압력용 참고 실험이다
+이 네 칸짜리 원장을 나란히 놓고 **가장 먼저 앞뒤가 안 맞는 첫 모순**을 찾는다. `M17`이 `A17`의 64 MiB 전체가 아니라 앞쪽 32 MiB만 등록했을 수도 있다. `D17`이 이미 폐기된 옛 `M16`의 원격 열쇠(`rkey`)를 담고 있었을 수도 있다. `T17`이 막 제출된 직후 요청 타임아웃 처리기가 성급하게 `M17`을 먼저 등록 해제해 버렸을 수도 있다. 혹은 네트워크 전송 완료까지는 깔끔히 성공했지만, 받는 쪽 디코드 CUDA 스트림이 네트워크 카드의 쓰기 완료와 GPU 커널의 읽기 시작 사이에 꼭 필요한 순서 장벽(ordering)을 닫지 않았을 수도 있다. 겉으로 드러난 마지막 증상은 똑같은 `remote access error`나 엉뚱한 답변 출력이라도, 처음 어긋난 칸은 이처럼 완전히 다르다.
 
-이 장의 payload는 `64 MiB=64×1,048,576=67,108,864 bytes`다. A17은 GPU 0의 연속된 가상 주소 범위를 소유하고 있다고 가정한다. 4 KiB 단위로 단순 환산하면 `67,108,864/4,096=16,384` pages다. NVIDIA GPUDirect RDMA 문서가 registration cache 설명에서 사용하는 64 KiB mapping boundary로 환산하면 `67,108,864/65,536=1,024` boundaries다. 두 숫자를 HCA MR entry 수라고 부르면 안 된다. 하나는 CPU page 크기를 가정한 산술이고 다른 하나는 GPU BAR mapping cache의 정렬 직관이다.
+사건이 일어난 관측 시각도 다섯 마디로 세밀하게 나눈다. ① `register_memory` 호출이 반환된 시각, ② 명세표를 제어 평면에 실어 보낸 시각, ③ 전송 제출 함수가 반환된 시각, ④ 백엔드가 최종 종료 상태를 보고한 시각, ⑤ 원격 애플리케이션이 비로소 KV 캐시를 읽어도 좋다고 선언한 시각은 결코 하나의 시각이 아니다. 장애 보고서에는 맨 마지막에 터진 오류 이름뿐 아니라 가장 먼저 모순이 시작된 세대 번호와 연결 구간을 적어야 한다.
 
-A17의 allocation generation은 주소와 별개다. allocator가 A17을 free한 뒤 같은 virtual address를 새 request에 주면 A18이다. M17은 A17을 등록한 세대이며 같은 address를 재등록한 M18과 다르다. D17은 M17의 접근 정보와 peer-visible layout을 담는다. T17은 D17을 사용한 특정 operation이다. 네 식별자를 분리하면 “pointer가 같으니 같은 buffer”라는 위험한 축약이 사라진다.
+### 58.1.2 64 MiB 실험 모형은 풀 용량 압박을 재는 참고 자다
 
-fixture의 source node P에는 GPU `GPU-P0`, NIC `NIC-P0`, process `prefill-0`이 있다. destination node D에는 GPU `GPU-D0`, NIC `NIC-D0`, process `decode-0`이 있다. 실제 제품 수치나 특정 rack을 암시하지 않는다. 모든 예제는 이 한 buffer와 두 node를 사용하고, shape나 memory kind를 바꿀 때는 명시적으로 새 fixture라고 알린다.
+부하 계산에 쓸 큰 페이로드 크기는 `64 MiB = 64 × 1,048,576 = 67,108,864 bytes`다. `A17`이 0번 GPU의 연속된 가상 주소 구간을 소유하고 있다고 가정하자. 흔한 CPU 기본 페이지 크기인 4 KiB 단위로 단순 환산하면 `67,108,864 / 4,096 = 16,384` 페이지이고, NVIDIA `GPUDirect RDMA` 문서가 등록 캐시를 설명할 때 기준으로 삼는 64 KiB 매핑 경계로 나누면 `67,108,864 / 65,536 = 1,024`개의 경계 조각이 나온다. 주의할 점은 이 두 숫자를 네트워크 카드(HCA) 내부의 메모리 영역(MR) 테이블 항목 개수라고 곧바로 단정해서는 안 된다는 것이다. 하나는 CPU 페이지 크기를 대입한 단순 나눗셈이고, 다른 하나는 GPU `BAR` 매핑 캐시의 정렬 단위를 가늠하는 직관용 숫자다.
 
-### 58.1.3 완료라는 단어를 네 번 나눈다
+`A17`에 붙은 할당 세대 번호는 메모리 주소 값과 완전히 별개다. 메모리 할당기가 `A17`을 해제(`free`)한 직후 똑같은 가상 주소를 다음 손님 요청에 다시 내주면 그것은 이제 `A18`이다. 마찬가지로 `M17`은 `A17`을 등록한 세대이므로 똑같은 주소를 재등록한 `M18`과 다르고, `D17`은 `M17`의 접근 권한과 레이아웃을 담으며, `T17`은 `D17`을 소비하는 특정 전송 연산이다. 이 네 식별자를 또렷이 분리해 두면 “포인터 주소가 같으니 아까 그 버퍼겠지”라는 치명적인 착각이 발붙이지 못한다.
 
-첫째는 host API return이다. 함수가 argument를 검사하고 work를 내부 queue에 넣은 뒤 돌아왔을 수 있다. 둘째는 local submit acceptance다. transport가 work request를 queue에 받아들였지만 NIC가 아직 byte를 읽지 않았을 수 있다. 셋째는 transport completion이다. completion queue나 backend handle이 terminal success 또는 error가 됐다. 넷째는 application readiness다. remote KV consumer가 correct generation을 읽을 수 있도록 protocol ACK와 GPU ordering까지 닫힌 상태다.
+실험 모형의 보내는 노드 `P`에는 GPU `GPU-P0`, 네트워크 카드 `NIC-P0`, 프로세스 `prefill-0`이 있고, 받는 노드 `D`에는 GPU `GPU-D0`, 네트워크 카드 `NIC-D0`, 프로세스 `decode-0`이 있다고 두자. 특정 상용 랙이나 제품 사양을 암시하지 않으며, 모양이나 메모리 종류를 바꿀 때는 새 실험 모형임을 분명히 밝힌다.
 
-어느 completion이 source buffer 재사용을 허용하는지는 operation과 backend 계약에 달려 있다. [고정된 `ibv_post_send` manual](https://github.com/linux-rdma/rdma-core/blob/691953d8d502f54088f776c5ba2aeed0a5ac945d/libibverbs/man/ibv_post_send.3#L14-L158)의 posting과 [`ibv_poll_cq` manual](https://github.com/linux-rdma/rdma-core/blob/691953d8d502f54088f776c5ba2aeed0a5ac945d/libibverbs/man/ibv_poll_cq.3#L14-L76)의 work completion을 먼저 분리한다.
+### 58.1.3 “완료됐다”는 말을 네 단계로 쪼개어 읽는다
 
-RDMA write의 local completion과 remote CPU가 새 data를 처리하기 시작해도 되는 조건을 무비판적으로 같다고 쓰지 않는다. NIXL wrapper의 status 이름도 verbs completion 의미와 동일하다고 추정하지 않는다. 구현 source와 backend 문서가 보장하는 범위까지만 연결하고, application-level ready marker가 있다면 별 edge로 둔다.
+현장에서 흔히 섞어 쓰는 “전송 완료”라는 말은 실제로는 네 번의 서로 다른 사건이다.
+1. **호스트 API 함수 반환**: 함수가 인자만 검사해 내부 대기열에 작업을 밀어 넣고 곧바로 돌아온 시점이다.
+2. **로컬 제출 수락**: 전송 계층이 작업 요청을 큐에 받아들였지만 네트워크 카드는 아직 단 1바이트도 읽지 않았을 수 있는 시점이다.
+3. **전송 계층 완료(transport completion)**: 완료 큐(Completion Queue, CQ)나 백엔드 핸들에 최종 성공 또는 실패가 찍힌 시점이다.
+4. **애플리케이션 소비 준비 완료(application readiness)**: 건너편 KV 소비 커널이 올바른 세대의 데이터를 안전하게 읽을 수 있도록 상위 프로토콜 수신 확인(`ACK`)과 GPU 메모리 순서 보장까지 모두 닫힌 시점이다.
 
-오류와 cancellation에서도 구분은 유지된다. request가 사용자 관점에서 cancelled가 됐어도 T17이 background progress thread에서 살아 있을 수 있다. Python future를 삭제하거나 Go context가 끝났다는 사실이 NIC quiescence를 만들지 않는다. owner 원장은 request terminal과 transport terminal을 각각 보존한다.
+어느 단계의 완료 신호가 떨어져야 출발지 버퍼를 안전하게 재사용할 수 있는지는 연산 종류와 백엔드 계약에 달려 있다. 먼저 [커밋이 고정된 `ibv_post_send` 매뉴얼](https://github.com/linux-rdma/rdma-core/blob/691953d8d502f54088f776c5ba2aeed0a5ac945d/libibverbs/man/ibv_post_send.3#L14-L158)이 정의하는 큐 제출(posting)과 [`ibv_poll_cq` 매뉴얼](https://github.com/linux-rdma/rdma-core/blob/691953d8d502f54088f776c5ba2aeed0a5ac945d/libibverbs/man/ibv_poll_cq.3#L14-L76)이 정의하는 작업 완료(work completion)의 경계부터 명확히 갈라 놓아야 한다.
 
-## 58.2 A17에서 M17까지: memory region은 권한이 붙은 범위다
+보내는 쪽에서 단방향 `RDMA Write`의 로컬 완료가 떴다는 사실과 건너편 서버가 새 데이터를 읽기 시작해도 된다는 조건을 무비판적으로 같다고 적어서는 안 된다. 또한 `NIXL` 래퍼가 돌려주는 상태 이름이 하부 `verbs` 완료 큐의 의미와 100% 똑같다고 넘겨짚지도 않는다. 실제 구현 소스와 백엔드 문서가 보장하는 범위까지만 정확히 잇고, 애플리케이션 수준의 준비 완료 표시(ready marker)가 필요하다면 별도의 확인 구간으로 둔다.
 
-### 58.2.1 allocation과 registration은 다른 소유권이다
+오류 처리와 요청 취소(cancellation) 순간에도 이 구분은 똑같이 유지되어야 한다. 사용자가 창을 닫아 서빙 프레임워크 관점에서는 요청이 ‘취소됨’ 상태가 됐더라도, 백그라운드 전송 스레드와 네트워크 카드에서는 `T17` DMA 작업이 여전히 살아 움직이고 있을 수 있다. 파이썬 `Future` 객체를 지우거나 Go 언어의 `Context`가 만료됐다는 사실이 네트워크 카드의 물리 전송을 마법처럼 즉시 멈춰 주지는(quiescence) 못한다. 따라서 소유권 원장은 요청 종료 시각과 전송 계층 종료 시각을 각각 따로 기록해야 한다.
 
-allocator는 virtual address와 length를 제공하고 그 storage를 누가 free할지 정한다. registration은 transport가 그 범위를 DMA 대상으로 사용할 수 있게 translation과 protection 정보를 만든다. allocation 성공은 registration 성공이 아니고, registration 성공도 allocation owner를 transport에게 넘긴다는 뜻이 아니다. 두 owner가 같은 object에 들어 있어도 state를 분리해야 rollback 순서를 설명할 수 있다.
+## 58.2 A17에서 M17까지: 메모리 영역(MR)은 출입 권한이 붙은 구간이다
 
-[rdma-core의 고정된 `ibv_reg_mr` manual](https://github.com/linux-rdma/rdma-core/blob/691953d8d502f54088f776c5ba2aeed0a5ac945d/libibverbs/man/ibv_reg_mr.3#L26-L175)이 정의하는 일반 계약은 protection domain, address, length와 access flags를 입력으로 받아 memory region을 만든다. 반환된 MR에는 local access에서 쓰는 lkey와 remote RDMA/atomic operation에서 쓰는 rkey가 있다. 여기서 key는 주소를 암호화한 별명이 아니라 특정 registration과 protection context에 묶인 capability다. remote peer는 address만 알아서는 접근할 수 없고 current rkey와 허용된 operation을 함께 가져야 한다.
+### 58.2.1 메모리 할당과 전송 등록은 소유권이 다르다
 
-GPU memory가 등록되는 구체적 경로는 backend와 platform에 따라 다를 수 있다. dma-buf registration, peer-memory module, UCX abstraction 또는 vendor plugin이 verbs 호출을 감출 수 있다. 그래서 application log에 `registered=True`가 있어도 `ibv_reg_mr`을 직접 호출했다고 단정하지 않는다. 하지만 범위, access, backend registration identity와 cleanup handle이 필요하다는 lifetime 질문은 남는다.
+메모리 할당기(allocator)는 가상 주소와 길이를 내주고 그 저장 공간을 언제 누가 해제(`free`)할지 결정한다. 반면 메모리 등록(registration)은 네트워크 전송 계층이 그 주소 구간을 직접 메모리 접근(DMA) 대상으로 삼을 수 있도록 주소 변환표와 보호 권한 정보를 세팅하는 일이다. 방을 배정받았다고 출입증이 자동 발급되는 것이 아니며, 출입증을 발급받았다고 해서 방의 소유권이 경비실(전송 계층)로 넘어가는 것도 아니다. 코드상 한 객체 안에 두 정보가 나란히 들어 있더라도 상태를 분리해 두어야 중간에 실패했을 때 역순으로 되돌리는(rollback) 절차를 정확히 짤 수 있다.
 
-### 58.2.2 lkey와 rkey를 주소처럼 보관하지 않는다
+[`rdma-core`의 고정된 `ibv_reg_mr` 매뉴얼](https://github.com/linux-rdma/rdma-core/blob/691953d8d502f54088f776c5ba2aeed0a5ac945d/libibverbs/man/ibv_reg_mr.3#L26-L175)이 정의하는 기본 계약은 보호 도메인(PD), 시작 주소, 길이, 접근 허용 플래그를 입력받아 메모리 영역(MR)을 만드는 것이다. 생성된 MR에는 내 네트워크 카드가 로컬 메모리를 읽고 쓸 때 제시하는 로컬 열쇠(`lkey`)와, 건너편 서버가 원격 RDMA·원자적 연산을 걸어올 때 제시해야 하는 원격 열쇠(`rkey`)가 들어 있다. 여기서 열쇠(key)는 주소를 살짝 가려 놓은 별명이 아니라 **특정 등록 세대와 보호 문맥에 단단히 묶인 출입 권한증(capability)**이다. 원격 동료는 메모리 주소 숫자만 알아서는 한 바이트도 건드릴 수 없고, 지금 유효한 `rkey`와 허용된 접근 방향 권한을 함께 쥐고 있어야만 문을 열 수 있다.
 
-local scatter/gather element는 보통 local MR의 lkey를 사용한다. remote read/write work request는 remote address와 rkey를 사용한다. 두 key의 방향을 바꾸거나 한쪽만 generation 원장에 넣으면 장애가 모호해진다. source side가 local read만 허용하고 destination side가 remote write를 허용하는지, operation 방향이 pull인지 push인지에 따라 필요한 access가 달라진다.
+물론 GPU 메모리가 실제로 등록되는 밑바탕 경로는 백엔드와 플랫폼에 따라 다양하다. 리눅스 `dma-buf` 기반 등록, `nvidia-peermem` 같은 피어 메모리 모듈, `UCX` 추상화 계층, 혹은 벤더 전용 플러그인이 바닥의 `verbs` 호출을 감싸 숨길 수 있다. 그래서 애플리케이션 로그에 `registered=True` 한 줄이 찍혔다고 해서 반드시 `ibv_reg_mr`을 직접 호출했다고 단정하지는 않는다. 하지만 어떤 추상화 옷을 입었든 **어느 주소 범위를, 어떤 접근 권한으로, 어느 백엔드 등록 신원에 묶었으며, 끝날 때 어떤 정리 핸들로 해제해야 하는가**라는 수명주기 질문은 한 치도 변하지 않는다.
 
-rkey를 장기적인 buffer ID로 쓰지 않는다. deregister 뒤 같은 숫자가 언젠가 재사용될 가능성을 application이 배제할 수 없고, 주소도 allocator가 재사용할 수 있다. 안정적인 identity는 `(process epoch, allocation generation, registration generation, range, peer)`처럼 application이 소유한 세대 tuple이다. rkey는 그 tuple에 속한 민감한 transport capability로 취급한다.
+### 58.2.2 `lkey`와 `rkey`를 영구 주소록처럼 보관하지 않는다
 
-로그와 metric에는 raw rkey나 pointer를 싣지 않는다. 여러 tenant가 공유하는 dashboard에 capability 값이 노출되면 보안 경계가 흐려진다. process-local salt로 만든 digest나 opaque registration ID를 쓰고, 실제 값은 승인된 incident artifact에서만 최소 기간 보존한다. remote descriptor serialization도 인증된 control plane을 통해야 한다.
+내 쪽의 분산·수집 요소(scatter/gather element)는 보통 로컬 MR의 `lkey`를 쓰고, 원격 읽기·쓰기 요청은 상대방의 주소와 `rkey`를 쓴다. 두 열쇠의 방향을 헷갈리거나 한쪽만 세대 원장에 적어 두면 장애 원인이 안개 속에 빠진다. 보내는 쪽이 로컬 읽기만 허용하고 받는 쪽이 원격 쓰기를 허용하는 밀어내기(`push`) 방식인지, 반대로 받는 쪽이 보내는 쪽 메모리를 직접 읽어 가는 끌어오기(`pull`) 방식인지에 따라 요구되는 접근 권한 플래그가 정반대로 달라지기 때문이다.
 
-### 58.2.3 registration 실패는 부분 상태를 남길 수 있다
+무엇보다 `rkey` 숫자를 영구적인 버퍼 식별자(ID)처럼 써서는 절대 안 된다. 등록 해제(`deregister`)를 하고 나면 드라이버나 하드웨어가 언젠가 똑같은 `rkey` 번호를 다른 등록에 재사용할 가능성을 애플리케이션이 배제할 수 없고, 가상 주소 역시 할당기가 곧바로 재사용하기 때문이다. 믿고 기댈 수 있는 안정적인 신원은 `(프로세스 에포크, 할당 세대, 등록 세대, 주소 범위, 대상 동료)`처럼 애플리케이션이 직접 발급하고 통제하는 세대 튜플뿐이며, `rkey`는 그 튜플 안에 잠시 담기는 민감한 일회용 출입증으로 다루어야 한다.
 
-64 MiB 하나를 application이 한 range로 보더라도 middleware가 여러 chunk 또는 여러 backend에 등록할 수 있다. 첫 세 chunk가 성공하고 네 번째가 실패하면 전체 M17은 active가 아니다. 이미 성공한 subset을 rollback하지 않으면 pinned/BAR/HCA resource가 누수된다. 반대로 일부 descriptor를 먼저 peer에 publish했다면 rollback과 동시에 remote cache도 폐기해야 한다.
+따라서 일반 로그나 공용 모니터링 대시보드에는 날것의 `rkey` 값이나 메모리 포인터 주소를 그대로 싣지 않는다. 여러 테넌트가 함께 보는 화면에 출입 권한 값이 노출되면 보안 경계가 허물어진다. 프로세스 내부 솔트(salt)를 섞어 만든 비식별 해시나 불투명한 등록 번호를 로그에 찍고, 원본 값은 승인된 장애 분석 보관소에만 최소 기간 동안 제한해 둔다. 원격 명세표를 직렬화해 건네는 제어 채널 역시 반드시 상호 인증된 통로여야 한다.
 
-state는 `allocating→allocated→registering→active`만으로 충분하지 않다. `rollback_pending`, `deregistering`, `deregister_failed`, `revoking`을 둔다. registering 중 실패하면 성공 subset 목록을 고정하고 각 cleanup 결과를 기록한다. cleanup 하나가 실패했다고 allocator가 A17을 즉시 free하면 transport가 stale mapping을 가진 채 재사용된 storage를 볼 수 있다.
+### 58.2.3 등록 도중 실패하면 어정쩡한 부분 상태가 남을 수 있다
 
-Mooncake의 고정 source는 이런 부분 성공을 구체적으로 보여 준다. 등록 loop가 성공한 base address를 모으고 하나가 실패하면 그 목록을 순회해 unregister한다. 이 구현은 좋은 사례지만 모든 backend가 원자적으로 rollback한다는 증거는 아니다. 독자는 자신이 사용하는 wrapper의 partial failure path를 직접 읽어야 한다.
+애플리케이션 눈에는 64 MiB 버퍼가 매끈한 한 덩어리로 보이더라도, 중간의 미들웨어는 이를 여러 조각(chunk)으로 쪼개거나 여러 백엔드 레일에 나누어 등록할 수 있다. 만약 앞의 세 조각은 등록에 성공했는데 네 번째 조각에서 실패했다면 `M17` 전체는 결코 정상 활성(`active`) 상태가 아니다. 이때 이미 성공해 버린 앞의 세 조각을 깔끔히 되돌려 등록 해제(rollback)하지 않으면 고정 페이지와 `BAR` 매핑, 네트워크 카드 MR 자원이 고스란히 새어 나간다(leak). 더 나아가 일부 조각의 명세표를 성급히 상대방에게 먼저 공개해 버렸다면 로컬 롤백과 동시에 상대방 캐시에서도 즉시 폐기해야 한다.
 
-### 58.2.4 deregister는 free의 부속 호출이 아니다
+그러므로 등록 상태 기계는 `할당 중 → 할당됨 → 등록 중 → 활성`이라는 꽃길 네 단계만으로는 턱없이 부족하다. `롤백 대기(rollback_pending)`, `등록 해제 중(deregistering)`, `등록 해제 실패(deregister_failed)`, `원격 회수 중(revoking)` 상태를 명시적으로 두어야 한다. 등록 도중 실패하면 그 즉시 성공한 부분 목록을 얼려 하나씩 정리 결과를 기록하고, 만약 정리 호출 중 하나라도 실패했다면 할당기가 `A17`을 절대 자유 목록(free list)으로 즉시 돌려보내지 못하게 격리(quarantine)해야 한다. 그렇지 않으면 전송 계층이 낡은 매핑을 아직 쥔 채로 다음 요청이 덮어쓴 메모리를 들여다보는 참사가 벌어진다.
 
-안전한 순서는 새 submit를 막고, M17을 참조하는 T17 계열 handle을 동결하고, 모두 terminal이며 backend가 quiescent인지 확인하고, peer의 D17을 revoke한 뒤, local M17을 deregister하고, 마지막으로 A17을 allocator에 반환하는 것이다. 이 순서에서 free는 가장 마지막이다. destructor가 호출되는 언어 수준 순서가 transport completion 순서를 대신하지 않는다.
+뒤에서 살펴볼 `Mooncake`의 실제 소스 코드는 이 부분 성공 롤백을 아주 교과서적으로 보여 준다. 반복문으로 조각을 등록하며 성공한 시작 주소들을 차곡차곡 모아 두었다가, 도중에 하나라도 실패하면 모아 둔 목록을 순회하며 등록을 해제한다. 물론 한 오픈소스의 훌륭한 구현이 세상의 모든 백엔드가 원자적 롤백을 보장한다는 증거는 아니므로, 현장에서 쓰는 래퍼의 부분 실패 경로를 직접 눈으로 읽고 확인해야 한다.
 
-`ibv_dereg_mr`이 성공하면 해당 MR registration은 끝난다. 그러나 application이 peer descriptor cache를 따로 운영한다면 remote D17의 폐기는 application 책임이다. 반대로 remote cache에서 먼저 지웠다고 local in-flight DMA가 끝난 것도 아니다. control-plane revoke와 data-plane quiescence가 만나야 한다.
+### 58.2.4 등록 해제는 메모리 해제의 곁다리 부속 호출이 아니다
 
-shutdown도 같은 규칙을 따른다. process exit가 곧 모든 peer가 stale descriptor를 버렸다는 뜻은 아니다. process epoch를 descriptor에 넣고 reconnect 뒤 옛 epoch를 reject한다. graceful shutdown에서는 new transfer 금지, drain, revoke, deregister, free 순서를 기록하고, crash recovery에서는 lease/epoch와 remote invalidation policy를 별도로 둔다.
+버퍼 하나를 안전하게 거두어들이는 정석 순서는 다음과 같다.
+1. 해당 버퍼를 향한 새로운 전송 제출을 완전히 차단한다(new submit fence).
+2. `M17`을 참조하고 있는 진행 중 전송(`T17` 계열 핸들)을 모두 동결하고, 전부가 최종 종료 상태에 도달해 백엔드가 완전히 잠잠해졌는지(quiescent) 확인한다.
+3. 상대방 노드가 쥐고 있는 `D17` 명세표를 회수(`revoke`)하고 확인 응답을 받는다.
+4. 내 쪽의 `M17`을 등록 해제(`deregister`)한다.
+5. 맨 마지막으로 `A17` 메모리를 할당기에 반환(`free`)하거나 재사용한다.
 
-## 58.3 GPU memory pinning과 CUDA ordering을 좁게 읽는다
+이 다섯 계단에서 메모리 반환(`free`)은 언제나 **맨 마지막**이다. 프로그래밍 언어의 객체 소멸자(destructor)가 호출되는 순서가 네트워크 카드의 비동기 DMA 완료 순서를 대신해 주지 않는다.
 
-### 58.3.1 GPUDirect RDMA는 GPU P2P의 다른 이름이 아니다
+`ibv_dereg_mr` 호출이 성공하면 로컬 네트워크 카드의 MR 등록은 끝난다. 하지만 우리 애플리케이션이 건너편 서버에 명세표 캐시를 따로 운영하고 있다면 원격지의 `D17`을 지우는 일은 오롯이 애플리케이션의 몫이다. 반대로 원격 캐시에서 먼저 이름을 지웠다고 해서 지금 선로 위를 달리고 있는 로컬 DMA가 즉시 멈춘 것도 아니다. 제어 평면의 권한 회수와 데이터 평면의 전송 정적 상태가 두 손 맞잡고 만나야 비로소 안전한 해제가 완성된다.
 
-GPU P2P는 같은 host의 GPU 사이 peer access와 copy를 포함할 수 있다. GPUDirect RDMA는 제3자 PCIe device인 NIC 등이 GPU memory와 DMA하는 경로다. NIC, GPU, PCIe topology, memory registration, peer-memory 지원과 ordering 조건이 추가된다. 57장의 NVLink adjacency가 좋다는 사실만으로 58장의 NIC path가 direct가 되지는 않는다.
+프로세스 종료(shutdown) 때도 똑같은 규칙이 작동한다. 내 프로세스가 종료됐다고 해서 건너편 동료 서버들이 캐시에 쥐고 있던 옛 명세표를 알아서 즉시 버렸으리라 믿어서는 안 된다. 명세표마다 프로세스 기동 세대 번호(process epoch)를 박아 넣어 재접속 뒤에는 옛 에포크 번호가 찍힌 요청을 가차 없이 거절하게 만든다. 정상 종료 때는 `신규 전송 금지 → 잔여 작업 비우기(drain) → 원격 회수 → 등록 해제 → 메모리 반환` 순서를 밟고, 비정상 강제 종료(crash) 복구 때는 임대 기한(lease)·에포크 울타리와 원격 무효화 정책으로 방어막을 친다.
 
-GPUDirect라는 이름도 end-to-end application zero-copy를 자동 증명하지 않는다. source GPU에서 NIC가 직접 읽었더라도 remote node에서 host staging을 거쳐 destination GPU로 갈 수 있다. control metadata copy가 있다는 사실은 payload bounce와 다르고, payload가 VRAM으로 등록됐다는 사실도 selected rail이 그것을 실제 사용했다는 증거가 아니다.
+## 58.3 GPU 메모리 고정(pinning)과 CUDA 순서를 엄격하게 읽는다
 
-따라서 path 원장은 source memory kind, source DMA path, network transport, destination DMA path와 application copy를 구간별로 기록한다. `VRAM→NIC`, `wire`, `NIC→VRAM`이 모두 관측돼야 full payload direct path라고 말할 수 있다. 하나라도 unknown이면 정확히 그 구간을 unknown으로 남긴다.
+### 58.3.1 GPUDirect RDMA는 단일 서버 내 GPU P2P의 다른 이름이 아니다
 
-### 58.3.2 pinning 비용 때문에 registration cache가 생긴다
+57장에서 다룬 GPU P2P는 주로 한 호스트 서버 안에 꽂힌 GPU들끼리 메모리를 직접 읽고 복사하는 경로를 가리킨다. 반면 `GPUDirect RDMA`는 네트워크 카드(NIC) 같은 제3자 PCIe 장치가 CPU 메모리를 거치지 않고 GPU 메모리와 직접 DMA를 주고받는 경로다. 여기에는 NIC와 GPU의 호환성, 두 장치를 잇는 PCIe 토폴로지, 메모리 등록, 피어 메모리 드라이버 지원, 그리고 CUDA 메모리 순서 조건이 추가로 맞물린다. 57장에서 확인한 GPU끼리의 NVLink 연결이 아무리 쾌적해도 그것만으로 58장의 NIC 네트워크 경로가 자동으로 직통(direct)이 되지는 않는다.
 
-[NVIDIA GPUDirect RDMA 13.3 문서의 registration-cache 절](https://docs.nvidia.com/cuda/gpudirect-rdma/)은 매 transfer 전에 pin하고 완료 직후 unpin하는 가장 단순한 구현이 비용이 클 수 있다고 설명한다. communication middleware는 등록된 region을 cache하고 lazy unpin이나 LRU deregistration으로 반복 비용을 줄인다. GPU 환경에서는 pin 가능한 resource가 더 제한될 수 있어 cache identity와 eviction이 correctness와 capacity 모두에 영향을 준다.
+또한 설정에 `GPUDirect`라는 이름을 켰다고 해서 출발지부터 목적지까지 애플리케이션 데이터의 무복사(zero-copy)가 저절로 증명된 것도 아니다. 보내는 서버에서는 NIC가 GPU 메모리에서 직접 읽었더라도, 받는 서버에서는 설정이나 자원 부족 때문에 호스트 CPU 메모리에 한 번 내려놓았다가 목적지 GPU로 다시 복사(host staging / host bounce)하고 있을 수도 있다. 제어용 작은 메타데이터를 CPU에서 복사하는 일과 수십 메가바이트짜리 본문 페이로드가 CPU 메모리를 우회하는 일도 구분해야 하며, 버퍼를 `VRAM` 종류로 등록했다는 사실만으로 실제 선택된 네트워크 레일이 그 직통 경로를 탔다고 단정해서도 안 된다.
 
-문서는 GPU BAR mapping이 보통 64 KiB page 경계를 사용하므로 cache region을 그 경계로 round하는 편이 효율적이라고 설명한다. A17 64 MiB는 정확히 1,024개의 64 KiB boundary에 해당한다. 그러나 실제 mapping chunk, BAR consumption과 HCA entry는 driver/backend에 따라 다를 수 있다. 이 산술을 “M17은 MR 1,024개”로 바꾸지 않는다.
+따라서 경로 원장에는 `출발지 메모리 종류 → 출발지 DMA 경로 → 네트워크 선로 → 목적지 DMA 경로 → 애플리케이션 추가 복사 여부`를 구간별로 나누어 적는다. `VRAM → NIC`, `네트워크 선로`, `NIC → VRAM` 세 구간이 모두 실측 증거로 확인되어야만 온전한 직통 경로라고 부를 수 있으며, 어느 한 구간이라도 확인되지 않았다면 정직하게 ‘미확인(unknown)’으로 남겨 둔다.
 
-registration cache가 allocator deallocation을 알아야 하는 이유는 명확하다. A17이 free됐는데 cache가 M17을 valid로 남기면 같은 address의 A18을 옛 mapping identity로 오인할 수 있다. CUDA allocation/free를 intercept하거나 buffer ID tag check 같은 방법으로 generation 변화를 추적한다. cache key에 pointer와 length만 넣는 설계는 address reuse에 취약하다.
+### 58.3.2 페이지 고정 비용이 비싸기 때문에 등록 캐시가 등장한다
 
-### 58.3.3 BAR1 숫자는 하나의 resource 관측이다
+[NVIDIA GPUDirect RDMA 13.3 공식 문서의 등록 캐시(registration-cache) 절](https://docs.nvidia.com/cuda/gpudirect-rdma/)은 매번 전송 직전에 GPU 메모리를 고정(pin)하고 전송이 끝나자마자 고정 해제(unpin)하는 가장 단순한 구현이 왜 큰 성능 비용을 치르는지 명확히 설명한다. 그래서 실제 통신 미들웨어들은 한 번 등록해 둔 영역을 캐시에 담아 두고 지연 해제(lazy unpin)나 최근 최소 사용(`LRU`) 축출 방식으로 반복 등록 비용을 아낀다. 특히 GPU 환경에서는 고정할 수 있는 물리·매핑 자원이 호스트 메모리보다 훨씬 빠듯할 수 있어, 캐시의 키 설계와 축출 정책이 성능뿐 아니라 정확성과 수용 용량 모두를 좌우한다.
 
-GPUDirect RDMA mapping은 GPU BAR space를 소비할 수 있고 `nvidia-smi -q` 또는 NVML의 BAR1 정보로 total, used, free를 볼 수 있다. 이 숫자는 중요하지만 등록 cache 전체 상태와 같지 않다. driver가 내부용으로 예약한 공간이 있고 고정 chunk 때문에 payload bytes와 used bytes가 다를 수 있다. NIC MR table, pinned host pages와 userspace metadata는 별 resource다.
+공식 문서는 GPU `BAR` 매핑이 보통 64 KiB 페이지 경계를 단위로 움직이므로 캐시 영역 역시 64 KiB 경계에 맞춰 올림(round)하는 편이 효율적이라고 안내한다. 앞서 본 `A17`의 64 MiB는 정확히 1,024개의 64 KiB 경계 조각에 해당한다. 다만 실제 내부 매핑 청크 크기와 `BAR` 소비량, 네트워크 카드 테이블 항목 수는 드라이버와 백엔드 구현에 따라 달라질 수 있으므로, 이 나눗셈을 곧바로 “`M17`은 하드웨어 MR 1,024개를 만든다”는 문장으로 바꾸어 적어서는 안 된다.
 
-registration failure를 만났을 때 BAR1 free가 낮으면 GPU mapping pressure 가설이 강해진다. 그렇다고 HCA MR exhaustion, memlock limit 또는 잘못된 access flag를 배제하지 않는다. resource ledger에는 GPU BAR1, backend cache entries/bytes, NIC/driver registration error, process pinned bytes와 OS limit을 따로 둔다.
+등록 캐시가 메모리 할당기의 해제(`free`) 사건을 실시간으로 알아채야 하는 이유도 자명하다. 할당기가 이미 `A17`을 해제했는데 등록 캐시가 옛 `M17` 항목을 여전히 유효하다고 남겨 두면, 잠시 후 똑같은 가상 주소를 배정받아 태어난 새 버퍼 `A18`을 옛 매핑 신원으로 착각해 덮어쓰게 된다. 이를 막기 위해 미들웨어는 CUDA 할당·해제 호출을 가로채거나 버퍼 고유 태그를 대조해 세대 변화를 추적한다. 캐시 조회 열쇠에 달랑 `(포인터 주소, 길이)` 두 가지만 넣는 설계는 주소 재사용 앞에서 여지없이 무너진다.
 
-cache eviction으로 BAR1 used가 줄어도 stale descriptor가 peer에 남아 있으면 correctness는 회복되지 않았다. capacity recovery와 capability revocation은 다른 완료 조건이다. eviction metric에는 region generation, peer publish count와 in-flight refcount가 직접 label이 아니더라도 trace로 연결돼야 한다.
+### 58.3.3 BAR1 사용량 숫자는 여러 자원 중 하나의 창문일 뿐이다
 
-### 58.3.4 `SYNC_MEMOPS`는 모든 protocol을 대신하지 않는다
+`GPUDirect RDMA` 매핑은 GPU의 `BAR` 주소 공간을 소비하며, `nvidia-smi -q`나 NVML의 `BAR1` 항목을 통해 전체 크기, 사용량, 남은 공간을 관찰할 수 있다. 이 숫자는 아주 중요한 단서지만 등록 캐시 전체 상태와 일대일로 같지는 않다. 드라이버가 내부 관리용으로 미리 떼어 둔 예약 공간도 있고, 고정 청크 올림 정렬 때문에 실제 페이로드 크기보다 `BAR1` 사용량이 더 크게 잡힐 수도 있다. 게다가 네트워크 카드의 MR 테이블, 호스트 고정 페이지, 사용자 공간 메타데이터는 `BAR1`과는 전혀 별개의 자원 주머니다.
 
-[NVIDIA의 고정된 CUDA 12.9 ordering 설명](https://docs.nvidia.com/cuda/archive/12.9.0/gpudirect-rdma/index.html#synchronization-and-memory-ordering)은 GPUDirect RDMA와 CUDA의 relaxed memory model 사이에 ordering 주의가 필요하다고 설명한다. GPU memory BAR mapping에 대해 CUDA API consistency가 필요할 때 `CU_POINTER_ATTRIBUTE_SYNC_MEMOPS`를 설정하는 경로가 있다. 이 설정은 allocation 단위로 더 보수적인 CUDA API behavior를 만들 수 있고 성능에 영향을 줄 수 있다.
+따라서 현장에서 등록 실패 오류를 만났을 때 `BAR1` 여유 공간이 바닥나 있다면 GPU 매핑 압박 가설이 유력해지지만, 그렇다고 네트워크 카드 MR 고갈이나 리눅스 `memlock` 한도 초과, 잘못된 접근 권한 플래그 가능성을 미리 지워 버리지는 않는다. 자원 원장에는 `GPU BAR1`, `백엔드 캐시 항목 수·바이트`, `NIC/드라이버 등록 오류 코드`, `프로세스 호스트 고정 바이트`, `운영체제 제한값(ulimit)`을 나란히 적어 대조한다.
 
-이 속성을 켰다는 사실을 remote application ACK로 확대하지 않는다. CUDA work submission/synchronization과 third-party device operation 사이의 memory ordering, NIC completion, remote protocol readiness는 각각 범위가 있다. producer kernel이 KV를 다 썼는지, NIC read가 그 뒤인지, destination NIC write가 끝났는지, decode kernel이 그 뒤인지 edge를 나열한다.
+또한 캐시 축출을 돌려 `BAR1` 사용량이 쑥 내려갔다고 해서 건너편 서버에 퍼져 있던 낡은 명세표까지 깨끗이 거두어졌다는 뜻은 아니다. **용량 회복(capacity recovery)과 권한 회수(capability revocation)는 서로 다른 완료 조건**이다. 캐시 축출 지표에는 영역 세대 번호, 원격 공개 횟수, 진행 중 참조 횟수(in-flight refcount)가 트레이스로 단단히 연결되어 있어야 한다.
 
-정확성 장애가 coarse device synchronization으로 사라지면 ordering 가설은 강해지지만 pointer generation이나 range 오류도 가려질 수 있다. 최종 수정은 producer event, transport submit, completion publication과 consumer wait를 필요한 범위로 좁혀야 한다. 동기화 양을 늘리는 것이 아니라 A17/M17/D17/T17의 실제 producer-consumer 관계와 맞추는 것이 목표다.
+### 58.3.4 `SYNC_MEMOPS` 속성 하나가 모든 상위 프로토콜을 대신하지는 않는다
 
-## 58.4 M17에서 D17로: NIXL descriptor와 metadata를 구별한다
+[NVIDIA의 버전 고정된 CUDA 12.9 메모리 순서 설명](https://docs.nvidia.com/cuda/archive/12.9.0/gpudirect-rdma/index.html#synchronization-and-memory-ordering)은 `GPUDirect RDMA`와 CUDA의 완화된 메모리 모델(relaxed memory model) 사이에서 순서 보장에 각별한 주의가 필요하다고 짚어 준다. GPU 메모리 `BAR` 매핑에 대해 CUDA API 수준의 일관성이 필요할 때 포인터에 `CU_POINTER_ATTRIBUTE_SYNC_MEMOPS` 속성을 켜는 경로가 제공되는데, 이 설정은 할당 영역 단위로 더 보수적인 동기화 동작을 강제해 성능에 영향을 줄 수 있다.
 
-### 58.4.1 registration descriptor와 transfer descriptor의 질문이 다르다
+무엇보다 이 포인터 속성을 켰다는 사실을 “원격 애플리케이션의 수신 완료 확인(`ACK`)까지 모두 해결됐다”는 뜻으로 부풀려서는 안 된다. 로컬 CUDA 작업 제출·동기화와 제3자 PCIe 장치 연산 사이의 메모리 가시성, 네트워크 카드의 전송 완료, 그리고 건너편 서버 프로토콜의 소비 준비 완료는 각각 책임지는 구간이 다르다. ① 보내는 쪽 생산자(producer) 커널이 KV 캐시를 끝까지 다 썼는가, ② 보내는 NIC의 읽기가 확실히 그 뒤에 시작됐는가, ③ 받는 NIC의 쓰기가 끝났는가, ④ 받는 쪽 디코드 소비자(consumer) 커널이 확실히 그 뒤에 읽기를 시작했는가라는 네 마디 화살표를 하나씩 검증해야 한다.
 
-[NIXL의 고정된 backend descriptor guide](https://github.com/ai-dynamo/nixl/blob/8770b655a6b17b5cdf7d2b56b6e0be5392496df5/docs/BackendGuide.md#L200-L228)는 memory space와 descriptor list를 핵심 추상화로 둔다. registration descriptor는 address, length, device ID와 선택적 metadata를 이용해 backend에 region을 등록한다. transfer descriptor는 실제 operation에서 사용할 source 또는 destination의 부분 범위를 표현한다. 등록된 64 MiB 전체와 이번에 옮길 8 MiB slice를 같은 tuple로 뭉개면 range validation과 refcount를 설명하기 어렵다.
+만약 간헐적으로 답이 틀리던 정확성 장애가 GPU 전체 동기화(`cudaDeviceSynchronize`) 같은 거친 망치를 넣었더니 거짓말처럼 사라졌다면, 메모리 순서 경쟁(ordering race) 가설이 힘을 얻는 동시에 포인터 세대 착오나 범위 계산 오류까지 그 느린 장벽 뒤에 함께 가려졌을 가능성도 경계해야 한다. 최종 수정은 무작정 동기화 범위를 넓히는 것이 아니라 생산자 이벤트, 전송 제출, 완료 통지, 소비자 대기를 `A17/M17/D17/T17`의 실제 인과 사슬에 꼭 맞게 좁혀 잠그는 것이다.
 
-A17 전체를 M17로 preregister하고 T17은 offset 16 MiB부터 length 8 MiB만 전송할 수 있다. 이때 transfer range가 M17 안에 포함되는지 `base≤transfer_base`와 `transfer_end≤base+67,108,864`로 손검산한다. unsigned overflow도 피해야 한다. `transfer_base+length`를 계산하기 전 length와 maximum address를 검증한다. framework의 block list가 여러 non-contiguous range를 만들면 descriptor list의 각 element와 KV logical layout을 함께 보존한다.
+## 58.4 M17에서 D17로: NIXL 명세표와 메타데이터를 구별한다
 
-memory type도 identity다. NIXL은 DRAM, VRAM과 storage type을 구분한다. 같은 numeric address가 다른 process나 device context에서 다른 의미를 가질 수 있으므로 device ID와 memory type을 빼지 않는다. SGLang source가 GPU KV를 VRAM으로, auxiliary tensor를 DRAM으로 등록하는 장면은 이 구분이 실제 serving code에 노출된다는 근거다.
+### 58.4.1 등록용 명세표와 전송용 명세표는 던지는 질문이 다르다
 
-### 58.4.2 metadata exchange는 data transfer가 아니다
+[커밋이 고정된 NIXL 백엔드 명세표 가이드](https://github.com/ai-dynamo/nixl/blob/8770b655a6b17b5cdf7d2b56b6e0be5392496df5/docs/BackendGuide.md#L200-L228)는 메모리 공간(memory space)과 명세표 목록(descriptor list)을 핵심 추상화로 삼는다. 여기서 **등록 명세표(registration descriptor)**는 주소, 길이, 장치 ID와 선택적 메타데이터를 담아 백엔드에 메모리 구역을 통째로 등록할 때 쓴다. 반면 **전송 명세표(transfer descriptor)**는 이번 전송 연산에서 실제로 실어 나를 출발지나 목적지의 세부 부분 구간(slice)을 가리킨다. 미리 등록해 둔 64 MiB 큰 방 전체와 오늘 실제로 옮길 8 MiB 짐 조각을 하나의 튜플로 뭉뚱그리면 범위 검증과 참조 횟수(refcount) 계산을 설명할 수 없다.
 
-[NIXL architecture 문서의 metadata exchange 계약](https://github.com/ai-dynamo/nixl/blob/8770b655a6b17b5cdf7d2b56b6e0be5392496df5/docs/nixl.md#L46-L90)은 agent와 backend의 connection information, remote segment identifier 같은 metadata를 control path에서 교환하도록 설명한다. initialization 때 memory를 등록하고 metadata를 한 번 교환하면 반복 transfer의 준비 비용을 줄일 수 있다. 그러나 metadata를 받았다는 사실은 connection이 이미 만들어졌거나 T17이 submit됐거나 byte가 도착했다는 뜻이 아니다.
+예컨대 `A17`의 64 MiB 전체를 `M17`로 미리 등록(preregister)해 두고, 이번 전송 `T17`에서는 시작점으로부터 16 MiB 떨어진 오프셋부터 길이 8 MiB만큼만 보낼 수 있다. 이때 전송 구간이 등록된 `M17` 울타리 안에 온전히 들어 있는지 `등록_시작 ≤ 전송_시작`과 `전송_끝 ≤ 등록_시작 + 67,108,864` 부등식으로 손검산한다. 부호 없는 정수 덧셈 넘침(unsigned overflow)도 방어해야 하므로 `전송_시작 + 길이`를 더하기 전에 길이와 최대 주소 한계부터 먼저 검사한다. 서빙 프레임워크의 페이지 블록 목록이 불연속적인 수십 개의 조각으로 나뉜다면 명세표 목록의 각 원소와 논리적 KV 레이어·블록 배치를 함께 짝지어 보존한다.
 
-D17은 단순 address JSON이라고 생각하지 않는다. backend별 opaque 정보, remote segment identity, process epoch, layout generation과 application owner가 결합된다. NIXL은 available backend에 맞춰 metadata 부분을 route할 수 있다. peer에 해당 backend가 없다면 관련 metadata를 무시할 수 있으므로 `deserialize success`와 `usable transfer path`를 구분한다.
+메모리 종류(memory type) 역시 신원의 핵심 축이다. `NIXL`은 호스트 `DRAM`, GPU `VRAM`, 스토리지 종류를 명시적으로 구분한다. 똑같은 숫자 주소라도 프로세스나 장치 문맥이 다르면 전혀 다른 물리 공간을 뜻할 수 있으므로 장치 ID와 메모리 종류를 절대 생략하지 않는다. 뒤이어 볼 `SGLang` 소스가 GPU KV 텐서는 `VRAM`으로, 보조 텐서는 `DRAM`으로 또렷이 갈라 등록하는 장면이 바로 이 구분이 실제 서빙 코드 한복판에서 쓰인다는 생생한 증거다.
 
-control plane은 신뢰 경계다. descriptor에는 remote memory 접근에 필요한 capability가 포함될 수 있다. 인증되지 않은 peer가 임의의 address, length와 serialized bytes를 보내게 두지 않는다. peer identity, process epoch, model/KV layout generation, allowed range와 message integrity를 검증한다. raw Python serialization이나 opaque blob을 사용하더라도 untrusted input을 안전하다고 가정하지 않는다.
+### 58.4.2 메타데이터 교환은 실제 데이터 전송이 아니다
 
-### 58.4.3 connection과 첫 transfer latency를 나눈다
+[NIXL 아키텍처 문서의 메타데이터 교환 계약](https://github.com/ai-dynamo/nixl/blob/8770b655a6b17b5cdf7d2b56b6e0be5392496df5/docs/nixl.md#L46-L90)은 에이전트와 백엔드의 접속 정보, 원격 메모리 세그먼트 식별자 같은 메타데이터를 제어 경로(control path)로 먼저 주고받도록 설명한다. 초기화 시점에 메모리를 등록하고 메타데이터를 한 번 교환해 두면 이후 되풀이되는 전송마다 준비 비용을 크게 아낄 수 있다. 그러나 건너편으로부터 메타데이터를 무사히 건네받았다는 사실은 실제 네트워크 연결(connection)이 이미 맺어졌다거나, `T17`이 제출됐다거나, 페이로드 바이트가 도착했다는 뜻이 전혀 아니다.
 
-remote metadata를 agent에 추가하는 operation이 반드시 connection을 즉시 만들지는 않는다. NIXL 문서는 선택적 connection API 또는 첫 transfer 준비 단계에서 연결될 수 있음을 설명한다. 따라서 cold T17 latency에는 metadata fetch, backend selection, connection establishment, registration miss와 module initialization이 섞일 수 있다.
+`D17`을 단순한 주소 JSON 문자열 정도로 가볍게 여겨서도 안 된다. 그 안에는 백엔드별 불투명(opaque) 핸들 정보, 원격 세그먼트 신원, 프로세스 에포크, KV 레이아웃 세대와 애플리케이션 소유권이 한데 묶여 있다. `NIXL`은 양쪽 노드에 실제로 설치·활성화된 백엔드 교집합에 맞춰 메타데이터를 골라 연결할 수 있으며, 상대방에게 없는 백엔드 항목은 건너뛸 수 있으므로 `역직렬화 성공(deserialize success)`과 `실제 전송 가능한 직통 경로 확보(usable transfer path)`를 분명히 구분해야 한다.
 
-timeline은 `metadata cache lookup→backend intersection→connection lookup/connect→local/remote descriptor validation→prepare→submit→progress→completion`으로 나눈다. 두 번째 동일 transfer가 빨라졌다면 어느 cache가 hit했는지 확인한다. connection cache hit인지, registration cache hit인지, route resolution인지, GPU module warmup인지 분리하지 않으면 preregistration 효과를 잘못 계산한다.
+무엇보다 메타데이터가 오가는 제어 평면은 엄격한 **보안 신뢰 경계(trust boundary)**다. 명세표 안에는 원격 메모리를 직접 읽고 쓸 수 있는 출입 권한이 담길 수 있기 때문이다. 인증되지 않은 외부 노드가 임의의 주소와 길이, 직렬화된 바이트 덩어리를 밀어 넣게 두어서는 안 된다. 동료 신원, 프로세스 에포크, 모델·KV 레이아웃 세대, 허용된 주소 범위와 메시지 무결성을 꼼꼼히 검증하며, 불투명 바이너리 블롭이라 할지라도 검증 전 외부 입력은 절대 안전하다고 가정하지 않는다.
 
-매 pod 첫 요청이 느릴 때 shared registration pool만 늘리는 수정은 connection setup이 원인이면 효과가 없다. 반대로 connection을 미리 맺어도 64 MiB를 요청마다 새 address에 allocate/register하면 pinning 비용은 남는다. cold-start budget에는 agent initialization, metadata exchange, connect, pool registration을 독립 항으로 둔다.
+### 58.4.3 초기 연결 수립 비용과 첫 전송 지연을 분리한다
 
-### 58.4.4 descriptor revoke에도 generation과 ACK가 필요하다
+원격 메타데이터를 로컬 에이전트에 등록하는 호출이 곧바로 물리 네트워크 연결까지 즉시 맺어 주지는 않을 수 있다. `NIXL` 문서는 별도의 명시적 연결 API를 부르거나 첫 전송을 준비하는 시점에 비로소 연결이 맺어질 수 있음을 설명한다. 따라서 서버 기동 직후 첫 전송(`cold T17`)이 겪는 긴 지연 시간 속에는 메타데이터 조회, 공통 백엔드 선택, 네트워크 연결 수립, 등록 캐시 미스, GPU 모듈 초기화 시간이 한데 뒤섞여 있을 수 있다.
 
-P가 M17을 deregister하기 전에 D가 D17을 더 이상 새 transfer에 쓰지 않도록 해야 한다. 단순 TTL은 유실된 revoke를 언젠가 정리하는 안전망일 수 있지만 현재 in-flight T17을 즉시 quiesce하지 않는다. control plane에 `active→revoking→revoked` state와 peer ACK를 두고, data plane에는 new submit fence와 handle drain을 둔다.
+원인을 정확히 발라내려면 첫 전송의 시간선을 `메타데이터 캐시 조회 → 공통 백엔드 교차 확인 → 연결 조회 및 수립 → 로컬·원격 명세표 검증 → 전송 준비(prepare) → 큐 제출(submit) → 전진(progress) → 완료(completion)` 여덟 마디로 잘라 측정한다. 똑같은 두 번째 전송이 휙 빨라졌다면 과연 어느 캐시가 적중했기 때문인지 확인해야 한다. 연결 캐시 적중인지, 메모리 등록 캐시 적중인지, 경로 탐색 완료 덕분인지 분리하지 않으면 사전 등록(preregistration) 풀의 진짜 효과를 엉뚱하게 과대·과소평가하게 된다.
 
-peer가 재시작해 cache를 잃었다면 P의 publish state도 새 process epoch와 다시 handshake해야 한다. 반대로 P가 재시작해 같은 agent name을 사용해도 이전 D17을 valid로 되살리지 않는다. process epoch가 descriptor identity에 포함돼야 한다. rolling deployment에서는 old와 new process가 잠시 공존할 수 있으므로 agent name만으로 owner를 판정하지 않는다.
+예컨대 파드(pod)가 새로 뜰 때마다 첫 요청이 느린 진짜 원인이 초기 네트워크 연결 수립에 있다면, 공유 메모리 등록 풀 크기만 아무리 늘려 봐야 첫 요청 지연은 조금도 줄지 않는다. 반대로 연결은 시작할 때 미리 다 맺어 두었더라도 매 요청마다 64 MiB를 새 주소에 할당해 즉석 등록한다면 페이지 고정 비용은 매번 그대로 남는다. 따라서 콜드 스타트 예산표에는 에이전트 초기화, 메타데이터 교환, 사전 연결, 메모리 풀 등록을 각각 독립된 항목으로 나누어 적는다.
 
-[NIXL Python API의 고정된 registration wrapper](https://github.com/ai-dynamo/nixl/blob/8770b655a6b17b5cdf7d2b56b6e0be5392496df5/src/api/python/_api.py#L407-L446)는 `register_memory`가 돌려준 descriptor를 `deregister_memory` 입력으로 보존하는 API 경계를 보여 주지만, application epoch와 peer revoke는 상위 owner가 설계해야 한다.
+### 58.4.4 명세표 회수(revoke)에도 세대 번호와 확인 응답이 필요하다
 
-revoke가 느리면 availability와 capacity가 충돌한다. M17을 오래 유지하면 resource가 묶이고, 너무 빨리 deregister하면 use-after-deregister가 된다. 해결은 timeout 하나를 줄이는 것이 아니라 peer membership, lease, in-flight refcount와 completion age를 관측해 owner protocol을 닫는 것이다.
+보내는 노드 `P`가 `M17`을 등록 해제하기 전에는 받는 노드 `D`가 더 이상 옛 `D17` 명세표를 새 전송에 꺼내 쓰지 못하도록 확실히 막아야 한다. 시간 만료(`TTL`) 방식은 네트워크에서 유실된 회수 메시지를 언젠가 청소해 주는 보조 안전망은 될지언정, 지금 당장 달리고 있는 `T17`을 즉시 잠재워 주지는 못한다. 제어 평면에는 `활성(active) → 회수 중(revoking) → 회수 완료(revoked)` 상태 전이와 상대방의 확인 응답(`ACK`)을 두고, 데이터 평면에는 신규 제출 차단 울타리와 진행 중 핸들 비우기(drain) 절차를 함께 둔다.
 
-## 58.5 세 구현을 같은 lifetime 표에 놓는다
+만약 상대방 노드가 재시작해 메모리 캐시를 잃어버렸다면 `P`가 기억하던 공개 상태 역시 새 프로세스 에포크에 맞춰 처음부터 다시 악수(handshake)해야 한다. 반대로 `P` 자신이 재시작해 어제와 똑같은 에이전트 이름을 달고 떴더라도 어제 뿌려 둔 `D17`이 저절로 되살아나 유효해지는 일이 없도록 프로세스 에포크 번호를 명세표 신원에 반드시 포함시킨다. 무중단 롤링 배포 중에는 구버전 프로세스와 신버전 프로세스가 잠시 함께 살아 숨 쉬므로 에이전트 이름 문자열 하나만으로 소유자를 판정해서는 안 된다.
 
-### 58.5.1 vLLM은 KV layout을 NIXL descriptor로 번역한다
+[고정된 NIXL 파이썬 API의 등록 래퍼](https://github.com/ai-dynamo/nixl/blob/8770b655a6b17b5cdf7d2b56b6e0be5392496df5/src/api/python/_api.py#L407-L446)를 보면 `register_memory`가 돌려준 명세표 핸들을 잘 보관했다가 `deregister_memory`의 입력으로 다시 넘기는 깔끔한 API 경계를 확인할 수 있다. 다만 프로세스 에포크 구분과 원격 동료 캐시 회수 프로토콜은 그 API를 호출하는 상위 소유자(서빙 프레임워크와 커넥터)가 직접 빈틈없이 설계해야 할 몫이다.
 
-[vLLM v0.27.1의 고정된 NIXL worker](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/distributed/kv_transfer/kv_connector/v1/nixl/base_worker.py#L985-L1010)는 KV cache tensor에서 address와 length descriptor를 준비하고 wrapper의 `register_memory`를 호출한다. 이 사실은 framework가 KV storage identity를 알고 registration lifecycle에 참여한다는 점을 보여 준다. NIXL 내부가 어떤 backend를 골랐는지, 그 backend가 verbs 또는 GPUDirect를 썼는지는 이 호출만으로 확정되지 않는다.
+회수 절차가 느려지면 서비스 가용성과 메모리 용량이 정면으로 충돌한다. 안전을 위해 `M17`을 너무 오래 붙들고 있으면 등록 자원이 묶여 고갈되고, 용량을 비우려고 너무 성급히 등록을 해제하면 해제 후 접근(`use-after-deregister`) 사고가 터진다. 해법은 눈대중으로 타임아웃 숫자 하나를 줄이는 것이 아니라 동료 멤버십, 임대 기한(lease), 진행 중 참조 횟수와 완료 대기 나이를 투명하게 관측해 소유권 프로토콜을 정교하게 닫는 것이다.
 
-핵심 흐름을 저작권상 필요한 범위로 줄이면 다음과 같다.
+## 58.5 세 가지 실제 구현을 같은 수명주기 표 위에 올려놓는다
+
+### 58.5.1 vLLM은 KV 캐시 구조를 NIXL 명세표로 번역한다
+
+[`vLLM` v0.36.0의 커밋 고정된 NIXL 워커](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/distributed/kv_transfer/kv_connector/v1/nixl/base_worker.py#L1698-L1723)는 할당된 KV 캐시 텐서들로부터 시작 주소와 길이 명세표를 뽑아 준비한 뒤 래퍼의 `register_memory`를 호출한다. 이는 서빙 프레임워크가 KV 저장소의 물리 신원을 직접 알고 등록 수명주기에 능동적으로 참여한다는 사실을 보여 준다. 물론 `NIXL` 내부가 그 아래에서 최종적으로 어떤 전송 백엔드를 골랐는지, 그 백엔드가 `verbs`나 `GPUDirect` 직통 경로를 탔는지는 이 두 줄의 호출만으로는 아직 확정되지 않는다.
+
+핵심 등록 흐름의 뼈대만 추리면 다음과 같다.
 
 ```python
 descs = self._get_kv_cache_descs(...)
 self.nixl_wrapper.register_memory(descs, backends=self.nixl_backends)
 ```
 
-두 줄의 중요한 질문은 함수 이름보다 descs의 provenance다. tensor base, layer별 stride, memory type, GPU ID와 registration owner가 current engine generation에 맞는지 본다. model reload나 KV cache 재생성 뒤 pointer가 바뀌면 이전 registration과 peer metadata를 재사용할 수 없다.
+이 두 줄을 읽을 때 던져야 할 핵심 질문은 함수 이름 자체가 아니라 `descs`의 **출처와 세대(provenance)**다. 텐서 시작 주소, 레이어별 보폭(stride), 메모리 종류, GPU 식별자와 등록 소유자가 현재 서빙 엔진의 세대와 정확히 맞물리는지 확인해야 한다. 모델을 다시 적재하거나 KV 캐시 풀을 재생성해 포인터가 바뀌었다면 이전 등록과 원격 동료 메타데이터를 절대 그대로 재사용할 수 없다.
 
-[같은 worker의 고정된 cleanup path](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/distributed/kv_transfer/kv_connector/v1/nixl/base_worker.py#L2584-L2598)는 저장한 descriptor를 wrapper의 `deregister_memory`에 넘긴다. 이것은 deregistration 호출이 존재한다는 증거이지 모든 T17이 반드시 drain됐다는 독립 증거는 아니다. cleanup을 부르는 상위 lifecycle과 listener/progress thread 종료 순서를 함께 읽어야 한다. 예외 중 descriptor 일부만 남았을 때도 cleanup collection이 완전한지 본다.
+이어 [같은 워커의 고정된 정리(cleanup) 경로](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/distributed/kv_transfer/kv_connector/v1/nixl/base_worker.py#L3314-L3336)를 보면 앞서 저장해 둔 명세표 목록을 래퍼의 `deregister_memory`에 넘겨 해제한다. 이는 코드상에 등록 해제 호출 경로가 분명히 존재한다는 증거이지만, 그 시점에 진행 중이던 모든 `T17` 전송이 남김없이 비워졌다는(drained) 사실까지 이 줄 혼자 증명해 주는 것은 아니다. 반드시 이 정리 함수를 부르는 상위 엔진의 종료 순서와 리스너·전진 스레드의 정지 순서를 함께 이어 읽어야 하며, 초기화 도중 예외가 터져 명세표 일부만 만들어졌을 때도 누수 없이 정리되는지 함께 살핀다.
 
-**vLLM option에서 selected path까지 잇는다.**
+**vLLM 설정 옵션에서 실제 선택된 물리 경로까지 한 줄로 잇기.**
+설정 파일에 `NixlConnector`를 적었다는 사실은 긴 연쇄의 첫 번째 조건일 뿐이다. 커넥터 팩토리가 객체를 만들고, 워커가 메모리 레이아웃을 등록하고, 양쪽의 `NIXL` 백엔드 목록과 동료 메타데이터가 사용 가능한 길을 뚫고, 요청의 역할과 방향이 밀어내기(`push`)·끌어오기(`pull`) 연산을 정하고, 마지막 완료 신호가 스케줄러 상태에 반영되어야 비로소 경로 하나가 온전히 닫힌다.
 
-NixlConnector를 config에 썼다는 사실은 첫 predicate다. connector factory가 구현을 만들고, worker가 memory layout을 준비하고, NIXL backend inventory와 peer metadata가 usable path를 만들고, request role과 direction이 push/pull operation을 정하고, completion이 scheduler state에 반영돼야 실제 path가 닫힌다.
+따라서 로그와 트레이스에는 `옵션 설정 → 실제 활성화된 백엔드 목록 → 등록 명세표 → 동료 메타데이터 → 준비된 전송 키 → 제출 핸들 → 최종 종료 상태 → KV 소비 준비 완료`의 연쇄를 남긴다. 대시보드에 `NIXL enabled = 1` 하나만 달랑 띄워 두면 뒤에서 호스트 메모리 우회 복사(host bounce)나 차선 경로 전환, 등록 캐시 미스가 벌어져도 까맣게 놓친다. 실제로 선택된 백엔드 이름, 출발지·목적지 메모리 종류, 제한된 실패 사유 분류와 전송 바이트를 함께 기록하며, 공식 배포 레시피 문서의 프로토콜 설명과 소스 함수의 보장 범위, 하드웨어·`verbs` 계약을 각각 독립된 증거로 구분해 둔다.
 
-option→effective connector/backend list→registration descriptors→peer metadata→prepared transfer key→submit handle→terminal status→KV ready라는 연쇄를 log와 trace에 둔다. `NIXL enabled=1`만 metric으로 내면 host bounce, fallback 또는 registration miss를 놓친다. selected backend, source/destination memory kind, bounded failure reason과 transfer bytes를 함께 본다.
+### 58.5.2 SGLang은 VRAM·DRAM 구분과 중간 집결 버퍼(staging)를 명시적으로 나눈다
 
-vLLM 공식 recipe가 producer와 consumer role, proxy endpoint와 failure policy를 설명해도 그것은 deployment protocol의 근거다. 특정 NIC rail, rkey lifetime 또는 GPU BAR mapping을 보장하지 않는다. docs recipe claim과 source function claim, NVIDIA/verbs claim을 별 evidence로 유지한다.
-
-### 58.5.2 SGLang은 VRAM·DRAM과 staging을 명시적으로 나눈다
-
-[SGLang v0.5.18의 고정 NIXL connection source](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/disaggregation/nixl/conn.py#L562-L570)는 staging buffer를 VRAM으로 등록한다. KV tensor address도 memory kind에 따라 등록하고 auxiliary tensor는 DRAM으로 등록한다. 다음 짧은 형태가 독자의 시선을 memory type과 failure boundary에 둔다.
+[`SGLang` v1.0.1의 커밋 고정된 NIXL 연결 소스](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/disaggregation/nixl/conn.py#L921-L926)는 전송용 중간 집결 버퍼(staging buffer)를 `VRAM` 종류로 명시해 등록한다. 본문 KV 텐서 주소 역시 메모리 종류에 맞춰 등록하고 보조(auxiliary) 텐서는 호스트 `DRAM`으로 구분해 등록한다. 아래의 짧은 코드 조각은 메모리 종류 지정과 실패 경계가 어떻게 맞물리는지 한눈에 보여 준다.
 
 ```python
 descs = self.agent.register_memory(addrs, "VRAM")
@@ -175,25 +194,22 @@ if descs is None:
     raise RuntimeError("memory registration failed")
 ```
 
-이 코드는 registration failure를 silent fallback으로 삼지 않는 한 경로를 보여 준다. 하지만 다른 option과 backend path가 항상 같은 policy를 가진다고 일반화하지 않는다. `addrs`가 staging pool 전체인지 request slice인지, 등록 결과가 어디에 보존되고 언제 deregister되는지를 상위 object lifetime과 함께 읽는다.
+이 코드는 등록 실패를 조용히 호스트 우회 경로로 덮어 넘기지 않고 즉시 명시적 예외로 터뜨리는 깔끔한 방어 경로를 보여 준다(물론 다른 옵션이나 백엔드 플러그인까지 언제나 똑같은 정책을 쓴다고 성급히 일반화하지는 않는다). 코드를 읽을 때는 `addrs`가 고정된 전체 집결 풀인지 요청별 조각인지, 반환된 `descs`가 어디에 저장되고 상위 객체 수명주기의 어느 시점에 등록 해제되는지를 함께 따라간다.
 
-[SGLang source의 KV·aux registration 경로](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/disaggregation/nixl/conn.py#L1390-L1425)는 VRAM과 DRAM descriptor를 별도로 만든다. 또한 [release 앞 transfer quiescence 경로](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/disaggregation/nixl/conn.py#L2648-L2662)가 있어 A17 free보다 T17 drain이 앞서야 한다는 fixture와 직접 맞물린다.
+더 내려가 [`SGLang` 소스의 KV 및 보조 텐서 등록 경로](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/disaggregation/nixl/conn.py#L1964-L2020)를 보면 `VRAM`과 `DRAM` 명세표를 별도로 생성하며, 특히 [메모리 해제 직전의 전송 정적 상태(quiescence) 확인 경로](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/disaggregation/nixl/conn.py#L3699-L3716)가 자리 잡고 있어 “`A17`을 반환하기 전에 반드시 진행 중인 `T17`이 완전히 잠잠해져야 한다”는 우리의 핵심 원칙과 정확히 맞물린다. 이때도 그 정적 상태 조건식이 어떤 핸들 집합을 검사하는지, 오류나 강제 취소 경로까지 빠짐없이 포괄하는지 꼼꼼히 읽어야 하며 주석 한 줄을 전체 프로토콜의 완벽한 증명으로 삼지는 않는다.
 
-그럼에도 quiescence predicate가 어떤 handle 집합을 포함하는지, error/cancel path도 포함하는지 검토해야 한다. 주석 한 줄을 전체 protocol proof로 만들지 않는다.
+**SGLang의 집결 버퍼(staging)는 호스트 우회 복사와 구별되는 알고리즘 상태다.**
+프리필과 디코드 양쪽의 텐서 병렬(`TP`) 크기가 서로 다른 이기종 배치에서 집결 버퍼를 두는 이유는, 흩어진 KV 레이아웃과 상대방 랭크별 조각을 깔끔하게 다시 줄 세워 한 번에 보내기 좋은 연속 전송 단위로 묶기 위해서일 수 있다. 즉 이름에 `staging`이 들어 있다고 해서 곧바로 느린 CPU 호스트 메모리 우회 복사(host bounce)라는 뜻이 아니다! GPU 메모리 위에 잡힌 집결 버퍼라면 빠른 GPU 내부 `VRAM → VRAM` 정돈 커널을 거친 뒤 곧바로 네트워크 직통 전송을 탈 수 있고, 반대로 이름에 `staging`이 전혀 없어도 하부 백엔드가 몰래 내부 호스트 버퍼를 거칠 수도 있다.
 
-**SGLang staging은 direct path와 별개의 algorithm state다.**
+우리 실험 모형에서 `A17`을 모델 본래의 KV 캐시 소유자, `S17`을 별도의 64 MiB GPU 집결 버퍼 할당이라고 하면 두 버퍼 모두 각자의 세대 번호가 필요하다. `로컬 패킹 커널 완료 → S17 전송 제출` 순서 간선과 `T17 전송 완료 → S17 재사용 허용` 순서 간선을 명확히 세우고, `A17`과 `S17`의 명세표가 뒤바뀌어 엉뚱한 범위를 보내지 않도록 원장에 역할을 분명히 적는다.
 
-heterogeneous TP에서 staging buffer를 두는 이유는 KV layout과 peer별 slice를 재배열하거나 전송 단위를 만들기 위해서일 수 있다. staging이 있다고 곧 host bounce는 아니다. GPU staging이면 VRAM→VRAM local operation 뒤 network transfer일 수 있다. 반대로 이름에 staging이 없어도 backend가 내부 host buffer를 사용할 수 있다.
+집결 풀의 크기 역시 동시 처리량과 슬롯 체류 시간(residence time)을 제약한다. 64 MiB 슬롯 64개면 `64 × 64 MiB = 4 GiB`의 GPU 메모리를 차지한다. 만약 각 요청이 로컬 전송 완료뿐 아니라 원격 디코드의 확인 응답(`ACK`)이 올 때까지 슬롯을 붙들고 있다면 체류 시간이 길어져 빈 슬롯 대기열이 생긴다. 이 슬롯 대기 시간을 네트워크 선로 대역폭 부족으로 오판하지 않도록 빈 슬롯 수, 대기자 수, 가장 오래 붙들린 슬롯 나이와 전송 단계를 따로 관측한다.
 
-canonical fixture에서 A17을 model KV owner, S17을 별도 64 MiB staging allocation이라고 하면 각각 registration generation이 필요하다. local pack kernel completion→S17 transport submit edge와 T17 completion→S17 reuse edge를 둔다. A17과 S17의 descriptor를 바꾸면 wrong-range transfer가 생기므로 role을 원장에 넣는다.
+### 58.5.3 Mooncake는 정확히 일치하는 구간의 참조 횟수와 부분 실패 롤백을 보여 준다
 
-staging pool 크기도 concurrency와 residence time을 제한한다. 64 slots×64 MiB는 4 GiB다. request가 transport completion뿐 아니라 remote ACK까지 slot을 잡으면 residence time이 늘어난다. queue wait를 network bandwidth 문제로 오인하지 않도록 free slots, waiters, oldest owner와 transfer phase를 관측한다.
+[`Mooncake` v0.3.12.post1의 커밋 고정된 `RegisteredMemory.Add` 구현](https://github.com/kvcache-ai/Mooncake/blob/6041a609a8c3af35e778f70db344f145c2914980/mooncake-p2p-store/src/p2pstore/registered_memory.go#L39-L110)은 시작 주소와 길이가 완전히 똑같은 항목이 이미 등록되어 있으면 참조 횟수(`refCount`)만 1 올리고, 주소가 애매하게 일부만 겹치는 구간 요청은 명시적 오류로 거절한다. 이 설계에는 아주 깊은 통찰이 담겨 있다. 부분적으로 어긋나게 겹친 두 등록을 별개 주인처럼 허용해 버리면, 나중에 한쪽이 먼저 등록을 해제할 때 다른 쪽이 쓰고 있던 유효 구간의 매핑까지 허물어뜨릴 수 있기 때문이다.
 
-### 58.5.3 Mooncake는 exact range refcount와 rollback을 보여 준다
-
-[Mooncake v0.3.12.post1의 고정된 `RegisteredMemory.Add`](https://github.com/kvcache-ai/Mooncake/blob/6041a609a8c3af35e778f70db344f145c2914980/mooncake-p2p-store/src/p2pstore/registered_memory.go#L39-L110)는 동일 address와 length가 이미 있으면 reference count를 올리고, 겹치지만 동일하지 않은 range는 거부한다. 이 선택에는 중요한 의도가 있다. 서로 부분적으로 겹치는 registration을 독립 owner처럼 관리하면 한쪽 deregistration이 다른 쪽의 유효 범위를 깨뜨릴 수 있다.
-
-핵심 조건을 짧게 옮기면 다음과 같다.
+핵심 조건식을 짧게 옮기면 다음과 같다.
 
 ```go
 if entry.addr == addr && entry.length == length {
@@ -205,768 +221,389 @@ if addr < entryEnd && requestEnd > entry.addr {
 }
 ```
 
-64 MiB A17을 두 request가 공유하면 refcount 2가 될 수 있다. 첫 release가 M17을 실제 deregister해서는 안 되고 count만 1로 낮춰야 한다. 마지막 owner가 끝났을 때만 chunk deregistration이 진행돼야 한다. 이 refcount는 transport in-flight count와 같다고 가정하지 않는다. request owner와 submitted work owner가 각각 reference를 잡는지 상위 protocol을 확인한다.
+64 MiB짜리 `A17` 버퍼 하나를 두 요청이 함께 공유하면 참조 횟수가 `2`가 된다. 먼저 끝난 첫 번째 요청이 해제를 부를 때는 실제 백엔드 등록 해제를 실행해서는 안 되고 숫자를 `1`로 내리기만 해야 하며, 마지막 두 번째 소유자까지 끝났을 때만 비로소 청크 등록 해제가 진행되어야 한다. 이때 이 컬렉션 참조 횟수가 네트워크 카드에서 지금 달리고 있는 실시간 DMA 개수(in-flight count)와 자동으로 같다고 가정하지 말고, 상위 요청 소유자와 제출된 전송 핸들이 각각 언제 참조를 잡고 언제 놓는지 상위 프로토콜에서 끝까지 확인한다.
 
-**Mooncake source의 교훈과 한계를 함께 쓴다.**
+**Mooncake 소스가 주는 교훈과 적용 한계를 함께 적는다.**
+`Add` 함수는 최대 청크 크기 단위로 여러 등록 작업을 쪼개 실행하다가 도중에 하나라도 실패하면 그때까지 성공한 시작 주소 목록을 순회하며 등록을 되돌리고, [고정된 `Remove` 구현](https://github.com/kvcache-ai/Mooncake/blob/6041a609a8c3af35e778f70db344f145c2914980/mooncake-p2p-store/src/p2pstore/registered_memory.go#L113-L155)은 정확히 일치하는 구간을 찾아 참조 횟수를 내린 뒤 `0`이 되면 청크들을 등록 해제한다. 이 Go 래퍼 파일 하나가 직접 증명해 주는 사실은 엄격한 구간 일치 정책과 롤백 정리 시도다. 하부 엔진이 어느 NIC 레일을 골랐는지, 로컬 해제 호출이 건너편 서버의 모든 원격 명세표까지 즉시 회수해 주는지는 별도의 상위 계약이다.
 
-Add는 max chunk size 단위로 여러 registration task를 만들고, 실패 시 성공한 base address를 unregister한다. [고정된 Remove 구현](https://github.com/kvcache-ai/Mooncake/blob/6041a609a8c3af35e778f70db344f145c2914980/mooncake-p2p-store/src/p2pstore/registered_memory.go#L113-L155)은 exact range를 찾고 refcount를 낮춘 뒤 chunk를 unregister한다. 여기서 source가 직접 증명하는 것은 해당 Go wrapper의 range policy와 cleanup 시도다. underlying engine이 어느 NIC와 transport를 선택했는지, unregister가 모든 remote descriptor를 revoke하는지는 별 계약이다.
+만약 부분 실패를 되돌리는 도중에 등록 해제 오류까지 연달아 터지면 연쇄 오류 로그가 남게 된다. 현장에서 이런 로그를 단순 경고로 흘려보내지 말고 `롤백 보류(rollback_pending)` 자원 및 할당기 격리(quarantine) 상태로 직결시켜야 한다. 정리에 실패한 버퍼를 자유 목록에 그냥 돌려보내면 곧바로 새 데이터와 낡은 매핑이 충돌하므로, 운영 대시보드에서는 누수 의심 등록 바이트와 격리된 할당 바이트를 별도 지표로 감시한다(분산 스토어 라우팅과 임대 정책 전체는 후속 장으로 넘기고 여기서는 네트워크 메모리 수명주기에 집중한다).
 
-부분 cleanup 중 unregister error가 나면 cascading error가 기록될 수 있다. 본문에서는 이를 단순 warning로 넘기지 않고 `rollback_pending` resource와 allocator quarantine로 연결한다. cleanup 실패 buffer를 free list에 돌려놓으면 address reuse가 stale mapping과 만난다. 운영자는 leaked registered bytes와 quarantined allocation bytes를 별 metric으로 본다.
+## 58.6 GPU–NIC–NUMA 인접성을 BDF 주소로 다시 그린다
 
-Mooncake point-to-point connector와 shared store protocol도 구별한다. register/remove source 한 조각이 content-addressed store의 consistency 전체를 설명하지 않는다. 이 장에서는 network memory lifetime에 필요한 부분만 사용하고, routing·store ownership·lease는 후속 장으로 넘긴다.
+### 58.6.1 임시 순번 대신 두 종단점의 BDF 주소를 결합한다
 
-## 58.6 GPU–NIC–NUMA locality를 BDF로 다시 그린다
+57장에서 확인했듯 프로세스 내부의 `CUDA device 0`이나 `mlx5_0`이라는 장치 이름은 영구불변의 물리 위치가 아니다. 컨테이너 가시성 설정이나 디바이스 플러그인 배정, 서버 재부팅 한 번이면 순번은 언제든 바뀐다. 따라서 GPU는 CUDA·NVML `UUID`와 `PCI BDF`를, RDMA 포트는 `RDMA 장치 이름 → 네트워크 인터페이스(netdev) → PCI BDF` 대응 사슬을 함께 기록해 묶는다.
 
-### 58.6.1 ordinal 대신 두 endpoint BDF를 결합한다
+우리 실험 모형의 보내는 노드 `P`에서 GPU `BDF`는 `0000:31:00.0`, 바로 옆에 붙은 가까운 `NIC-P0`는 `0000:32:00.0`, 먼 소켓에 달린 `NIC-P1`은 `0000:b1:00.0`이라고 하자. 앞의 두 장치는 `NUMA 0` 아래 같은 하단 PCIe 스위치 트리에 나란히 매달려 있고 `NIC-P1`은 건너편 `NUMA 1`에 매달려 있다고 가정한다(이 번지수는 원리 설명용 모형이며 특정 상용 섀시 보증값이 아니다).
 
-process의 CUDA device 0과 `mlx5_0`이라는 이름은 영구적인 물리 위치가 아니다. container visibility, device plugin과 reboot 뒤 ordinal이 달라질 수 있다. GPU는 CUDA/NVML UUID와 PCI domain:bus:device.function을, RDMA port는 RDMA device→netdev→PCI BDF mapping을 기록한다.
+신원 결합 표에는 프로세스 순번, GPU `UUID`·`BDF`, NIC 이름·포트·`BDF`, 상위 PCI 스위치·루트, `NUMA` 노드, 링크 세대와 협상 폭, IOMMU 그룹, 그리고 실제로 선택된 `NIXL` 백엔드·레일을 한 줄로 적는다. 상시 요청 트레이스에는 카디널리티 폭발을 막기 위해 긴 `BDF` 문자열 원문 대신 정규화된 토폴로지 등급과 고정 인벤토리 ID를 연결한다.
 
-fixture P에서 GPU BDF는 `0000:31:00.0`, 가까운 NIC-P0는 `0000:32:00.0`, 먼 NIC-P1은 `0000:b1:00.0`이다. 앞의 두 endpoint가 NUMA 0의 같은 downstream topology에 있고 NIC-P1은 NUMA 1이라고 가정한다. 이 주소는 교육용이며 특정 chassis의 보증이 아니다.
+### 58.6.2 물리적 가까움은 가능성일 뿐이고 실제 선택된 경로만이 사실이다
 
-조인 표에는 process ordinal, GPU UUID/BDF, NIC name/port/BDF, PCI switch/root, NUMA node, link generation/width, IOMMU group과 selected NIXL backend/rail을 둔다. request trace에는 전체 BDF를 high-cardinality label로 넣기보다 topology class와 stable inventory ID를 연결한다.
+GPU와 NIC가 같은 PCIe 스위치 아래 나란히 꽂혀 있으면 아주 짧은 직통 경로의 훌륭한 후보가 된다. 그러나 PCIe `ACS` 리다이렉트 설정, IOMMU 가상화 모드, 메인보드 펌웨어, 피어 메모리 커널 모듈 누락이나 드라이버 제한이 가로막으면 눈앞의 지름길을 두고도 루트로 우회하거나 직통 접근이 거절될 수 있다. 두 장치가 같은 `NUMA` 소속이라는 사실 역시 호스트 메모리 할당에는 유익하지만 그 자체만으로 `GPUDirect` 성립을 보장하지는 않는다.
 
-### 58.6.2 locality는 가능성이고 selected route는 사실이다
+반대로 서로 다른 루트나 다른 `NUMA`에 매달려 있다고 해서 무조건 호스트 메모리 우회 복사(host bounce)가 일어났다고 단정해서도 안 된다. 플랫폼이 루트 간 피어 경로를 지원할 수도 있고 백엔드가 다른 보조 레일을 골랐을 수도 있다. 따라서 소스의 토폴로지 선택 조건식, 런타임 권한 질의, 실제 하드웨어 전송 카운터 세 가지를 함께 묶어 판정하며, `가장 가까운 NIC 선택` 옵션을 켰더라도 실제 매핑과 선택 레일을 반드시 눈으로 확인한다.
 
-GPU와 NIC가 같은 switch 아래 있으면 짧은 peer path의 후보가 된다. 그러나 ACS redirect, IOMMU mode, platform firmware, peer-memory module과 driver support가 direct access를 막을 수 있다. 같은 NUMA라는 정보도 CPU allocation locality에는 유용하지만 GPUDirect 가능성을 단독으로 보장하지 않는다.
+더구나 경로 선택은 서버 기동 이후 운영 도중에도 바뀔 수 있다. 포트 다운, 혼잡 제어 정책, 컨테이너 가시성 변경, 장치 교체, 백엔드 재접속이 일어나면 다른 NIC 레일로 갈아탈 수 있으므로, `T17` 트레이스마다 토폴로지 세대 번호와 연결 세대 번호를 함께 박아 시작 시점 스냅샷을 영원한 진실로 착각하지 않게 한다.
 
-반대로 다른 root나 NUMA에 있다고 무조건 host bounce라고 쓰지 않는다. platform이 peer route를 제공할 수 있고, backend가 다른 rail을 선택할 수 있다. source code의 topology predicate, runtime capability query와 실제 counter를 결합한다. `closest NIC` option을 설정했다면 effective mapping과 selected rail을 관측해야 한다.
-
-route 선택은 startup 이후에도 달라질 수 있다. port down, congestion policy, process visibility 변경, device replacement와 backend reconnect가 다른 NIC를 고를 수 있다. topology inventory generation과 connection generation을 T17 trace에 넣어 startup snapshot을 사건 시점의 진실로 고정하지 않는다.
-
-### 58.6.3 physical path와 software path를 겹쳐 그린다
+### 58.6.3 물리 배선 경로와 소프트웨어 처리 경로를 겹쳐 그린다
 
 ```mermaid
 flowchart LR
-  subgraph P[Prefill node / NUMA 0]
-    AP[A17 GPU-P0 VRAM\n0000:31:00.0] -->|M17 registered range| SP[PCIe switch P]
-    SP --> NP[NIC-P0\n0000:32:00.0]
-    HP[Host pinned fallback] -. bounce .-> NP
-    AP -. optional copy .-> HP
+  subgraph P["보내는 프리필 노드 (Prefill / NUMA 0)"]
+    AP["A17 GPU-P0 VRAM (0000:31:00.0)"] -->|"M17 등록 구간"| SP["PCIe 스위치 P"]
+    SP --> NP["NIC-P0 (0000:32:00.0)"]
+    HP["호스트 고정 메모리 우회 (fallback)"] -. "우회 (bounce)" .-> NP
+    AP -. "선택적 복사" .-> HP
   end
-  NP == T17 payload ==> ND[NIC-D0]
-  subgraph D[Decode node / NUMA 0]
-    ND --> SD[PCIe switch D]
-    SD --> AD[GPU-D0 VRAM\nD17 destination]
-    ND -. fallback .-> HD[Host pinned staging]
-    HD -. H2D copy .-> AD
+  NP == "T17 페이로드 전송" ==> ND["NIC-D0"]
+  subgraph D["받는 디코드 노드 (Decode / NUMA 0)"]
+    ND --> SD["PCIe 스위치 D"]
+    SD --> AD["GPU-D0 VRAM (D17 목적지)"]
+    ND -. "우회 (fallback)" .-> HD["호스트 고정 집결 버퍼"]
+    HD -. "H2D 복사" .-> AD
   end
 ```
 
-실선은 기대한 direct candidate이고 점선은 fallback 후보다. 그림만으로 어느 길이 선택됐다고 선언하지 않는다. source/destination memory registration kind, NIC DMA counters, host pinned allocation/copy activity, backend selection과 request timing을 같은 T17에 맞춘다.
+그림의 굵은 실선은 우리가 기대하는 `GPUDirect` 직통 후보 길이고, 점선은 직통이 막혔을 때 호스트 메모리를 한 번 밟고 지나가는 우회 후보 길이다. 다이어그램 한 장 그려 놓고 실선으로 갔으리라 선언하지 말자. 출발지·목적지 등록 메모리 종류, NIC DMA 카운터, 호스트 고정 메모리 할당·복사 흔적, 백엔드 선택 로그와 요청 소요 시간을 똑같은 `T17` 하나 위에 포개어 맞추어야 어느 길을 탔는지 확정된다.
 
-software path는 scheduler가 KV block ranges를 고르는 단계부터 시작한다. NIXL transfer descriptor가 만든 scatter/gather geometry, backend route, NIC queue, completion publication, destination unpack/consumer까지 이어진다. physical path가 짧아도 descriptor가 수천 개로 쪼개지거나 staging queue가 막히면 latency는 길 수 있다.
+소프트웨어 경로는 스케줄러가 옮길 KV 페이지 블록 목록을 고르는 순간부터 시작해 `NIXL` 전송 명세표의 분산·수집(scatter/gather) 모양, 백엔드 경로 선택, NIC 큐 제출, 완료 통지, 목적지 언패킹과 소비 커널 실행까지 길게 이어진다. 물리 배선은 아주 짧아도 명세표가 수천 개의 자잘한 조각으로 쪼개지거나 중간 집결 대기열이 막히면 전체 지연 시간은 얼마든지 길어질 수 있다.
 
-### 58.6.4 host bounce를 관측으로 증명한다
+### 58.6.4 호스트 우회 복사(host bounce)는 추측이 아니라 관측으로 증명한다
 
-host pinned bytes가 증가했다는 사실 하나는 bounce 가설이다. framework가 unrelated CPU offload pool을 늘렸을 수 있고 control metadata buffer일 수도 있다. A17 payload 67,108,864 bytes와 시간·digest가 대응하는 host buffer generation H17을 찾는다. GPU copy engine trace에서 A17→H17 또는 H17→destination GPU copy가 있는지 본다.
+호스트 고정 메모리(pinned bytes) 지표가 늘었다는 현상 하나만으로는 아직 우회 복사 가설일 뿐이다. 프레임워크가 전혀 상관없는 CPU 오프로딩 풀을 키웠거나 제어용 메타데이터 버퍼를 잡았을 수도 있기 때문이다. 확증을 잡으려면 `A17` 페이로드 67,108,864바이트와 발생 시각·크기·내용 해시가 정확히 맞물리는 호스트 버퍼 세대 `H17`을 찾아내고, GPU 복사 엔진 트레이스에서 `A17 → H17`(`D2H`) 또는 `H17 → 목적지 GPU`(`H2D`) 복사가 실제로 찍혔는지 확인한다.
 
-selected memory kind가 DRAM이면 application이 처음부터 host path를 요청했을 수 있다. VRAM registration이 실패해 fallback했다면 rejection reason와 first divergence를 찾는다. GPUDirect path가 성공했지만 small tail만 host로 보냈다면 전체 64 MiB bounce로 계산하지 않는다. byte counter를 구간별로 합산한다.
+만약 선택된 명세표의 메모리 종류가 처음부터 `DRAM`이었다면 애플리케이션이 애초에 호스트 경로를 요청한 것이고, `VRAM` 등록을 시도했다가 거절당해 우회한 것이라면 거절 사유 코드와 최초 분기점을 찾아낸다. 본문 대부분은 `GPUDirect`로 직통 전송하고 자투리 꼬리 데이터만 호스트로 보냈다면 전체 64 MiB가 우회했다고 부풀려 계산하지 않도록 구간별 바이트 카운터를 정확히 합산한다.
 
-수정 뒤에는 host pinned allocation이 줄었다는 것뿐 아니라 selected VRAM descriptors, direct NIC–GPU path, output correctness와 latency를 확인한다. direct path가 NUMA를 잘못 골라 더 느릴 수도 있다. zero-copy라는 표어보다 실제 byte journey를 기록한다.
+수정을 마친 뒤에는 호스트 고정 메모리 할당이 줄어들었는지뿐 아니라 선택된 `VRAM` 명세표, 직통 `NIC–GPU` 카운터, 최종 출력 정확성과 지연 시간을 모두 함께 확인한다. 먼 `NUMA`의 NIC로 직통 연결하느라 오히려 더 느려지는 역설도 있을 수 있으므로 “무복사(zero-copy)”라는 구호 대신 바이트가 실제로 걸어간 여정을 기록한다.
 
-## 58.7 eager registration과 pool을 숫자로 비교한다
+## 58.7 매번 즉석 등록(eager)과 사전 등록 풀(pool)을 숫자로 비교한다
 
-### 58.7.1 eager 비용은 payload rate에서 cycle rate로 바꾼다
+### 58.7.1 즉석 등록 비용은 데이터 처리량을 초당 등록 횟수 부담으로 바꾼다
 
-eager 전략은 request마다 A17을 allocate하고 M17을 register한 뒤 T17을 실행하고 곧바로 deregister/free한다. 단순하고 격리된 lifetime처럼 보이지만 초당 registration 횟수는 request rate보다 payload segmentation에 좌우된다. 논리 payload 처리량이 8 GiB/s이고 모든 transfer가 정확히 64 MiB라면 `8×1,073,741,824 / 67,108,864 = 128` registration cycles/s다.
+즉석 등록(eager registration) 전략은 요청이 들어올 때마다 `A17`을 할당하고 `M17`을 등록해 `T17`을 보낸 뒤 끝나자마자 등록 해제와 메모리 반환을 수행하는 방식이다. 겉보기에는 요청마다 수명이 깔끔히 격리되어 단순해 보이지만, 초당 발생하는 등록·해제 횟수는 요청 개수보다 페이로드 분할 단위에 좌우된다. 예를 들어 논리 페이로드 처리량이 초당 8 GiB(`8 GiB/s`)이고 모든 전송이 정확히 64 MiB 단위라면, 초당 필요한 등록·해제 사이클은 `8 × 1,073,741,824 / 67,108,864 = 128회/초`다.
 
-registration 한 번의 host critical 비용을 `t_reg`, deregistration을 `t_dereg`라고 하면 초당 CPU service demand의 첫 근사는 `128×(t_reg+t_dereg)`다. 실제 latency 숫자는 측정 전까지 넣지 않는다. registration이 여러 backend나 chunk로 나뉘면 API cycle 한 번 안에 lower-level operation이 여러 개일 수 있다. cache hit이면 physical pinning이 생략될 수도 있다. 그래서 top-level call count, backend register count, cache miss와 actual pin count를 분리한다.
+등록 한 번에 드는 호스트 핵심 처리 시간을 `t_reg`, 등록 해제 시간을 `t_dereg`라고 두면 초당 CPU가 감당해야 할 서비스 요구량의 1차 근사는 `128 × (t_reg + t_dereg)`가 된다(실측 전 임의의 지연 숫자를 미리 대입하지는 않는다). 등록 한 번이 내부에서 여러 백엔드나 여러 청크로 쪼개지면 상위 API 호출 1회 아래에 하부 드라이버 연산이 여러 번 돌 수 있고, 반대로 하부 등록 캐시가 적중하면 무거운 물리 페이지 고정은 건너뛸 수도 있다. 따라서 최상위 호출 횟수, 백엔드 등록 횟수, 캐시 미스 횟수와 실제 물리 핀 고정 횟수를 모두 나누어 센다.
 
-eager의 장점은 descriptor blast radius를 request lifetime에 가깝게 제한할 수 있다는 점이다. 하지만 cancellation 때 drain보다 deregister가 빨라지는 race가 반복되고, address churn이 registration cache를 오염시키며, first request latency가 매 request에 나타날 수 있다. 단순한 코드 모양이 안전한 protocol을 자동 만들지 않는다.
+즉석 등록의 장점은 명세표 노출 범위(blast radius)를 해당 요청이 살아 있는 짧은 시간 안으로 좁힐 수 있다는 점이다. 하지만 요청이 중간에 취소될 때마다 전송 비우기(drain)보다 등록 해제가 먼저 달려드는 경합 위험이 매번 되풀이되고, 끊임없이 바뀌는 주소가 하부 등록 캐시를 어지럽히며(churn), 첫 요청이 겪는 등록 지연이 모든 요청마다 반복될 수 있다. 코드 모양이 단순하다고 해서 런타임 프로토콜까지 저절로 안전해지지는 않는다.
 
-작은 payload에서는 registration 비용이 data transfer보다 클 수 있다. 반대로 64 MiB가 wire와 memory path를 오래 점유하면 registration이 겹쳐져 critical path가 아닐 수 있다. 평균 throughput만 보지 말고 `allocation→register return`, `register→submit`, `submit→completion`, `completion→deregister`, `deregister→reuse` 구간을 각각 측정한다. queue wait도 operation time에서 뺀 별 열로 둔다.
+페이로드 크기가 작을수록 실제 데이터를 선로로 흘려보내는 시간보다 앞뒤 등록·해제 시간이 더 커지는 배보다 배꼽이 큰 상황이 벌어진다. 반대로 64 MiB처럼 큰 데이터가 선로와 메모리를 오래 점유하면 다음 버퍼 등록을 뒤에서 미리 겹쳐 숨길 여지가 생기므로, 뭉뚱그린 평균 처리량만 보지 말고 `할당 → 등록 반환`, `등록 → 제출`, `제출 → 완료`, `완료 → 등록 해제`, `등록 해제 → 재사용` 다섯 구간과 순수 대기열 대기 시간을 각각 쪼개어 측정한다. 또한 압축, 중복 프리픽스 생략, 부분 블록 전송과 재전송이 끼어들면 논리 요청 바이트와 실제 선로 바이트가 달라지므로 다섯 종류의 바이트 합계를 나란히 적는다.
 
-128 cycles/s라는 계산은 8 GiB/s가 실제 NIC payload라는 보장이 아니다. compression, duplicate KV skip, partial block과 retry가 있으면 logical KV bytes와 wire bytes가 다르다. fixture에는 logical requested bytes, registered range bytes, submitted bytes, completed payload bytes와 retransmission/fallback bytes를 모두 둔다.
+### 58.7.2 사전 등록 풀(preregistered pool)은 고정 메모리와 동시 처리량을 맞바꾼다
 
-### 58.7.2 preregistered pool은 memory와 concurrency를 맞바꾼다
+사전 등록 풀 전략은 서버 시작 시점에 `N`개의 64 MiB 슬롯을 미리 할당·등록해 두고, 각 요청이 빈 슬롯을 잠시 임대(lease)해 쓰고 돌려주는 방식이다. `N = 64`개면 `64 × 64 MiB = 4 GiB`, `N = 256`개면 `16 GiB`, `N = 1,024`개면 `64 GiB`의 GPU 페이로드 용량을 미리 잡아 둔다(이 합계는 순수 버퍼 할당 크기이며 `BAR1` 사용량이나 네트워크 카드 MR 테이블, 캐시 메타데이터 크기가 이와 정확히 같은 숫자라는 뜻은 아니다).
 
-pool 전략은 N개의 64 MiB slot을 startup에 allocate/register하고 request가 lease한다. `N=64`면 `64×64 MiB=4 GiB`, N=256이면 16 GiB, N=1024면 64 GiB의 payload capacity다. 이 합은 GPU allocation capacity이며 BAR1 used, HCA MR table과 registration cache metadata bytes가 같은 양이라는 뜻이 아니다.
+풀의 각 슬롯에는 단순 번호(index)만 붙이지 않고 할당 세대, 등록 세대, **임대 세대(lease generation)**, 진행 중 참조 횟수를 함께 붙여 관리한다. 7번 슬롯의 가상 주소와 정적 등록 `M7`은 서버가 켜져 있는 내내 그대로 유지되더라도, 첫 손님 `R1`이 빌려 쓴 임대 `L17`(값 세대 `V17`)과 다음 손님 `R2`가 빌려 쓴 임대 `L18`은 엄연히 다른 세대다. 원격 명세표 `D17` 안에 이 임대·내용 세대 번호를 함께 담아 보내야 건너편 노드가 어제 남은 낡은 데이터를 오늘 요청의 새 데이터로 착각하지 않는다. CUDA 그래프에서 고정 버퍼 위에 매번 새 값 세대를 덮어쓰는 직관과 꼭 닮아 있다.
 
-pool slot에는 index만 아니라 allocation generation, registration generation, lease generation과 in-flight refcount를 둔다. slot 7의 address가 영구적이어도 request R1의 lease L17과 R2의 L18은 다르다. D17에는 lease 또는 content generation이 포함돼 remote가 이전 data를 새 request로 오인하지 않게 한다. static registration M7과 dynamic value generation V17을 분리하면 graph static buffer와 비슷한 lifetime 직관이 생긴다.
+동시 임대 가능한 슬롯 수가 `C`개이고 슬롯 하나를 평균 `L`시간 동안 붙들고 있다면(체류 시간, residence time), 풀 회전율만 놓고 본 이상적인 처리 상한 후보는 `C / L (전송/초)`이다. 예컨대 `C = 64`개이고 평균 체류 시간이 `40 ms(0.04초)`라면 산술상 초당 `1,600회` 후보가 나오지만, 이는 네트워크 선로 한계와 직렬화, 꼬리 지연, 대기열 오버헤드를 모두 무시한 이론적 천장일 뿐이다. 만약 `p99` 체류 시간이 `400 ms`까지 늘어지는 느린 요청들이 슬롯을 길게 물고 있으면 가용 슬롯이 순식간에 바닥나므로 평균치 하나만 믿고 풀 크기를 정해서는 안 된다.
 
-concurrency C와 slot residence time L이 있을 때 이상적인 service 후보는 `C/L transfers/s`다. C=64이고 평균 residence가 40 ms라면 산술상 1,600 transfers/s 후보지만, 이것은 network capacity, serialization, tail와 queue overhead를 무시한 상한이다. p99 residence가 400 ms인 request가 slots를 오래 잡으면 free pool이 급격히 줄 수 있다. average만으로 pool을 sizing하지 않는다.
+안정 구간에서는 대기행렬 이론의 **리틀의 법칙(Little's Law, `L = λ × W`)**으로 깔끔한 손검산을 할 수 있다. 초당 도착률 `λ = 800회/초`, 평균 슬롯 체류 시간 `W = 50 ms(0.05초)`라면 평균적으로 동시에 사용 중인 슬롯 수는 `800 × 0.05 = 40개`다. 64개짜리 풀이라면 평상시 평균 24개의 여유 슬롯이 남아 돌지만, 갑작스러운 요청 폭주(burst)가 오거나 취소 정리(drain)에 2초씩 걸리는 장애 요청 20개가 한꺼번에 겹치면 평균 계산과 무관하게 20개 슬롯이 즉시 격리(quarantine)되어 풀이 마비된다.
 
-Little의 법칙을 안정 구간의 손검산으로 쓸 수 있다. arrival rate λ=800 transfers/s, 평균 residence W=50 ms라면 평균 in-use `L=λW=40 slots`다. 64-slot pool은 평균 24개 여유가 있지만 burst와 p99에는 부족할 수 있다. cancellation drain이 2초 걸리는 incident가 20개 겹치면 평균 산술과 무관하게 20 slots가 quarantine된다.
+사전 등록 풀은 기동 시간 예산도 요구한다. 256개 슬롯을 여러 GPU와 여러 백엔드에 일일이 등록하려면 서버가 요청을 받기 전에 상당한 초기화 작업이 돈다. 따라서 헬스 체크는 단순히 포트가 열렸다는 사실(listen)과 풀 등록이 목표치까지 활성화됐다는 사실(pool active)을 구분해야 하며, 일부 슬롯 등록이 실패했을 때 성공한 슬롯만으로 감속 운용할지 전체 기동을 실패시킬지 정책을 정해 실제 활성화된 슬롯 명세표만 동료에게 공개한다.
 
-preregistration은 startup budget도 요구한다. 256 slots를 여러 GPU와 backend에 등록하면 readiness 전에 상당한 work가 발생할 수 있다. readiness가 process listen과 pool active를 구분해야 한다. 일부 slot registration 실패 때 usable subset으로 traffic을 받을지 전체를 fail할지 policy를 명시하고, peer에 실제 active slot descriptor만 publish한다.
+### 58.7.3 혼합 전략을 쓸 때는 풀이 빗나간 예외 경로까지 설계한다
 
-### 58.7.3 혼합 전략은 miss path까지 설계한다
+현실적인 상용 설계에서는 자주 쓰이는 고정 크기 요청은 사전 등록 핫 풀(hot pool)로 빠르게 처리하고, 풀 슬롯보다 훨씬 큰 초대형 요청이나 드문 모양만 즉석 등록(eager)이나 슬롯 묶음으로 처리하는 혼합 전략을 흔히 쓴다. 예를 들어 64 MiB 슬롯 64개로 4 GiB 핫 풀을 꾸리고, 128 MiB 요청이 오면 슬롯 두 개를 한 묶음으로 빌리거나 별도 즉석 등록 영역을 잡는 식이다. 이때 슬롯 두 개를 묶어 빌렸다면 완료 확인과 반환 역시 반드시 **원자적 한 묶음**으로 함께 움직여야 한다. 한쪽 슬롯만 먼저 풀어 주면 원격 명세표 목록의 절반이 그 자리에서 낡은 권한이 되어 깨진다.
 
-현실적인 설계는 hot fixed-size slot을 preregister하고 oversized 또는 rare request를 eager로 처리할 수 있다. 예를 들어 64 MiB slots 64개로 4 GiB hot pool을 만들고, 128 MiB 요청은 두 slots를 묶거나 별 eager region을 만든다. 두 slots를 묶으면 completion과 release가 atomic group처럼 움직여야 한다. 하나만 먼저 free하면 remote descriptor list의 절반이 stale해진다.
+풀이 가득 차 빈 슬롯이 없을 때(pool miss) 줄 서서 기다릴지(`wait`), 즉석 등록으로 우회할지(`eager fallback`), 아니면 입구에서 거절할지(`reject`)도 명시적 옵션으로 못 박는다. 무제한 즉석 등록 우회는 당장 요청 실패율은 낮춰 주지만 뒤에서 거대한 등록 폭풍(registration storm)을 일으켜 드라이버를 주저앉힐 수 있다. 메트릭에는 `선택된 등록 모드 = {pool, eager, reject}`, 제한된 미스 사유, 요청·임대 슬롯 수와 대기 시간을 남기되 고유 요청 ID를 라벨로 넣지는 않는다.
 
-pool miss가 wait, eager fallback 또는 request reject 중 어디로 가는지 option으로 명시한다. eager fallback은 availability를 높이지만 registration storm을 숨길 수 있다. metric에는 `selected_registration_mode={pool,eager,reject}`, bounded miss reason, requested/leased slots와 wait duration을 둔다. request ID를 label로 넣지 않는다.
+하부 미들웨어의 **등록 캐시**와 상위 서빙 엔진의 **애플리케이션 풀**이 서로 다른 계층이라는 점도 잊지 말자. 애플리케이션 풀은 메모리 할당과 임대 순서를 소유하고, 하부 등록 캐시는 전송 매핑 재사용을 담당한다. 애플리케이션이 즉석 할당을 쓰더라도 메모리 할당기가 방금 쓴 주소 구간을 다시 내주면 하부 등록 캐시가 적중할 수 있고, 반대로 고정 풀을 쓰더라도 드라이버 무효화가 일어나면 밑에서 다시 핀 고정이 돌 수 있다. 두 계층의 적중률을 하나의 숫자로 뒤섞어 합치지 않는다.
 
-registration cache와 application pool은 같은 것이 아니다. pool은 allocation과 lease를 소유하고 cache는 transport mapping을 재사용한다. eager application allocation도 address allocator가 같은 range를 돌려주면 cache hit할 수 있고, fixed pool도 driver invalidation 때문에 re-pin할 수 있다. 두 hit rate를 하나로 합치지 않는다.
+혼합 전략의 검증 행렬에는 `풀 → 풀`, `풀 → 즉석`, `즉석 → 풀` 전환과 재시작 전후 시나리오를 모두 넣는다. 즉석 등록 경로가 우연히 풀과 겹치는 주소 공간을 재사용하거나 동료 캐시 키가 모드를 구분하지 못하면 `D17`이 엉뚱하게 매칭될 수 있으므로, 캐시 네임스페이스마다 배포 에포크, 백엔드, 메모리 종류, 장치 `UUID`, 소스 다이제스트를 함께 넣어 격리한다.
 
-혼합 전략의 correctness matrix는 pool→pool, pool→eager, eager→pool과 restart 전후를 포함한다. eager path가 pool address namespace를 우연히 재사용하거나 peer cache key가 mode를 구분하지 않으면 D17이 잘못 매칭될 수 있다. release bundle과 cache namespace에 deployment epoch, backend, memory type, device UUID와 source digest를 둔다.
+최종 비용 비교는 콜드 기동, 기동 후 첫 전송, 예열된 정상 상태, 순간 폭주, 대량 취소 폭풍, 무중단 롤링 재시작 여섯 구간으로 나누어 평가한다. 사전 등록 풀이 예열 뒤 중앙값(`p50`) 지연은 시원하게 줄여 주더라도 긴 기동 시간과 유휴 고정 메모리 점유가 서비스 조건에 안 맞을 수 있고, 즉석 등록이 평상시 메모리는 아껴 주더라도 `p99` 꼬리 지연과 드라이버 CPU 부담이 높을 수 있다. 정답은 언제나 우리 서비스의 부하 분포와 장애 격리 정책이 결정한다.
 
-비용 비교는 cold startup, cold first transfer, warm steady state, burst, cancellation storm과 rolling restart를 나눈다. preregistered pool이 warm p50를 줄여도 startup readiness와 idle pinned resource가 SLO에 맞지 않을 수 있다. eager가 memory를 아껴도 p99와 CPU compiler/driver work가 높을 수 있다. 정답은 workload와 failure policy에 달려 있다.
+## 58.8 네 가지 대표 사고를 최초 분기점에서 갈라낸다
 
-## 58.8 네 사고를 first divergence에서 분기한다
+### 58.8.1 낡은 rkey와 해제 후 접근은 세대 불일치 사고다
 
-### 58.8.1 stale rkey와 use-after-deregister는 generation 사고다
+**사건 A**를 보자. 보내는 노드 `P`가 명세표 `D17`을 받는 노드 `D`에 공개해 `T17` 전송을 무사히 끝냈다. 잠시 후 타임아웃 정리기가 `M17`을 등록 해제하고 `A17` 공간을 풀에 돌려주었는데, 네트워크 지연 때문에 `D`의 명세표 캐시가 회수(`revoke`) 메시지를 미처 받지 못했다. 바로 다음 요청이 똑같은 메모리 주소를 `A18`·`M18`로 배정받아 새 데이터를 채우는 동안, `D`가 캐시에 남아 있던 옛 `D17`을 꺼내 원격 읽기 전송을 제출한다. 결과는 다행히 보호 장벽에 걸려 `remote access error`로 터질 수도 있고, 만약 하부 키가 우연히 재사용됐다면 아무 오류 없이 남의 데이터를 읽어 가는 훨씬 끔찍한 침묵의 오답으로 이어질 수도 있다.
 
-사건 A에서 P는 D17을 peer D에 publish했고 T17을 성공시켰다. timeout cleanup가 M17을 deregister하고 A17을 pool에 반환한다. D의 descriptor cache는 revoke message를 받지 못했다. 다음 request가 같은 address를 A18/M18로 쓰는 동안 D가 옛 D17로 transfer를 submit한다. 최종 증상은 remote access error일 수도 있고 protection이 우연히 다른 형태로 재사용됐다면 더 위험한 결과일 수 있다.
+이 사건의 최초 분기점은 네트워크 카드 고장이 아니라 **`로컬 M17은 회수 완료, 원격 D17은 여전히 활성`이라는 제어 평면 세대 모순**이다. 포인터 주소가 어제와 같다는 사실은 이 모순을 조금도 해결해 주지 못한다. 조사 장부에는 로컬 MR 상태, 동료 캐시 상태, 프로세스 에포크, 마지막 공개·회수 일련번호와 `ACK`, 신규 제출 차단 울타리 작동 여부를 나란히 적어야 한다. 단순히 `remote access error` 카운터 숫자만 세어서는 어느 명세표가 낡았는지 알 길이 없다.
 
-첫 divergence는 NIC 오류가 아니라 `M17 revoked local, D17 active remote`라는 control-plane generation 모순이다. 주소가 같다는 사실은 이를 해결하지 않는다. 조사 표에는 local MR state, peer cache state, process epoch, last publish/revoke sequence와 ACK, new submit fence를 둔다. remote access error counter만으로 어느 descriptor가 stale였는지 알 수 없다.
+**사건 B**는 한층 더 직접적인 로컬 해제 후 접근(`use-after-deregister`) 사고다. `T17` 제출 함수가 반환된 직후 사용자가 요청을 취소하자 정리 코드가 성급하게 `M17`을 곧바로 등록 해제하고 `A17`을 풀에 반환해 버렸다. 하지만 백그라운드 전진 스레드와 네트워크 카드는 아직 `T17`의 DMA 읽기를 처리하는 한복판이었다. `A17` 자리가 곧바로 `A18`로 재사용되어 새 요청의 KV 값이 덮어써지는 순간, 아직 끝나지 않은 이전 NIC 읽기가 그 반쯤 덮어써진 누더기 값을 읽어 날려 보낸다. 원격 열쇠가 낡지 않았는데도 로컬 출발지 수명주기가 깨진 것이다.
 
-사건 B는 더 직접적인 use-after-deregister다. T17 submit 반환 직후 request가 cancelled되고 cleanup가 M17을 deregister한다. backend progress thread는 아직 NIC work를 처리 중이다. A17이 A18로 재사용돼 새 KV가 써지고, 이전 NIC read가 그 중간 값을 읽는다. 이때 remote key stale가 없어도 local source lifetime이 깨졌다.
+두 사건의 발생 지점은 다르지만 고쳐야 할 핵심 고리는 똑같다. **신규 제출을 먼저 막고, 참조 중인 모든 핸들이 최종 종료·비움(drained) 상태에 도달한 것을 확인한 뒤에야 원격 회수와 로컬 등록 해제를 수행하는 것**이다. 요청 취소는 달리는 작업을 마법처럼 증발시키는 즉시 삭제 명령이 아니라 ‘취소 요청과 완료 확인’을 가진 엄연한 비동기 프로토콜이다. 만약 사용 중인 백엔드가 진행 중 DMA 취소를 지원하지 않는다면 `T17`이 끝날 때까지 결과물만 버리고 메모리 저장소는 끝까지 붙들어 보호해야 한다.
 
-두 사건의 수정은 다르지만 공통 edge가 있다. 새 submit를 차단하고 모든 handle을 terminal/drained 상태로 만든 뒤 peer revoke와 deregister를 수행한다. cancellation은 work를 즉시 없애는 명령이 아니라 cancel request와 completion을 가진 protocol이다. backend가 cancellation을 지원하지 않으면 T17 완료까지 output만 discard하고 storage는 유지할 수 있다.
+수정 검증 시험에는 반드시 **의도적인 동일 주소 재사용**을 넣는다. 똑같은 슬롯을 17세대에서 18세대로 넘긴 뒤 옛 명세표 제출이 명확히 거절되는지 확인하고, 취소 직후 자유 목록으로 곧장 들어가지 않고 비움 완료 조건이 충족될 때만 풀로 복귀하는지 트레이스로 증명한다.
 
-복구 fixture는 address reuse를 의도적으로 포함한다. 같은 slot을 generation 17→18로 넘기고 old descriptor submit가 명시적으로 reject되는지 확인한다. cancellation 직후 즉시 reuse하지 않고 drain event가 release condition을 만족할 때만 free list에 들어가는지 trace한다. error count가 0이라는 aggregate보다 generation transition 증거가 중요하다.
+### 58.8.2 등록 캐시 고갈은 세 가지 자원 주머니를 갈라 본다
 
-### 58.8.2 registration cache exhaustion은 세 resource를 가른다
+부하가 올라가면서 등록 지연 시간과 실패율이 동시에 치솟았다고 해 보자. 흔히 떠올리는 첫 가설은 GPU `BAR1` 공간 부족이다. `nvidia-smi`에서 `BAR1 used`가 천장에 닿아 있다면 유력한 단서지만 그것만으로 끝내서는 안 된다. ① 사용자 공간 등록 캐시 항목 수가 폭증한 것인지, ② 네트워크 카드(HCA) 내부 등록 테이블 자원이 바닥난 것인지, ③ 호스트 운영체제의 `memlock`이나 고정 페이지 한도에 걸린 것인지 세 주머니를 명확히 갈라야 한다.
 
-부하가 늘며 register latency와 failure가 증가했다고 하자. 첫 가설은 BAR1 부족이다. `nvidia-smi`에서 BAR1 used가 높다면 유력하지만 충분하지 않다. userspace registration cache entry가 폭증했는지, NIC/HCA registration resource가 고갈됐는지, host memlock 또는 pinned page limit인지 나눈다.
+`A17` 같은 64 MiB 버퍼가 매 요청마다 새 가상 주소로 할당되고 하부 캐시가 지연 해제(lazy unpin)를 한다면, 캐시에 100개만 쌓여도 논리 등록 구간 합계는 `6.25 GiB`에 달한다(올림 정렬과 드라이버 정책 때문에 실제 `BAR` 소비량은 이와 다를 수 있다). 64 KiB 경계 단위로 치면 버퍼 하나당 1,024개 경계 조각이므로 100개 영역은 102,400개의 경계 조각 후보를 만든다. 이 숫자를 물리 페이지 테이블 항목 수라고 단정하지는 않되 캐시 관리 규모를 가늠하는 직관으로 삼는다.
 
-A17 같은 64 MiB region이 매 request 새 address로 생성되고 cache가 lazy unpin하면 100개만 남아도 logical registered range 합은 6.25 GiB다. actual BAR mapping은 rounding과 driver policy 때문에 이 합과 다를 수 있다. 64 KiB 경계로는 region당 1,024 boundaries이므로 100 regions는 102,400 boundary identities 후보다. 이를 physical page table entry 수로 단정하지 않고 cache cardinality 직관에만 쓴다.
+이 고갈 사고의 최초 분기점이 사실은 **할당 해제 통지(deallocation notification) 누락**인 경우도 흔하다. 할당기는 이미 `A17`을 해제했는데 캐시가 `(포인터, 길이)` 항목을 지우지 않고 유효한 채로 남겨 두면, 용량이 줄지 않을 뿐 아니라 주소 재사용 시 `A18`을 옛 버퍼로 착각하는 정확성 사고까지 동시에 품게 된다. 이때는 단순히 `LRU` 축출 주기를 빠르게 조이는 것만으로는 세대 검증 구멍이 메워지지 않는다.
 
-first divergence가 deallocation notification 누락일 수 있다. allocator는 A17을 free했는데 cache는 pointer/length entry를 valid로 둔다. address reuse tag check가 없다면 A18을 same buffer로 오인한다. 이 경우 capacity 문제와 stale mapping correctness 문제가 동시에 존재한다. eviction을 늘리는 것만으로 generation 검증이 복구되지 않는다.
+현장 관측표에는 초당 등록 시도 횟수, 캐시 적중·미스, 캐시된 영역 수와 올림 정렬 바이트, 축출·해제 지연과 오류, `BAR1` 사용·여유량, 드라이버 오류 코드(`errno`), 격리된 구간 크기를 같은 시간 창 위에 나란히 올리고, 캐시 키 해시에 장치 `UUID`와 할당 세대 태그가 제대로 들어 있는지 소스를 확인한다. 프로세스를 재시작했더니 증상이 잠시 사라졌다는 사실은 캐시 수명 누수 가설을 뒷받침해 줄 뿐 근본 누락이 고쳐졌다는 뜻은 아니다.
 
-관측은 register attempts/s, cache lookup hit/miss, cached region/rounded bytes, eviction/deregister latency와 error, BAR1 used/free, HCA/driver errno, quarantined ranges를 같은 time window에 둔다. cache key digest에 device UUID, address range와 allocation tag가 포함되는지 source에서 확인한다. process restart로 증상이 사라지면 cache lifetime 가설이 강해지지만 root cleanup 누락이 해결된 것은 아니다.
+응급 완화는 신규 등록 유입을 제한해 검증된 고정 풀 안으로 트래픽을 줄이거나 안전한 `LRU` 축출을 유도하고 문제 풀을 격리하는 순서로 진행한다. 드라이버 리셋이나 커널 모듈 내리기 같은 파괴적 조치는 현장 증거 보존과 운영 승인 없이 실행하지 않으며, 새 세대 등록이 안정되고 옛 항목들이 정적 상태·회수·해제를 거쳐 자원 사용량이 일정한 상한선 안에 머물 때 비로소 복구 완료를 선언한다.
 
-완화는 신규 registrations를 제한하고 validated pool로 traffic을 줄이거나, safe LRU eviction를 촉진하고, affected GPU/NIC pool을 격리하는 방식일 수 있다. driver reset이나 module unload는 파괴적이며 증거 보존과 운영 승인 없이 실행하지 않는다. 완료는 신규 M generation이 안정적으로 등록되고 old entries가 quiescent/revoked/deregistered되며 steady cache hit와 bounded resource가 확인되는 상태다.
+### 58.8.3 호스트 우회 복사와 인접성 실패는 바이트 이동 경로 사고다
 
-### 58.8.3 host bounce와 locality 실패는 byte path 사고다
+최신 CUDA와 RDMA NIC, `NIXL`을 모두 갖추어 띄웠는데도 전송 지연이 기대보다 훨씬 길다고 하자. 로그에 찍힌 `NIXL transfer success` 한 줄만 보고 네트워크 경로는 멀쩡하다고 넘어가기 쉽다. 하지만 실제로는 출발지 KV 텐서가 `DRAM` 명세표로 잘못 준비됐거나, `VRAM` 등록이 조용히 거절되면서 호스트 스테이징 우회 경로로 미끄러져 내려갔을(fallback) 수 있다. 받는 쪽 역시 `NIC → 호스트 메모리 → GPU` 두 번 복사를 하고 있을지 모른다.
 
-CUDA 13, RDMA NIC와 NIXL을 모두 사용하지만 latency가 기대보다 길다고 하자. `NIXL transfer success` log만 보고 network가 정상이라고 결론 내리기 쉽다. 그러나 source KV가 DRAM descriptor로 준비됐거나 VRAM registration이 실패해 host staging으로 fallback했을 수 있다. destination도 NIC→host→GPU copy를 수행할 수 있다.
+최초 분기점은 **우리가 기대한 직통 경로와 런타임이 실제로 고른 경로가 갈라진 조건식**이다. GPU와 NIC의 `BDF` 거리가 예상과 달랐는지, 선택된 백엔드가 `VRAM`을 지원하지 않았는지, 피어 메모리·`GDR` 권한 질의가 거짓(`false`)을 돌려주었는지, 등록 오류가 조용한 우회 전환으로 번역됐는지 차례로 확인한다. 패키지 설치 여부와 환경 변수 옵션은 가능성을 열어 줄 뿐, 요청마다 실제로 찍힌 메모리 종류와 선택 레일만이 사실이다.
 
-first divergence는 expected path와 selected path가 갈라진 predicate다. GPU/NIC BDF distance가 예상과 달랐는지, chosen backend가 VRAM을 지원하지 않았는지, peer-memory/GDR capability query가 false였는지, registration error가 fallback으로 번역됐는지 본다. package 설치와 environment option은 가능성이고 per-request selected memory type과 rail이 사실이다.
+64 MiB 실험 모형에서 양쪽 모두 호스트 우회 복사가 일어났다면 보내는 쪽 `GPU → 호스트(D2H)` 64 MiB와 받는 쪽 `호스트 → GPU(H2D)` 64 MiB라는 로컬 복사 두 번이 추가로 붙는다. 주의할 점은 이 숫자를 무턱대고 선로 바이트에 더해 “네트워크 선로로 192 MiB가 흘렀다”고 계산하면 틀린다는 것이다. 두 서버 사이 네트워크 케이블을 건넌 페이로드는 여전히 64 MiB이고, 양쪽 서버 내부의 로컬 PCIe·메모리 버스에 각각 64 MiB씩 추가 부하가 얹힌 것이므로 구간별 바이트와 소요 시간을 따로 적어야 한다.
 
-64 MiB fixture에서 full bounce면 source D2H 64 MiB와 destination H2D 64 MiB라는 추가 local copy 후보가 생긴다. 이것을 무조건 wire bytes에 더해 192 MiB network traffic이라고 계산하면 틀린다. wire payload는 여전히 64 MiB일 수 있고 local bus/memory traffic이 양쪽에 추가된다. 구간별 bytes와 duration을 분리한다.
+여기에 `NUMA` 불일치까지 겹치면 호스트 우회 경로는 한층 더 느려진다. 우회용 호스트 버퍼 `H17`이 `NUMA 1` 메모리에 잡혔는데 `NIC-P0`와 `GPU-P0`는 모두 `NUMA 0`에 매달려 있다면 데이터가 소켓 경계 다리까지 왕복해야 한다. 물론 스레드 코어 고정과 첫 페이지 접근(first-touch) 위치도 살피되, `NUMA` 위치를 맞춘 뒤에도 여전히 `VRAM` 직통 경로가 선택되지 않는다면 진짜 원인은 백엔드 권한 관문에 남아 있는 것이다.
 
-NUMA mismatch도 host staging 성능을 바꾼다. host buffer H17이 NUMA 1에 allocate됐는데 NIC-P0와 GPU-P0가 NUMA 0이면 CPU/PCI root 경계를 더 지날 수 있다. thread affinity와 page first-touch도 본다. 하지만 locality 개선 뒤에도 VRAM direct가 선택되지 않는다면 원인은 capability/backend gate에 남아 있다.
+복구 검증에서는 대표 크기인 64 MiB와 꼬리 크기 요청 모두에서 선택된 명세표가 `VRAM`인지, GPU·NIC 쌍이 의도한 `BDF`인지, 호스트 우회 페이로드 버퍼가 사라졌는지, 복사 카운터와 출력 정확성이 맞는지를 확인하며, 직통 경로 전환 뒤 중앙값(`p50`)만 좋아지고 등록 미스 때문에 `p99`가 오히려 튀지 않았는지 콜드·웜 풀 상태를 함께 대조한다.
 
-복구는 representative 64 MiB와 tail size에서 selected descriptors가 VRAM인지, GPU/NIC pair가 intended BDF인지, host pinned payload buffer가 사라졌는지, NIC/GPU copy counter와 output이 맞는지 확인한다. direct path가 p50만 좋아지고 p99가 registration miss로 나빠질 수 있으므로 cold/warm과 pool state도 함께 비교한다.
+## 58.9 운영 워크북으로 수명주기를 빈틈없이 복원한다
 
-## 58.9 운영 workbook으로 lifetime을 복원한다
+### 58.9.1 장애 발생 첫 15분에는 재시작보다 세대 원장부터 수집한다
 
-### 58.9.1 첫 15분에는 reset보다 세대 원장을 수집한다
+장애가 터진 직후 급한 마음에 프로세스나 드라이버, NIC를 재시작해 버리면 메모리 속에 살아 있던 낡은 명세표와 캐시 불일치 상태가 흔적도 없이 증발해 버린다. 가장 먼저 협정 세계시(UTC) 시간 창, 호스트 부팅 ID, 컨테이너 이미지 다이제스트, 서빙 프레임워크·`NIXL`·백엔드 버전, GPU `UUID`·`BDF`, NIC 포트·`BDF`, `NUMA` 소속과 프로세스 에포크를 떠 놓는다. 설정 파일에서는 비밀키만 가리고 실제 적용된 커넥터·백엔드·메모리 종류를 보존한다.
 
-사건 초기에 process, driver 또는 NIC를 재시작하면 stale descriptor와 cache state가 사라져 증거를 잃는다. 먼저 UTC time window, host boot ID, container/image digest, framework/NIXL/backend version, GPU UUID/BDF, NIC port/BDF, NUMA와 process epoch를 저장한다. config는 secret를 제거하고 effective connector/backend/memory kind만 보존한다.
+이어 요청 트레이스에서 `A17` 시작 주소의 비식별 ID, 길이 `67,108,864`, 할당 세대, `M17` 상태와 등록 소요 시간, 명세표 세대와 공개 대상 동료, `T17` 연산 종류·바이트·제출·완료 시각, 회수·등록 해제·재사용 시각을 뽑아낸다. 고객의 원본 프롬프트나 토큰 ID, 날것의 포인터 주소와 `rkey`는 기본 수집 대상에서 제외하며, 레이아웃 검증은 레이어·페이지 수와 구간 해시, 보초값(sentinel)만으로 충분한지 먼저 따진다.
 
-요청 trace에서 A17 base의 pseudonymous ID, length 67,108,864, allocation generation, M17 state와 register duration, descriptor generation/publish peer, T17 operation/bytes/submit/completion, revoke/deregister/reuse 시각을 추출한다. raw prompt, token IDs, raw pointer와 rkey는 기본 수집 대상이 아니다. layout 검증에는 layer/page count, range digest와 sentinel로 충분한지 먼저 판단한다.
-
-다음 표를 incident마다 한 행 이상 채운다.
+모든 장애 조사마다 최소 한 행 이상 다음 수명주기 원장 표를 직접 채운다.
 
 | transfer | alloc gen | reg gen/state | bytes·kind | GPU BDF/NUMA | NIC BDF/port/NUMA | backend/route | desc gen | submit | terminal/completion | revoke·deregister·reuse |
 |---|---|---|---|---|---|---|---|---|---|---|
 | T17 | A17 | M17 active | 64 MiB VRAM | GPU-P0 / N0 | NIC-P0 / N0 | NIXL backend B | D17 | accepted | success at c17 | revoke ACK→dereg→A18 |
 
-빈 칸을 추측으로 채우지 않는다. completion 의미가 backend source에서 확인되지 않았다면 `terminal=success, remote readiness unknown`이라고 쓴다. BDF mapping을 못 얻었다면 ordinal을 physical ID처럼 쓰지 않는다. unknown은 다음 bounded instrumentation을 정하는 작업 상태다.
+확인되지 않은 빈칸은 절대 추측으로 메우지 않는다. 백엔드 소스에서 완료 신호의 정확한 보장 범위가 아직 확인되지 않았다면 `로컬 종료 = 성공, 원격 소비 준비 = 미확인`이라고 정직하게 적고, `BDF` 대응표를 못 얻었다면 프로세스 순번을 물리 주소인 양 적어 넣지 않는다. ‘미확인(unknown)’이라고 적힌 칸은 곧 다음번에 우리가 심어야 할 정밀 계측 지점을 알려 주는 나침반이다.
 
-system evidence는 `lspci -tv`, sysfs PCI NUMA/link, RDMA device/port와 netdev mapping, GPU UUID/BDF, BAR1, driver/firmware, IOMMU/ACS와 container visibility를 서로 다른 파일로 저장한다. 각 snapshot에 command, permission scope, UTC와 digest를 붙인다. 한 명령 출력이 전체 topology나 selected path를 대신하지 않는다.
+시스템 환경 증거로는 `lspci -tv`, `sysfs`의 PCI `NUMA`·링크 정보, RDMA 포트–네트워크 인터페이스 대응표, GPU `UUID`·`BDF`, `BAR1` 상태, 드라이버·펌웨어 버전, IOMMU·ACS 설정, 컨테이너 가시성을 각각 별도 파일로 저장하고 실행 명령어와 권한 범위, 시각과 해시를 붙인다.
 
-### 58.9.2 metric·trace·log의 cardinality와 인과를 맞춘다
+### 58.9.2 메트릭·트레이스·로그의 카디널리티와 인과 사슬을 맞춘다
 
-평상시 metric은 registered bytes/regions, register/deregister latency/error, cache hit/miss/eviction, pool free/in-use/quarantine, in-flight transfers, oldest completion age, selected memory kind/backend/route class, bounce bytes와 failure category를 제공한다. GPU UUID나 request ID를 무제한 label로 넣지 않고 bounded node pool/topology class를 사용한다.
+상시 수집하는 메트릭은 등록된 바이트와 영역 수, 등록·해제 지연과 오류율, 캐시 적중·미스·축출, 풀 가용·사용 중·격리 슬롯 수, 진행 중 전송 수와 가장 오래된 미완료 나이, 선택된 메모리 종류·백엔드·경로 등급, 호스트 우회 바이트와 실패 사유 분류를 담는다. 이때 GPU `UUID`나 개별 요청 ID를 무제한 라벨로 붙이지 않고 유한하게 묶인 노드 풀과 토폴로지 등급 라벨만 쓴다.
 
-trace는 request 표본에 allocation/reg/descriptor/transfer generation을 연결한다. span은 `allocate`, `register`, `publish metadata`, `prepare`, `submit`, `progress wait`, `complete`, `revoke`, `deregister`, `free`로 나눈다. 비동기 operation은 submit span 종료와 completion event를 분리한다. 서로 다른 process의 clock skew를 고려해 control sequence와 monotonic local time을 함께 둔다.
+분산 트레이스는 표본 추출된 요청 하나에 할당·등록·명세표·전송 세대 번호를 한 줄로 꿰어 준다. 구간(span)은 `할당 → 등록 → 메타데이터 공개 → 전송 준비 → 제출 → 전진 대기 → 완료 → 권한 회수 → 등록 해제 → 반환` 열 마디로 나누되, 비동기 전송은 제출 함수 반환 시점과 실제 완료 사건을 분리해 기록하고 프로세스 간 시계 오차를 감안해 제어 일련번호와 로컬 단조 증가 시계를 함께 적는다.
 
-log는 state transition와 실패 이유를 담당한다. `deregister failed` 한 줄에는 backend, opaque MR ID, generation, in-flight count, allocator quarantine action이 필요하다. `fallback to host`에는 rejected source path와 reason, selected memory kind와 bytes가 필요하다. 성공 log도 모든 request에 상세 출력하지 않고 sampled trace 또는 state change에 제한한다.
+로그는 결정적인 상태 전이와 실패 사유를 기록한다. `deregister failed` 한 줄을 남길 때는 백엔드 이름, 비식별 MR ID, 세대 번호, 진행 중 참조 수, 할당기 격리 조치 여부를 함께 담아야 하며, `fallback to host` 로그에는 거절된 원래 경로와 거절 이유, 대체 선택된 메모리 종류와 바이트 수가 담겨야 한다. 평상시 성공 로그는 모든 요청마다 쏟아내지 않고 표본 트레이스나 상태 변화 시점으로 제한한다.
 
-Prometheus alert는 원인과 영향을 나눈다. registration failure rate와 oldest in-flight age는 protocol health이고, pool wait, TTFT/ITL와 host bounce bytes는 service 영향이다. BAR1 used가 높다는 하나의 threshold로 page를 만들기보다 cache eviction failure나 registration latency와 결합한다. 정상적으로 큰 preregistered pool은 BAR1을 오래 사용할 수 있다.
+프로메테우스(Prometheus) 경보 역시 **프로토콜 건강 경보**(등록 실패율, 가장 오래된 미완료 전송 나이)와 **서비스 체감 경보**(풀 슬롯 대기, `TTFT`·`ITL` 상승, 호스트 우회 바이트 급증)로 층위를 나눈다. 정상적인 대형 사전 등록 풀은 원래 `BAR1`을 높게 점유한 채 유지되므로, 단순히 `BAR1` 사용량이 높다는 한 가지 숫자만으로 새벽 호출 경보를 울리지 않고 캐시 축출 실패나 등록 지연 상승과 결합해 판정한다.
 
-instrumentation 자체가 timing을 바꿀 수 있다. 모든 CQ poll과 descriptor를 동기 log로 찍으면 progress thread를 늦춰 timeout을 만든다. 평상시 bounded counters와 sampled generation trace를 유지하고, 작은 격리 fixture에서만 상세 event 기록을 켠다. instrumented와 baseline의 차이도 사건 기록에 남긴다.
+또한 관측 도구 자체가 타이밍을 흔들 수 있다는 점도 명심한다. 모든 완료 큐 폴링과 명세표를 동기식 디스크 로그로 찍어 대면 전진 스레드가 느려져 없던 타임아웃이 새로 생긴다. 평소에는 가벼운 카운터와 표본 세대 트레이스만 켜 두고 작은 격리 실험 모형에서만 상세 이벤트 기록을 켜며, 계측을 켰을 때와 껐을 때의 차이도 사건 기록에 남긴다.
 
-### 58.9.3 회귀 matrix는 방향·세대·경로를 바꾼다
+### 58.9.3 회귀 검증 행렬은 전송 방향·세대·물리 경로를 골고루 뒤흔든다
 
-한 번의 64 MiB push 성공은 충분하지 않다. direction이 push/pull이면 각각 source와 destination access가 달라질 수 있다. active transfer size를 64 MiB→8 MiB tail→64 MiB로 바꿔 descriptor range refresh를 본다. pool slot generation을 17→18로 바꾸고 old D17 reject를 확인한다. process restart로 epoch를 바꾸고 peer metadata cache가 갱신되는지 본다.
+64 MiB 밀어내기(`push`) 한 번 성공했다고 안심할 수는 없다. 밀어내기와 끌어오기(`pull`)는 양쪽이 요구하는 접근 권한 플래그가 다르고, 전송 크기가 `64 MiB → 8 MiB 자투리 → 64 MiB`로 바뀔 때 명세표 구간 갱신이 제대로 되는지, 풀 슬롯 세대가 `17 → 18`로 넘어갈 때 옛 `D17`이 칼같이 거절되는지, 프로세스 재시작으로 에포크가 바뀌었을 때 동료 메타데이터 캐시가 깨끗이 갱신되는지를 모두 시험해야 한다.
 
-registration mode matrix는 eager cold, eager warm-cache, preregistered pool hit, pool miss→eager, pool exhausted→reject/wait를 포함한다. locality matrix는 intended near NIC, alternate rail과 host fallback을 포함하되 production에서 강제 path 변경은 승인된 canary에서만 한다. cancellation matrix는 submit 전, submit 직후, progress 중과 completion 직후를 나눈다.
+등록 모드 축에는 `즉석 콜드`, `즉석 웜 캐시`, `사전 등록 풀 적중`, `풀 미스 후 즉석 우회`, `풀 고갈 시 대기·거절`을 놓고, 인접성 축에는 `의도한 근거리 NIC`, `대체 레일`, `호스트 우회`를 놓으며, 취소 축에는 `제출 직전`, `제출 직후`, `전진 도중`, `완료 직후` 네 시점을 놓는다.
 
-각 cell의 expected path를 미리 쓴다. 예를 들어 pool hit는 register API가 없어도 active M7을 lease할 수 있고, eager cold는 M17 생성이 있어야 한다. old descriptor cell은 explicit reject가 정상이다. host fallback가 policy상 허용된 cell은 output correctness와 fallback SLO를 검증하고 preferred path 성공으로 집계하지 않는다.
+시험을 돌리기 전에 각 칸에서 기대되는 정상 동작을 미리 적어 둔다. 예컨대 풀 적중 칸은 등록 API 호출 없이 기존 `M7`을 임대해야 하고, 옛 명세표 주입 칸은 오류 없이 통과하는 것이 아니라 **명시적으로 거절당하는 것이 합격**이다. 정책상 호스트 우회를 허용한 칸은 출력 정확성과 감속 지연 목표(SLO)는 통과하되 직통 경로 성공 건수로 섞어 집계하지 않는다.
 
-output 검증은 final token 하나만 보지 않는다. transferred KV block range의 digest, layer/page mapping, active bytes와 sentinel, destination consumer generation을 비교한다. stale tail이 attention에서 우연히 mask돼 final output가 맞을 수 있다. side effect인 KV allocator refcount와 pool release도 검사한다.
+결과 검증 역시 마지막에 나온 토큰 글자 하나만 맞춰 보지 않는다. 건너간 KV 블록 구간의 해시, 레이어·페이지 매핑, 유효 바이트와 끝단 보초값(sentinel), 목적지 소비자 세대 번호를 전수 대조한다. 어텐션 마스킹 덕분에 낡은 꼬리 데이터가 우연히 가려져 최종 글자만 맞았을 수도 있기 때문이다. 부수 효과인 KV 할당기 참조 횟수와 풀 반환 상태까지 함께 확인하고, 실측하지 않은 성능 칸은 상상으로 채우지 않고 빈칸(`TODO`)으로 남긴다.
 
-성능 결과에는 cold/warm, registration mode, selected route, concurrent transfers, payload size, GPU/NIC BDF와 clock/workload를 붙인다. source가 설명하는 mechanism을 측정값으로 둔갑시키지 않는다. 실제 숫자가 없으면 workbook cell을 비워 두고 필요한 benchmark를 TODO로 명시한다.
+이제 이 워크북을 들고 현장에서 주고받는 여덟 장면의 실제 진단 대화를 따라가 보자.
+- **첫 번째 장면**: 운영자가 “디코드 `p99` 지연이 튀었고 `NIXL` 전송이 느리다”고 말한다. 성급히 백엔드를 바꾸자고 답하는 대신 느려진 `T17` 하나를 집어 든다. 논리 KV 크기가 64 MiB가 맞는지, 등록 지표에서 풀 적중이었는지 즉석 미스였는지 확인하고, **제출 전 슬롯 대기 시간**과 **제출 후 실제 선로 전진 시간**을 가른다. 만약 `p99`의 90%가 빈 슬롯을 기다리는 풀 대기 시간이었다면 네트워크 대역폭을 두 배로 늘려 봐야 슬롯을 안 놔주는 누수 원인은 그대로 남는다.
+- **두 번째 장면**: `register` 함수 호출 한 번에 200 ms가 찍혔다는 로그가 올라온다. 곧바로 “GPU 페이지 고정이 200 ms 걸렸다”고 단정하지 말자. 그 래퍼 함수 안에서 백엔드 첫 초기화, 네트워크 연결 수립, 수십 개 조각 등록과 파이썬 동기화가 한꺼번에 돌았을 수 있다. 하위 스팬을 쪼개고 똑같은 주소·세대의 두 번째 호출이 빨라지는지, 아니면 두 번째 요청이 단순히 크기가 작았던 것인지 대조한다.
+- **세 번째 장면**: 로컬 완료는 성공(`success`)인데 목적지 KV 내용 해시가 틀렸다. 선로 데이터 손상부터 의심하기 전에 명세표 범위와 생산자 순서를 본다. 보내는 GPU 커널이 `A17`의 마지막 레이어를 미처 다 쓰기 전에 NIC 읽기가 출발했는지, 목적지 블록 테이블 매핑이 어긋났는지, 꼬리 바이트에 직전 세대 값이 남았는지 확인한다. 네트워크 카드의 체크섬은 100% 정확해도 **엉뚱한 출발지 주소를 아주 정확하게 실어 날랐을 수 있기 때문**이다.
+- **네 번째 장면**: 등록 해제 오류가 딱 한 번 찍혔지만 다음 요청들은 멀쩡히 성공한다. 절대 일회성 경고로 덮지 않는다. 해제에 실패한 `M17`이 백엔드에 아직 살아 있는지, 그 버퍼를 격리(quarantine)해 가용 풀에서 빼냈는지 확인한다. 격리 슬롯이 야금야금 쌓여 가용 용량이 줄어드는 지표를 투명하게 연결해 두어야 운영자가 급한 마음에 위험한 강제 재사용의 유혹에 빠지지 않는다.
+- **다섯 번째 장면**: 가까운 NIC를 골랐는데도 호스트 우회 복사가 멈추지 않는다. 프로세스가 보는 `mlx5_0`이 호스트 장비 목록의 `NIC-P0`와 같은 포트인지 `BDF` 표부터 다시 묶어 확인한 뒤 메모리 종류를 본다. 물리 배선이 아무리 완벽해도 애플리케이션이 `DRAM` 명세표를 넘겼다면 절대 GPU 직통이 될 수 없고, `VRAM` 명세표를 넘겼더라도 백엔드가 내부 우회를 택했다면 런타임 선택 경로 증거를 파고든다.
+- **여섯 번째 장면**: 풀 크기를 64슬롯에서 256슬롯으로 네 배 키웠더니 `p99`가 좋아졌다. 이를 곧바로 등록 최적화 성공이라 부르기는 이르다. 단순히 동시성 여유분이 늘어 빈 슬롯 대기가 가려졌을 수 있으므로 기동 시간, `BAR1` 사용량, 슬롯 체류 시간 분포를 전후 비교한다. 선로가 이미 포화된 상태에서 슬롯만 늘리면 선로 대기열과 꼬리 지연이 다시 나빠진다.
+- **일곱 번째 장면**: 드라이버만 새로 올렸는데 똑같은 컨테이너 이미지에서 첫 요청이 느려졌다. 애플리케이션 커밋이 같아도 드라이버 매핑, 피어 메모리 연동, 캐시 네임스페이스가 달라질 수 있으므로 드라이버·펌웨어·커널 모듈·플러그인 다이제스트를 매니페스트에서 대조하고 콜드·웜 카나리를 다시 돌린다.
+- **여덟 번째 장면**: 건너편 동료 서버가 죽었다가 다시 살아난 뒤 옛 요청들만 멈춰 선다. 에이전트 이름은 어제와 같지만 프로세스 에포크가 바뀐 것이다. 로컬 연결 캐시가 옛 백엔드 객체와 `D17`을 놓지 않은 채 새 메타데이터 `D18`을 어설프게 섞어 쥐었는지 연결 해제·캐시 무효화 소스를 확인한다.
 
-워크북을 실제 대화처럼 사용해 보자. 운영자는 “decode p99가 늘었고 NIXL transfer가 느리다”고 말한다. 첫 답은 backend를 교체하자는 제안이 아니라 T17 하나를 선택하는 것이다. 이 T17의 logical KV bytes가 정확히 64 MiB인지, source와 destination descriptor 합이 같은지 확인한다. registration metric에서 M17이 pool hit인지 eager miss인지 찾고, submit 이전 queue wait와 submit 이후 progress wait를 나눈다. p99의 대부분이 pool wait라면 NIC bandwidth를 올려도 slot owner가 release되지 않는 원인은 남는다.
+이 여덟 대화의 공통점은 맨 끝에 찍힌 결과 지표(`p99`, `BAR1`, 오류 횟수)를 곧바로 근본 원인으로 적지 않는다는 점이다. 언제나 `A17/M17/D17/T17` 원장으로 내려가 가장 먼저 어긋난 세대, 범위, 소유자, 순서 간선을 찾아야 고쳐야 할 정확한 코드 함수가 드러난다.
 
-두 번째 대화에서는 register call이 200 ms였다는 log가 나온다. 이 숫자를 곧바로 GPU pinning 비용이라고 부르지 않는다. 함수 안에서 backend initialization, connection, multiple region registration과 Python synchronization이 함께 일어났을 수 있다. wrapper span을 backend별 child span으로 나누고 cache lookup, lower-level registration count와 error/retry를 본다. 같은 address와 generation의 두 번째 call이 빨라졌다면 cache 가설이 강해지지만, 두 번째 request가 사실 다른 smaller range였는지도 확인한다.
+교대 근무 인계 문서와 완료 보고서도 이 인과 구조를 그대로 따른다. 예를 들어 정확성 수정 보고서는 이렇게 적는다.
+> “프리필 에포크 9의 풀 슬롯 7번은 정적 등록 `M7`을 유지했으나 임대 세대 `V17`이 완전히 닫히기 전에 자유 목록으로 복귀했다. 디코드 `T17` 완료가 아직 보류 중인 상태에서 `V18`이 같은 구간을 덮어썼다. 반환 조건식에 백엔드 정적 상태 핸들과 취소 비움(drain) 참조 횟수를 추가했고, `17 → 18` 재사용·진행 중 취소·동료 재시작 검증 행렬에서 옛 명세표 거절과 출력 해시 일치를 확인했다.”
 
-세 번째 대화에서는 local completion이 success인데 destination KV digest가 다르다. network corruption부터 의심하기 전에 descriptor geometry와 producer ordering을 본다. source kernel이 A17의 마지막 layer를 아직 쓰는 동안 NIC read가 시작됐는지, D17 destination range가 active block table과 맞는지, tail bytes가 이전 generation으로 남았는지 확인한다. transport checksum이 맞아도 잘못된 source range를 정확히 전송할 수 있다. byte 전달의 정확성과 semantic KV 선택의 정확성을 분리한다.
+성능 개선 보고서 역시 인과가 선명해야 한다. “64슬롯(4 GiB) 풀에서 도착률 `λ = 800/s`, 평균 체류 50 ms로 평균 40슬롯이 쓰였으나 `p99` 취소 비움 지연 1.8초가 18개 슬롯을 격리시켜 빈 슬롯 대기가 발생했다. 풀을 무작정 키우는 대신 취소 전진 통지 지연을 고쳐 체류 꼬리를 줄였고 `BAR1` 사용 범위는 그대로 유지했다”처럼 적는다.
 
-네 번째 대화에서는 deregistration error가 한 번 있었지만 다음 요청이 성공했다. 단발성 warning로 닫지 않는다. 실패 M17이 backend에서 여전히 active인지, allocator가 A17을 재사용했는지, peer D17이 남았는지 확인한다. cleanup retry가 성공하기 전에는 buffer를 quarantine하고 usable pool capacity에서 뺀다. quarantine가 늘어 service capacity가 줄면 correctness 보호가 availability 문제로 드러난다. 두 metric을 연결해야 운영자가 unsafe reuse로 유혹받지 않는다.
+보안과 멀티테넌시 검토도 수명주기와 한 몸이다. `D17`은 원격 메모리 출입증이므로 인증된 동료, 최소 권한 방향, 정확한 구간 검증, 에포크와 회수가 곧 접근 통제이며, 티켓이나 공용 로그에 날것의 명세표를 절대 붙이지 않는다. 여러 고객(테넌트)이 공유 사전 등록 풀을 함께 쓸 때도 이전 테넌트의 잔여 데이터를 다음 테넌트가 읽을 수 없도록 덮어쓰기·준비 순서 장벽을 세우고, `rkey` 하나가 풀 전체를 넓게 열어 주는 구조라면 노출 범위와 잘게 쪼갠 등록 비용 사이의 타협점을 명시한다. 모든 모의 장애 실험은 상용 트래픽이 아닌 격리된 소형 합성 버퍼와 승인된 카나리에서만 안전하게 수행한다.
 
-다섯 번째 대화에서는 가까운 NIC를 선택했는데 host bounce가 계속된다. BDF 표가 맞는지부터 다시 결합한다. process가 보는 `mlx5_0`이 host inventory의 NIC-P0와 같은 port인지, container 안 netdev mapping이 바뀌지 않았는지 확인한다. 그다음 memory kind와 backend capability를 본다. topology가 최적이어도 DRAM descriptor를 넘겼다면 payload는 GPU-direct가 아니다. 반대로 VRAM descriptor라도 backend가 내부 fallback을 택했으면 runtime selected path 증거가 필요하다.
+독자가 직접 손으로 검산해 볼 연습 문제를 하나 풀어 보자. 배치 A는 64 MiB 슬롯 64개(4 GiB), 배치 B는 슬롯 256개(16 GiB)다. 양쪽 모두 초당 600건의 전송이 도착하고 정상 평균 체류 시간은 `60 ms(0.06초)`다. 리틀의 법칙으로 구한 평상시 평균 점유 슬롯은 `600 × 0.06 = 36개`이므로 평균만 보면 두 배치 모두 넉넉하다. 그런데 전체의 1% 요청(초당 6건)이 취소 뒤 3초 동안 격리된다면, 격리 상태에만 평균 `6 × 3 = 18개` 슬롯이 상시 묶이고 짧은 폭주 한 번에 배치 A의 남은 여유분(28개)이 순식간에 바닥난다. 배치 B는 큰 덩치로 이 누수를 잠시 가려 줄 수는 있어도 고장 난 반환 프로토콜을 고쳐 주지는 못한다.
 
-여섯 번째 대화에서는 pool을 64 slots에서 256 slots로 늘리자 p99가 좋아졌다. 이것이 registration 최적화라는 결론은 아직 이르다. 이전에는 free-slot wait가 critical path였고 단순 concurrency headroom이 늘었을 수 있다. registered bytes와 startup time, BAR1/cache resource, slot residence distribution, NIC throughput을 전후 비교한다. network가 이미 saturation인데 concurrency만 늘리면 queue와 tail가 다시 악화될 수 있다. 최적 pool은 최대 크기가 아니라 workload burst와 release protocol에 맞는 크기다.
+이 계산에 네트워크 대역폭을 이을 때도 단위를 섞지 않는다. 초당 600건이 모두 64 MiB라면 논리 요구량은 `37.5 GiB/s`지만, 프리픽스 캐시 적중으로 전송을 건너뛰거나 압축·희소 전송이 켜지면 논리 요청 바이트, 실제 제출 바이트, 완료 페이로드 바이트가 모두 달라진다. 또한 여러 레이어와 페이지로 쪼개진 명세표 목록은 총합이 64 MiB로 맞더라도 특정 레이어가 두 번 들어가고 다른 레이어가 빠지지 않았는지 오프셋 정렬로 겹침·빈틈·범위 이탈을 전수 검산한다.
 
-일곱 번째 대화에서는 새 driver rollout 뒤 application image는 같지만 first request가 느려졌다. source commit이 같아도 driver-side mapping, peer-memory integration, cache namespace와 capability 결과가 달라질 수 있다. rollout 전후 GPU/NIC BDF는 같더라도 driver, firmware, loaded module과 NIXL plugin digest를 manifest에서 비교한다. cold registration과 warm transfer를 다시 canary한다. container digest unchanged를 transport contract unchanged로 번역하지 않는다.
+밀어내기(`push`)와 끌어오기(`pull`), 다중 레일(`multi-rail`), 텐서 병렬(`TP`) 다중 GPU 등록도 각각 주인을 분리해 적는다. 누가 실제 RDMA 제출자(initiator)인지 원장에 명시하고, 여러 레일로 나뉜 자식 핸들(`T17.0`, `T17.1`) 중 하나만 성공하고 다른 하나가 실패했을 때 반쪽짜리 데이터를 소비자에게 절대 노출하지 않으며, 다중 GPU(`A17-0`, `A17-1`) 역시 필수 랭크 전원이 현재 세대 완료를 찍었을 때만 전체 요청 준비 완료를 선언한다. 드물게 터지는 간헐적 사고에 대비해 프로세스마다 가벼운 고정 크기 상태 전이 링 버퍼를 돌려 두면 재현이 어려운 낡은 명세표 사고도 두 프로세스의 일련번호 간극에서 단번에 꼬리를 잡을 수 있으며, 호스트 우회 고정 같은 임시 봉합 조치와 직통 경로 근본 수정 완료를 엄격히 구분해 사건을 닫는다.
 
-여덟 번째 대화에서는 remote peer가 죽었다 살아난 뒤 old request만 hang한다. agent name은 같지만 process epoch가 달라졌다. local connection cache가 old backend object와 D17을 유지하고 새 peer metadata D18을 부분적으로 합쳤을 수 있다. peer removal이 disconnect와 cache invalidation을 어떻게 수행하는지 NIXL 및 wrapper source에서 확인한다. timeout을 줄이면 hang 시간은 줄어도 old handle drain과 descriptor generation 모순은 남는다.
+## 58.10 소스 코드에서 현장 복구까지 한 줄로 닫는다
 
-이 대화들의 공통점은 최종 metric을 곧바로 root cause로 쓰지 않는 것이다. p99, register latency, completion error, BAR1 used와 host pinned bytes는 조사 입구다. A17/M17/D17/T17 원장에서 처음 다른 generation, range, owner 또는 edge를 찾아야 수정 대상이 구체적인 함수와 state transition으로 내려간다. source는 가능한 transition을 증명하고 trace는 사건 요청이 실제로 어느 transition을 지났는지 증명한다.
+### 58.10.1 “지원한다”는 말은 구체적인 연산 키 단위로 적는다
 
-인계 문서도 이 순서를 따른다. 첫 문단은 사용자 영향과 affected operation key를 쓴다. 둘째는 first divergence와 근거를 쓴다. 셋째는 blast radius를 줄인 임시 조치를 쓰되 graph나 backend disable을 root fix로 부르지 않는다. 넷째는 exact code/config change와 generation invariant를 쓴다. 마지막은 regression matrix와 아직 unknown인 칸을 쓴다. “RDMA 불안정” 같은 넓은 label은 검색 tag로만 남기고 결론 문장에서는 제거한다.
+“`NIXL` 지원”, “`RDMA` 지원”, “`GPUDirect` 지원”이라는 세 단어짜리 문장은 너무 넓어서 현장 보증이 되지 못한다. 실제 상용 운영의 연산 키(operation key)는 `(프레임워크 커넥터 버전, 백엔드 플러그인, 출발지·목적지 메모리 종류, GPU·NIC 쌍, 전송 방향, 구간 모양, 프로세스 에포크)` 일곱 항목으로 이루어진다. 각 조합마다 사전 등록 직통인지, 즉석 등록 직통인지, 검증된 호스트 우회인지, 명시적 거절인지, 미확인인지를 표에 또렷이 구분해 적는다.
 
-예를 들어 완료 보고서는 이렇게 쓸 수 있다. “prefill epoch 9의 pool slot 7은 static registration M7을 유지했지만 lease V17 종료 전에 free list로 돌아갔다. decode T17의 completion이 아직 pending인 상태에서 V18이 같은 range를 덮었다. release predicate에 backend quiescence handle을 추가하고 cancellation drain을 owner refcount에 포함했다. 17→18 reuse, cancel-progress, peer restart matrix에서 old descriptor reject와 output digest 일치를 확인했다.” 이 문장은 수정의 이유와 검증을 함께 담는다.
+앞서 읽은 근거들의 경계를 다시 한 번 가지런히 정리하자. `vLLM` 소스의 등록 호출은 프레임워크 연동 지점을 증명하고, `SGLang`의 `VRAM`·`DRAM` 분리 등록과 정적 상태 대기 경로는 메모리 종류 구분과 해제 전 비움 프로토콜을 증명하며, `Mooncake`의 구간·참조 횟수 코드는 정확히 일치하는 구간 정책과 부분 실패 롤백을 증명한다. `NIXL` 문서는 명세표와 메타데이터 추상화를, `rdma-core` 매뉴얼은 `verbs` MR·열쇠·제출·완료의 기본 계약을, NVIDIA 공식 문서는 GPU 핀 고정과 메모리 순서 제약을 각각 증명한다. 이 여섯 조각의 근거를 뭉뚱그려 “모든 `NIXL` 전송은 언제나 `GPUDirect RDMA` 무복사로 돈다”는 과장된 한 문장으로 합치지 않는다.
 
-성능 보고서는 다른 모양이다. “64-slot 4 GiB pool에서 λ=800/s, 평균 residence 50 ms로 평균 40 slots가 사용됐으나 p99 cancellation drain 1.8 s가 18 slots를 quarantine해 free-slot wait가 발생했다. pool을 무작정 늘리지 않고 cancellation progress publication을 고쳐 residence tail를 줄였으며, registered capacity와 BAR1 범위는 유지했다.” 숫자는 실제 측정이 있을 때만 채우지만 문장 구조는 인과를 강제한다.
+좋은 장애 보고서와 배포 매니페스트, 되돌리기 계획은 모두 이 정확한 범위를 지킨다. “프리필 `P` 에포크 9의 `A17` 64 MiB `VRAM`은 `M17`로 백엔드 B에 등록됐으나 디코드 `D`가 옛 `M16` 명세표를 캐시한 채 회수 번호 41번을 받지 못해 `T17` 원격 접근이 실패했다”처럼 적고, 되돌리기를 할 때도 파이썬 패키지 하나만 내리는 것이 아니라 커넥터 설정, 플러그인, 명세표 에포크, 캐시 네임스페이스와 동료 배포 순서를 한 묶음으로 맞추어 콜드 등록 폭풍 없이 안전하게 전환한다.
 
-보안 검토도 lifetime과 분리되지 않는다. D17은 remote memory capability를 담을 수 있어 누가 받고 언제 폐기하는지가 access control이다. authenticated peer, least privilege operation, range validation, process epoch와 revoke가 필요하다. raw descriptor를 debug ticket이나 public log에 붙이지 않는다. compromise나 peer identity 변경 시 active descriptors를 revoke하고 connection을 drain하는 절차를 deployment lifecycle에 포함한다.
+### 58.10.2 마지막 손검산은 다섯 가지 소유권 질문이다
 
-multi-tenant serving에서는 model이 같아도 tenant buffer ownership을 섞지 않는다. shared preregistered pool을 쓰더라도 lease generation과 slot content를 이전 tenant가 읽을 수 없게 overwrite/readiness ordering을 둔다. remote peer가 허용된 request의 exact range만 사용하도록 scheduler metadata를 검증한다. rkey 하나가 pool 전체를 넓게 허용하는 설계라면 blast radius와 backend capability를 명시하고 더 좁은 segmentation의 비용과 비교한다.
+1. **누가 이 64 MiB 저장 공간을 소유하는가?** (할당기 요청, 풀 슬롯, 중간 집결 버퍼 구분)
+2. **어느 등록 세대가 정확한 주소 구간과 메모리 종류에 출입증을 내주었는가?**
+3. **어느 동료가 어떤 명세표 세대를 받아 쥐었고 회수 확인(`ACK`)을 보냈는가?**
+4. **어떤 전송 핸들이 이 영역을 참조하고 있으며 완료와 정적 상태는 무엇으로 증명되는가?**
+5. **어느 확인 간선을 지난 뒤에야 등록 해제와 재사용이 허용되는가?**
 
-마지막으로 실험은 안전 경계를 가진다. stale rkey와 use-after-deregister를 production traffic에서 의도적으로 만들지 않는다. 작은 격리 buffer와 승인된 canary, synthetic contents를 사용한다. NIC reset, driver module reload, IOMMU/ACS 변경과 cache directory 삭제는 shared node에 영향을 주므로 read-only evidence 수집과 change approval 뒤에 수행한다. 이 장은 실행 명령 모음이 아니라 어떤 증거와 불변식을 먼저 확보할지 알려 주는 책이다.
+이 다섯 질문은 성능 병목 풀이에도 그대로 쓰인다. 등록이 너무 자주 반복되는 것은 소유자 수명이 지나치게 짧기 때문이고, 풀 슬롯 대기가 길어지는 것은 앞 소유자가 슬롯을 너무 오래 붙들고 있기 때문이며, 캐시 고갈은 해제 간선이 빠졌거나 작업 집합이 용량을 넘겼기 때문이고, 호스트 우회 복사는 요청한 메모리 종류와 선택된 경로 소유자가 갈라졌기 때문이다.
 
-reader가 직접 계산할 마지막 연습은 두 pool을 비교하는 일이다. 배치 A는 64 MiB slots 64개라서 payload capacity가 4 GiB이고, 배치 B는 slots 256개라서 16 GiB다. arrival rate는 모두 초당 600 transfers이고 정상 residence 평균은 60 ms라고 하자. 평균 점유 후보는 `600×0.06=36 slots`이므로 두 배치 모두 평균만 보면 충분하다. 그러나 1% 요청이 cancellation 뒤 3초 동안 quarantine된다면 초당 여섯 slots가 새로 긴 tail에 들어갈 수 있다. steady state가 형성되기 전에도 짧은 burst가 배치 A의 여유 28 slots를 소진할 수 있다. 배치 B가 incident를 숨길 수는 있지만 release protocol을 고치지는 않는다.
-
-이 산술에 network를 붙일 때도 단위를 섞지 않는다. 초당 600건이 모두 64 MiB라면 logical payload demand는 37.5 GiB/s다. 실제 wire capacity가 이보다 낮으면 queue가 생기는 것이 정상이고 slot residence에는 network wait가 포함된다. 일부 요청이 prefix hit로 transfer를 생략하면 logical requested bytes와 submitted bytes가 달라진다. compression이나 sparse transfer가 있다면 completed payload도 달라진다. request rate만으로 NIC saturation을 계산하지 않는다.
-
-descriptor list가 여러 KV layer와 page로 쪼개질 때는 전체 합뿐 아니라 coverage를 검산한다. 각 range를 base offset 순서로 정렬하고 겹침, gap, out-of-bound와 total length를 본다. logical layer/page mapping이 중복 range를 의도적으로 재사용하는지 확인한다. total이 64 MiB로 맞아도 한 layer가 두 번 들어가고 다른 layer가 빠질 수 있다. geometry digest에는 ordered ranges와 semantic slot ID를 모두 포함한다.
-
-pull과 push도 같은 화살표로 그리지 않는다. push에서는 producer가 remote destination으로 write를 initiate할 수 있고, pull에서는 consumer가 producer의 published source를 read할 수 있다. 어느 쪽이 local submitter인지에 따라 connection metadata, remote access flag, completion을 기다리는 process와 failure reporting 위치가 달라진다. A17/M17/D17/T17 이름은 유지하되 initiator role을 원장에 추가한다. option의 `producer`와 실제 RDMA initiator가 언제나 같다고 추정하지 않는다.
-
-multi-rail에서는 D17 하나가 backend별 remote identifiers를 포함하거나 transfer가 여러 rail로 분할될 수 있다. T17을 rail child handles `T17.0`, `T17.1`로 나누고 parent terminal은 모든 required child의 결과를 집계한다. 한 rail success 뒤 다른 rail error가 났을 때 partial destination bytes를 consumer에게 공개하지 않는다. retry가 새 rail에서 실행되면 destination overwrite와 idempotence 계약을 확인한다. 총 completed bytes를 child 합으로 중복 집계하지 않는다.
-
-registration이 여러 GPU에 걸친 tensor-parallel KV를 다룬다면 rank별 A17 계열을 분리한다. rank 0의 A17-0과 rank 1의 A17-1은 서로 다른 device UUID, address, registration과 completion을 가진다. coordinator가 전체 request ready를 선언하려면 required rank set이 모두 current generation이어야 한다. 한 rank fallback이나 timeout을 전체 success로 숨기지 않는다. heterogeneous TP staging은 layout slice 변환까지 포함하므로 bytes equality만으로 semantic readiness를 증명하지 못한다.
-
-장애가 드물수록 last-known-good와 first-bad generation을 좁힌다. 모든 transfer를 무제한 dump하는 대신 state transition ring buffer를 process별로 유지할 수 있다. registration activate/revoke, descriptor publish/ACK, submit와 terminal event를 opaque ID로 보존하고 incident trigger에서 안전하게 snapshot한다. ring overwrite 정책과 clock source를 기록한다. 이 정도의 bounded history가 있으면 재현되지 않는 stale descriptor 사건도 두 process의 sequence gap에서 단서를 찾을 수 있다.
-
-완료 판정은 임시 안전 조치와 root fix를 분리한다. connector를 host fallback으로 고정하면 wrong answer blast radius를 줄일 수 있고 pool 신규 lease를 막으면 stale reuse를 멈출 수 있다. 그러나 direct path predicate, revoke ACK 또는 cancellation drain을 복구한 것은 아니다. 안전 상태에서 evidence를 보존하고 exact edge를 수정한 뒤, 임시 serialization과 fallback을 제거한 canary에서 correctness와 resource bound를 다시 확인해야 사건이 닫힌다.
-
-## 58.10 source에서 incident까지 한 줄로 닫는다
-
-### 58.10.1 지원이라는 말을 operation key별로 쓴다
-
-`NIXL 지원`, `RDMA 지원`, `GPUDirect 지원`은 너무 큰 문장이다. production operation key는 framework connector version, backend plugin, source/destination memory kind, GPU/NIC pair, operation direction, range geometry와 process epoch를 포함한다. 각 key가 preregistered direct, eager direct, validated host fallback, explicit reject 또는 unknown인지 표시한다.
-
-vLLM source의 register call은 framework integration을 증명한다. SGLang의 VRAM/DRAM registration과 quiescence path는 구체적 memory kind와 release protocol을 증명한다. Mooncake range/refcount code는 그 wrapper의 exact-range policy를 증명한다. NIXL 문서는 descriptor와 metadata abstraction을 설명한다. rdma-core는 verbs MR/key/post/completion의 기본 의미를, NVIDIA 문서는 GPU pinning과 ordering 제약을 설명한다. 이 근거를 한 줄로 합쳐 “모든 NIXL transfer는 GPUDirect RDMA zero-copy”라고 만들지 않는다.
-
-장애 보고서의 좋은 문장은 범위를 보존한다. “prefill P epoch 9의 A17 64 MiB VRAM은 M17로 backend B에 등록됐지만 decode D가 M16 descriptor를 cache했고 revoke sequence 41을 받지 못해 T17 remote access가 실패했다”라고 쓴다. 또는 “NIXL submit는 성공했으나 VRAM registration rejection 뒤 DRAM H17 path가 선택돼 양 node에 64 MiB local copy가 추가됐다”고 쓴다.
-
-release manifest는 source commit, framework/backend versions, GPU/NIC inventory class, registered pool geometry, descriptor protocol epoch, supported operation matrix와 fallback policy를 가진다. image digest만 같아도 NIC firmware나 topology가 바뀌면 path를 다시 canary한다. application 변경이 없어도 driver/backend update가 registration과 ordering semantics를 바꿀 수 있다.
-
-rollback도 wheel 하나를 내리는 일이 아니다. connector config, NIXL/plugin libraries, descriptor protocol epoch, pool/cache namespace와 peer rollout 순서를 함께 되돌린다. new epoch descriptor를 old process가 이해하지 못하면 traffic을 섞지 않는다. stale cache를 무조건 삭제하면 cold registration storm이 올 수 있으므로 drain과 capacity plan을 둔다.
-
-### 58.10.2 마지막 손검산은 다섯 owner 질문이다
-
-첫째, 누가 이 64 MiB storage를 소유하는가. allocator request, pool slot과 staging owner를 구분한다. 둘째, 어느 registration generation이 정확한 range와 memory kind를 권한화했는가. 셋째, 어느 peer가 어떤 descriptor generation을 받았고 revoke를 확인했는가. 넷째, 어떤 transfer handle이 이 region을 참조하며 terminal과 quiescence는 무엇으로 증명하는가. 다섯째, 어느 edge 뒤에 deregister와 reuse가 가능한가.
-
-이 질문은 성능에도 그대로 적용된다. register가 반복되는 이유는 owner가 너무 짧기 때문일 수 있고, pool wait는 owner가 너무 오래 slot을 잡기 때문일 수 있다. cache exhaustion은 release edge가 누락됐거나 working set이 capacity보다 클 수 있다. host bounce는 requested memory kind와 selected path owner가 갈라졌다는 뜻일 수 있다.
-
-canonical sequence를 Mermaid로 다시 닫는다.
+이 전체 정석 수명주기를 시퀀스 다이어그램 한 장으로 다시 닫는다.
 
 ```mermaid
 sequenceDiagram
-  participant P as Prefill owner P
-  participant B as NIXL/backend
-  participant D as Decode peer D
-  P->>P: allocate A17 (64 MiB, generation 17)
-  P->>B: register A17 → M17
-  B-->>P: registration descriptor/key metadata
-  P->>D: authenticated publish D17 + epoch/layout
-  D-->>P: descriptor ACK
-  P->>B: submit T17 with current source/destination ranges
-  B-->>P: local/backend terminal status
-  B-->>D: payload completion/readiness protocol
-  D-->>P: application consume/release ACK
-  P->>D: revoke D17, reject new submits
-  D-->>P: revoke ACK and handles drained
-  P->>B: deregister M17
-  P->>P: free/reuse A17 as A18
+  participant P as 프리필 소유자 P (Prefill)
+  participant B as NIXL / 전송 백엔드
+  participant D as 디코드 동료 D (Decode)
+  P->>P: A17 할당 (64 MiB, 세대 17)
+  P->>B: A17 등록 → M17 생성
+  B-->>P: 등록 명세표 및 열쇠 메타데이터 반환
+  P->>D: 인증된 채널로 D17 + 에포크/레이아웃 공개
+  D-->>P: 명세표 수신 확인 (descriptor ACK)
+  P->>B: 현재 출발지/목적지 구간으로 T17 전송 제출
+  B-->>P: 로컬 백엔드 종료 상태 보고
+  B-->>D: 페이로드 도착 및 순서 준비 완료
+  D-->>P: 애플리케이션 소비·해제 가능 확인 (consume ACK)
+  P->>D: D17 권한 회수 및 신규 제출 차단 요청
+  D-->>P: 회수 확인 및 진행 핸들 비움 완료 (revoke ACK)
+  P->>B: M17 등록 해제 (deregister)
+  P->>P: A17 반환 및 A18로 안전하게 재사용
 ```
 
-실제 backend가 모든 message를 이 이름으로 제공한다는 뜻은 아니다. 구현의 state를 이 논리 edge에 매핑한다. ACK가 없다면 lease나 epoch로 어떤 안전성을 대신 제공하는지 source에서 확인한다. 어느 edge가 unknown인지 표시하면 필요한 instrumentation과 protocol 보강이 선명해진다.
-
-## 58.11 대표 96 KiB fixture의 상세 수치 장부
-
-이제 64 MiB 하나라는 큰 숫자를 더 작은 실제 좌표로 쪼갠다. GPU allocation A40의 base를 논리적으로 `0x100000`이라
-하고 길이를 96 KiB, 즉 98,304 bytes로 둔다. KV layout은 header 4 KiB, layer0 payload 28 KiB, layer1 payload 60 KiB,
-tail metadata 4 KiB다. 네 구간 합은 96 KiB다. Raw pointer 값 자체는 로그에 남기지 않고 allocation ID A40, base-relative
-offset과 length를 사용한다.
-
-Backend가 registration granularity64 KiB를 요구한다고 가정하면 logical range `[0,98304)`는 rounded registered range
-`[0,131072)`가 될 수 있다. 이것은 실제 source에서 granularity를 확인한 fixture 가정이지 모든 RDMA 장치의 고정 page
-size라는 주장이 아니다. 중요한 점은 logical transferable bytes96 KiB와 capability가 덮는 registered bytes128 KiB를
-구분하는 것이다. Remote descriptor가128 KiB를 권한화해도 serving request는96 KiB 밖을 읽어서는 안 된다.
-
-Transfer plan은 세 entries로 만든다. E0 header+layer0 `[0,32768)` 32 KiB, E1 layer1 앞부분 `[32768,65536)` 32 KiB,
-E2 layer1 나머지+tail `[65536,98304)` 32 KiB다. 각 entry는 source allocation generation40, registration
-generation12, descriptor epoch7과 semantic coverage를 가진다. Total submitted bytes는98,304이고 gap과 overlap이0이어야
-한다.
-
-Destination B40도96 KiB이며 세 remote ranges가 같은 offsets를 가리킨다고 하자. Push operation T40은 E0–E2를 queue에
-submit한다. Backend가 세 work requests를 만들면 child ids T40.0–T40.2를 둔다. Parent success는 세 child가 모두
-terminal success이고 destination readiness fence가 만족된 뒤다. Submit API가 세 handles를 받아들였다는 사실은 payload
-completion이 아니다.
-
-Byte ledger는 다섯 합을 가진다. Logical KV bytes98,304, registered coverage131,072, submitted bytes98,304,
-completed unique destination bytes98,304, consumer-visible bytes98,304다. Retry가 E1을 한 번 더 보내면 wire/submitted attempt
-bytes는131,072가 될 수 있지만 unique completed coverage는98,304다. 두 값을 하나의 `transferred_bytes` counter에 넣으면
-retry amplification과 correctness coverage를 동시에 잃는다.
-
-각 entry에 서로 다른 sentinel을 둔다. E0은 byte pattern `0x11`, E1은 `0x22`, E2는 `0x33`이며 tail 마지막16 bytes는
-sequence40을 담는다. Destination digest가 전체만 맞는지 보지 않고 세 range와 tail sequence를 각각 확인한다. E1이 두 번
-오고 E2가 빠졌는데 total completion count가96 KiB로 집계되는 구현도 per-range coverage가 잡는다.
-
-NIXL Python registration API는 memory list를 agent에 등록하고 deregistration하는 integration 좌표다.
-[NIXL Python registration](https://github.com/ai-dynamo/nixl/blob/8770b655a6b17b5cdf7d2b56b6e0be5392496df5/src/api/python/_api.py#L407-L446)
-
-Backend guide의 descriptor/register contract는 backend가 memory registration과 descriptor를 연결하는 경계를 보여 준다.
-[NIXL backend contract](https://github.com/ai-dynamo/nixl/blob/8770b655a6b17b5cdf7d2b56b6e0be5392496df5/docs/BackendGuide.md#L200-L228)
-본문 fixture가 이 API의 모든 내부 구현을 대표한다고 확대하지 않고 caller-owned lifetime과 backend-owned handle 사이를
-읽는 좌표로 쓴다.
-
-vLLM connector에서는 framework가 KV buffers를 모아 NIXL registration으로 넘기는 곳과 deregistration 경계를 잇는다.
-[vLLM NIXL registration](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/distributed/kv_transfer/kv_connector/v1/nixl/base_worker.py#L985-L1010)
-
-[vLLM NIXL deregistration](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/distributed/kv_transfer/kv_connector/v1/nixl/base_worker.py#L2584-L2598)
-등록 함수가 호출됐다는 사실과 모든 in-flight T40 refs가 끝났다는 사실 사이의 state owner를 찾아야 한다.
-
-SGLang connector는 VRAM staging과 KV/aux registration, release 전 quiescence를 읽을 수 있는 고정점이다.
-[SGLang VRAM registration](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/disaggregation/nixl/conn.py#L562-L570)
-[SGLang KV registration](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/disaggregation/nixl/conn.py#L1390-L1425)
-
-[SGLang release quiescence](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/disaggregation/nixl/conn.py#L2648-L2662)
-VRAM과 DRAM branches, persistent pool과 request-local staging을 같은 lifetime으로 쓰지 않는다.
-
-GPUDirect prerequisite 표는 설치 여부가 아니라 operation key별 관찰값이다. A40 memory type이 device VRAM인지, 해당 GPU
-UUID/BDF와 NIC BDF가 backend capability에 포함되는지, registration result가 direct descriptor인지, selected transfer path가
-host bounce인지, CUDA producer work가 NIC read 전에 visible한지, NIC write 뒤 GPU consumer가 적절한 ordering을 기다리는지
-적는다. 각 predicate가 true여야 “이 T40은 direct path였다”고 말한다.
-
-96 KiB payload가 host bounce를 썼다면 source device→host96 KiB, network96 KiB, destination host→device96 KiB 후보가
-생긴다. Network bytes는 96 KiB이며 local PCIe/copy bytes가 양쪽에 96 KiB씩 추가된다. 총 288 KiB를 모두 network traffic이라고
-부르지 않는다. Direct path에서도 NIC와 GPU memory path의 traffic은 존재하지만 CPU payload staging buffer가 빠지는 것이다.
-
-Queue submission 원장은 operation id, three source/remote descriptors, offsets/lengths, access direction, connection/peer epoch,
-queue/backend id와 submit return을 가진다. Completion 원장은 child status, completed range, backend error, local CQ/progress
-observation과 application consume ACK를 가진다. Submit 원장의 마지막 시각과 completion 원장의 첫 시각 사이를 network
-duration 하나로 뭉치지 않고 queue wait, progress와 consumer readiness를 나눈다.
-
-Cancellation이 T40.1 progress 중 들어오면 T40.0 success, T40.1 unknown/in-flight, T40.2 not-submitted일 수 있다.
-Parent는 failure/cancel-pending이고 B40은 partial bytes를 consumer에 공개하지 않는다. A40/M12를 deregister할 수 있는 시점은
-T40.1이 terminal 또는 backend가 quiescence를 증명한 뒤다. T40.2가 submit되지 않았다는 사실이 T40.1의 DMA를 취소하지 않는다.
-
-완료 뒤 release 순서는 new submit fence, peer descriptor revoke 또는 epoch exclusion, child handles drain, consumer release,
-deregister, allocator reuse다. Backend가 explicit revoke ACK를 제공하지 않으면 connection epoch와 lease 만료가 어떤 동등한
-안전성을 주는지 적는다. “API에 revoke가 없다”는 이유로 remote descriptor lifetime을 무한하거나 즉시 끝난 것으로
-간주하지 않는다.
-
-## 58.12 stale descriptor와 registration cache 사고를 두 세대로 재현한다
-
-사건은 rolling restart 직후 시작한다. Producer P의 process epoch7에서 pool slot4 A40이 base-relative identity S4,
-registration M12, remote descriptor D7:12를 가진다. Consumer C는 이 descriptor를 metadata cache key
-`(producer_name,slot=4)`에 저장했다. T40은 성공했고 P는 C release를 기다린 뒤 slot을 반환했다고 믿었다.
-
-P가 재시작해 epoch8이 된다. Allocator가 우연히 같은 virtual address와 slot4를 A41에 주고 backend는 M1을 새로 만든다.
-새 descriptor는 D8:1이다. 하지만 C cache key에 process epoch와 registration generation이 없어 D7:12가 hit한다. Address와
-length96 KiB, GPU ordinal과 slot index가 모두 같아서 superficial validation은 통과한다. 첫 new pull T41이 remote access
-error 또는 timeout을 낸다.
-
-관측은 decode p99 상승, remote-access failure 증가와 registration cache hit율 상승이다. 이 세 metric만으로 root cause를
-선언하지 않는다. 첫 가설은 NIC congestion, 둘째는 GPU producer ordering, 셋째는 stale remote descriptor, 넷째는 local
-registration cache의 invalidation 누락이다. 같은 payload를 host fallback으로 보내면 성공한다는 사실은 direct-path 문제를
-좁히지만 stale key와 peer-memory capability를 구분하지 못한다.
-
-반증 fixture는 D8:1을 cache bypass로 강제해 T41이 성공하는지 본다. 이어 old D7:12를 명시적으로 submit해 reject/error가
-재현되는지 확인한다. New descriptor로도 실패하면 stale-cache 단일 원인은 반증된다. New 성공/old 실패와 local P inventory가
-epoch8 M1 active라는 세 증거가 모이면 first divergence는 C metadata lookup에서 current epoch 대신 old cache entry를 고른
-시점이다.
-
-두 번째 문제는 producer registration cache다. Cache가 physical registration을 `(address,rounded_length,device)`로만 keying하고
-allocation generation을 보지 않는다고 가정하자. P restart 없이 A40을 free한 뒤 allocator가 같은 address를 A41에 주면 old
-M12 cache hit가 날 수 있다. Backend/driver contract가 allocation free notification과 cache invalidation을 제공한다면 안전할
-수 있지만, wrapper가 그 notification 전에 entry를 active로 재사용하면 M12가 old allocation lifetime을 가리킨다.
-
-Remote descriptor cache와 local registration cache는 다른 state다. Remote cache 오류는 C가 D7:12를 선택한 것이고, local
-cache 오류는 P가 A41에 M12를 다시 붙인 것이다. 둘 다 address equality 때문에 보이지만 수정 owner가 다르다. Metric에도
-`remote_metadata_cache_hit`와 `local_registration_cache_hit`를 분리하고, entry generation과 invalidation reason을 sampled
-trace에 남긴다.
-
-세 번째 race는 early deregistration이다. T42 submit 반환 직후 request abort가 오고 cleanup thread가 M1을 deregister한다.
-Progress thread는 T42.1을 아직 처리 중이다. Deregister API가 즉시 성공, block, error 중 무엇을 보이는지는 backend contract에
-따르며 어느 경우도 caller가 submit return을 completion으로 취급해도 된다는 뜻은 아니다. In-flight handle reference가
-release predicate에 포함돼야 한다.
-
-Race를 deterministic하게 만들기 위해 T42.0 completion 뒤 T42.1 progress를 barrier로 멈추고 abort를 주입한다. Expected는
-new submit 차단, T42 parent cancel-pending, M1 active-but-retiring, A41 quarantine다. Barrier를 풀어 T42.1 terminal을 관찰하고
-T42.2를 cancel/not-submitted로 정리한 뒤에만 M1 deregister와 A41 reuse가 가능하다. 임의 sleep은 timing에 따라 race를 놓친다.
-
-Mooncake registered-memory source는 exact range, refcount와 rollback, removal/deregistration의 실제 ownership 경계를 읽는
-근거다.
-[Mooncake range/refcount](https://github.com/kvcache-ai/Mooncake/blob/6041a609a8c3af35e778f70db344f145c2914980/mooncake-p2p-store/src/p2pstore/registered_memory.go#L39-L110)
-
-[Mooncake remove/deregister](https://github.com/kvcache-ai/Mooncake/blob/6041a609a8c3af35e778f70db344f145c2914980/mooncake-p2p-store/src/p2pstore/registered_memory.go#L113-L155)
-Go wrapper 한 파일을 Mooncake 전체 transfer protocol로 확대하지 않고 registration collection의 add/remove/refcount invariant만
-본문 사고에 연결한다.
-
-Cache exhaustion incident도 같은 timeline에 붙는다. Stale entry를 막기 위해 process epoch마다 cache namespace를 새로 만들었지만
-old namespace entries를 drain하지 않아 epochs5–8의 rounded128 KiB entries가 누적됐다. 초당2,000 unique96 KiB allocations,
-entry residence 60초면 정상 steady 후보는 120,000 entries, rounded coverage 약 14.65 GiB다. 이 산술은 NIC MR table이나 BAR1
-실제 사용량과 같다고 단정하지 않고 working-set 경고선으로 쓴다.
-
-Cache capacity를50,000 entries로 정했다면 arrival2,000/s에서 residence25초만 넘어도 miss/eviction pressure가 증가한다.
-Eviction이 in-flight refs를 기다리며 quarantine20,000을 만들면 usable entries는30,000이다. Register latency p99가 상승하고
-pool miss가 host fallback을 유발한다. Cache를100,000으로 늘리면 증상을 늦출 수 있지만 old epoch cleanup 누락은 남는다.
-
-원인 판정 표는 `entry active refs`, `retired refs`, `quarantine age`, `backend dereg pending`, `allocation live`, `peer descriptor
-leases`를 epoch별로 합친다. Epoch5–7에 live requests0인데 cache entries와 backend registrations가 남으면 release chain이
-끊겼다. Epoch8 active load 때문에 큰 registered bytes가 정상인 경우와 구분한다. BAR1 high 하나로 전부 leak이라 부르지 않는다.
-
-수정은 cache key와 release protocol을 함께 바꾼다. Remote metadata key에 producer stable identity와 process epoch,
-registration/descriptor generation, device UUID, range geometry와 protocol version을 포함한다. Local registration cache는 allocator
-allocation tag 또는 backend가 보장하는 free callback을 사용한다. Old epoch는 new lookup에서 제외하고 peer leases와 in-flight
-refs0 뒤 entries를 deregister한다.
-
-Rollback은 새 epoch9 admission을 멈추고 affected peers의 descriptor publish를 차단한다. Epoch8 transfers를 drain하거나 실패로
-닫고 C caches에서 D8 entries를 revoke/invalidate한다. P registration entries는 refs0와 backend quiescence 뒤 deregister한다.
-Validated epoch7 known-good connector로 traffic을 돌리더라도 epoch8 descriptors를 epoch7 process에 넘기지 않는다. Host fallback은
-temporary containment로 별 metric을 유지한다.
-
-Terminal은 stale descriptor submits0, old epoch cache hits0, retired registrations refs0, dereg pending0, quarantine가 bounded age
-내 해소, three-range digest와 consumer generation 일치다. Register latency, direct-path selection, pool wait와 service p99가
-baseline guardrail로 돌아와야 한다. 모든 traffic을 host fallback으로 남긴 채 error0이 된 상태는 correctness containment이지
-GPUDirect root fix 완료가 아니다.
-
-## 58.13 운영자가 재현하고 롤백을 승인하는 마지막 원장
-
-현장에서는 먼저 한 operation key를 고른다. `producer epoch8 / consumer epoch12 / GPU UUID class G0 / NIC rail R0 /
-VRAM push / 96 KiB / three ranges / connector revision`처럼 쓴다. “NIXL이 느리다”는 전체 집합에서 이 한 행으로 내려와야
-source predicate와 trace event를 맞출 수 있다. Peer identity와 raw key는 보안 처리된 opaque digest로 기록한다.
-
-첫15분 수집 항목은 config dump보다 state다. A41 allocation generation과 live/quarantine state, M1 backend registration state,
-D8:1 publish/ACK/revoke state, T41/T42 child handles, registration cache hit source, selected direct/fallback path와 destination consume
-generation을 모은다. GPU/NIC BDF, NUMA와 backend/plugin digest는 operation key의 환경 증거다.
-
-관측에서 반증으로 넘어가는 순서를 고정한다. New descriptor cache bypass 성공 여부, old descriptor explicit reject, host fallback
-correctness, progress barrier에서 early dereg 방지, process epoch rotation 뒤 old cache miss, registration working set drain을
-차례로 확인한다. 한 실험이 여러 변수를 동시에 바꾸지 않는다. Connector disable과 process restart를 동시에 하면 descriptor와
-registration cache 중 어느 state가 원인이었는지 잃는다.
-
-작은 reference는 세 ranges의 sentinels `11/22/33`, total98,304 bytes와 tail sequence41이다. Direct cold, direct warm cache,
-host fallback, cancellation, retry와 peer restart에서 destination range digests를 비교한다. Retry cell은 attempt bytes가 늘어도
-unique coverage가 정확해야 한다. Cancellation cell은 partial bytes가 consumer-visible 상태가 되지 않아야 한다.
-
-Metric 판정은 cardinality를 통제한다. `registration_cache_entries`, `registered_rounded_bytes`, `registration_miss_total`,
-`descriptor_epoch_mismatch_total`, `inflight_oldest_seconds`, `deregister_pending`, `quarantine_bytes`, `selected_path`,
-`fallback_bytes`를 bounded backend/pool labels로 본다. Operation/descriptor digest는 trace에만 둔다. Raw rkey와 virtual address는
-metric/log에 쓰지 않는다.
-
-Alert는 remote access error보다 앞선 invariant도 본다. New epoch가 publish됐는데 old epoch lookup이 발생함, ref0가 아닌 MR에
-deregister 요청, terminal operation 뒤 quarantine age 초과, peer revoke 뒤 new submit, registered working set과 live allocation
-차이 증가를 경보로 만든다. Remote access error는 이미 protection failure가 표면화된 뒤일 수 있다.
-
-성능 보고서는 register와 transfer를 분리한다. Cold registration, warm registration-cache hit, queue wait, submit-to-terminal,
-consumer readiness, revoke/deregister와 pool wait의 p50/p95/p99를 둔다. Logical, rounded registered, attempt, unique completed,
-fallback copy bytes를 같이 기록한다. Payload throughput 하나만으로 registration storm이나 tail quarantine을 설명하지 않는다.
-
-Capacity fixture는 arrivals를 바꿔 검산한다. λ=1,000/s, mean residence40 ms면 평균 in-flight40이다. Pool64는 평균 여유24지만
-20 requests가2초 quarantine되면 free4까지 줄 수 있다. λ=1,500/s라면 평균60이라 normal만으로도 pool64가 거의 찬다.
-Pool을 키우기 전에 network queue가 residence를 늘리는지, cleanup 누락이 quarantine을 만드는지 분리한다.
-
-GPUDirect readiness canary는 startup listen과 다르다. Active pool registrations 수가 target에 도달하고, intended GPU/NIC pair에서
-VRAM direct three-range transfer가 성공하며, consumer digest와 ordering fence가 맞고, deregistration drill이 refs0로 닫혀야 ready다.
-일부 registrations 실패를 degraded capacity로 허용한다면 advertised slots와 admission limit을 실제 usable subset에 맞춘다.
-
-Rolling upgrade는 protocol epoch compatibility matrix를 가진다. Old producer/new consumer, new producer/old consumer, both new,
-rollback 조합에서 descriptor decode, cache namespace와 revoke behavior를 시험한다. Incompatible pair는 explicit reject하고 host
-fallback 여부를 policy로 정한다. Metadata parse 성공을 memory capability 호환으로 확대하지 않는다.
-
-보안 terminal도 포함한다. Descriptor를 받은 authenticated peers 목록과 lease가 current request scope와 맞고, retired epoch keys가
-새 submit에 사용되지 않으며 debug bundle에 raw capability가 노출되지 않아야 한다. Shared pool slot은 tenant generation이 바뀔 때
-old content visibility가 없고 remote range가 exact request bounds를 넘지 않는지 확인한다.
-
-코드 review 질문은 함수 이름보다 state owner를 겨냥한다. Allocation free notification을 누가 cache invalidation으로 바꾸는가,
-registration ref를 submit handle이 언제 얻고 놓는가, descriptor metadata에 process epoch는 어디서 붙는가, peer cache는 disconnect와
-revoke에서 어떻게 비워지는가, parent completion은 child ranges를 어떻게 합치는가, consumer readiness ACK 전 partial buffer를 누가
-막는가를 묻는다.
-
-소스 갱신에서는 NIXL register/deregister API shape만 비교하지 않는다. Backend descriptor fields, metadata exchange, async
-status semantics, memory kind capability와 plugin selection이 바뀌었는지 본다. vLLM/SGLang connector가 registration lifetime을
-pool/model lifetime에 묶는지 request lifetime에 묶는지, Mooncake range/refcount rollback이 어떻게 달라졌는지 pinned diff로
-재검증한다.
-
-최종 incident 보고서는 관측, 반증, first divergence, 원인, 수정과 terminal을 한 문단씩 가진다. 관측은 epoch8 remote access와
-p99 상승, 반증은 D8 bypass 성공/D7 실패, divergence는 consumer cache key에서 epoch 누락, 원인은 stale descriptor 선택과 old
-namespace cleanup 누락, 수정은 generation key와 ref-drain release, terminal은 old submits0/refs0/dereg pending0/direct digest pass다.
-
-완료 승인 문장은 더 짧게 요약할 수 있다. “A41 96 KiB의 three ranges는 M1 epoch8로 등록되고 D8:1로 current consumer에
-publish됐으며 T41 children 세 개가 98,304 unique bytes를 완성한 뒤 consumer sequence 41을 확인했다. Revoke와 refs 0 뒤 M1이
-deregister되고 A42 reuse 전에 old descriptor submit가 reject됐다. Registration cache old epochs는 drain됐고 direct path와
-latency guardrail이 복원됐다.” 이 문장에 빈 칸이 없을 때 lifetime이 닫힌다.
-
-이제 실제 조사자가 마주칠 애매한 상태들을 하나씩 판정해 보자. 첫째, register API가 success를 반환했지만 descriptor export가
-아직 준비되지 않은 경우다. Registration object active와 peer-publishable을 별 state로 둔다. Backend initialization이나 metadata
-serialization이 비동기라면 peer에 D8:1을 보내는 barrier가 필요하다. Local MR handle이 non-null이라는 이유로 remote access가
-가능하다고 선언하지 않는다.
-
-둘째, descriptor publish는 성공했지만 peer ACK가 유실된 경우다. Producer는 C가 D8:1을 받았는지 모르고 consumer는 이미
-cache에 저장했을 수 있다. Publish operation에 idempotency sequence를 두고 retry가 같은 descriptor generation을 중복 lease로
-계산하지 않게 한다. ACK timeout 뒤 곧바로 deregister하면 consumer late submit와 race한다. Explicit revoke/epoch fencing 또는
-lease expiry까지 안전 상태를 정의한다.
-
-셋째, transfer terminal success가 local completion만 의미하는 경우다. Push writer의 local CQ completion이 remote application
-consumer가 bytes를 읽어도 된다는 뜻인지 backend와 ordering contract를 확인한다. 별 readiness message/fence가 필요하면 T41
-terminal과 B41 consumable을 분리한다. Destination GPU kernel이 NIC write와 다른 ordering domain에서 너무 일찍 읽는 문제를
-network 완료로 숨기지 않는다.
-
-넷째, pull에서 역할이 뒤집힌다. Consumer가 producer source descriptor로 read를 initiate하면 producer는 local submit handle을
-갖지 않을 수 있다. Source M1 deregistration을 consumer release/lease와 연결해야 한다. Producer request가 끝났다는 이유로
-source memory를 회수하면 remote read가 진행 중일 수 있다. Push runbook의 local completion predicate를 pull에 그대로 복사하지
-않는다.
-
-다섯째, one-sided operation error가 양쪽에 대칭적으로 보이지 않을 수 있다. Initiator는 remote-access error를 보고 source는
-아무 completion record가 없을 수 있다. Incident correlation에 operation/descriptor generation과 peer epoch가 필요하다. 양쪽
-로그에 같은 request id가 없더라도 metadata publish sequence와 opaque operation digest로 연결한다.
-
-세 child 중 T41.1만 retry하는 경우도 계산한다. First attempt는 E0/E1 success, E2 timeout이고 second attempt는 E2만32 KiB
-success라면 attempt bytes128 KiB, unique completed96 KiB다. Parent result는 E0/E1 first completion과 E2 retry completion을
-한 coverage generation으로 합친다. Destination이 retry 전에 partial generation을 consumer에게 공개하지 않았다는 predicate가
-필요하다.
-
-반대로 entire transfer retry가 세 entries를 모두 다시 보내면 attempt bytes192 KiB, unique bytes96 KiB다. Writes가 동일
-destination과 동일 content라면 byte-level idempotent일 수 있지만 consumer가 range completion counter나 checksum state를 누적한다면
-논리적으로 중복될 수 있다. Retry policy는 data overwrite만 아니라 completion bookkeeping과 consume commit의 idempotence를
-검증한다.
-
-Descriptor geometry가 바뀌는 retry는 더 위험하다. First D8:1은 three32 KiB ranges, retry D8:2는 one96 KiB range라고 하자.
-두 generation child completions을 섞어 parent coverage를 만들지 않는다. Geometry digest와 descriptor generation이 parent
-operation에 고정돼야 한다. Old child late success가 new plan의 coverage bit를 채우지 못하게 operation generation을 검사한다.
-
-Registration access flags도 identity 일부다. Remote read만 허용한 M1 descriptor를 push remote-write destination으로 사용하면
-주소와 key가 current여도 operation capability가 맞지 않는다. Cache key에 range와 epoch만 넣고 access/direction을 빼면 read
-descriptor가 write path에 재사용될 수 있다. Operation key에 direction과 required access를 넣고 prepare 단계에서 검증한다.
-
-Memory kind 역시 같다. Host pinned H41과 GPU A41이 우연히 동일한 numeric virtual address를 서로 다른 address spaces에서
-보일 가능성을 일반 pointer equality로 다루지 않는다. Descriptor에는 memory kind, device identity와 backend interpretation이
-필요하다. Cache key에서 GPU ordinal0만 쓰면 container remapping 뒤 다른 physical GPU UUID를 가리킬 수 있다.
-
-Multi-process GPU sharing에서는 CUDA context/allocation provenance도 고려한다. 같은 GPU UUID라도 다른 process allocation을 old
-registration handle과 연결할 수 있는지는 backend/driver contract에 달렸다. IPC handle, exported allocation 또는 peer-memory
-registration lifetime을 source에서 확인한다. “물리 GPU가 같다”는 사실은 process epoch를 생략할 근거가 아니다.
-
-Registration rounding은 revoke 범위에도 영향을 준다. Logical A41 `[0,98304)`만 free했지만 cached MR가 rounded
-`[0,131072)`를 덮고 인접 allocation의32 KiB까지 capability에 포함한다면 allocator packing과 access isolation을 검토한다.
-Backend가 page granularity로 넓히는 것은 구현상 필요할 수 있으나 remote operation range validation은 logical bounds를 유지해야
-한다. Shared tenant allocations을 같은 rounded region에 두는 설계는 blast radius를 명시한다.
-
-Overlapping registrations도 장부에 넣는다. M1이 `[0,131072)`, M2가 `[65536,196608)`를 덮으면 가운데64 KiB는 두 keys로
-접근 가능하다. M1 deregistration 뒤 M2가 남는 상황에서 allocator가 overlap portion을 재사용할 수 있는지 refcounts를 range
-단위로 계산해야 한다. Registration count0/1만 allocation에 붙이면 overlapping backend handles 중 하나를 놓친다.
-
-Interval ledger는 registered start/end, logical subranges, access, generation, active transfer refs와 peer leases를 가진다.
-Deregister 후보 interval이 다른 active MR와 overlap해도 그것 자체가 항상 오류는 아니지만 allocator free eligibility와 remote
-capabilities를 모두 검증한다. Mooncake range/refcount source를 읽을 때 exact range lookup과 overlap/rollback semantics를
-이 질문으로 확인한다.
-
-Registration cache eviction에는 두 단계가 있을 수 있다. Userspace entry를 lookup에서 제거한 시점과 backend/driver MR가 실제
-deregister된 시점이다. Lookup miss가 됐다고 resource가 회수됐다고 집계하지 않는다. `evicted_pending_dereg` bytes와 age를
-분리한다. Deregistration이 실패하면 entry를 silent drop하지 않고 quarantine와 retry/terminal error policy를 둔다.
-
-Cache hit validation 비용도 측정한다. Allocation tag, epoch, device UUID, rounded range와 access flags를 비교하면 단순 pointer
-lookup보다 비싸지만 stale reuse를 막는다. Hit latency와 miss registration latency를 따로 보고, 안전 필드를 제거해 microsecond를
-줄이는 최적화는 negative fixture를 통과해야 한다. Correctness metadata를 성능 overhead 하나로만 보지 않는다.
-
-Registration storm의 backpressure 위치를 정한다. Scheduler admission, connector prepare queue, registration worker pool 또는
-backend call concurrency limit 중 누가 owner인지 적는다. 모든 request가 동시에 driver register에 들어가 timeout/OOM을 만드는
-것보다 bounded queue와 explicit wait/reject가 낫다. 그러나 waiting request가 GPU KV slot을 이미 pin했다면 backpressure가
-memory pressure를 옮길 뿐이다. Lease 획득 순서를 함께 본다.
-
-96 KiB requests가 초당2,000이면 logical rate187.5 MiB/s다. Network capacity보다 낮아도 registrations2,000/s가 bottleneck일
-수 있다. Pool reuse로 physical register10/s까지 낮출 수 있지만 descriptor/lease generations은 여전히2,000/s 바뀐다.
-Registration rate와 transfer rate, lease rate를 분리해야 pool이 transport work를 줄였는지 control-plane work만 남겼는지 보인다.
-
-반대로 64 MiB requests 128/s는 8 GiB/s다. Registration cycles는 낮지만 data path가 network를 포화시킬 수 있다. 두 workload의
-requests/s만 비교하면 작은 request가 더 위험해 보이고 bytes/s만 비교하면 큰 request만 보인다. Reg cycles/s, descriptors/s,
-entries/s, submitted bytes/s와 residence distribution을 함께 둔다.
-
-GPU producer ordering fixture도 작은 값을 쓴다. CUDA kernel이 E0/E1/E2 sentinels를 순서대로 쓰고 completion event C40을
-기록한다. NIC submit이 C40 dependency 이전이면 E2 old sequence39를 읽을 수 있다. Registration과 rkey는 모두 current다.
-첫 divergence는 producer visibility edge다. Kernel completion을 device-wide synchronize로 숨기지 않고 connector가 사용하는
-stream/event handoff를 검증한다.
-
-Destination ordering은 NIC completion 뒤 GPU consumer kernel K41을 launch한다. K41이 다른 stream에서 readiness edge 없이
-시작하면 E0/E1 new, E2 old 같은 partial observation이 가능할 수 있다. Exact memory ordering은 GPUDirect 문서와 backend
-integration을 따르며, 단순 host CQ poll success를 모든 CUDA stream visibility로 확대하지 않는다. Fixture의 tail sequence가
-이 race를 잡는다.
-
-GPUDirect capability probe와 실제 selected path도 분리한다. Startup probe가 G0/R0 direct를 지원한다고 해도 runtime M1
-registration이 resource exhaustion으로 실패해 H41 fallback을 선택할 수 있다. Metric은 `capable=true, selected=host,
-reason=registration_resource`처럼 두 상태를 보존한다. Capability false와 transient path fallback을 같은 unsupported count에
-넣지 않는다.
-
-Topology change도 epoch를 바꾼다. NIC rail failover로 R0→R1이 되면 existing registration/connection descriptors가 R1 backend에
-유효한지 확인한다. Multi-rail descriptor가 둘 다 포함할 수 있지만 single-rail key를 새 rail에 재사용하지 않는다. Route
-generation과 peer connection generation을 operation key에 넣고 child handle별 rail을 기록한다.
-
-Parent completion은 required rails policy를 따른다. Striping한 E0/E2가 R0, E1이 R1이면 두 rail 모두 성공해야96 KiB complete다.
-Mirroring이라면 한 copy success로 데이터가 complete할 수 있지만 duplicate late write와 resource release를 처리해야 한다.
-Backend strategy를 모른 채 child success count만으로 terminal을 정하지 않는다.
-
-Peer restart fixture는 metadata service cache까지 포함한다. Producer가 D8:1을 metadata plane에 publish했는데 consumer agent cache,
-connector cache와 transfer backend cache 세 층 중 하나만 invalidate될 수 있다. End-to-end lookup trace에 각 cache outcome과
-returned descriptor epoch를 넣는다. “Metadata service에는 new value가 있다”는 사실이 consumer runtime 선택을 증명하지 않는다.
-
-Disconnect handler가 peer를 제거할 때 outstanding transfer, descriptor leases와 cached connection을 어떤 순서로 닫는지 source를
-따른다. Connection object만 delete하고 remote descriptors를 name key 아래 남기면 reconnect epoch8이 old D7을 물려받는다.
-반대로 cache를 먼저 비우고 in-flight handle을 즉시 free하면 progress thread use-after-free가 날 수 있다. New submit fence와
-drain이 먼저다.
-
-프로세스가 crash해 graceful revoke를 못 보내는 경우 lease/epoch fencing이 중요하다. Consumer는 reconnect handshake에서 producer
-epoch가 바뀌면 old descriptors를 inactive로 만들고 old operations을 실패시킨다. Time-based TTL만 쓰면 clock skew와 긴 transfer를
-고려해야 한다. Epoch와 connection identity가 stronger fence가 될 수 있지만 구체 보장은 implementation source에 근거한다.
-
-Crash recovery 뒤 allocator가 같은 virtual address를 고의로 재사용하는 test를 둔다. 주소가 달라지면 stale-key bug가 protection
-error로 쉽게 보이거나 path가 달라져 재현되지 않을 수 있다. Same address/same length/same slot, different epoch/key가 핵심
-negative fixture다. Raw production address를 노출하지 않고 allocator-controlled synthetic environment에서 수행한다.
-
-Failure injection 결과는 네 종류로 분류한다. Explicit stale reject는 protocol success, remote access error는 protection이 잡은
-failure, hang/timeout은 lifetime/participation failure, wrong digest는 silent correctness failure다. Error가 났다는 이유로 test가
-실패한 것이 아니다. Old descriptor test의 expected는 reject이고 current descriptor test의 expected는 correct completion이다.
-
-Rollback canary는 known-good epoch와 new epoch를 동시에 제한적으로 띄울 수 있다. Traffic key가 각 epoch pool로 명확히
-partition되고 descriptor caches도 namespace가 분리돼야 한다. 한 request가 producer old와 consumer new를 섞는 pair가 compatibility
-matrix에서 허용되지 않으면 admission에서 막는다. Load balancer health만으로 connector protocol compatibility를 결정하지 않는다.
-
-Canary 승격 threshold는 error rate0만으로 부족하다. Old-epoch lookup0, unexpected fallback0 또는 budget 이내, register p99,
-quarantine age, dereg pending, unique coverage mismatch0와 pool wait를 본다. Rare stale race를 잡기 위해 generation transition
-횟수와 forced address-reuse test 횟수도 보고한다. Traffic volume이 적어 race opportunity가 없었던 canary를 성공으로 확대하지
-않는다.
-
-Root fix 후 cache warmup 계획을 둔다. Old namespace를 안전하게 drain하면 new cache가 cold라 registration burst가 생긴다.
-Preregistered pool을 bounded concurrency로 warm하고 usable slots만 readiness에 publish한다. Warmup 실패 slot을 active capacity로
-계산하지 않는다. Host fallback capacity와 service SLO를 함께 계획해 rollback 직후 second incident를 막는다.
-
-Resource terminal은 backend별로 세어야 한다. Application pool free/in-use/quarantine, NIXL registered memory objects, plugin/verbs
-MR handles, GPU pin/cache entries와 peer descriptor leases가 서로 다른 층이다. 한 counter가 0이라고 아래 층도 0이라 추정하지
-않는다. 직접 관찰할 수 없는 층은 documented proxy와 bounded diagnostic을 쓰고 unknown을 명시한다.
-
-Observability overhead budget도 terminal에 포함한다. Incident를 위해 enabled한 per-operation logging이 progress latency와 disk를
-늘릴 수 있다. Root fix 검증 후 bounded sampled trace로 되돌리고 counters가 필요한 invariant를 계속 감시하는지 확인한다.
-Instrumentation을 전부 끄면 다음 stale generation을 다시 사후 추측해야 한다.
-
-Reader가 source line을 확인할 때는 register 함수 주변만 보지 않는다. Caller가 memory list를 만드는 곳, backend가 handle을
-저장하는 owner, metadata exporter/importer, transfer prepare/submit/status, cleanup/deregister caller와 allocator release를 양방향으로
-따라간다. Mooncake는 add 실패 rollback과 remove refcount, serving connector는 pool/model/request lifecycle과 cancellation을
-연결한다.
-
-함수 이름이 `deregister`라고 해서 synchronous quiescence를 의미한다고 추정하지 않는다. Return 전 어떤 refs/operations을
-기다리는지, backend가 async cleanup을 남기는지 source와 fixture로 확인한다. 반대로 wrapper가 명시적 wait loop를 갖는다면
-그 loop의 terminal predicate가 local handle인지 remote consumer까지 포함하는지 본다. 이름보다 state transition을 인용한다.
-
-61–64장에서 다룰 endpoint protocol, KV lookup/promotion과 PD 배치 정책은 여기서 반복하지 않는다. 이 장의 경계는 protocol이
-선택한 source/destination region이 transport capability가 되는 순간부터 마지막 handle이 놓여 deregister되는 순간까지다.
-상위 protocol의 request identity는 input이고, destination consume ACK는 이 lifetime이 닫히는 외부 predicate로만 사용한다.
-
-마지막 review table은 여섯 열이면 된다. `storage generation`, `registration generation/range/access`, `peer descriptor epoch`,
-`operation children/coverage`, `consumer readiness`, `revoke-deregister-reuse terminal`이다. A41 행과 A42 행을 나란히 놓아 어떤
-field도 old generation에서 new로 새어 들어가지 않는지 본다. Cache hit은 이 표의 fields가 모두 compatible할 때만 최적화다.
-
-이제 장애를 다시 한 문장으로 읽을 수 있다. “같은 주소와 길이라는 이유로 epoch7 D7:12를 epoch8 A41/M1에 재사용했고,
-submit completion 전에 cleanup이 deregistration을 시도했으며, old cache namespace가 resource를 계속 잡았다.” Stale descriptor,
-early deregistration과 cache exhaustion은 별 증상처럼 보이지만 모두 capability lifetime의 시작·참조·종료 edge를 생략한 결과다.
-
-설득력 있는 수정은 그 edge를 코드와 metric 양쪽에 만든다. Allocation/registration/descriptor/operation/consume generations을
-연결하고, new submit fence→drain→revoke→deregister→reuse 순서를 강제하며, old epoch lookup과 pending resources를 관측한다.
-96 KiB three-range canary가 current generation에서 correct digest를 내고 old descriptor를 reject하며 lifecycle counters가0으로
-닫힐 때 비로소 direct GPU network path를 다시 신뢰할 수 있다.
-
-승인 전에 마지막으로 descriptor table의 mutation 권한을 확인한다. Metadata receiver가 cache entry를 in-place 갱신하면서
-진행 중 T41이 같은 object를 참조하면 fields 일부는 epoch8, 일부는 epoch9가 될 수 있다. Descriptor는 immutable generation
-object로 만들고 new lookup만 새 object를 받게 하며 old operation ref가0이 된 뒤 retire한다. Lock 하나가 있다고 semantic
-snapshot이 보장되는 것은 아니다. Prepare와 submit 사이에 object가 바뀌지 않는지를 본다.
-
-Range list도 같은 원칙을 적용한다. Three entries 배열을 pool에서 재사용할 때 length만3으로 설정하고 이전 fourth entry가
-consumer kernel에 남지 않는지, async backend가 caller list를 복사하는지 pointer를 보관하는지 확인한다. Backend가 submit
-return 뒤에도 descriptor/list storage를 읽는다면 operation handle이 그 host/device metadata buffer reference를 갖는다. Payload
-MR만 pin하고 submission metadata를 먼저 free하면 다른 형태의 use-after-free가 된다.
-
-Completion queue polling owner가 죽거나 starvation되는 경우도 lifetime에 포함한다. NIC work는 끝났지만 progress thread가
-completion을 publish하지 못하면 refs와 pool slots가 영원히 남을 수 있다. Oldest completion age, poll loop liveness와 queue
-depth를 함께 본다. Poll thread 재시작이 가능한지, outstanding operation state를 새 owner가 안전하게 인계받는지 backend
-contract를 확인한다. 단순 worker thread respawn이 completion을 유실할 수 있다.
-
-Completion status를 소비한 뒤 CQ entry를 두 번 처리하는 duplicate path도 시험한다. T41.1 refcount가 두 번 감소하면 M1이
-다른 child 진행 중인데 ref0가 돼 early deregistration을 촉발한다. Operation child terminal transition은 pending→success/error
-한 번만 허용하고 duplicate completion은 idempotently 무시하거나 invariant violation으로 기록한다. Missing completion뿐 아니라
-duplicate completion도 ref conservation test에 넣는다.
-
-Ref conservation 식을 손으로 쓴다. M1 base owner1, three submitted children refs3, peer descriptor lease1이면 total5다. T41.0,
-T41.1, T41.2가 끝나면2, peer revoke ACK 뒤1, cache retirement/deregister owner release 뒤0이다. 구현에서 ref 종류가 다르더라도
-이 ledger가 negative가 되거나0인데 active operation이 남지 않아야 한다. Quarantine은 ref를 숨기는 쓰레기통이 아니라 owner와
-release predicate를 가진 state다.
-
-Rolling restart 중 old producer가 정상 종료하고 new producer가 같은 stable service name을 얻는 순간도 순서를 정한다. Old
-endpoint는 new descriptor publish 전 new submit을 막고 leases를 drain한다. Metadata service는 service name 아래 value를 단순
-overwrite하지 않고 epoch를 비교한다. Consumer는 new epoch를 관찰하면 old connection/descriptor lookup을 fence한다. DNS나
-service discovery TTL만으로 memory capability revoke를 구현하지 않는다.
-
-Network partition에서는 revoke ACK를 영원히 못 받을 수 있다. 무한 wait, forced quarantine, peer lease timeout 후 reclaim 중
-어떤 policy인지 정하고 blast radius를 계산한다. Forced reclaim은 old peer가 다시 나타나 stale submit할 수 없다는 connection
-epoch fence가 있어야 한다. Availability를 위해 안전 predicate를 생략하지 않고, 회수 불가능한 bytes가 capacity를 넘기기 전에
-admission reject와 operator escalation을 둔다.
-
-Capacity alert threshold는 absolute bytes와 growth를 함께 본다. 4 GiB preregistered pool의 registered bytes4 GiB는 정상일 수
-있다. Retired epoch bytes가 분당512 MiB씩 늘고 refs0인데 dereg pending이라면 leak 신호다. Active, reusable cache, retiring,
-quarantine와 leaked-suspect를 state별로 나눠 합이 backend inventory와 맞는지 검산한다. 분류 합이 맞지 않는 unknown bytes도
-경보 대상이다.
-
-마지막 canary report에는 pass뿐 아니라 의도된 failure를 남긴다. Current D8:1 three-range direct transfer pass, old D7:12
-explicit reject pass, abort-progress에서 early dereg attempt0, duplicate completion에서 ref underflow0, peer partition에서
-quarantine/admission policy pass, epoch drain 뒤 registered baseline 복원을 기록한다. 이런 negative evidence가 있어야 stale
-key 방어가 단순히 운 좋게 address가 달라져서 통과한 것이 아님을 알 수 있다.
-
-결국 registration cache는 “더 빠르게 다시 쓰기” 전에 “같은 capability를 다시 써도 되는가”를 답해야 한다. Address, rounded
-length와 device가 같아도 allocation, process, access, backend, peer와 protocol generation이 다르면 miss가 맞다. Hit ratio를
-높이는 목표는 이 compatibility predicate 안에서만 유효하다. 안전한 miss 비용을 pool과 bounded warmup으로 낮추되 identity를
-지우지 않는다.
-
-이 장의 마지막 질문은 단순하다. “지금 이 key가 유효한가?”에 yes/no로 답하지 말고 어느 allocation·registration·peer·operation
-generation과 exact range/access에 유효한지 말한다. 이어 누가 ref를 들고 있으며 어떤 completion·revoke 뒤 무효가 되는지
-말한다. 이 답이 source state와 trace에서 일치하면 performance tuning을 시작할 수 있다.
-
-일치하지 않으면 connector를 빠르게 만드는 작업을 멈춘다. A41/M1/D8:1/T41 원장에서 최초 빈 edge를 instrumentation으로
-채우고 synthetic same-address reuse와 cancellation barrier로 반증한다. 수정 뒤에는 current descriptor 성공뿐 아니라 old
-descriptor reject, pending ref 보존과 cache capacity 회복을 함께 증명한다. 이 네 결과가 registration lifetime의 최소 회귀
-계약이다.
-
-그때 old capability는 거부되고 current bytes만 소비되며, 마지막 deregistration 뒤 다음 allocation이 안전하게 시작된다.
+모든 상용 백엔드가 위 그림과 똑같은 이름의 메시지를 주고받는다는 뜻은 아니다. 우리가 쓰는 실제 구현의 상태 전이를 이 논리 화살표들에 하나씩 대응시켜 보고, 만약 명시적 `ACK` 메시지가 생략된 구조라면 임대 기한(lease)이나 연결 에포크 울타리가 그 안전성을 어떻게 대신 보장하는지 소스에서 확인해 빈칸을 채우면 된다.
+
+## 58.11 대표 96 KiB 실험 모형의 상세 수치 장부
+
+이제 64 MiB라는 큰 덩어리를 손바닥 위에 올려놓고 바이트 하나까지 검산할 수 있도록 96 KiB짜리 정밀 축소 모형으로 쪼개어 보자. GPU 할당 `A40`의 시작 기준점을 논리적으로 `0x100000`이라 두고 전체 길이를 `96 KiB`, 즉 `98,304 bytes`로 잡는다. 내부 KV 레이아웃은 앞머리 헤더 `4 KiB`, 0번 레이어 페이로드 `28 KiB`, 1번 레이어 페이로드 `60 KiB`, 꼬리 메타데이터 `4 KiB`로 나뉘어 네 구간 합계가 정확히 `96 KiB`다. 보안 원칙에 따라 날것의 포인터 주소는 로그에 남기지 않고 할당 식별자 `A40`과 시작점 대비 상대 오프셋, 길이만 사용한다.
+
+만약 하부 백엔드가 64 KiB 단위의 등록 정렬(granularity)을 요구한다고 가정하면, 논리 구간 `[0, 98304)`는 64 KiB 배수로 올림 정렬된 등록 구간 `[0, 131072)`(`128 KiB`)가 될 수 있다. 이는 실제 소스에서 정렬 단위를 확인해 넣은 모형 가정일 뿐 세상의 모든 RDMA 장치가 똑같은 고정 페이지 크기를 쓴다는 주장은 아니다. 여기서 핵심은 **실제로 옮겨야 할 논리 전송 바이트 `96 KiB`와 출입증이 덮고 있는 등록 바이트 `128 KiB`를 엄격히 구분하는 것**이다. 원격 명세표가 기술적 올림 때문에 `128 KiB` 구간에 문을 열어 주었더라도 서빙 요청은 `96 KiB` 경계 바깥을 단 1바이트도 읽거나 써서는 안 된다.
+
+전송 계획은 `32 KiB`(`32,768 bytes`)짜리 항목 세 개로 짠다.
+- **`E0`**: 헤더 + 0번 레이어 구간 `[0, 32768)` (`32 KiB`)
+- **`E1`**: 1번 레이어 앞부분 `[32768, 65536)` (`32 KiB`)
+- **`E2`**: 1번 레이어 나머지 + 꼬리 메타데이터 `[65536, 98304)` (`32 KiB`)
+
+세 항목은 각각 출발지 할당 세대 `40`, 등록 세대 `12`, 명세표 에포크 `7`, 그리고 논리적 담당 범위를 가진다. 제출된 총바이트는 `98,304 bytes`이고 세 조각 사이의 빈틈(gap)도 `0`, 겹침(overlap)도 `0`이어야 한다.
+
+목적지 버퍼 `B40` 역시 `96 KiB`이며 세 원격 구간이 똑같은 상대 오프셋을 가리킨다고 하자. 밀어내기 연산 `T40`은 `E0`–`E2` 세 항목을 큐에 제출한다. 백엔드가 이를 세 개의 하위 작업 요청으로 쪼개면 자식 식별자 `T40.0`–`T40.2`를 붙인다. 부모 연산 `T40`의 최종 성공은 세 자식 핸들이 모두 성공 종료 상태에 도달하고 목적지 소비 준비 울타리까지 만족된 뒤에야 선언된다. 제출 함수가 핸들 세 개를 큐에 잘 받아 넣었다는 반환값은 결코 페이로드 도착 완료가 아니다.
+
+이때 바이트 원장에는 **다섯 종류의 합계**를 따로 적는다. ① 논리 KV 바이트 `98,304`, ② 올림 등록 범위 `131,072`, ③ 제출 시도 바이트 `98,304`, ④ 목적지에 중복 없이 완료된 고유 바이트 `98,304`, ⑤ 소비자에게 공개된 바이트 `98,304`다. 만약 일시적 오류로 가운데 조각 `E1`만 한 번 더 재전송(retry)했다면 선로에 제출된 누적 시도 바이트는 `131,072 bytes`(`128 KiB`)로 늘어나지만, 목적지에 채워진 고유 완료 범위는 여전히 `98,304 bytes`(`96 KiB`)다. 이 두 숫자를 `transferred_bytes`라는 카운터 하나에 뒤섞어 버리면 재전송 증폭률과 데이터 완결성 검증을 동시에 잃게 된다.
+
+검증을 한층 확실히 하기 위해 세 조각마다 서로 다른 보초값(sentinel) 무늬를 심어 둔다. `E0`에는 `0x11`, `E1`에는 `0x22`, `E2`에는 `0x33` 바이트 패턴을 채우고 꼬리 마지막 16바이트에는 일련번호 `40`을 적어 넣는다. 목적지에 도착한 뒤 전체 합산 해시 하나만 보지 않고 세 구간 각각의 해시와 꼬리 일련번호를 따로 대조한다. 그래야 실수로 `E1`이 두 번 덮어써지고 `E2`가 통째로 빠졌는데도 완료 바이트 합계만 `96 KiB`로 맞아떨어져 통과해 버리는 교묘한 버그까지 잡아낼 수 있다.
+
+이제 이 수치 모형을 실제 오픈소스 구현 좌표들과 다시 한 번 일대일로 연결해 두자. 먼저 `NIXL` 파이썬 등록 API는 메모리 목록을 에이전트에 등록하고 해제하는 연동 경계점이다.
+- [NIXL Python registration](https://github.com/ai-dynamo/nixl/blob/8770b655a6b17b5cdf7d2b56b6e0be5392496df5/src/api/python/_api.py#L407-L446)
+
+백엔드 가이드의 명세표·등록 계약은 백엔드가 메모리 등록과 명세표를 어떻게 엮는지 보여 준다.
+- [NIXL backend contract](https://github.com/ai-dynamo/nixl/blob/8770b655a6b17b5cdf7d2b56b6e0be5392496df5/docs/BackendGuide.md#L200-L228)
+
+우리 본문의 96 KiB 모형이 이 API 아래의 모든 벤더 플러그인 내부 구현을 대변한다고 과장하지 않고, 호출자가 책임질 수명과 백엔드가 쥔 핸들 사이의 경계를 읽는 기준점으로 삼는다.
+
+`vLLM` 커넥터에서는 프레임워크가 KV 버퍼들을 모아 `NIXL` 등록으로 넘기는 지점과 등록 해제 경계를 이어 읽는다.
+- [vLLM NIXL registration](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/distributed/kv_transfer/kv_connector/v1/nixl/base_worker.py#L1698-L1723)
+- [vLLM NIXL deregistration](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/distributed/kv_transfer/kv_connector/v1/nixl/base_worker.py#L3314-L3336)
+
+등록 해제 함수가 존재한다는 사실과 진행 중인 모든 `T40` 참조가 `0`으로 비워졌다는 사실 사이를 누가 보장하는지 상태 소유자를 찾아야 한다.
+
+`SGLang` 커넥터는 `VRAM` 집결 버퍼 등록과 본문 KV·보조 텐서 등록, 그리고 메모리 반환 직전의 정적 상태 확인을 읽을 수 있는 고정 좌표다.
+- [SGLang VRAM registration](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/disaggregation/nixl/conn.py#L921-L926)
+- [SGLang KV registration](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/disaggregation/nixl/conn.py#L1964-L2020)
+- [SGLang release quiescence](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/disaggregation/nixl/conn.py#L3699-L3716)
+
+여기서도 `VRAM` 분기와 `DRAM` 분기, 영구 상주 풀과 요청별 임시 버퍼를 하나의 수명주기로 뭉뚱그리지 않는다.
+
+`GPUDirect` 직통 성립 조건표 역시 드라이버 설치 여부가 아니라 개별 연산 키별 실측값으로 채운다. ① `A40`의 메모리 종류가 장치 `VRAM`인가, ② 해당 GPU `UUID`·`BDF`와 NIC `BDF` 쌍이 백엔드 직통 지원 목록에 들어 있는가, ③ 등록 결과가 직통 명세표인가, ④ 실제 선택된 전송 경로가 호스트 우회가 아닌가, ⑤ CUDA 생산자 쓰기가 NIC 읽기 전에 가시화됐는가, ⑥ NIC 쓰기 완료 뒤 목적지 GPU 소비자가 올바른 순서 장벽을 기다리는가라는 여섯 조건이 모두 참(`true`)이어야 비로소 “이번 `T40`은 직통 경로를 탔다”고 적을 수 있다.
+
+만약 이 96 KiB 페이로드가 양쪽 모두 호스트 우회 복사(host bounce)를 탔다면 보내는 쪽 `장치 → 호스트` 96 KiB, 네트워크 선로 96 KiB, 받는 쪽 `호스트 → 장치` 96 KiB 흐름이 생긴다. 이때 네트워크 선로를 건넌 바이트는 96 KiB이고 양쪽 서버 내부의 로컬 PCIe·복사 바이트가 각각 96 KiB씩 추가된 것이므로 합계 288 KiB를 통째로 네트워크 트래픽이라고 부르지 않는다. 직통 경로에서도 NIC와 GPU 메모리 사이의 로컬 PCIe 트래픽은 당연히 흐르지만 중간에 CPU 메모리 집결 버퍼를 밟고 가는 왕복 복사가 빠지는 것이다.
+
+큐 제출 원장에는 연산 ID, 출발지·원격 명세표 세 개, 오프셋과 길이, 접근 방향, 연결·동료 에포크, 큐·백엔드 ID와 제출 반환값을 적고, 완료 원장에는 자식 핸들별 상태, 완료 구간, 백엔드 오류, 로컬 완료 큐 관측 시각과 애플리케이션 소비 `ACK`를 적는다. 제출 시각과 완료 시각 사이를 뭉뚱그려 네트워크 전송 시간 하나로 부르지 않고 대기열 대기와 실제 전진, 소비자 준비 시간을 또렷이 나눈다.
+
+만약 두 번째 조각 `T40.1`이 달리는 도중에 취소 요청이 들어오면 `T40.0`은 성공 완료, `T40.1`은 진행 중·미확정, `T40.2`는 미제출 상태일 수 있다. 이때 부모 연산 `T40`은 실패·취소 보류 상태로 두고 목적지 `B40`의 반쪽짜리 바이트는 소비자에게 절대 공개하지 않는다. 출발지 `A40`·`M12`를 등록 해제할 수 있는 시점은 아직 미제출인 `T40.2`를 지운 직후가 아니라, **달리고 있던 `T40.1`이 최종 종료되거나 백엔드가 완전한 정적 상태(quiescence)를 증명한 뒤**다.
+
+정상 완료 뒤의 해제 순서 역시 `신규 제출 차단 울타리 → 동료 명세표 회수(또는 에포크 배제) → 자식 핸들 비움 완료 → 소비자 해제 확인 → 로컬 등록 해제 → 할당기 재사용` 순으로 닫는다. 백엔드 API에 명시적 회수 `ACK` 함수가 없다면 연결 에포크와 임대 만료가 어떻게 그와 동등한 안전 울타리를 치는지 소스로 확인해 적는다.
+
+## 58.12 낡은 명세표와 등록 캐시 사고를 두 세대 전환으로 재현한다
+
+무중단 롤링 재시작 직후에 터진 실제 형태의 복합 사고를 따라가 보자. 생산자 `P`의 프로세스 에포크 `7`에서 풀 슬롯 4번 `A40`은 슬롯 신원 `S4`, 등록 `M12`, 원격 명세표 `D7:12`를 가지고 있었다. 소비자 `C`는 이 명세표를 메타데이터 캐시 키 `(생산자_이름, slot=4)` 아래에 저장해 두었다. 전송 `T40`은 잘 끝났고 `P`는 `C`의 해제 신호를 받은 뒤 슬롯을 정상 반환했다고 믿었다.
+
+잠시 후 `P`가 재시작해 에포크 `8`로 새로 떴다. 메모리 할당기가 우연히 아까와 똑같은 가상 주소와 4번 슬롯을 새 할당 `A41`에 내주었고 백엔드는 새 등록 `M1`과 새 명세표 `D8:1`을 발급했다. 그런데 소비자 `C`의 캐시 조회 열쇠에 프로세스 에포크와 등록 세대 번호가 빠져 있었던 탓에 캐시에서 옛 `D7:12`가 그대로 적중(hit)해 버렸다! 시작 주소도 같고, 길이 `96 KiB`도 같고, GPU 순번과 슬롯 번호까지 모두 같으니 겉핥기 검사는 무사통과했고, 새 끌어오기 전송 `T41`을 제출하는 순간 `remote access error`와 타임아웃이 터져 나왔다.
+
+대시보드에 찍힌 겉증상은 `디코드 p99 상승`, `원격 접근 오류 증가`, 그리고 역설적이게도 `높은 캐시 적중률` 세 가지였다. 이 세 숫자만 보고 성급히 결론을 내리는 대신 네 갈래 가설(① NIC 혼잡, ② GPU 생산자 순서, ③ 낡은 원격 명세표 캐시, ④ 로컬 등록 캐시 무효화 누락)을 세우고 반증에 들어간다. 똑같은 페이로드를 호스트 우회 경로로 보냈더니 성공한다는 사실은 직통 경로 쪽으로 범위를 좁혀 주지만 아직 낡은 열쇠인지 드라이버 권한 문제인지는 가려 주지 못한다.
+
+결정적인 반증 실험은 소비자 캐시를 강제로 우회(bypass)해 새 명세표 `D8:1`을 직접 쥐여 주고 `T41`이 단번에 성공하는지 보는 것이다. 이어 옛 `D7:12`를 명시적으로 제출해 거절 오류가 똑같이 재현되는지 확인한다. 만약 새 명세표 `D8:1`로도 실패했다면 낡은 캐시 단독 원인 가설은 그 자리에서 기각됐을 것이다. `새 명세표 성공 + 옛 명세표 실패 + 로컬 P 장부의 에포크 8 M1 활성`이라는 세 조각이 맞물리는 순간, 최초 분기점은 소비자 `C`의 메타데이터 조회 코드가 에포크를 빼먹어 옛 캐시 항목을 집어 든 지점으로 확정된다.
+
+여기에 두 번째 함정인 **생산자 쪽 로컬 등록 캐시**도 점검한다. 만약 로컬 등록 캐시가 물리 등록을 `(주소, 올림_길이, 장치)` 세 값으로만 묶고 할당 세대 태그를 보지 않는다면 어떻게 될까? 프로세스 재시작이 없더라도 `A40`을 해제한 직후 할당기가 같은 주소를 `A41`에 다시 내주면 옛 `M12`가 로컬 캐시에서 적중해 버린다. 드라이버가 할당 해제 콜백으로 캐시를 즉시 비워 준다면 다행이지만, 그 통지가 닿기 전에 래퍼가 옛 항목을 활성 상태로 재사용하면 `M12`는 이미 죽은 옛 할당 수명을 가리키게 된다.
+
+이처럼 **원격 명세표 캐시**(`C`가 옛 `D7:12`를 고름)와 **로컬 등록 캐시**(`P`가 새 `A41`에 옛 `M12`를 다시 붙임)는 둘 다 ‘주소가 우연히 같아서’ 터지는 사고지만 고쳐야 할 코드 주인이 완전히 다르다. 메트릭에서도 `remote_metadata_cache_hit`와 `local_registration_cache_hit`를 반드시 분리해 수집해야 한다.
+
+세 번째 함정은 **조기 등록 해제(early deregistration) 경합**이다. `T42` 제출 함수가 반환된 직후 요청 중단(abort) 신호가 들어오자 정리 스레드가 성급히 `M1`을 등록 해제하는데, 전진 스레드는 아직 두 번째 조각 `T42.1`을 처리하는 중이다. 이 경합을 운에 맡기는 `sleep` 없이 100% 결정론적으로 재현하려면 테스트 하네스에서 `T42.0` 완료 직후 `T42.1` 전진을 장벽(barrier)으로 딱 멈춰 세운 뒤 중단 신호를 주입한다. 올바른 상태 기계라면 이 순간 신규 제출을 막고 부모 `T42`를 `취소 보류`, `M1`을 `은퇴 대기(retiring)`, `A41`을 `격리(quarantine)` 상태로 묶어 두어야 하며, 장벽을 풀어 `T42.1` 종료와 `T42.2` 미제출 정리를 모두 확인한 뒤에야 비로소 `M1` 해제와 `A41` 재사용으로 넘어가야 한다.
+
+앞서 살펴본 `Mooncake`의 등록 메모리 소스는 바로 이 정확한 구간 일치, 참조 횟수와 롤백, 제거·등록 해제의 소유권 경계를 코드로 다시 확인하는 훌륭한 기준점이다.
+- [Mooncake range/refcount](https://github.com/kvcache-ai/Mooncake/blob/6041a609a8c3af35e778f70db344f145c2914980/mooncake-p2p-store/src/p2pstore/registered_memory.go#L39-L110)
+- [Mooncake remove/deregister](https://github.com/kvcache-ai/Mooncake/blob/6041a609a8c3af35e778f70db344f145c2914980/mooncake-p2p-store/src/p2pstore/registered_memory.go#L113-L155)
+
+네 번째 연쇄 사고인 **등록 캐시 고갈**도 이 시간선 바로 뒤에 이어 붙는다. 낡은 항목 충돌을 막겠다며 급하게 프로세스 에포크마다 새 캐시 네임스페이스를 파도록 고쳤는데, 정작 지나간 옛 네임스페이스의 항목들을 비워 해제(drain)하지 않아 에포크 `5`–`8`의 올림 정렬된 `128 KiB` 항목들이 겹겹이 쌓인 경우다. 가령 초당 `2,000개`의 고유한 `96 KiB` 할당이 들어오고 항목 평균 체류 시간이 `60초`라면 정상 상태에서만 `2,000 × 60 = 120,000개` 항목, 올림 등록 범위로는 약 `14.65 GiB`에 이른다(실제 NIC MR 테이블이나 `BAR1` 소비량과 단정적으로 같다고 놓지는 않되 작업 집합 경고선으로 쓴다).
+
+만약 캐시 한도를 `50,000개` 항목으로 잡아 두었다면 초당 `2,000개` 유입 시 체류 시간이 `25초`만 넘어도 곧바로 축출 압박이 시작된다. 축출기가 진행 중 참조가 빠지기를 기다리느라 `20,000개` 항목이 격리에 묶이면 실제 쓸 수 있는 자리는 `30,000개`로 쪼그라들고, 등록 `p99` 지연 급등과 풀 미스, 호스트 우회 전환이 도미노처럼 터진다. 이때 캐시 한도를 `100,000개`로 두 배 늘리는 조치는 사고 시각을 잠시 뒤로 미룰 뿐 옛 에포크 정리 누락을 고쳐 주지 못한다.
+
+따라서 원인 판정표는 에포크별로 `활성 참조`, `은퇴 대기 참조`, `격리 나이`, `백엔드 해제 보류`, `살아 있는 할당`, `동료 명세표 임대 수`를 집계한다. 이미 끝난 에포크 `5`–`7`에 살아 있는 요청은 `0`건인데 캐시 항목과 백엔드 등록이 그대로 남아 있다면 해제 사슬이 끊어진 누수이고, 현재 에포크 `8`의 실제 활성 부하 때문에 등록 바이트가 높은 정상 상황과는 단번에 구별된다.
+
+근본 수정은 캐시 키와 반환 프로토콜 양쪽을 함께 잠근다. 원격 메타데이터 키에는 생산자 고유 신원, 프로세스 에포크, 등록·명세표 세대, 장치 `UUID`, 구간 모양과 프로토콜 버전을 모두 넣고, 로컬 등록 캐시는 할당기 세대 태그나 보장된 해제 콜백을 쓴다. 되돌리기를 할 때도 새 에포크 `9` 유입을 멈추고 에포크 `8` 전송을 비운 뒤 동료 캐시에서 `D8`을 모두 무효화하고 참조 수가 `0`이 된 뒤 `M1`을 해제하며, 검증된 에포크 `7`로 돌아갈 때 에포크 `8` 명세표가 절대 섞여 들어가지 않게 막는다. 옛 에포크 적중 `0`, 은퇴 등록 잔여 참조 `0`, 해제 보류 `0`, 직통 경로 3구간 해시 일치와 지연 시간 회복까지 확인되어야 비로소 근본 수정 완료(terminal)다.
+
+## 58.13 운영자가 재현하고 롤백을 승인하는 마지막 점검 원장
+
+현장 조사는 언제나 구체적인 연산 키 한 줄을 집어 드는 일로 시작한다. `생산자 에포크 8 / 소비자 에포크 12 / GPU UUID 등급 G0 / NIC 레일 R0 / VRAM 밀어내기(push) / 96 KiB / 3개 구간 / 커넥터 리비전`처럼 적는다. “`NIXL`이 느리다”는 막연한 구름 위에서 이 한 줄의 땅으로 내려와야 소스 조건식과 트레이스 이벤트를 맞출 수 있다.
+
+장애 발생 첫 15분 동안 모을 핵심은 정적 설정 파일보다 **살아 있는 상태**다. `A41` 할당 세대와 활성·격리 상태, `M1` 백엔드 등록 상태, `D8:1` 공개·`ACK`·회수 상태, `T41`·`T42` 자식 핸들, 캐시 적중 출처, 실제 선택된 직통·우회 경로와 목적지 소비 세대를 한 번에 뜬다. 그 뒤 반증 순서는 ① 캐시 우회 새 명세표 성공 확인, ② 옛 명세표 명시적 거절 확인, ③ 호스트 우회 시 계산 정확성 확인, ④ 전진 장벽 아래 조기 해제 차단 확인, ⑤ 에포크 전환 뒤 옛 캐시 미스 및 비움 확인 순으로 한 번에 변수 하나씩만 바꾸며 밟아 간다.
+
+기준 검증 시료는 보초값 `0x11 / 0x22 / 0x33`이 찍힌 세 구간(총 `98,304 bytes`)과 꼬리 일련번호 `41`이다. 직통 콜드, 직통 웜 캐시, 호스트 우회, 중간 취소, 부분 재전송, 동료 재시작 여섯 조건에서 목적지 구간 해시를 대조하되, 재전송 칸에서는 누적 시도 바이트가 늘어나더라도 고유 완료 범위가 정확히 `98,304 bytes`로 맞아야 하고 취소 칸에서는 반쪽짜리 바이트가 소비자에게 절대 보이지 않아야 한다.
+
+상시 메트릭은 라벨 수를 엄격히 통제한 채 `registration_cache_entries`, `registered_rounded_bytes`, `registration_miss_total`, `descriptor_epoch_mismatch_total`, `inflight_oldest_seconds`, `deregister_pending`, `quarantine_bytes`, `selected_path`, `fallback_bytes`를 감시하고, 경보 역시 `remote access error`가 터진 뒤가 아니라 **새 에포크 공개 뒤 옛 에포크 조회 발생**, **참조가 0이 아닌 MR에 대한 해제 시도**, **종료 뒤 격리 나이 초과**, **회수 뒤 신규 제출 시도**, **실제 살아 있는 할당과 등록 작업 집합의 괴리 확대**라는 선행 불변식 위반에서 먼저 울리게 만든다.
+
+용량 검산도 도착률을 바꾸어 미리 해 본다. 도착률 `λ = 1,000/s`, 평균 체류 `40 ms`면 평상시 평균 사용 슬롯은 `40개`라 64슬롯 풀에 여유가 `24개` 남지만, 요청 20개가 취소 지연으로 2초간 격리되면 가용 슬롯이 단 `4개`로 쪼그라든다. 만약 도착률이 `λ = 1,500/s`로 오르면 정상 상태 평균만으로도 `60개`를 써서 64슬롯 풀이 턱밑까지 찬다. 풀 크기부터 키우기 전에 네트워크 대기열이 체류 시간을 늘리는지 정리 누락이 격리 슬롯을 만드는지부터 가른다.
+
+`GPUDirect` 준비 완료 카나리, 롤링 업그레이드 에포크 호환성 행렬(`구 생산자/신 소비자`, `신 생산자/구 소비자`, `양쪽 신버전`, `롤백`), 멀티테넌트 보안 격리까지 모두 통과한 뒤에도 현장에서 마주치기 쉬운 미묘한 경계 사례들을 마지막으로 점검한다.
+- **등록 반환과 외부 공개 가능 시점 분리**: 로컬 `register` 함수가 성공을 돌려주었더라도 메타데이터 직렬화가 비동기라면 `활성`과 `동료 공개 가능` 상태를 나누어 장벽을 둔다.
+- **공개 성공 뒤 동료 `ACK` 유실**: 멱등 일련번호(idempotency sequence)를 붙여 재전송이 중복 임대로 잡히지 않게 하고, `ACK` 타임아웃 직후 성급히 등록을 해제해 뒤늦게 도착한 소비자 제출과 충돌하지 않도록 명시적 회수나 임대 만료 울타리를 기다린다.
+- **밀어내기(`push`) 로컬 완료와 원격 가시성 분리**: 보내는 쪽 완료 큐 성공이 곧 건너편 GPU 커널의 읽기 안전을 뜻하지 않으므로 `T41 종료`와 `B41 소비 가능`을 나누어 순서 울타리를 닫는다.
+- **끌어오기(`pull`)에서 뒤집히는 소유권**: 소비자가 원격 읽기를 걸면 생산자 쪽에는 로컬 제출 핸들이 아예 없을 수 있으므로 생산자의 `M1` 해제를 반드시 소비자의 해제 통지·임대 만료와 묶어야 한다.
+- **단방향 연산 오류의 비대칭 관측**: 원격 접근 오류는 건너편 제출자에게만 찍히고 원본 소유자에게는 아무 완료 기록이 안 남을 수 있으므로 양쪽 로그를 공개 일련번호와 불투명 연산 해시로 엮는다.
+- **부분 재전송과 모양 변경 재전송**: `E2` 하나만 `32 KiB` 재전송해 시도 `128 KiB`·고유 완료 `96 KiB`가 되는 경우와 전체 `192 KiB` 재전송 모두 소비자의 완료 집계가 멱등해야 하며, 만약 첫 시도 `D8:1`(32 KiB 3개)과 재시도 `D8:2`(96 KiB 통짜 1개)처럼 명세표 분할 모양 자체가 바뀌었다면 옛 자식의 뒤늦은 성공이 새 계획의 완료 비트를 켜지 못하도록 연산 세대를 분리한다.
+- **접근 권한 플래그·메모리 종류·멀티프로세스·올림 범위·겹치는 등록**: 읽기 전용 명세표를 쓰기 경로에 재사용하지 못하게 방향과 권한을 캐시 키에 넣고, `DRAM`과 `VRAM`의 우연한 숫자 주소 일치나 컨테이너 GPU 순번 재배열을 `UUID`로 막으며, 같은 물리 GPU라도 다른 프로세스 컨텍스트를 에포크 없이 섞지 않는다. 또한 `96 KiB` 할당이 `128 KiB`로 올림 등록되어 옆 테넌트 영역 `32 KiB`와 맞닿거나 두 등록 `M1`(`0–128 KiB`)과 `M2`(`64–192 KiB`)가 가운데 `64 KiB`를 겹쳐 덮을 때는 구간(interval) 단위 참조 원장으로 해제 가능 여부를 따진다.
+- **캐시 2단계 축출·검증 비용·역압력 위치**: 사용자 공간 조회 목록에서 뺀 시점과 하부 드라이버 MR가 실제 해제된 시점(`evicted_pending_dereg`)을 구분하고, 초당 `2,000건`의 `96 KiB` 소형 요청(`187.5 MiB/s`, 등록 횟수가 병목)과 초당 `128건`의 `64 MiB` 대형 요청(`8 GiB/s`, 선로 대역폭이 병목)을 함께 감당할 수 있도록 입구 역압력(backpressure)과 임대 획득 순서를 맞추며, 생산자 커널 완료 이벤트 `C40` 이전 제출로 옛 일련번호 `39`를 읽는 순서 버그나 NIC 레일 장애 전환(`R0 → R1`), 스트라이핑·미러링 다중 레일 완료 집계, 동료 재시작 시 3단 캐시(에이전트·커넥터·백엔드) 무효화, 비정상 종료 시 에포크 울타리와 동일 주소 강제 재사용 모의시험(명시적 거절·보호 오류·타임아웃 멈춤·침묵의 오답 네 범주 분류), 롤백 카나리 후 콜드 캐시 예열과 관측 오버헤드 예산까지 빠짐없이 챙긴다.
+
+승인 직전에는 **참조 보존 법칙(ref conservation)**까지 손으로 직접 적어 맞추어 본다. 예를 들어 `M1`의 기본 소유자 참조가 `1`, 제출된 자식 작업 세 개의 참조가 `3`, 원격 동료 명세표 임대가 `1`이면 합계는 `5`다. `T41.0`, `T41.1`, `T41.2` 세 자식이 모두 끝나면 `2`로 내려가고(중복 완료 처리로 두 번 깎이지 않도록 상태 전이는 단 한 번만 허용!), 동료 회수 `ACK`를 받으면 `1`, 마지막 캐시 은퇴·등록 해제 소유자가 손을 놓으면 정확히 `0`이 된다. 명세표 객체와 구간 배열 역시 실행 도중 제자리 수정(in-place mutation)으로 에포크 `8`과 `9`가 반씩 섞이지 않도록 불변(immutable) 세대 객체로 다루고, 완료 큐 폴링 스레드 정지나 네트워크 단절로 회수 `ACK`가 영영 오지 않을 때의 격리·연결 에포크 강제 회수 정책과 분당 `512 MiB`씩 쌓이는 은퇴 바이트 누수 경보까지 닫는다.
+
+결국 등록 캐시는 “어떻게 하면 더 빨리 다시 쓸까?”를 묻기 전에 **“지금 이 출입증을 다시 써도 정말 안전한가?”**에 먼저 답해야 한다. 마지막 최종 점검표는 ① 저장소 할당 세대, ② 등록 세대·범위·권한, ③ 동료 명세표 에포크, ④ 자식 연산 및 고유 완료 범위, ⑤ 소비자 준비 완료, ⑥ 회수–등록 해제–재사용 종료의 여섯 열로 `A41` 행과 `A42` 행을 나란히 대조한다. `96 KiB` 3구간 카나리가 현재 세대(`D8:1`)에서는 정확한 해시를 내고, 옛 명세표(`D7:12`)는 칼같이 거절하며, 중단·중복 완료·단절 시험에서 조기 해제 `0`과 참조 언더플로 `0`, 수명주기 잔여 카운터 `0`으로 닫힐 때 비로소 직통 GPU 네트워크 경로를 온전히 신뢰할 수 있다.
 
 ## 58.14 소스 노트: 근거의 범위를 다시 확인한다
 
-### Registration 자체가 실패하거나 범위가 틀리는가
+### 등록 자체가 실패하거나 허용 범위가 어긋나는가
 
-Pin/register 단계에서 실패하거나 base·length·access가 기대와 다를 때는 여기서 시작한다. GPUDirect의 pinning·ordering 계약과 verbs의 MR 생성·해제를 먼저 고정한다.
+페이지 고정(pin)이나 등록 단계에서 오류가 나거나 시작 주소·길이·접근 권한이 기대와 다를 때는 아래 세 기준 문서에서 출발한다. `GPUDirect`의 핀 고정·메모리 순서 계약과 `verbs`의 MR 생성·해제 계약을 먼저 단단히 고정한다.
 
 - [NVIDIA GPUDirect RDMA 13.3 — pinning, registration cache, BAR1 and synchronization](https://docs.nvidia.com/cuda/gpudirect-rdma/)
 - [NVIDIA GPUDirect RDMA 12.9.0 — synchronization and memory ordering](https://docs.nvidia.com/cuda/archive/12.9.0/gpudirect-rdma/index.html#synchronization-and-memory-ordering)
 - [rdma-core `ibv_reg_mr`/`ibv_dereg_mr` — commit 691953d](https://github.com/linux-rdma/rdma-core/blob/691953d8d502f54088f776c5ba2aeed0a5ac945d/libibverbs/man/ibv_reg_mr.3#L26-L175)
 
-### Submit 뒤 transfer가 진행되거나 완료되지 않는가
+### 제출 뒤 전송이 전진하지 않거나 완료되지 않는가
 
-MR은 유효하지만 submit 뒤 progress 또는 completion evidence가 없을 때는 여기서 시작한다. Send/CQ semantics와 NIXL metadata·descriptor contract를 operation identity로 잇는다.
+MR 등록 자체는 유효하지만 제출 이후 바이트 전진이나 완료 증거가 보이지 않을 때는 여기서 출발한다. 큐 제출·완료 큐 폴링 의미와 `NIXL` 메타데이터·명세표 계약을 연산 신원으로 하나로 잇는다.
 
 - [rdma-core `ibv_post_send` — commit 691953d](https://github.com/linux-rdma/rdma-core/blob/691953d8d502f54088f776c5ba2aeed0a5ac945d/libibverbs/man/ibv_post_send.3#L14-L158)
 - [rdma-core `ibv_poll_cq` — commit 691953d](https://github.com/linux-rdma/rdma-core/blob/691953d8d502f54088f776c5ba2aeed0a5ac945d/libibverbs/man/ibv_poll_cq.3#L14-L76)
 - [NIXL architecture and metadata exchange — commit 8770b65](https://github.com/ai-dynamo/nixl/blob/8770b655a6b17b5cdf7d2b56b6e0be5392496df5/docs/nixl.md#L46-L90)
 - [NIXL backend descriptor/register contract — commit 8770b65](https://github.com/ai-dynamo/nixl/blob/8770b655a6b17b5cdf7d2b56b6e0be5392496df5/docs/BackendGuide.md#L200-L228)
 
-### Deregister·reuse 뒤 stale access가 남는가
+### 등록 해제·재사용 뒤 낡은 접근이나 잔여 참조가 남는가
 
-Transfer 종료나 rollback 뒤에만 use-after-deregister, stale descriptor 또는 refcount residue가 나타날 때는 여기서 시작한다. Framework registration lifecycle과 quiescence, Mooncake rollback/remove 경계를 함께 읽는다.
+전송 종료나 부분 실패 롤백 뒤에만 해제 후 접근(`use-after-deregister`), 낡은 명세표 충돌, 참조 횟수 누수가 나타날 때는 여기서 출발한다. 각 서빙 프레임워크의 등록 수명주기와 정적 상태 대기, `Mooncake`의 롤백·제거 경계를 나란히 대조해 읽는다.
 
 - [NIXL Python registration API — commit 8770b65](https://github.com/ai-dynamo/nixl/blob/8770b655a6b17b5cdf7d2b56b6e0be5392496df5/src/api/python/_api.py#L407-L446)
-- [vLLM v0.27.1 NIXL registration](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/distributed/kv_transfer/kv_connector/v1/nixl/base_worker.py#L985-L1010)
-- [vLLM v0.27.1 NIXL deregistration](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/distributed/kv_transfer/kv_connector/v1/nixl/base_worker.py#L2584-L2598)
-- [SGLang v0.5.18 NIXL VRAM staging registration](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/disaggregation/nixl/conn.py#L562-L570)
-- [SGLang v0.5.18 KV/aux registration](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/disaggregation/nixl/conn.py#L1390-L1425)
-- [SGLang v0.5.18 transfer quiescence before release](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/disaggregation/nixl/conn.py#L2648-L2662)
+- [vLLM v0.36.0 NIXL registration](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/distributed/kv_transfer/kv_connector/v1/nixl/base_worker.py#L1698-L1723)
+- [vLLM v0.36.0 NIXL deregistration](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/distributed/kv_transfer/kv_connector/v1/nixl/base_worker.py#L3314-L3336)
+- [SGLang v1.0.1 NIXL VRAM staging registration](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/disaggregation/nixl/conn.py#L921-L926)
+- [SGLang v1.0.1 KV/aux registration](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/disaggregation/nixl/conn.py#L1964-L2020)
+- [SGLang v1.0.1 transfer quiescence before release](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/disaggregation/nixl/conn.py#L3699-L3716)
 - [Mooncake v0.3.12.post1 range/refcount and rollback](https://github.com/kvcache-ai/Mooncake/blob/6041a609a8c3af35e778f70db344f145c2914980/mooncake-p2p-store/src/p2pstore/registered_memory.go#L39-L110)
 - [Mooncake v0.3.12.post1 remove/deregister](https://github.com/kvcache-ai/Mooncake/blob/6041a609a8c3af35e778f70db344f145c2914980/mooncake-p2p-store/src/p2pstore/registered_memory.go#L113-L155)
 
-### 현재까지의 판정: 빠른 길은 주소가 아니라 lifetime으로 열린다
+### 현재까지의 판정: 빠른 직통 길은 주소가 아니라 수명주기로 열린다
 
-64 MiB A17은 pointer 하나가 아니다. allocator가 소유한 storage generation이고, M17은 그 범위와 memory kind를 transport에 권한화한 registration generation이며, D17은 특정 peer와 process epoch에 공개된 descriptor generation이다. T17은 이 세 identity를 소비하는 비동기 operation이다. 이 네 세대를 한 행에 놓으면 stale rkey, partial registration, use-after-deregister와 wrong-range transfer가 서로 다른 최초 모순으로 보인다.
+64 MiB 버퍼 `A17`은 단순한 포인터 숫자 하나가 아니다. 할당기가 소유한 **저장소 세대**이고, `M17`은 그 범위와 메모리 종류에 네트워크 출입증을 내준 **등록 세대**이며, `D17`은 특정 동료와 프로세스 에포크에 공개된 **명세표 세대**이고, `T17`은 이 세 신원을 소비하는 **비동기 전송 연산**이다. 이 네 세대를 원장의 한 줄에 나란히 올려놓는 순간, 낡은 `rkey`, 부분 등록 누수, 해제 후 접근, 엉뚱한 범위 전송이 각각 전혀 다른 최초 모순으로 또렷이 갈라져 보인다.
 
-GPUDirect RDMA의 가치는 CPU payload staging을 피할 수 있는 data path에 있지만, 이름이나 option만으로 그 경로가 선택되지는 않는다. GPU와 NIC의 BDF/NUMA/PCIe 관계, VRAM registration, peer-memory와 backend capability, selected rail, CUDA–NIC ordering과 양쪽 completion을 함께 확인해야 한다. host bounce가 correctness fallback으로 서비스를 살릴 수 있어도 bytes와 latency가 달라지므로 관측하지 않으면 최적화를 설명할 수 없다.
+`GPUDirect RDMA`의 진정한 가치는 CPU 메모리를 거치는 무거운 페이로드 우회 복사를 덜어 내는 데 있지만, 옵션 이름만 켰다고 그 지름길이 저절로 열리지는 않는다. GPU와 NIC의 `BDF`·`NUMA`·PCIe 관계, `VRAM` 등록, 피어 메모리와 백엔드 권한, 실제 선택된 레일, CUDA–NIC 메모리 순서와 양쪽 완료 조건을 모두 함께 확인해야 한다. 호스트 우회 복사가 위기 상황에서 서비스를 살려 주는 훌륭한 안전망 역할을 하더라도 이동 바이트와 지연 구조가 완전히 달라지므로 관측으로 분리해 내지 못하면 어떤 최적화도 설명할 수 없다.
 
-preregistered pool과 eager registration의 선택도 같은 owner 문제다. eager는 짧은 capability lifetime 대신 반복 pinning과 cache churn을 지불한다. pool은 반복 비용 대신 startup, 장기 resource와 generation 관리 비용을 지불한다. 64 MiB×N 산술, arrival rate와 residence time, cache와 BAR/HCA resource를 함께 계산해야 pool 크기와 miss policy가 설명된다.
+사전 등록 풀과 즉석 등록 사이의 선택 역시 똑같은 소유권 문제다. 즉석 등록은 짧은 권한 수명을 얻는 대신 매번 페이지 고정과 캐시 흔들림 비용을 치르고, 사전 등록 풀은 반복 고정 비용을 아끼는 대신 기동 시간과 상시 고정 자원, 세대 관리 비용을 치른다. `64 MiB × N` 용량 산술과 도착률·체류 시간, 캐시와 `BAR1`·네트워크 카드 자원을 함께 놓고 계산해야 우리 서비스에 꼭 맞는 풀 크기와 미스 정책이 도출된다.
 
-마지막 판단은 다섯 질문으로 돌아간다. 누가 bytes를 소유하는가, 어느 registration이 어느 범위를 권한화했는가, 어느 peer가 현재 descriptor를 가졌는가, 어떤 in-flight operation이 이를 참조하는가, 어느 completion과 revoke 뒤에 deregister·reuse할 수 있는가. source와 trace가 같은 답을 가리킬 때 비로소 주소는 안전한 network path가 된다.
+결국 모든 판단은 다섯 가지 질문으로 돌아온다. ① 누가 이 바이트들을 소유하는가, ② 어느 등록이 어느 범위에 출입 권한을 주었는가, ③ 어느 동료가 현재 유효한 명세표를 쥐고 있는가, ④ 어떤 진행 중 연산이 이를 참조하고 있는가, ⑤ 어느 완료와 회수 확인 뒤에 등록 해제와 재사용을 허락할 수 있는가. 소스 코드와 런타임 트레이스가 한목소리로 똑같은 답을 가리킬 때 비로소 메모리 주소는 믿고 달릴 수 있는 안전한 네트워크 고속도로가 된다.
 
-독자가 이 장을 덮기 전에 A17 한 행을 직접 채워 보자. base와 length만 적지 말고 allocator epoch, M17 access와 backend, D17을 받은 peer epoch, T17의 submitter와 terminal evidence, revoke ACK와 allocator 반환 시각을 적는다. 어느 칸도 “아마 완료”라고 쓰지 않는다. 증거가 없으면 unknown으로 두고 필요한 source predicate, bounded trace 또는 canary를 지정한다. 이 한 행을 정확히 복원할 수 있다면 새로운 framework나 transport를 만나도 같은 질문으로 lifetime을 다시 계산할 수 있다.
+이 장을 덮기 전에 독자 스스로 `A17` 한 줄을 백지 위에 직접 채워 보자. 시작 주소와 길이만 적지 말고 할당기 에포크, `M17`의 접근 권한과 백엔드, `D17`을 받아 든 동료 에포크, `T17`의 제출 주체와 종료 증거, 회수 `ACK`와 할당기 반환 시각까지 모두 적어 넣는다. 어느 한 칸에도 “아마 끝났겠지”라고 적지 않는다. 아직 증거가 없다면 정직하게 `미확인(unknown)`으로 남겨 두고 그 칸을 채울 소스 조건식이나 표본 트레이스, 카나리 시험을 지정한다. 이 한 줄을 빈틈없이 복원할 수 있는 사람이라면 내일 전혀 새로운 서빙 프레임워크나 새로운 전송 하드웨어를 만나더라도 똑같은 다섯 질문으로 수명주기를 완벽히 장악할 수 있다.

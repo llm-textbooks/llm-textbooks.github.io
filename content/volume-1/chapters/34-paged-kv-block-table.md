@@ -1,18 +1,23 @@
 # 34장. token 위치는 어떻게 실제 KV 주소가 되는가: page, block table, cell
 
-요청 R의 일곱 번째 token이 어느 KV 주소에 저장되는가. “일곱 번째 칸”이라고 답하면 연속 tensor만 상상한 것이다. paged KV에서는 논리 token 위치를 block 크기로 나누어 논리 block 번호와 block 안 offset을 얻고, request의 block table에서 물리 block ID를 읽은 뒤 layer·KV head·vector 차원의 주소를 붙인다. 이 번역이 틀리면 kernel은 정상 실행하면서 다른 요청의 K와 V를 읽는다.
+> **이 장의 킥** — Paged KV 캐시에서 일곱 번째 토큰은 시작 주소의 일곱 번째 칸에 있지 않다. 공책을 낱장 속지로 나누어 빈 바인더 아무 칸에나 꽂고 맨 앞 색인 카드(block table)로 찾아가는 두 단계 주소 번역이 연속 메모리 단편화를 없앤다.
+>
+> - **왜 읽는가:** 커널 오류도 경계 침범도 전혀 뜨지 않는데 배치 압축이나 분기(fork) 직후 옆 요청의 문맥이 조용히 섞여 들어오는 블록 테이블 보폭(stride)·부분 블록·쓰기 시 복사(COW) 버그를 잡아낸다.
+> - **읽기 가이드:** **꼭 읽을 때** — 논리 토큰 위치에서 물리 블록 ID와 바이트 오프셋까지 내려가는 포인터 산술을 손으로 확인하고 싶을 때 · **건너뛰어도 될 때** — 블록 테이블 주소 번역은 이미 이해했고 서로 다른 요청이 앞머리 블록을 안전하게 나눠 쓰는 해시와 이름공간 규칙이 급하다면 35장으로 넘어가도 좋다.
 
-이 장은 block size 4인 작은 fixture를 손으로 계산한다. 요청 R의 logical block table이 `[7, 2, 11]`이라면 token position 0–3은 physical block 7, 4–7은 block 2, 8–11은 block 11에 놓인다. position 6은 logical block `6 // 4 = 1`, offset `6 % 4 = 2`, physical ID `table[1] = 2`다. 그 뒤 layer와 head, vector component를 더해 실제 cache element를 찾는다.
+요청 `R`의 일곱 번째 토큰(0번부터 세면 위치 6)은 GPU 메모리의 어느 주소에 저장될까? 무심코 "시작 주소에서 일곱 번째 칸"이라고 답했다면 옛날식 연속 배열(contiguous tensor)만 떠올린 것이다. 긴 공책 한 권을 통째로 꽂을 빈 선반을 찾는 대신, **공책을 4줄짜리 낱장 속지(block/page)로 나누어 빈 바인더 칸 아무 곳에나 꽂아 두고 맨 앞에 '몇 번째 속지가 몇 번 칸에 있는지' 적은 색인 카드(block table)를 두는 방식**이 바로 Paged KV 캐시다. 커널은 먼저 논리 토큰 위치를 속지 크기로 나누어 '몇 번째 속지의 몇 번째 줄'인지 구한 다음, 요청의 블록 테이블에서 실제 물리 블록 번호를 찾아내고, 거기에 레이어·KV 헤드·벡터 성분 좌표를 덧붙여 최종 메모리 주소를 완성한다. 이 주소 번역이 한 단계라도 어긋나면 GPU 커널은 아무런 오류도 내지 않고 태연하게 옆 손님의 K와 V를 읽어 오답을 만든다.
 
-vLLM 기준은 commit `6e448d0ea9bf3d88d898b65449ca6dc2aec170ac`, SGLang은 `71de97b264b04dcd514cf904003028aefe9775c8`, Transformers는 `550d7b3834670483a4df436541272c055dc364bf`, llama.cpp는 `bb4caa7540188872173c44d161602d9271386413`이다. llama.cpp의 KV cell ring은 paged block table과 다른 주소 모델이므로 용어를 억지로 맞추지 않는다.
+이 장에서는 한 블록에 4토큰씩 담는(`block size = 4`) 작은 예제를 처음부터 끝까지 손으로 직접 계산한다. 요청 `R`의 색인 카드(logical block table)가 `[7, 2, 11]`이라면 논리 토큰 위치 `0–3`은 물리 블록 `7`번에, `4–7`은 물리 블록 `2`번에, `8–11`은 물리 블록 `11`번에 흩어져 저장된다. 따라서 일곱 번째 토큰인 위치 `6`은 논리 블록 번호 `6 // 4 = 1`(두 번째 속지), 블록 안 줄 번호 `6 % 4 = 2`(세 번째 줄)가 되고, 색인 카드를 조회해 물리 블록 ID `table[1] = 2`를 얻는다. 그 뒤에 레이어와 헤드, 벡터 차원 보폭(stride)을 더하면 실제 캐시 원소의 정확한 바이트 위치에 도착한다.
+
+기준 코드는 vLLM 커밋 `770a0d5eab903ce8c34f7fd24334cb190dabae94`, SGLang `48602b700b00aab999a28a1925c8012bec4c604a`, Transformers `550d7b3834670483a4df436541272c055dc364bf`, llama.cpp `bb4caa7540188872173c44d161602d9271386413`이다. 특히 `llama.cpp`의 KV 셀 링(cell ring)은 페이지 블록 테이블과는 다른 주소 모델을 쓰므로 억지로 같은 용어에 끼워 맞추지 않고 나란히 대조한다.
 
 ## 34.1 block size 4로 주소를 손으로 푼다
 
 ### 34.1.1 논리 위치와 물리 ID 사이에 table이 있다
 
-R의 token positions가 0부터 9까지라고 하자. block size `B=4`이면 필요한 logical blocks는 `ceil(10/4)=3`개다. logical block 0은 positions 0–3, block 1은 4–7, block 2는 8–11의 주소 범위를 나타낸다. 마지막 block은 두 token만 유효하고 offsets 2–3은 아직 쓰이지 않았다.
+요청 `R`의 토큰 위치가 `0`부터 `9`까지 총 10개라고 하자. 속지 한 장 크기 `B=4`이면 필요한 논리 블록 수는 `ceil(10/4) = 3`장이다. 논리 블록 0은 위치 `0–3`, 블록 1은 `4–7`, 블록 2는 `8–11` 구간을 맡는다. 마지막 세 번째 속지에는 `8, 9` 두 줄만 실제 글씨가 적혀 있고, 나머지 줄(`offset 2–3`)은 아직 쓰이지 않은 빈칸이다.
 
-allocator가 R에 physical IDs `[7, 2, 11]`을 주었다면 논리 순서와 물리 순서는 다르다. block 7 다음 memory block이 8이어도 R의 다음 논리 block은 physical 2다. kernel은 `physical_id = block_table[row, logical_block]`을 반드시 거친다. physical ID를 `first_id + logical_block`으로 계산하면 첫 block 뒤부터 다른 request의 cache를 읽는다.
+메모리 할당자가 그때그때 비어 있던 물리 블록 `[7, 2, 11]`을 내주었다면, 논리적인 문장 순서와 물리적인 메모리 번호는 전혀 연속적이지 않다. 물리 블록 7번 바로 옆 메모리 칸은 8번이지만, `R`의 문장이 이어지는 다음 블록은 8번이 아니라 2번이다. 그래서 커널은 반드시 `physical_id = block_table[row, logical_block]`이라는 색인 조회 단계를 거쳐야 한다. 만약 연속 배열 습관대로 물리 ID를 `first_id + logical_block`으로 계산해 버리면, 두 번째 블록부터는 남의 요청이 쓰고 있는 캐시를 읽게 된다.
 
 position 6을 계산한다. `logical_block=1`, `offset=2`, `physical_id=2`다. cache layout을 단순히 `[physical_block, block_offset, kv_head, head_dim]`이라고 두면 K의 element `(head=3, component=5)`는 `K[layer][2][2][3][5]`다. V도 별도 tensor 또는 layout의 V 축에서 같은 block·offset을 쓴다. 실제 kernel layout은 vectorization과 backend에 따라 차원을 재배열할 수 있지만 table translation은 사라지지 않는다.
 
@@ -20,11 +25,11 @@ position 9는 logical block 2, offset 1, physical 11이다. valid sequence lengt
 
 ### 34.1.2 row stride까지 넣어 batch 주소를 계산한다
 
-batch block table이 flat buffer이고 request당 최대 네 block entry를 예약한다고 하자. row stride는 4다. R이 row 1이면 logical block 2의 table entry 주소는 `base + 1*4 + 2`다. 그 값 11을 읽어 physical cache로 간다. 현재 R이 세 block만 쓴다고 stride가 3인 것은 아니다. static metadata buffer는 capacity stride를 쓸 수 있다.
+여러 손님의 색인 카드를 한 줄로 이어 붙인 1차원 평면 버퍼(flat buffer)를 떠올려 보자. 요청마다 최대 네 장의 블록 번호를 적을 수 있도록 네 칸씩 고정 자리를 예약했다면 행 보폭(row stride)은 `4`다. 요청 `R`이 두 번째 줄(`row 1`)에 앉아 있을 때 논리 블록 2의 색인 칸 주소는 `base + 1*4 + 2`가 되고, 거기 적힌 `11`을 읽어 물리 캐시로 찾아간다. 지금 당장 `R`이 세 블록만 쓰고 있다고 해서 행 보폭까지 3으로 줄어드는 것이 아니다. 정적 메타데이터 버퍼는 예약된 최대 칸수(capacity stride)를 그대로 보폭으로 쓰기 때문이다.
 
-다음 request S가 row 2이고 table `[5, 9, -1, -1]`이면 S의 first entry는 flat index 8이다. kernel이 active block count 3을 row stride로 잘못 쓰면 row 2 base를 6으로 계산해 R의 third entry와 padding을 S table로 읽는다. wrong block ID 사건은 allocator보다 metadata stride에서 시작할 수 있다.
+바로 다음 줄(`row 2`)에 앉은 요청 `S`의 테이블이 `[5, 9, -1, -1]`이라면 `S`의 첫 칸은 평면 인덱스 `8`에서 시작한다. 만약 커널이 현재 활성 블록 수인 `3`을 행 보폭으로 착각해 `row 2`의 시작점을 `6`으로 잡으면, `R`의 세 번째 블록 번호와 빈 패딩 칸을 `S`의 색인 카드로 잘못 읽어 들인다. 엉뚱한 블록 ID를 읽는 사고는 할당자 버그가 아니라 이런 사소한 메타데이터 보폭 불일치에서 시작되는 경우가 많다.
 
-row stride와 block size도 다른 단위다. block size는 physical KV block 하나가 담는 token 수다. table stride는 request row에 예약된 block ID entry 수다. byte stride는 table element dtype까지 곱한 값이다. 이 셋을 모두 `block_size`라 부르면 binding과 kernel 사이 ABI를 검토할 수 없다.
+따라서 세 가지 크기를 절대 같은 이름으로 섞어 부르면 안 된다. **블록 크기(block size)**는 물리 KV 블록 한 장에 들어가는 토큰 수이고, **테이블 보폭(table stride)**은 요청 한 줄에 예약된 블록 ID 칸수이며, **바이트 보폭(byte stride)**은 거기에 ID 정수 자료형의 바이트 크기까지 곱한 값이다. 이 셋을 모두 대충 `block_size`라고 부르면 파이썬 바인딩과 C++/CUDA 커널 사이의 인터페이스(ABI)를 정확히 검증할 수 없다.
 
 ### 34.1.3 layer·head·vector 주소는 backend layout을 따른다
 
@@ -80,7 +85,7 @@ decode로 position 10이 추가되면 같은 physical block 11 offset 2에 쓴�
 
 prefix cache는 일반적으로 full block 경계에서 재사용을 안정적으로 정의한다. partial tail은 뒤에 올 token에 따라 내용과 hash가 달라지고 두 request가 같은 prefix까지만 공유해도 각자 tail을 이어 써야 한다. read-only shared prefix와 writable tail의 ownership을 나눈다.
 
-vLLM `get_computed_blocks()`는 computed cache block이 full이어야 한다고 명시한다. prompt 전체가 hit해도 logits를 얻기 위해 마지막 token을 재계산하고 block alignment 제약 때문에 한 block 전체를 다시 계산할 수 있다. [computed block 경계](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/v1/core/kv_cache_manager.py#L202-L250)는 prefix hit length와 logical request length가 단순히 같지 않음을 보여 준다.
+vLLM `get_computed_blocks()`는 computed cache block이 full이어야 한다고 명시한다. prompt 전체가 hit해도 logits를 얻기 위해 마지막 token을 재계산하고 block alignment 제약 때문에 한 block 전체를 다시 계산할 수 있다. [computed block 경계](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/v1/core/kv_cache_manager.py#L306-L344)는 prefix hit length와 logical request length가 단순히 같지 않음을 보여 준다.
 
 partial-page length 사고는 output quality로 조용히 나타난다. block IDs는 모두 pool 범위 안이고 kernel launch도 성공한다. 하지만 length가 capacity로 전달되면 attention denominator와 values에 stale positions가 들어간다. first divergence는 kernel이 아니라 scheduler/runner metadata가 valid length 대신 allocated length를 쓴 지점이다.
 
@@ -108,7 +113,7 @@ block size 선택의 최적점은 평균 length 하나로 정해지지 않는다
 
 ### 34.3.1 `KVCacheBlocks`는 group과 block 순서를 보존한다
 
-vLLM `KVCacheBlocks.blocks[i][j]`에서 바깥 `i`는 KV cache group, 안쪽 `j`는 그 group의 logical token block 순서다. 모든 group이 영원히 같은 block 수를 가진다고 가정하지 않으려고 group을 바깥 차원으로 둔다. `get_block_ids()`는 각 `KVCacheBlock.block_id`를 tuple of lists로 바꿔 scheduler와 runner 경계에 전달한다. [자료구조 계약](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/v1/core/kv_cache_manager.py#L30-L83)을 flat list 하나로 축약하면 hybrid group mapping을 잃는다.
+vLLM `KVCacheBlocks.blocks[i][j]`에서 바깥 `i`는 KV cache group, 안쪽 `j`는 그 group의 logical token block 순서다. 모든 group이 영원히 같은 block 수를 가진다고 가정하지 않으려고 group을 바깥 차원으로 둔다. `get_block_ids()`는 각 `KVCacheBlock.block_id`를 tuple of lists로 바꿔 scheduler와 runner 경계에 전달한다. [자료구조 계약](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/v1/core/kv_cache_manager.py#L37-L90)을 flat list 하나로 축약하면 hybrid group mapping을 잃는다.
 
 `KVCacheManager`는 config, model length, scheduler/hash block sizes를 받아 coordinator를 만들고 그 block pool을 노출한다. scheduler block size와 hash block size가 별도 인자라는 점은 주소 allocation 단위와 prefix hashing 단위가 개념상 다를 수 있음을 보여 준다. 이 장은 hash 계산을 35장에 넘기고 physical allocation과 table만 본다.
 
@@ -116,7 +121,7 @@ manager allocation 결과는 request의 logical order를 유지해야 한다. ph
 
 ### 34.3.2 block pool은 ID, reference, eviction 가능성을 관리한다
 
-vLLM `BlockPool`은 `0..num_gpu_blocks-1` ID를 가진 `KVCacheBlock` 객체를 만들고 free queue를 구성한다. caching이 켜지면 queue에는 단순 zeroed free뿐 아니라 eviction 가능한 cached block도 포함될 수 있다. allocation가 block을 가져올 때 old hash metadata와 reference state를 올바르게 갱신해야 한다. [pool 초기화](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/v1/core/block_pool.py#L131-L193)를 보면 physical ID namespace가 pool에서 정해진다.
+vLLM `BlockPool`은 `0..num_gpu_blocks-1` ID를 가진 `KVCacheBlock` 객체를 만들고 free queue를 구성한다. caching이 켜지면 queue에는 단순 zeroed free뿐 아니라 eviction 가능한 cached block도 포함될 수 있다. allocation가 block을 가져올 때 old hash metadata와 reference state를 올바르게 갱신해야 한다. [pool 초기화](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/v1/core/block_pool.py#L99-L161)를 보면 physical ID namespace가 pool에서 정해진다.
 
 null block은 block ID 0을 placeholder로 쓰지만 일반 ref count를 유지하지 않는 특별 객체다. kernel table에 0이 보였다고 반드시 request의 실제 first block이라고 해석하지 않는다. padding·null semantics와 valid metadata를 함께 본다. special ID를 일반 pool block처럼 free하면 free queue가 오염될 수 있다.
 
@@ -202,9 +207,9 @@ vLLM source walk는 `KVCacheBlocks.get_block_ids()`에서 scheduler-facing logic
 
 ### 34.4.1 full prefix는 같은 physical ID를 가리킬 수 있다
 
-R과 S가 첫 8 token이 같고 B=4라면 logical blocks 0–1을 공유할 수 있다. R table `[7,2,11]`, S table `[7,2,5]`처럼 first two physical IDs가 같다. block 7과 2는 read-only complete prefix이고 각 request tail은 11과 5로 갈린다. shared prefix는 table entry alias가 의도된 경우다.
+두 독자가 앞부분이 똑같은 인쇄물을 읽을 때, 이미 인쇄가 끝난 앞장들은 굳이 복사본을 두 벌 만들지 않고 원본 한 벌을 함께 펼쳐 보아도 아무 문제가 없다. 요청 `R`과 `S`의 첫 8토큰이 똑같고 `B=4`라면 논리 블록 `0–1` 두 장이 바로 그 완결된 앞장들이다. `R`의 테이블이 `[7, 2, 11]`, `S`의 테이블이 `[7, 2, 5]`처럼 앞의 두 물리 ID가 똑같이 `7, 2`를 가리키고, 각자 이어 쓰는 꼬리 블록만 `11`과 `5`로 갈라지는 구조다. 이처럼 읽기 전용으로 꽉 찬 프리픽스 블록을 여러 테이블이 함께 가리키는 것(alias)은 의도된 정상 공유다.
 
-attention read는 같은 block을 여러 request가 참조해도 안전하다. append write가 shared full block 안으로 들어가면 안전하지 않다. full block 다음 position은 새 tail block offset 0이므로 자연스럽게 갈린다. partial block을 공유해야 하는 fork나 beam path는 writable suffix를 copy-on-write해야 한다.
+어텐션 읽기 연산은 같은 블록을 수십 개 요청이 동시에 읽어도 안전하다. 반면 새 토큰을 덧붙이는 쓰기 연산이 공유 중인 블록 안으로 들어오면 곧장 옆 요청의 문맥이 망가진다. 다행히 꽉 찬 블록(full block) 다음 위치는 언제나 새 꼬리 블록의 첫 줄(`offset 0`)에서 시작하므로 자연스럽게 각자의 전용 종이로 갈라진다. 문제는 꽉 차지 않은 마지막 속지(partial block)를 공유한 채 갈라지는 분기(fork)나 빔 서치(beam search) 경로다. 이때는 새 글자를 적기 직전에 반드시 쓰기 시 복사(copy-on-write, COW)로 속지를 복제해 독립시켜야 한다.
 
 reference count는 physical block lifetime을 지킨다. R이 끝나 table에서 7을 빼도 S reference가 남으면 pool로 반환하지 않는다. ref count decrement와 table mutation ordering이 어긋나면 S가 읽는 block이 재할당된다. 반대로 ref를 올리고 table entry를 설치하지 못한 rollback은 block을 eviction하지 못하는 누수다.
 

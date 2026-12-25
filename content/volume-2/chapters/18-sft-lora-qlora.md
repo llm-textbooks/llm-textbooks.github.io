@@ -1,8 +1,13 @@
 # 18장. SFT를 제대로 수행한다
 
-5장의 chat-template·assistant mask와 10장의 model 내 target module 지도가 어긋나면 adapter는 loss가 내려가도 잘못된 상태를 학습한다. 이 장이 남긴 AdapterID·logit parity·checkpoint 계보는 19장의 preference policy와 30장의 merge·quantization·release 경로의 부모가 된다.
+> **이 장의 킥** — SFT 실패의 대부분은 “모델이 공부를 덜 했다”가 아니라, 질문 구간까지 통째로 외우도록 채점 마스크를 잘못 칠했거나, 엉뚱한 기반 모델 리비전에 어댑터를 꽂았거나, 병합(`merge_and_unload`)·양자화 뒤 서빙 템플릿이 어긋난 사건이다. LoRA와 QLoRA는 거대한 원본 가중치 배선은 얼려 둔 채 핵심 통로에만 얇은 **외장 보정 회로(`sBA`)**를 덧붙이는 정밀 시공이다.
+>
+> - **왜 읽는가:** 제한된 GPU 메모리에서 LoRA·QLoRA로 파인튜닝할 때 손실은 잘 내려가는데 실제 서비스 답변이 망가지거나 병합·배포 직후 출력이 달라지는 원인을 데이터→어댑터→서빙 전 구간에서 잡아낸다.
+> - **읽기 가이드:** **꼭 읽을 때** — 도메인 대화 데이터로 SFT·LoRA·QLoRA 레시피를 설계하거나 학습 직후 모델과 서빙 엔진의 출력 불일치를 검증할 때 정독한다. · **건너뛰어도 될 때** — 이미 검증된 SFT 어댑터(`SFT-001`)가 준비되어 있고 선호도 정렬이나 강화학습으로 곧장 넘어가려면 19장·20장부터 읽어도 된다.
 
-SFT의 실패는 대개 “학습이 안 됐다”가 아니라 다른 token에 loss를 걸었거나, 다른 base에 adapter를 붙였거나, merge 뒤 logits가 달라진 사건이다. 이 장에서는 한 대화 row가 adapter와 배포 artifact가 될 때까지 같은 식별자를 유지한다.
+5장에서 맞춘 채팅 템플릿·답변 전용 채점 마스크(assistant mask)와 10장에서 확인한 모델 내부 목표 모듈(target module) 지도가 한 치라도 어긋나면, 어댑터는 손실 그래프가 매끈하게 내려가는 동안에도 엉뚱한 빈칸이나 질문 말투를 열심히 외운다. 이 장이 남기는 `AdapterID`·로짓 일치 검증(logit parity)·체크포인트 계보는 곧바로 19장의 선호학습 출발 정책과 30장의 병합·양자화·배포 파이프라인의 직계 부모가 된다.
+
+현장에서 겪는 SFT 실패는 대개 “학습이 수렴하지 않았다”가 아니라 의도하지 않은 토큰 위치에 손실을 걸었거나, 버전이 살짝 다른 기반 모델 위에 어댑터를 얹었거나, 어댑터를 본체에 합친(merge) 뒤 로짓 점수가 달라진 사건이다. 그래서 이 장에서는 대화 데이터 한 줄이 어댑터 가중치를 거쳐 최종 배포 파일이 될 때까지 단 하나의 추적 번호표도 놓치지 않고 끝까지 따라간다.
 
 ## GR-001 수직 추적: 대화 한 행이 LoRA update가 되기까지
 
@@ -92,7 +97,7 @@ D=\sum_{b,t}m_{b,t+1}.
 
 `m=1`인 위치만 학습 신호를 낸다. 따라서 template, truncation, completion mask, packing은 모두 `m`과 `D`를 바꿀 수 있다. 같은 raw row와 같은 optimizer를 써도 `D`가 달라지면 “같은 step”이 아니다. 길이가 다른 microbatch의 평균 loss를 다시 똑같이 평균하면 전체 valid token의 평균과도 일반적으로 다르다. 이 장에서 effective batch를 말할 때 표본 수뿐 아니라 committed update가 소비한 valid target token 수를 함께 쓰는 이유다.
 
-한 linear layer에서 LoRA를 사용하면
+한 선형층(linear layer)에 **LoRA(Low-Rank Adaptation)**를 붙이면 계산식은 다음과 같이 나뉜다.
 
 \[
 Y=XW^\mathsf{T}+s(XA^\mathsf{T})B^\mathsf{T},
@@ -102,15 +107,15 @@ X\in\mathbb{R}^{B\times T\times d_{in}},
 \ B\in\mathbb{R}^{d_{out}\times r}.
 \]
 
-loss mask는 어떤 token 위치에서 gradient가 시작되는지를 정하고, target-module rule은 그 gradient가 도착해 바꿀 수 있는 parameter subspace를 정한다. 전자가 틀리면 **엉뚱한 목표를 정확히 최적화**하고, 후자가 틀리면 **올바른 목표를 제한되거나 엉뚱한 부분공간에서 최적화**한다. loss curve 하나로 두 실패를 구분할 수 없는 이유가 여기에 있다.
+일상적인 배관 공사로 비유하면, 거대한 본관 파이프 `W`는 밸브를 잠가 얼려 두고(frozen), 그 옆에 수천 차원 신호를 `r`개(예: 8이나 16)의 아주 좁은 병목 차원으로 압축해 뽑아내는 작은 파이프 `A`와 이를 다시 원래 출력 차원으로 펼쳐 합류시키는 파이프 `B`를 우회로로 나란히 단 구조다. 처음 시작할 때 `B=0`으로 초기화해 두므로 학습 0스텝째의 출력은 원본 모델 `XWᵀ`와 완전히 똑같고, 학습이 진행되면서 작은 `A`와 `B`에만 수정 사항이 차곡차곡 쌓인다. 이때 채점 마스크(loss mask)는 “어느 토큰 자리에서 오차 신호가 출발할 것인가”를 정하고, `target_modules` 규칙은 “그 오차 신호가 어느 층의 어떤 우회 파이프에 도착해 가중치를 바꿀 수 있는가”를 정한다. 앞의 마스크가 틀리면 **엉뚱한 시험 문제를 아주 성실하게 푸는 셈**이고, 뒤의 목표 모듈이 틀리면 **문제는 제대로 냈지만 손발이 묶인 좁은 공간에서만 답을 찾는 셈**이다. 평균 손실 곡선 하나만 쳐다봐서는 이 두 가지 실패를 절대 구별할 수 없는 이유가 여기에 있다.
 
-QLoRA에서도 목적함수와 adapter subspace는 그대로지만 base 항이 `W`가 아니라 quantization state에서 복원한 `\widehat W`를 사용한다.
+**QLoRA**로 넘어가도 채점 목적함수와 우회 파이프(`A`, `B`)의 원리는 그대로지만, 무거운 본관 파이프 `W`를 통째로 메모리에 두는 대신 4비트 코드(`NF4` 등)로 꾹꾹 압축해 보관하다가 계산할 때만 타일 단위로 복원한 `\widehat W`를 쓴다는 점이 달라진다.
 
 \[
 Y_{\text{runtime}}=X\widehat W^\mathsf{T}+s(XA^\mathsf{T})B^\mathsf{T}.
 \]
 
-따라서 full-precision base와 QLoRA의 첫 forward 차이는 학습 update 이전에도 존재할 수 있다. zero-initialized adapter의 “주입 직후 parity”는 QLoRA runtime 내부에서 adapter를 끈 결과와 켠 결과를 비교해야 하며, 원래 BF16 base와의 차이는 별도의 quantization edge에 귀속해야 한다.
+따라서 원본 고정밀(BF16) 기반 모델과 4비트로 압축해 올린 QLoRA 모델 사이에는 단 한 번도 학습 업데이트를 하지 않은 첫 순전파에서부터 이미 미세한 복원 오차가 존재한다. 그러므로 `B=0`인 어댑터를 꽂은 직후 “어댑터가 출력을 깨뜨리지 않았는가”를 검사할 때는 QLoRA 실행 환경 안에서 어댑터를 껐을 때와 켰을 때를 맞비교해야 하며, 원본 BF16 모델과의 차이는 어댑터 버그가 아니라 4비트 양자화 단계의 오차 예산으로 따로 떼어 기록해야 한다.
 
 **메모리는 parameter 수가 아니라 수명별 합계다**
 
@@ -678,7 +683,7 @@ Unsloth를 사용할 때도 LoRA의 수학 (W'x=Wx+sBAx)와 PEFT artifact 계약
 
 고정 revision `5449d35eda8e0976d37c1e974996c9c8f19c317b`의 `sources/training-unsloth/unsloth/__init__.py:288`은 MLX 경로에서 `FastLanguageModel.from_pretrained`와 `get_peft_model`을 `FastMLXModel`로 전달한다. 같은 공개 API 이름이라도 backend가 달라질 수 있다는 실제 예다. CUDA 경로에서는 import와 model dispatch를 따라 실제 class를 다시 찾아야 한다. 공개 facade의 이름만 보고 upstream `AutoModelForCausalLM.from_pretrained`가 그대로 실행되었다고 가정하지 않는다.
 
-loss 경계는 더 직접적이다. `sources/training-unsloth/unsloth/kernels/cross_entropy_loss.py:435`에서 `[batch,seq,vocab]` logits와 `[batch,seq]` label shape를 검증하고, 439~449행에서 custom autograd loss를 적용한 뒤 `labels != -100`의 유효 항 수 또는 전달받은 `n_items`로 나눈다. 458~471행의 `patch_loss_functions`는 Transformers `LOSS_MAPPING`에서 stock `ForCausalLMLoss`를 가리키는 alias까지 바꾼다. 즉 patch는 kernel 하나만 빠르게 만드는 것이 아니라 어떤 모델 class가 어느 loss function을 선택하는지 registry 상태를 변경한다.
+loss 경계는 더 직접적이다. `sources/training-unsloth/unsloth/kernels/cross_entropy_loss.py:435`에서 `[batch,seq,vocab]` logits와 `[batch,seq]` label shape를 검증하고, 439–449행에서 custom autograd loss를 적용한 뒤 `labels != -100`의 유효 항 수 또는 전달받은 `n_items`로 나눈다. 458–471행의 `patch_loss_functions`는 Transformers `LOSS_MAPPING`에서 stock `ForCausalLMLoss`를 가리키는 alias까지 바꾼다. 즉 patch는 kernel 하나만 빠르게 만드는 것이 아니라 어떤 모델 class가 어느 loss function을 선택하는지 registry 상태를 변경한다.
 
 왜 속도와 메모리가 좋아질 수 있는가. vocabulary 전체 logits를 materialize하는 CE, 반복되는 projection과 activation 저장, Python dispatch와 graph break를 줄이거나 fused/custom backward로 필요한 중간값만 보존할 수 있기 때문이다. 그러나 효과는 sequence, vocabulary, dtype, GPU, compile 가능 shape에 따라 달라진다. “2배” 같은 단일 숫자를 일반화하지 않고 forward, backward, optimizer, data wait를 나눠 측정한다.
 
@@ -686,7 +691,7 @@ loss 경계는 더 직접적이다. `sources/training-unsloth/unsloth/kernels/cr
 
 response-only SFT에서 `n_items`가 전체 token인지 label이 `-100`이 아닌 response token인지에 따라 loss scale이 달라진다. gradient accumulation과 분산 reduction이 추가 scale을 적용하면 같은 batch도 world size에 따라 gradient가 달라질 수 있다. upstream Transformers loss, Unsloth patched loss, 손으로 계산한 `log_softmax+gather` 세 경로를 작은 골든 배치에서 비교한다. scalar loss뿐 아니라 selected token gradient와 global denominator를 비교한다.
 
-patch 순서도 상태다. 고정 checkout의 `sources/training-unsloth/tests/version_compat/test_trl_padding_free_max_length.py:79` fixture는 100~105행에서 TRL `SFTTrainer` 교체 후 trainer wrapper를 적용하는 순서를 명시한다. 주석은 codegen 교체가 class를 통째로 바꾸므로 wrapper를 뒤에 적용해야 한다고 설명한다. 이 시험이 중요한 이유는 import 성공이 patch 성공을 보장하지 않기 때문이다. 라이브러리 버전 변화로 symbol이 이동하면 일부 patch만 적용된 혼합 상태가 생길 수 있다.
+patch 순서도 상태다. 고정 checkout의 `sources/training-unsloth/tests/version_compat/test_trl_padding_free_max_length.py:79` fixture는 100–105행에서 TRL `SFTTrainer` 교체 후 trainer wrapper를 적용하는 순서를 명시한다. 주석은 codegen 교체가 class를 통째로 바꾸므로 wrapper를 뒤에 적용해야 한다고 설명한다. 이 시험이 중요한 이유는 import 성공이 patch 성공을 보장하지 않기 때문이다. 라이브러리 버전 변화로 symbol이 이동하면 일부 patch만 적용된 혼합 상태가 생길 수 있다.
 
 인수 시험에는 실제 class 이름과 함수 `__module__`, patch 전후 registry, selected loss symbol을 기록한다. `max_length`, padding-free, packing, response mask 조합마다 골든 batch shape와 loss를 비교한다. optimized path를 끄는 기준선을 항상 남기고, 실패하면 model patch, trainer patch, kernel patch를 한 축씩 비활성화해 최초 불일치를 찾는다.
 
@@ -1074,11 +1079,11 @@ release 뒤에는 실제 request slice의 format failure, adapter routing, laten
 
 **refusal direction 제거의 실제 연산**
 
-Heretic은 SFT나 LoRA처럼 loss를 미분해 optimizer step을 수행하는 도구로 분류하면 안 된다. 고정 revision `b3545e4b1e3adfdbb1b6512c0cdafd3bd29b8f94`의 `sources/training-heretic/src/heretic/model.py:152` `abliterate`는 이미 추정한 refusal direction을 사용해 weight를 직접 편집한다. 161~171행은 인접 layer direction을 보간하고 정규화한다. 175~208행은 layer와 component를 순회하며 $P=rr^T$ projector를 만든 뒤 `matrix.sub_(weight * (projector @ matrix))`를 in-place 적용한다. autograd와 optimizer state는 사용하지 않는다.
+Heretic은 SFT나 LoRA처럼 loss를 미분해 optimizer step을 수행하는 도구로 분류하면 안 된다. 고정 revision `b3545e4b1e3adfdbb1b6512c0cdafd3bd29b8f94`의 `sources/training-heretic/src/heretic/model.py:152` `abliterate`는 이미 추정한 refusal direction을 사용해 weight를 직접 편집한다. 161–171행은 인접 layer direction을 보간하고 정규화한다. 175–208행은 layer와 component를 순회하며 $P=rr^T$ projector를 만든 뒤 `matrix.sub_(weight * (projector @ matrix))`를 in-place 적용한다. autograd와 optimizer state는 사용하지 않는다.
 
 기하학적 의미는 weight가 refusal direction으로 출력하는 성분을 제거하는 것이다. 단위 방향 $r$에 대해 $P=rr^T$는 그 방향으로의 직교 투영이고, $W' = W-\alpha PW$는 해당 성분을 약화한다. alpha가 1이면 이상화된 한 방향 성분을 제거하지만 실제 representation은 layer와 prompt에 따라 달라진다. 코드가 layer별 direction 또는 보간 direction, 거리 기반 weight를 허용하는 이유다.
 
-편집 대상도 구체적이다. `sources/training-heretic/src/heretic/model.py:98`은 multimodal model의 language model layer와 text-only layer 경로를 구분한다. 106~147행은 attention `o_proj`, dense MLP `down_proj`, 여러 MoE expert의 down projection, 3D expert tensor를 수집한다. 아키텍처별 attribute 이름이 다르면 assertion 또는 누락이 생길 수 있다. “모델을 지원한다”는 주장은 해당 모델의 모든 의도한 matrix가 실제 목록에 들어갔는지 layer별 shape로 검증해야 한다.
+편집 대상도 구체적이다. `sources/training-heretic/src/heretic/model.py:98`은 multimodal model의 language model layer와 text-only layer 경로를 구분한다. 106–147행은 attention `o_proj`, dense MLP `down_proj`, 여러 MoE expert의 down projection, 3D expert tensor를 수집한다. 아키텍처별 attribute 이름이 다르면 assertion 또는 누락이 생길 수 있다. “모델을 지원한다”는 주장은 해당 모델의 모든 의도한 matrix가 실제 목록에 들어갔는지 layer별 shape로 검증해야 한다.
 
 이 수식이 다른 능력을 많이 남기는 까닭은 뺀 축의 수에서 나온다. 은닉 폭이 $H$인 출구에서 축 $k$개를 빼면, 어떤 개념이 그 자리에서 잃는 에너지는 그 개념이 그 축들에 걸쳐 둔 몫뿐이다. 방향이 무작위라면 평균 $k/H$로 작다. 그러나 이것은 고친 자리에서의 계산이다. 앞 층의 변화는 뒤 층의 입력이 되어 번진다. 한 공개 측정에서 두 축을 뺀 편집은 30개 개념 사이의 관계를 거의 남겼지만(CKA 0.9934), 개념 방향 하나하나의 cosine은 중앙값이 0.80까지 내려갔다([Jung, Shared Maps, Thin Veneers, and Pinpoint Switches v1, §5.2](https://arxiv.org/abs/2612.33897v1); 이 책의 저자가 쓴, 동료 심사를 거치지 않은 사전 공개본이다). 그러므로 이 식에서 “안전은 한 방향이다”나 “부작용이 없다”를 끌어내지 않는다. 유도와 대조군, 그리고 이 약점을 방어 설계에 옮기는 법은 [33장](33-alignment-as-a-low-rank-layer.md)이 다룬다.
 
@@ -2589,7 +2594,7 @@ SFT·PEFT는 작은 config와 adapter 파일을 만드는 기술이 아니라, �
 
 ## 18.15 학습한 LoRA와 vLLM의 활성 상태를 같은 것으로 착각하지 않는다
 
-vLLM v0.27.1에서 `--enable-lora`는 단순히 adapter 파일을 허용한다는 선언이 아니다. `EngineArgs.enable_lora`에서 시작한 값이 런타임 구성으로 소비되어 LoRA manager와 model-runner 경로의 생성 여부를 바꾼다. `--max-loras`는 한 sequence에 합칠 rank가 아니라 동시에 활성화할 adapter 수의 상한이며, `--max-lora-rank`는 적재할 adapter가 허용할 rank 경계를 정한다. 학습 recipe의 `r`과 serving의 `max_lora_rank`가 다르면 품질 문제가 나타나기 전에 적재 계약에서 실패해야 한다.
+vLLM v0.36.0에서 `--enable-lora`는 단순히 adapter 파일을 허용한다는 선언이 아니다. `EngineArgs.enable_lora`에서 시작한 값이 런타임 구성으로 소비되어 LoRA manager와 model-runner 경로의 생성 여부를 바꾼다. `--max-loras`는 한 sequence에 합칠 rank가 아니라 동시에 활성화할 adapter 수의 상한이며, `--max-lora-rank`는 적재할 adapter가 허용할 rank 경계를 정한다. 학습 recipe의 `r`과 serving의 `max_lora_rank`가 다르면 품질 문제가 나타나기 전에 적재 계약에서 실패해야 한다.
 
 `--fully-sharded-loras`는 tensor parallel rank마다 LoRA 연산을 어떻게 소유할지를 바꾼다. 이 옵션을 켰다고 base weight나 adapter checkpoint가 새 형식으로 다시 학습되는 것은 아니다. 같은 adapter라도 TP 크기, sharding 경로, 동시 활성 adapter 수에 따라 메모리와 통신이 달라진다. 그러므로 release manifest에는 base model digest, adapter digest와 rank뿐 아니라 `enable_lora`, `max_loras`, `max_lora_rank`, `fully_sharded_loras`, TP 크기와 runtime revision을 함께 봉인한다.
 
@@ -2597,11 +2602,11 @@ vLLM v0.27.1에서 `--enable-lora`는 단순히 adapter 파일을 허용한다�
 
 ## 18.16 증류와 프루닝을 “작아진 모델”이라는 결과 파일로 설명하지 않는다
 
-**offline KD와 on-policy KD는 학생이 배우는 입력 분포가 다르다**
+**offline KD와 on-policy KD는 하위 모델이 배우는 입력 분포가 다르다**
 
 hard-label SFT는 정답 token `y`에 `-log p_s(y|x)`를 준다. logit distillation은 teacher 분포 `p_t` 전체를 target으로 삼는다. temperature `T`를 높이면 작은 logit 차이가 드러나지만 student logit에 대한 chain factor도 바뀐다. `T²` 보정을 쓰는 전통적 recipe와 쓰지 않는 구현을 혼합해서 비교하지 않는다. teacher text만 저장했다면 sequence KD이지 logit KD가 아니다. teacher revision, template, decoding, stored logits의 dtype와 vocabulary alignment가 provenance다.
 
-offline KD의 completion은 dataset 또는 teacher가 만든 고정 분포에서 온다. on-policy KD는 현재 student가 생성한 completion을 teacher가 평가한다. 학생이 실제로 방문하는 오류 영역을 가르칠 수 있지만 rollout policy가 매 update 바뀌므로 data distribution도 checkpoint state가 된다. 같은 prompt count와 teacher라도 generation temperature·stop token·student version이 다르면 다른 학습 표본이다.
+offline KD의 completion은 dataset 또는 teacher가 만든 고정 분포에서 온다. on-policy KD는 현재 student가 생성한 completion을 teacher가 평가한다. 하위 모델(student)이 실제로 방문하는 오류 영역을 직접 교정할 수 있지만 rollout policy가 매 update 바뀌므로 data distribution도 checkpoint state가 된다. 같은 prompt count와 teacher라도 generation temperature·stop token·student version이 다르면 다른 학습 표본이다.
 
 TRL의 고정 revision에서 `GKDTrainer.training_step`은 난수 draw가 `lmbda` 이하이면 student로 새 completion을 만들고, 그렇지 않으면서 `seq_kd`이면 teacher generation으로 입력을 바꾼다. 생성 함수는 prompt가 다시 붙은 sequence에서 prompt label을 `-100`으로 가리고, 첫 EOS 뒤와 padding을 attention mask와 label에서 제외한다. `lmbda`는 loss 가중치가 아니라 어느 data-producing branch를 탈 확률이다. gradient accumulation 동안 branch draw를 step당 하는지 microbatch당 하는지도 effective mixture를 바꾼다.
 
@@ -2659,7 +2664,7 @@ negative fixture는 세 종류다. 존재하지 않는 target 문자열, 모든 
 
 ## 18.18 Trainer의 편의 API를 스무 개의 짧은 상태 전이로 다시 읽는다
 
-`TrainingArguments`, `Trainer._run_epoch`, checkpoint loader, MLM collator와 W&B callback은 각각 백여 행이 넘는다. 함수 이름만 요약하면 독자는 설정이 언제 상태가 되고, 어느 분기에서 학습 결과가 달라지는지 알 수 없다. 여기서는 고정된 Transformers 리비전의 11~32행 절과 PEFT의 14~30행 절만 따라가며 요청값, tensor, durable artifact의 경계를 분리한다.
+`TrainingArguments`, `Trainer._run_epoch`, checkpoint loader, MLM collator와 W&B callback은 각각 백여 행이 넘는다. 함수 이름만 요약하면 독자는 설정이 언제 상태가 되고, 어느 분기에서 학습 결과가 달라지는지 알 수 없다. 여기서는 고정된 Transformers 리비전의 11–32행 절과 PEFT의 14–30행 절만 따라가며 요청값, tensor, durable artifact의 경계를 분리한다.
 
 **설정 정규화와 update commit은 서로 다른 두 시계다.**
 

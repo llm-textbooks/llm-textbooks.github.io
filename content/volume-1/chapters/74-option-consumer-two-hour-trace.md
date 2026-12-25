@@ -1,318 +1,205 @@
 # 74장. 옵션은 문자열이 아니다: 두 시간 안에 실제 consumer까지 추적하기
 
-O74 사건에서 운영자는 attention backend를 X로 강제했다. Startup log도 X를 출력했다. 그런데 prefill trace에는 Y,
-decode trace에는 Z가 나타났고 긴 context의 TTFT와 graph replay 비율만 악화했다. “옵션이 무시됐다”는 말은 아직
-원인도, 정확한 관측도 아니다. Global 요청값이 phase별 field로 어떻게 상속됐는지, model·device·build·shape predicate가
-어느 후보를 탈락시켰는지, 최종 method가 representation과 graph compatibility를 무엇으로 바꿨는지를 이어야 한다.
+> **이 장의 킥** — 실행 명령줄에 `--max-num-batched-tokens 16384`를 적어 넣고 시작 배너에 `16384`가 찍혔다고 해서 스케줄러가 정말로 `16,384`를 쓰고 있다는 보장은 없다. 값의 출처와 덮어쓰기 우선순위, 자동 보정·정규화, 그리고 그 숫자를 실제로 읽어 동작을 가르는 최종 소비자 코드까지 일곱 단계를 따라가야만 "옵션이 먹히지 않는다"는 안갯속 추측을 정확한 인과 사슬로 바꿀 수 있다.
+>
+> - **왜 읽는가:** 분명히 최신 백엔드나 넉넉한 토큰 예산을 설정했는데 내부 프로필 병합이나 호환성 규칙이 조용히 값을 반토막 내거나 다른 커널로 우회시켜 성능과 메모리가 예상과 딴판으로 움직이는 함정을 두 시간 안에 해부하게 해 준다.
+> - **읽기 가이드:** **꼭 읽을 때** — 서빙 엔진 옵션을 바꿨는데 아무 변화가 없거나 시작 로그와 실제 프로파일러 흔적이 서로 다르게 찍히는 미스터리를 코드로 끝까지 증명해야 할 때 읽는다 · **건너뛰어도 될 때** — 현재 버전 안에서 옵션의 최종 소비자와 상태 변화는 이미 모두 확인했고 구버전·신버전 업그레이드 사이의 의미 차이만 대조하면 된다면 바로 75장으로 넘어가도 좋다.
 
-이 장은 CLI 사전이 아니다. 하나의 옵션과 대표 요청 하나를 잡고 provenance→parse→normalize→effective value→consumer
-predicate→state mutation→dynamic dispatch→관측 signature를 두 시간 안에 닫는 법을 익힌다. 같은 방법을 scheduler,
-graph, attention, KV cache, P/D connector, quantization, adapter/grammar, observability 여덟 family에 적용한다.
+사건 `O74`에서 운영자는 어텐션 백엔드를 `X`로 강제 지정했다. 서버가 켜질 때 찍힌 시작 로그에도 분명히 `X`라고 출력됐다. 그런데 실제 실행 추적 기록을 열어 보니 프리필 구간에는 `Y`, 디코드 구간에는 `Z`가 찍혀 있었고, 긴 문맥 요청의 첫 토큰 지연 시간(`TTFT`)과 CUDA 그래프 재생 비율만 잔뜩 나빠졌다. 이 모습을 보고 성급하게 "엔진이 옵션을 무시하는 버그다!"라고 외치는 것은 원인 분석도 아니고 정확한 관측도 아니다. 맨 위에서 지정한 전역 요청값이 프리필과 디코드 단계별 필드로 어떻게 물려내려갔는지(상속), 모델·장비·빌드·텐서 모양 조건식이 어느 후보를 탈락시켰는지, 최종 선택된 메서드가 텐서 표현 방식과 그래프 호환성을 어떻게 바꾸어 놓았는지를 한 고리씩 이어야만 진실이 보인다.
 
-73장이 요청 하나의 최소 수직 지도를 소유했다면, 이 장은 그 지도 위에서 **옵션 값 하나가 바꾼 edge**를 증명한다. 77장의 atlas는 여기서 찾은 symbol을 답으로 고정하지 않고, 새 증상과 release에서도 input→consumer→mutation→output 좌표로 다시 검색하게 하는 reference다.
+무인 주문기(키오스크)에서 음료를 고르며 '특대 사이즈(`16,384`)' 버튼을 눌렀다고 상상해 보자. 영수증 상단 배너에도 '특대 요청 접수!'라고 선명하게 찍혔다. 그런데 막상 손에 받아 든 컵은 '중간 사이즈(`8,192`)'다. 주방 직원이 주문을 무시한 걸까? 주방 안쪽의 전표 흐름을 따라가 보니 ① 손님이 버튼을 누른 직후 자동 불러오기가 된 단골 회원 기본 프로필이 값을 다시 '중간'으로 덮어썼거나(`우선순위 충돌`), ② 선택한 테이크아웃 컵 홀더 규격에 특대 컵이 안 들어가 시스템이 조용히 '중간'으로 깎아 내렸거나(`보정·정규화`), ③ 주방의 음료 추출기(`최종 소비자 코드`)가 얼음 양 조건 때문에 두 번에 나누어 따랐을 수 있다. 영수증 첫 줄만 쳐다보며 화를 내 봐야 왜 중간 컵이 나왔는지 영원히 알 수 없다.
 
-## 74.1 EFF-74 한 옵션 trace를 120분 튜토리얼로 완성한다
+그래서 이 장은 명령줄 옵션 이름을 나열한 사전이 아니다. 옵션 딱 하나와 대표 요청 하나를 붙잡고 **`값의 출처(provenance) → 해석(parse) → 보정·정규화(normalize) → 유효 설정값(effective value) → 소비자 조건식(consumer predicate) → 내부 상태 변경(state mutation) → 동적 실행 분기(dynamic dispatch) → 관측 흔적(signature)`**까지 두 시간 안에 끝까지 추적해 닫는 실전 기술을 익힌다. 그리고 이 똑같은 추적법을 ① 스케줄러 예산, ② CUDA 그래프, ③ 어텐션 백엔드, ④ KV 캐시, ⑤ 프리필·디코드 커넥터, ⑥ 양자화, ⑦ 어댑터·문법 제약, ⑧ 관측성 설정의 여덟 가지 핵심 옵션 부류에 그대로 적용한다.
 
-대표 trace는 요청한 `max_num_batched_tokens=16,384`가 effective scheduler에서는 8,192가 된 EFF-74다. 0~20분에는 값의 provenance와 precedence를, 20~45분에는 normalization과 상속을, 45~75분에는 실제 consumer mutation을, 75~100분에는 대표 요청의 state·metric 변화를, 마지막 20분에는 rollback과 제출물을 닫는다. 뒤의 스택·옵션별 drill은 이 한 trace의 빈 칸을 채우는 명령 변형 참고표다.
+앞선 73장이 요청 하나가 위에서 아래로 흘러가는 최소 수직 지도를 그렸다면, 이 장은 그 지도 위에서 **옵션 값 하나가 실제로 바꾼 연결선**을 증명한다. 뒤이을 77장의 소스 지도책은 여기서 찾은 함수 이름을 고정된 정답으로 외우게 하지 않고, 증상과 버전이 바뀌어도 `입력 → 소비자 → 상태 변경 → 출력` 좌표로 다시 찾아가게 돕는 나침반이 된다.
 
-### 74.1.1 requested와 effective를 같은 값이라 부르지 않는다
+## 74.1 EFF-74 한 옵션 추적을 120분 시간표로 완성한다
 
-Help text는 사용자가 넣을 수 있는 언어를 설명한다. Parsed value는 parser가 만든 순간의 값이고 normalized value는 enum,
-derived field와 compatibility rewrite를 거친 값이다. Effective value는 특정 generation의 consumer가 실제 읽은 값이다.
-Per-request dispatch는 같은 effective policy 아래에서도 shape와 capability에 따라 달라질 수 있다. 이 다섯 상태를 모두
-“설정값”이라 부르면 X·Y·Z가 동시에 보이는 O74를 설명할 수 없다.
+이 장을 관통하는 대표 추적 사건 `EFF-74`는 운영자가 요청한 `max_num_batched_tokens=16,384`가 실제 워커 스케줄러에서는 반토막 난 `8,192`로 작동한 사고다. 두 시간(120분) 예산을 다섯 구간으로 나누어 쓴다.
+- **0–20분**: 값의 출처(provenance, 기본값·환경 변수·설정 파일·명령줄 인자 중 어디서 왔는지)와 우선순위(precedence, 여러 설정이 겹칠 때 누가 이기는지) 복원
+- **20–45분**: 보정·정규화(normalization, 엔진이 다른 제약 조건에 맞춰 값을 자동으로 고치거나 깎는 단계)와 단계별 상속 확인
+- **45–75분**: 값을 실제로 읽어 동작을 결정하는 최종 소비자 코드(consumer)와 상태 변경 포착
+- **75–100분**: 경계값을 건드리는 대표 요청의 상태 및 지표 변화 실측
+- **100–120분**: 안전한 롤백 절차와 최종 기록철 제출물 마감
 
-### 74.1.2 option generation chain을 한 줄로 그린다
+장 후반부(74.11–74.14절)에 실린 프레임워크·옵션별 세부 훈련은 이 대표 추적의 빈칸을 채울 때 꺼내 쓰는 실전 변형 참고표다.
+
+### 74.1.1 사용자가 적어 넣은 요청값(requested)과 실제 작동하는 유효값(effective)을 같은 값이라 부르지 않는다
+
+도움말(`--help`) 문구는 사용자가 바깥에서 적어 넣을 수 있는 입력 언어를 설명할 뿐이다. 해석된 값(`parsed value`)은 명령줄 해석기가 문자열을 읽어들인 직후의 값이고, 정규화된 값(`normalized value`)은 열거형 변환·파생 필드 계산·호환성 재작성을 거친 뒤의 값이다. 유효 설정값(`effective value`)은 특정 실행 세대의 소비자 코드가 실제로 읽어들인 값이며, 요청별 동적 분기(`per-request dispatch`)는 똑같은 유효 정책 아래에서도 그 순간 들어온 텐서 모양과 하드웨어 지원 여부에 따라 매번 달라질 수 있다. 이 다섯 층위를 뭉뚱그려 모두 "설정값" 한 단어로 부르면 시작 로그에 `X`, 프리필에 `Y`, 디코드에 `Z`가 동시에 찍히는 `O74` 사건을 절대 풀 수 없다.
+
+### 74.1.2 옵션 세대 변환 사슬을 한 줄로 그린다
 
 ```mermaid
 flowchart LR
-  R[requested+provenance] --> P[parsed]
-  P --> N[normalized/validated]
-  N --> E[effective owner generation]
-  E --> C[consumer predicate]
-  C --> M[state/object mutation]
-  M --> D[request dispatch]
-  D --> S[signature+side effect]
+  R[요청값 + 출처] --> P[해석된 값]
+  P --> N[보정·검증된 값]
+  N --> E[유효 소유 세대]
+  E --> C[소비자 조건식]
+  C --> M[상태·객체 변경]
+  M --> D[요청별 동적 분기]
+  D --> S[관측 흔적 + 부수 효과]
 ```
 
-화살표마다 symbol, revision, predicate와 evidence를 둔다. Field reference를 발견했다는 사실은 consumer 증거가 아니다.
-Logging-only read와 validation read, object를 고르는 semantic read를 분류한다. 마지막 signature가 예상대로 변하지 않으면
-중간 연결을 다시 반증한다.
+사슬의 화살표마다 함수 심벌, 고정 커밋 리비전, 조건식, 증거를 붙여 나간다. 코드 검색에서 옵션 변수 이름이 한 줄 발견됐다는 사실만으로는 소비자 증거가 되지 못한다. 로그만 찍으려고 읽는 참조(logging-only read), 범위만 검사하는 검증 참조(validation read), 그리고 실제로 객체와 경로를 고르는 의미상 소비 참조(semantic read)를 엄격히 가려내야 하며, 맨 끝의 관측 흔적이 예상대로 움직이지 않으면 중간 화살표를 다시 의심한다.
 
-### 74.1.3 O74의 질문을 반증 가능하게 바꾼다
+### 74.1.3 O74의 질문을 반증 가능한 문장으로 바꾼다
 
-질문은 “왜 X가 무시됐나”가 아니라 “global X가 prefill/decode selector에 각각 어떤 값으로 상속되고, request shape가
-어떤 guard에서 Y와 Z를 선택했는가”다. Falsifier는 phase field가 모두 X인데 selector가 capability 때문에 탈락하지
-않았고 dispatch signature도 X인 경우다. 이 관측이면 startup log와 trace join 또는 backend label 의미부터 의심한다.
+막연한 "왜 `X`가 무시됐나?" 대신 **"전역 설정 `X`가 프리필·디코드 선택기에 각각 어떤 값으로 물려내려갔고, 요청 모양이 어느 보호 조건식(guard)에 걸려 `Y`와 `Z`를 골랐는가?"**로 질문을 고쳐 쓴다. 이 질문의 반증 조건은 명쾌하다. 만약 단계별 필드가 모두 `X`이고 지원 조건식에서도 탈락하지 않았으며 실제 실행 흔적까지 `X`로 확인된다면, 엔진 동작이 아니라 시작 로그와 추적 기록을 묶는 결합 키나 모니터링 라벨의 이름표 정의부터 의심해야 한다.
 
-## 74.2 0~20분: 값의 출처와 우선순위를 복원한다
+## 74.2 0–20분: 값의 출처(provenance)와 우선순위(precedence)를 복원한다
 
-### 74.2.1 provenance ledger를 먼저 만든다
+### 74.2.1 출처 원장부터 먼저 만든다
 
-CLI, config file, environment, model metadata, compiled default와 programmatic API를 행으로 둔다. 값과 함께 “누가 언제
-썼는가”를 적는다. 같은 `X`라도 CLI가 강제한 값과 auto가 materialize한 X는 rollback과 compatibility 의미가 다르다.
-Omitted, explicit null, `auto`, `false`도 별 상태다.
+명령줄 인자(`CLI`), 설정 파일, 환경 변수, 모델 자체 메타데이터, 코드에 박힌 기본값(compiled default), 그리고 파이썬 코드로 직접 넘긴 프로그래밍 API 인자를 각각 별도 행으로 세운다. 거기에 값만 적지 말고 **"누가, 어느 시점에 덮어썼는가"**를 함께 적는다. 결과 글자가 똑같이 `X`라도 사용자가 명령줄에서 강제한 `X`와 `auto`(자동 선택)가 우연히 골라 낸 `X`는 롤백과 호환성 계약이 완전히 다르다. 아예 생략함(`omitted`), 명시적 빈값(`null`), 자동(`auto`), 거짓(`false`) 역시 저마다 다른 네 가지 상태다.
 
-### 74.2.2 precedence는 문서가 아니라 merge 코드에서 확인한다
+### 74.2.2 우선순위는 공식 문서가 아니라 실제 병합(merge) 코드에서 확인한다
 
-Parser declaration의 default와 destination, alias·deprecated mapping을 찾고 config construction의 덮어쓰기 순서를
-읽는다. 문서 default와 pinned code가 다르면 어느 쪽을 상식으로 고르지 않고 versioned gap으로 남긴다. Config dump가
-merge 전인지 후인지, platform override 전인지 후인지도 기록한다.
+명령줄 해석기 선언부의 기본값과 저장 변수 이름(`destination`), 별칭(`alias`)이나 구버전 폐기 예정(`deprecated`) 매핑을 찾은 뒤, 설정 객체 생성자가 값을 덮어쓰는 실제 코드 순서를 읽는다. 만약 문서에 적힌 설명과 고정 커밋의 실제 병합 순서가 서로 다르면 상식으로 찍지 말고 버전 불일치 빈틈으로 기록한다. 화면에 찍힌 설정 덤프 역시 병합 전 스냅샷인지 후인지, 하드웨어 플랫폼 강제 보정 전인지 후인지를 함께 적어 둔다.
 
-### 74.2.3 첫 20분 artifact를 고정한다
+### 74.2.3 첫 20분 산출물을 고정한다
 
-첫 결과는 옵션 이름 검색 목록이 아니라 `{source, requested value, provenance, precedence, parsed symbol}`이다. 이 카드가
-비면 뒤의 모든 trace는 다른 generation의 field를 잘못 잇기 쉽다. 특히 deprecated alias가 canonical field로 옮겨지는
-경계와 programmatic API가 CLI default를 덮는 경계를 표시한다.
+첫 20분이 끝났을 때 손에 남아야 할 것은 옵션 이름 검색 결과 수백 줄이 아니라 `{입력 출처, 요청값, 출처 경로, 덮어쓰기 우선순위, 해석기 저장 심벌}` 다섯 칸짜리 카드 한 장이다. 이 첫 카드가 비어 있으면 뒤따르는 모든 추적은 엉뚱한 세대의 변수를 잘못 이어 붙이게 된다. 특히 구버전 별칭이 새 표준 필드로 옮겨지는 지점과 프로그래밍 생성자 인자가 명령줄 인자를 덮어쓰는 경계를 눈에 띄게 표시한다.
 
-## 74.3 20~45분: 정규화와 상속을 시간 순서로 놓는다
+## 74.3 20–45분: 보정·정규화(normalization)와 상속을 시간 순서로 늘어놓는다
 
-### 74.3.1 validation reject와 fallback을 구분한다
+### 74.3.1 검증 거부(reject), 조용한 폴백(silent fallback), 자동 구체화(auto)를 가른다
 
-Validation이 예외를 내면 requested path는 시작되지 않는다. Silent fallback은 service가 계속되지만 다른 object와 비용
-모델을 선택한다. Auto materialization은 사용자가 결정을 selector에 위임한 상태다. 세 경로를 모두 “기본값 적용”이라
-부르면 O74의 Y와 Z가 오류인지 설계된 선택인지 판별할 수 없다.
+입력 검증이 예외 오류를 던지며 멈추면 요청한 잘못된 경로는 아예 출발조차 하지 않는다. 반면 조용한 폴백은 서버는 멀쩡히 떠서 돌아가지만 사용자가 기대한 것과 전혀 다른 객체와 비용 모델을 몰래 선택한다. 자동 구체화(`auto`)는 애초에 사용자가 선택권을 엔진 선택기에 위임한 상태다. 이 세 갈래를 모두 "기본값이 적용됐다"고 뭉뚱그려 부르면 `O74`의 `Y`와 `Z`가 버그인지 정교하게 설계된 정상 분기인지 영영 가려낼 수 없다.
 
-### 74.3.2 global 값에서 phase별 값을 펼친다
+### 74.3.2 전역 설정값에서 실행 단계별 설정값을 펼쳐 본다
 
-Global backend가 prefill과 decode field에 상속된 뒤 model·platform override가 한 phase만 바꿀 수 있다. Mutation 순서를
-`parse → canonicalize → inherit → capability rewrite → lazy request guard`로 적고 각 단계 전후 값을 보존한다. 최종 dump가
-lazy mutation 전 snapshot이면 실제 consumer generation의 증거로 쓰지 않는다.
+전역 백엔드 값이 프리필 필드와 디코드 필드에 각각 상속된 뒤, 모델이나 하드웨어 플랫폼 보정 로직이 둘 중 한쪽 단계만 조용히 고쳐 놓을 수 있다. 따라서 값이 변하는 시간 순서를 `해석 → 표준 이름 통일 → 단계별 상속 → 하드웨어 제약 재작성 → 요청 시점 지연 보호문(lazy guard)` 다섯 단계로 적고 각 단계 직전·직후의 값을 모두 보존한다. 시작 시점의 설정 덤프가 마지막 지연 변경 이전에 찍힌 사진이라면 최종 소비자 세대의 증거로 쓰지 않는다.
 
-### 74.3.3 값이 같은 경우에도 mutation을 찾는다
+### 74.3.3 글자가 그대로일 때도 내부 객체 변화를 살핀다
 
-정규화 전후 문자열이 X로 같아도 selected class, workspace spec 또는 allowed candidate set이 달라질 수 있다. 반대로
-이름이 Y로 바뀌어도 같은 representation과 dispatch를 고르면 semantic effect는 같을 수 있다. 비교 좌표는 문자열보다
-object type, state invariant, lifetime과 downstream signature다.
+정규화 전후에 문자열이 `X`로 똑같이 유지됐더라도 실제로 연결된 클래스, 작업 공간 명세, 허용 후보 집합이 달라졌을 수 있다. 거꾸로 문자열 이름이 `Y`로 바뀌었어도 내부 텐서 표현과 실행 분기가 동일하면 의미상 효과는 같을 수 있다. 비교의 기준점은 언제나 문자열 철자가 아니라 **객체 자료형, 상태 불변식, 수명, 하류 관측 흔적**이다.
 
-## 74.4 45~75분: 진짜 consumer와 읽기만 하는 코드를 가른다
+## 74.4 45–75분: 진짜 최종 소비자(consumer)와 읽기만 하는 구경꾼 코드를 가른다
 
-### 74.4.1 consumer는 값을 읽는 곳이 아니라 선택을 일으키는 곳이다
+### 74.4.1 최종 소비자란 값을 스쳐 읽는 곳이 아니라 실제 선택과 변화를 일으키는 곳이다
 
-`rg`로 필드 이름을 찾으면 선언, 직렬화, 로그, 검증, 테스트 fixture가 한꺼번에 나온다. 이 가운데 의미 있는 consumer는
-그 값을 제거하거나 뒤집었을 때 생성되는 객체, 허용되는 요청, tensor shape, 메모리 수명 또는 호출되는 연산이 달라지는
-곳이다. 따라서 검색 결과 옆에는 `read kind`를 적는다. `declare`, `copy`, `validate`, `log`, `select`, `mutate`, `guard`의
-일곱 종류면 충분하다. `select`와 `mutate`만 찾고 끝내서도 안 된다. 선택된 객체가 어느 generation까지 살아 있고 어떤
-request-time guard에 의해 다시 우회되는지 붙여야 한다.
+코드 검색 도구(`rg`)로 설정 변수 이름을 치면 변수 선언, 직렬화 복사, 로그 출력, 범위 검증, 테스트 모의 코드가 한꺼번에 쏟아져 나온다. 이 수많은 줄 가운데 진짜 의미상 소비자는 **그 값을 지우거나 반대로 뒤집었을 때 생성되는 객체, 입장 가능한 요청, 텐서 모양, 메모리 수명, 혹은 호출되는 연산자가 실제로 달라지는 바로 그 지점**이다.
 
-예를 들어 vLLM의 `max_num_batched_tokens`는 단순한 최대 길이가 아니다. Scheduler가 한 step에서 배분할 수 있는 token budget이며 요청별 `num_new_tokens`를 잘라 실제 scheduler output을 만든다. 값이 8,192에서 16,384로 늘었다고 모든 요청의 실행 token이 두 배가 되는 것은 아니다. 대기열에 3,000 token밖에 없으면 두 설정의 effective batch는 같다. 반대로 12,000-token prefill 하나와 decode 요청 200개가 경쟁하면 budget은 chunk boundary와 decode가 끼어들 여지를 함께 바꾼다.
+그래서 검색된 각 줄 옆에는 읽기 용도(`read kind`) 꼬리표를 딱 일곱 가지—`선언(declare)`, `복사(copy)`, `검증(validate)`, `로그 출력(log)`, `객체·경로 선택(select)`, `상태 변경(mutate)`, `요청 보호문(guard)`—로 분류해 붙인다. `선택`과 `상태 변경` 줄을 찾았다고 바로 손을 털어서도 안 된다. 그렇게 선택된 객체가 어느 세대까지 살아남고 요청 시점의 어떤 보호문에 의해 다시 우회될 수 있는지까지 이어 붙여야 비로소 완결된다.
 
-이때 consumer 증거는 config를 출력하는 줄이 아니라 [scheduler가 token budget을 만들고 요청별 token 수를 제한하는 경로](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/v1/core/sched/scheduler.py#L105-L117)다.
+예를 들어 vLLM의 `max_num_batched_tokens`는 단순한 입력 길이 제한선이 아니다. 스케줄러가 한 단계(step)에서 모든 요청에 나누어 줄 수 있는 **총 토큰 예산**이며, 개별 요청의 `num_new_tokens`를 이 예산 안에서 잘라 실제 스케줄러 출력을 빚어낸다. 설정값을 `8,192`에서 `16,384`로 두 배 키웠다고 해서 모든 요청의 처리 토큰이 마법처럼 두 배가 되지는 않는다. 대기열에 쌓인 할 일이 고작 `3,000` 토큰뿐이라면 두 설정의 실제 배치는 완벽히 똑같다. 반대로 `12,000` 토큰짜리 긴 프리필 하나와 `200`개의 디코드 요청이 동시에 줄을 서서 경쟁할 때는, 이 예산 숫자가 프리필 조각 경계와 디코드 요청이 틈새에 끼어들 여지를 한꺼번에 뒤바꾼다. 이때 진짜 소비자 증거는 설정값을 화면에 찍어 주는 로그 줄이 아니라 [스케줄러가 토큰 예산을 만들고 요청별 토큰 수를 제한하는 경로](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/v1/core/sched/scheduler.py#L158-L169)다.
 
-### 74.4.2 객체 수명으로 재시작 필요 여부를 판정한다
+### 74.4.2 객체의 수명(lifetime)을 보면 재시작이 필요한 옵션인지 즉시 판정된다
 
-Construction-time consumer가 cache manager나 runner class를 고르면 해당 옵션은 보통 요청 중간에 바꿀 수 없다. Python
-field를 수정할 수 있다는 사실과 안전한 live reconfiguration은 다르다. 이미 capture한 graph, 예약한 static buffer,
-할당한 KV block과 worker 전체에 복제된 config가 옛 generation을 소유하기 때문이다. Rollback 카드에는 단지 “원복”이라
-쓰지 않고 `재시작할 process`, `폐기할 allocation`, `다시 capture할 key`, `drain할 request generation`을 적는다.
+서버가 뜰 때 한 번 실행되는 초기화 시점 소비자가 캐시 관리자나 모델 실행기 클래스를 골라 버리면, 그 옵션은 한창 요청을 처리하는 도중에 실시간으로 바꿀 수 없다. 파이썬 객체의 속성값을 코드 한 줄로 덮어쓸 수 있다는 사실과 '안전한 무중단 재설정'은 하늘과 땅 차이다. 이미 갈무리해 둔 CUDA 그래프, 예약된 정적 버퍼, 할당된 KV 블록, 여러 워커 프로세스에 복제되어 퍼진 설정 사본들이 모두 옛 세대를 그대로 붙잡고 있기 때문이다. 따라서 롤백 카드에는 달랑 "설정 원복" 네 글자만 적지 않고 `재시작할 프로세스 목록`, `폐기할 메모리 할당`, `다시 갈무리할 그래프 키`, `비워 낼 요청 세대`를 구체적으로 적는다.
 
-반대로 request-time guard가 sampling metadata나 grammar object를 고르면 요청별 변화가 가능하다. 그래도 batch 안에서
-서로 다른 값이 공존할 수 있는지는 별 문제다. Vectorized metadata로 표현되면 한 batch에서 함께 실행할 수 있지만, 다른
-kernel family나 graph key를 요구하면 scheduler가 batch를 쪼개거나 eager fallback을 선택할 수 있다. 옵션 scope는 CLI가
-global인지 여부가 아니라 consumer가 만든 상태의 owner와 lifetime으로 결정한다.
+반면 매 요청이 들어올 때마다 평가되는 요청 시점 보호문이 샘플링 메타데이터나 문법 제약 객체를 고르는 구조라면 요청마다 다른 값을 줄 수 있다. 다만 한 배치 안에서 서로 다른 값을 가진 요청들이 나란히 동승할 수 있는지는 또 별개의 문제다. 벡터화된 메타데이터 배열로 표현된다면 한 배치에서 함께 돌 수 있지만, 아예 다른 커널 계열이나 그래프 키를 요구한다면 스케줄러가 배치를 쪼개거나 느린 즉시 실행 폴백을 택하게 된다. 즉 옵션의 영향 범위는 명령줄 플래그가 전역이냐 아니냐가 아니라 **소비자가 빚어낸 상태의 소유자와 수명**이 결정한다.
 
-### 74.4.3 consumer ledger를 call graph보다 작게 유지한다
+### 74.4.3 소비자 원장은 전체 호출 그래프보다 작고 단단하게 유지한다
 
-두 시간 추적에서 전체 call graph를 그리려 들면 실패한다. 대신 아래 네 칸만 잇는다.
+두 시간 안에 거대한 호출 그래프 전체를 다 그리려 들면 백전백패한다. 대신 아래 네 행짜리 핵심 표만 빈틈없이 잇는다.
 
-| 소비 시점 | predicate 입력 | 바뀌는 상태 | 다음 관측 |
+| 소비 시점 | 조건식 입력 | 실제로 바뀌는 내부 상태 | 뒤따르는 관측 흔적 |
 |---|---|---|---|
-| construction | model, dtype, device, option | class, layout, pool 크기 | startup allocation, class 이름 |
-| scheduler | queue, budget, request feature | selected set, token 수 | scheduled-token histogram, queue age |
-| layer/phase | attention type, shape, capability | backend metadata, workspace | operator/graph key, workspace peak |
-| request guard | current shape, grammar/adapter | fallback 또는 reject | fallback counter, latency cohort |
+| 초기화(construction) | 모델, 자료형, 장치, 옵션 | 선택 클래스, 메모리 배치, 풀 크기 | 초기 할당 메모리, 생성 클래스 이름 |
+| 스케줄러 단계 | 대기열, 예산, 요청 특성 | 선택된 요청 집합, 배정 토큰 수 | 배정 토큰 히스토그램, 대기열 나이 |
+| 층 / 실행 단계 | 어텐션 종류, 모양, 지원 여부 | 백엔드 메타데이터, 작업 공간 | 연산자·그래프 키, 작업 공간 최대치 |
+| 요청 시점 보호문 | 현재 텐서 모양, 문법·어댑터 | 안전 폴백 또는 입장 거부 | 폴백 카운터, 집단별 지연 시간 |
 
-이 표에는 logging-only read를 넣지 않는다. 같은 option이 두 행에 등장하면 한 번 읽힌다는 뜻이 아니라 서로 다른
-generation에서 다시 해석된다는 뜻이다. O74의 X는 construction 단계에서 후보 집합을 좁혔지만, Y와 Z는 phase와 shape
-guard가 그 집합 안에서 실제 method를 고른 결과일 수 있다.
+이 표에는 로그 출력용 읽기 줄은 아예 올리지 않는다. 똑같은 옵션 하나가 표의 두 행에 거듭 등장한다면 한 번 읽힌다는 뜻이 아니라 서로 다른 수명 세대에서 두 번 해석된다는 뜻이다. 여기에 각 행마다 **소유자 신분(`owner identity`)**과 **쓰기 시점(`write epoch`)** 두 열을 덧붙이면 부모 프로세스와 직렬화로 값을 넘겨받은 워커 프로세스의 세대 어긋남까지 놓치지 않고 잡아낼 수 있다.
 
-실제 조사에서는 각 행에 `owner identity`와 `write epoch` 두 열을 더한다. Parent process가 만든 config를 worker process가
-직렬화해 받았다면 값이 같아도 owner가 다르다. Scheduler가 step마다 만드는 output과 runner가 startup 때 만든 static
-buffer도 이름이 같은 token 수를 품을 수 있지만 수명이 다르다. 이 차이를 놓치면 old scheduler output을 새 graph에 넣은
-문제나 rolling restart 동안 두 config generation이 섞인 문제를 옵션 무시로 오진한다. Process, worker rank, engine
-generation, request ID와 step ID가 join key다.
-
-소스 walk는 네 방향으로 짧게 왕복한다. 선언부에서 destination과 default를 보고, config constructor에서 쓰기 순서를
-보고, selected object의 constructor argument를 역으로 보고, metric producer가 어느 state를 읽는지 아래에서 위로 본다.
-네 경로가 같은 field에 모일 때까지 “연결됨”으로 표시하지 않는다. 이름이 다르면 assignment와 conversion을 근거로 잇고,
-이름이 같아도 object가 다르면 별 node로 남긴다. 특히 `config.foo = false` 같은 compatibility mutation은 원래 source를
-지워 버리므로 mutation 직전 requested snapshot과 mutation reason을 보존해야 한다.
-
-Consumer predicate를 읽을 때 boolean 식을 말로 풀지 말고 truth table의 최소 행을 만든다. 예컨대
-`forced_backend && supports_dtype && supports_head_size && phase_is_decode`라면 forced 값 하나만 바꾸는 두 행으로는 부족하다.
-각 capability가 false인 반증 행, phase가 prefill인 행을 둔다. Candidate가 순서대로 검사된다면 앞 후보가 성공해 뒤
-predicate가 평가조차 되지 않는다는 점도 기록한다. Log에 rejection reason이 없는 후보는 “통과”가 아니라 “미평가”일 수
-있다.
-
-상태 변경은 before/after snapshot의 최소 집합으로 증명한다. Scheduler면 request state의 remaining tokens와 output
-token allocation, graph면 capture table key와 static pointer, cache면 free/block/refcount와 slot mapping, quantization이면
-module class·parameter dtype·scale shape, connector면 descriptor state와 page owner를 고른다. 전체 object dump는 값이 너무
-많아 generation 차이를 가리고 secret이나 request payload를 노출할 수 있다. 인과 가설이 예측한 field만 allowlist하고,
-나머지는 hash 또는 개수로 보존한다.
+코드를 훑을 때는 ① 선언부의 저장 변수와 기본값 확인 → ② 설정 생성자의 덮어쓰기 순서 확인 → ③ 선택된 객체 생성자 인자 역추적 → ④ 지표 생산자가 읽는 내부 상태 상향 추적의 네 방향에서 짧게 좁혀 들어와 네 길이 정확히 같은 필드에서 만날 때만 '연결 확인' 도장을 찍는다. 복잡한 논리곱 조건식(`forced_backend && supports_dtype && supports_head_size && phase_is_decode`)은 말로 대충 풀지 말고 각 조건이 거짓이 되는 최소 진리표 행을 만들며, 앞선 후보가 먼저 통과해 뒷순위 조건식이 평가조차 되지 않은 '미평가' 상태와 '탈락' 상태를 구분한다. 상태 변화 역시 전체 메모리 덤프 대신 인과 가설이 지목한 핵심 필드 몇 개의 변경 전후 스냅샷으로 깔끔하게 증명한다.
 
 ```mermaid
 flowchart TD
-  F[config field] --> R{read kind}
-  R -->|log/copy| N[비의미 참조]
-  R -->|validate| V[reject contract]
-  R -->|select| O[객체 또는 method]
-  R -->|mutate| S[state generation]
-  O --> G{request guard}
+  F[설정 필드] --> R{읽기 용도 분류}
+  R -->|로그 출력 / 단순 복사| N[비의미 참조 제외]
+  R -->|유효성 검증| V[거부 규약 확인]
+  R -->|객체·경로 선택| O[생성 객체 또는 메서드]
+  R -->|내부 상태 변경| S[상태 세대 갱신]
+  O --> G{요청 시점 보호문}
   S --> G
-  G -->|supported| D[dispatch]
-  G -->|unsupported| B[fallback/reject]
+  G -->|지원 조건 충족| D[실제 연산 분기]
+  G -->|조건 미충족| B[폴백 또는 거부]
 ```
 
-## 74.5 75~100분: 대표 요청 하나를 effective path에 통과시킨다
+## 74.5 75–100분: 경계를 실제로 건드리는 대표 요청 하나를 통과시킨다
 
-### 74.5.1 fixture가 threshold를 실제로 건드리게 만든다
+### 74.5.1 모의 요청(fixture)이 옵션의 문턱값(threshold)을 실제로 밟게 만든다
 
-옵션 실험에서 가장 흔한 거짓 음성은 값이 소비되지 않은 것이 아니라 fixture가 경계를 건드리지 않은 경우다. Token
-budget 8,192와 16,384를 비교하면서 1,000-token prompt 하나만 보내면 두 path가 같아야 정상이다. CUDA graph capture
-size 1, 2, 4, 8을 바꾸고 batch 3만 관찰하면 3이 어느 bucket으로 padding되는지까지 알아야 차이를 예측할 수 있다.
-Prefix cache를 켜고 서로 다른 prompt만 보내면 lookup은 작동해도 hit는 0이다.
+옵션 실험에서 가장 흔하게 벌어지는 '거짓 무효과(false negative)'는 옵션이 고장 나서가 아니라 우리가 흘려보낸 시험 요청이 옵션의 작동 문턱에 발끝조차 닿지 않았기 때문에 생긴다. 토큰 예산 `8,192`와 `16,384`를 비교한다면서 달랑 `1,000` 토큰짜리 짧은 프롬프트 하나만 던지면 두 경로가 똑같이 나오는 것이 지극히 정상이다. CUDA 그래프 갈무리 크기 `[1, 2, 4, 8]`을 바꾸고 배치 크기 `3`만 관찰하려면 `3`이 어느 버킷으로 패딩되는지까지 알아야 차이를 예측할 수 있으며, 접두사 캐시를 켜 놓고 매번 완전히 다른 질문만 던지면 조회 코드는 열심히 돌아도 적중률은 당연히 `0`이다.
 
-대표 fixture는 `경계 아래`, `경계`, `경계 위` 세 요청을 가진다. Budget이 8,192라면 8,191·8,192·8,193 token이라는
-기계적 세 점만 뜻하지 않는다. Decode 경쟁 요청과 prompt chunk가 합쳐진 scheduled total이 경계를 지나도록 만든다.
-Graph라면 capture key를 구성하는 batch, token, multimodal, adapter 조건을 함께 고정한다. Attention이라면 short decode와
-long prefill을 따로 두어 phase selector가 분리되는지 확인한다.
+따라서 대표 모의 시험은 언제나 **`문턱 아래` · `문턱 정중앙` · `문턱 위`** 세 묶음을 함께 가진다. 이때 디코드 경쟁 요청들과 긴 프롬프트 조각이 합쳐진 총 배정량이 정확히 문턱을 넘어설 만큼 충분한 대기 물량(backlog)을 함께 실어 주어야 한다.
 
-### 74.5.2 state diff와 metric signature를 먼저 예측한다
+### 74.5.2 실행 버튼을 누르기 전에 상태 차이와 지표 흔적을 숫자로 먼저 예측한다
 
-실행 전에 “빨라질 것이다”라고 쓰지 않는다. 예를 들어 token budget을 8,192에서 16,384로 올리고 충분한 backlog가 있다면
-한 step의 scheduled token 합은 최대 8,192만큼 늘 수 있다. Hidden width 8,192, activation element 2 byte인 단일 임시
-tensor만 세어도 추가 8,192 token의 상한은 `8,192 × 8,192 × 2 = 134,217,728 byte`, 약 128 MiB다. 실제 peak는 layer
-fusion과 재사용 때문에 이 값과 다르지만, “throughput만 변한다”는 가설이 틀렸음을 미리 알려 주는 계산이다. 관측해야 할
-것은 scheduled token 분포, step time, queue age, peak memory와 preemption을 한 묶음으로 본 값이다.
+실험을 돌리기 전에 막연히 "더 빨라질 것이다"라고 적지 않는다. 예를 들어 토큰 예산을 `8,192`에서 `16,384`로 올리고 대기 물량이 넉넉하다면 한 단계에 배정되는 토큰 합계는 최대 `8,192`개만큼 더 늘어날 수 있다. 은닉 차원(`hidden width`)이 `8,192`이고 활성화 원소 하나가 `2바이트`(`FP16/BF16`)인 단일 임시 텐서 하나만 어림잡아도, 추가된 `8,192` 토큰이 만드는 메모리 증가 상한은 `8,192 × 8,192 × 2 = 134,217,728 바이트`, 즉 약 `128 MiB`다. 실제 최대 메모리 수위는 커널 융합(fusion)과 버퍼 재사용 덕분에 이 단순 곱셈과 달라지지만, 적어도 **"예산을 늘리면 처리량만 변하고 메모리는 그대로일 것"**이라는 순진한 가설이 틀렸음을 실행 전에 미리 일깨워 준다.
 
-Graph capture size를 64에서 128로 늘리면 static input 하나가 `[128, hidden]`으로 두 배가 된다. 그러나 전체 graph memory가
-정확히 두 배가 된다는 뜻은 아니다. 여러 bucket이 동시에 보존되고 graph-private pool, backend workspace, output buffer가
-각각 다른 scaling law를 갖기 때문이다. 따라서 predicted signature는 capture key 추가, graph reservation 증가, 해당
-cohort의 replay hit 증가이며, falsifier는 batch 65~128 workload가 존재하는데도 새 key와 replay count가 전혀 생기지 않는
-경우다.
+마찬가지로 그래프 갈무리 최대 배치를 `64`에서 `128`로 늘리면 정적 입력 텐서 하나는 `[128, hidden]`으로 두 배가 되지만, 여러 크기 버킷이 함께 상주하고 그래프 전용 메모리 풀·작업 공간·출력 버퍼의 증가 규칙이 제각각이므로 전체 그래프 메모리가 정확히 2배가 되지는 않는다. 따라서 사전 예측 흔적은 '새 갈무리 키 추가 + 그래프 예약 메모리 증가 + 배치 `65–128` 구간의 재생 적중 증가'이며, 반증 조건은 배치 `65–128` 요청이 분명히 들어오는데도 새 키와 재생 횟수가 전혀 늘지 않는 경우다.
 
-### 74.5.3 귀환 경로까지 닫아야 효과라고 부를 수 있다
+### 74.5.3 사용자에게 돌아오는 귀환 경로까지 닫아야 비로소 '효과'라 부를 수 있다
 
-Operator가 달라졌다고 사용자 효과가 입증된 것은 아니다. Dispatch 뒤 completion, logits, sampling, token commit과 HTTP
-stream까지 잇는다. Backend 교체로 kernel time이 줄어도 scheduler queue가 병목이면 inter-token latency는 그대로일 수
-있다. 반대로 graph replay가 줄었는데도 latency가 유지되면 batch composition 변화가 비용을 가렸을 수 있다.
+내부 연산자가 바뀌었다는 사실만으로 사용자 체감 효과가 입증되지는 않는다. 연산 실행 뒤 완료 확인, 로짓 계산, 샘플링, 토큰 확정, HTTP 스트림 전송까지 끝까지 이어 봐야 한다. 백엔드를 바꿔 커널 시간이 줄었어도 앞단 스케줄러 대기열이 병목이면 토큰 간 지연은 그대로일 수 있고, 그래프 재생률이 떨어졌는데도 배치 조합이 바뀌어 전체 지연 시간이 가려질 수도 있다.
 
 ```mermaid
 sequenceDiagram
-  participant Q as request fixture
-  participant S as scheduler
-  participant R as runner
-  participant B as backend guard
-  participant K as operator
-  participant M as metric/trace
-  Q->>S: shape+feature
-  S->>R: scheduled tokens+metadata
-  R->>B: effective policy+phase key
-  B->>K: selected method/workspace
-  K-->>M: dispatch/completion signature
-  M-->>Q: token commit latency
+  participant Q as 대표 모의 요청
+  participant S as 스케줄러
+  participant R as 모델 실행기
+  participant B as 백엔드 보호문
+  participant K as 실제 연산자
+  participant M as 지표 / 추적기
+  Q->>S: 텐서 모양 + 요청 특성
+  S->>R: 배정 토큰 + 메타데이터
+  R->>B: 유효 정책 + 단계별 키
+  B->>K: 선택된 메서드 / 작업 공간
+  K-->>M: 실행 분기 / 완료 흔적 기록
+  M-->>Q: 토큰 확정 및 체감 지연
 ```
 
-## 74.6 실패한 추적을 고치는 열 가지 질문
+## 74.6 실패한 옵션 추적을 바로잡는 열 가지 교정 질문
 
-### 74.6.1 검색 결과와 config dump가 증거인 척할 때
+### 74.6.1 검색 결과 줄과 설정 덤프가 증거인 척 속일 때
 
-첫째, option 이름 검색 결과를 call graph로 믿지 않는다. Bad trace는 `필드 발견→기능 사용`이다. 수정 trace는 선언부에서
-destination을 확인한 뒤 normalized owner의 object identity를 잡고, 선택 branch와 dispatched method를 잇는다. 반증
-검색은 option 이름뿐 아니라 선택되는 class 이름, enum value, constructor argument와 state field를 역방향으로 찾는다.
+첫째, 옵션 이름 검색 결과를 곧바로 호출 그래프로 믿지 않는다. 나쁜 추적은 `변수 발견 → 기능 사용`으로 성급히 점프한다. 바로잡은 추적은 선언부에서 저장 변수(`destination`)를 확인한 뒤 정규화 소유자의 객체 신분을 붙잡고, 선택 분기와 실제로 호출되는 메서드를 잇는다. 반증 검색은 옵션 이름뿐 아니라 선택될 클래스 이름, 열거형 상수, 생성자 인자, 내부 상태 필드를 아래에서 위로 역추적해 교차 확인한다.
 
-둘째, dataclass field와 CLI destination이 같은 generation이라고 가정하지 않는다. Alias가 canonical name으로 옮겨지고
-nested config가 복사될 수 있다. `id`가 같아야 한다는 뜻은 아니며, 어느 함수가 어떤 값을 복사·재작성했는지 ledger에
-남긴다. 셋째, startup log를 effective path로 보지 않는다. Log producer가 requested, normalized, selected 중 무엇을
-읽는지 먼저 확인하고 request trace와 phase·request ID로 join한다.
+둘째, 파이썬 데이터클래스 필드와 CLI 저장 변수가 같은 세대일 것이라 넘겨짚지 않는다. 별칭이 표준 이름으로 옮겨지고 중첩 설정이 복사되는 과정에서 값이 바뀔 수 있으므로 어느 함수가 어떤 값을 복사·재작성했는지 원장에 남긴다. 셋째, 기동 로그 한 줄을 요청별 유효 경로로 보지 않는다. 로그를 찍는 코드가 요청값·정규화값·선택값 중 무엇을 읽는지 먼저 확인한 뒤 요청 추적과 단계·요청 ID로 결합한다.
 
-Bad trace의 실제 모양을 적어 보면 문제를 더 빨리 발견한다. `--attention-backend=X`, startup `Using X`, profiler에 Y라는
-세 줄을 붙여 “fallback”이라고 결론 내리는 기록은 provenance와 label vocabulary가 없다. Corrected trace는 CLI source,
-canonical backend enum, global/per-kind precedence, selected class, prefill method Y와 operator symbol을 잇는다. 그 뒤
-decode Z는 별 lane으로 둔다. 같은 사건을 한 줄로 압축하지 않기 때문에 첫 divergence가 보인다.
+나쁜 추적의 실제 생김새를 적어 보면 구멍이 훨씬 빨리 보인다. `--attention-backend=X`, 시작 로그 `Using X`, 프로파일러에 찍힌 `Y` 세 줄만 덜렁 이어 붙여 "폴백 버그 발생"이라고 결론 내리는 메모에는 값의 출처도 없고 이름표 사전도 없다. 바로잡은 추적은 CLI 출처, 표준 백엔드 열거형, 전역 대 단계별 우선순위, 선택된 클래스, 프리필 메서드 `Y`와 연산자 심벌을 한 줄로 잇고, 디코드 `Z`는 별도 경로로 떼어 놓는다. 사건을 한 줄로 구겨 넣지 않기 때문에 비로소 최초 분기가 눈에 들어온다.
 
-Config dump도 snapshot 시점을 표시한다. Merge 직후 dump, platform override 후 dump, worker deserialize 후 dump와 lazy
-selector 결과를 서로 다른 artifact로 보존한다. 보안을 위해 endpoint credential과 tenant salt는 redact하되 존재 여부와
-hash를 남긴다. Dump 두 개의 textual diff보다 semantic field와 owner generation의 표가 낫다. Serialization 과정에서
-enum이 문자열로 변한 것은 의미 변경이 아닐 수 있고, field가 사라져 default가 재적용된 것은 의미 변경일 수 있다.
+설정 덤프 역시 찍힌 시점을 구분해 보존한다. 병합 직후 덤프, 하드웨어 플랫폼 보정 후 덤프, 워커 프로세스 역직렬화 후 덤프, 지연 선택기 실행 결과를 서로 다른 산출물로 나눈다. 보안을 위해 접속 인증키와 고객사 솔트 값은 가림 처리하되 값이 존재했는지 여부와 해시 요약만 남긴다. 두 텍스트 파일의 단순 글자 비교보다 의미 필드와 소유 세대 비교표가 훨씬 정확하다. 직렬화 과정에서 열거형이 문자열로 바뀐 것은 의미 변경이 아니지만, 필드가 빠져 기본값이 다시 덮어써진 것은 중대한 의미 변경이기 때문이다.
 
-Deprecated alias를 만났을 때는 warning 유무보다 canonical assignment를 찾는다. Alias와 새 이름을 동시에 넣었을 때 누가
-이기는지, explicit null이 old value를 지우는지, omitted가 default inheritance를 허용하는지 작은 precedence matrix로
-정리한다. Programmatic API가 parser를 우회하면 CLI declaration의 default는 그 lane에 적용되지 않을 수 있다. “기본값”은
-entrypoint와 provenance까지 포함해야 완전한 문장이다.
+구버전 폐기 예정 별칭(`deprecated alias`)을 만났을 때는 경고 문구가 뜨느냐보다 표준 필드에 언제 대입되는지를 찾는다. 별칭과 새 이름을 동시에 넣었을 때 누가 이기는지, 명시적 빈값(`null`)이 기존 값을 지우는지, 생략(`omitted`)이 기본값 상속을 허용하는지 작은 우선순위 표로 정리한다. 프로그래밍 API가 CLI 해석기를 우회하는 구조라면 CLI 선언부에 적힌 기본값은 그 경로에 전혀 적용되지 않을 수 있다. 따라서 "기본값이 무엇이다"라는 문장은 진입점과 출처까지 함께 적어야 비로소 완결된다.
 
-넷째, auto와 forced override를 같은 mutation으로 세지 않는다. Auto는 후보 집합과 우선순위를 보존하지만 forced 값은
-reject contract를 가질 수 있다. Corrected trace에는 candidate rejection reasons와 warning/exception policy를 넣는다.
-다섯째, global field만 보고 끝내지 않는다. Prefill/decode, self/cross attention, layer type과 request shape별 consumer를
-적어도 한 번씩 검색한다.
+넷째, 자동 선택(`auto`)과 강제 지정(`forced`)을 똑같은 상태 변경으로 세지 않는다. 자동 선택은 후보 집합과 우선순위를 보존하지만 강제 지정은 지원 불가 시 즉시 거부하는 계약을 가질 수 있으므로 후보 탈락 사유와 경고·예외 정책을 함께 적는다. 다섯째, 전역 필드 하나만 보고 멈추지 않는다. 프리필·디코드, 자기 어텐션·교차 어텐션, 층 종류, 요청 모양별 소비자를 최소 한 번씩 모두 검색해 확인한다.
 
-### 74.6.2 branch·representation·fixture가 거짓 결론을 만들 때
+### 74.6.2 분기·텐서 표현·모의 요청이 거짓 결론을 만들 때
 
-여섯째, consumer가 읽었으니 branch가 바뀌었다고 단정하지 않는다. Predicate가 같은 결과를 낼 수 있다. Old/new 값에서
-selected object 또는 state diff가 실제 달라졌는지를 확인한다. 일곱째, object 선택만 보고 tensor representation을 놓치지
-않는다. Backend class가 같아도 workspace, page table, mask dtype와 quant scale layout이 달라질 수 있다.
+여섯째, 소비자 코드가 값을 읽었으니 실행 분기가 당연히 바뀌었을 것이라 단정하지 않는다. 조건식이 두 값에서 똑같은 결과를 낼 수도 있기 때문이다. 구버전·신버전 값에서 선택된 객체나 상태 차이가 실제로 달라졌는지 확인한다. 일곱째, 클래스 선택만 보고 텐서 표현 변화를 놓치지 않는다. 백엔드 클래스 이름이 같아도 작업 공간, 페이지 테이블, 마스크 자료형, 양자화 스케일 배치가 달라질 수 있다.
 
-Representation diff는 shape, stride, dtype, device, ownership과 valid region 여섯 항목으로 적는다. Shape가 같아도 stride와
-layout이 다르면 kernel contract가 다르고, dtype이 같아도 scale owner가 다르면 해석이 다르다. Static graph buffer의 valid
-rows가 batch보다 크면 padding mask가 correctness invariant다. KV page table은 logical block ID와 physical address mapping,
-connector import generation을 함께 가진다. 이 표를 만들면 “같은 tensor”라는 애매한 표현이 사라진다.
+텐서 표현 차이는 `모양(shape) · 보폭(stride) · 자료형(dtype) · 장치(device) · 소유권(ownership) · 유효 영역(valid region)` 여섯 항목으로 또렷이 적는다. 모양이 같아도 보폭과 메모리 배치가 다르면 커널 규약이 달라지고, 자료형이 같아도 스케일 소유자가 다르면 수치 해석이 달라진다. 정적 그래프 버퍼의 행 수가 실제 배치보다 크면 빈칸 패딩 마스크가 정합성 불변식이 되며, KV 페이지 테이블은 논리 블록 ID와 물리 주소 대응에 더해 커넥터 반입 세대 번호까지 함께 가진다. 이 여섯 칸 표를 채우면 "똑같은 텐서"라는 흐릿한 말이 사라진다.
 
-Branch diff는 predicate 입력을 모두 고정했을 때 option 하나로 결과가 갈리는 가장 작은 fixture를 찾는다. 그런 fixture가
-없으면 option은 현재 supported lane에서 dead consumer이거나 다른 override에 가려진 것이다. 성능 실험으로 넘어가기 전에
-정적 source와 state snapshot으로 treatment fidelity를 확보한다. Fidelity가 없는 A/B 결과는 option 효과가 아니라 서로
-다른 workload composition을 비교했을 가능성이 크다.
+분기 차이를 검증할 때는 조건식의 나머지 입력을 모두 고정한 채 오직 그 옵션 하나로만 결과가 갈리는 가장 작은 모의 요청을 찾는다. 그런 모의 요청을 끝내 만들 수 없다면 그 옵션은 현재 지원 경로에서 아무 일도 하지 않는 죽은 소비자이거나 다른 상위 덮어쓰기에 가려진 상태다. 본격적인 성능 실험으로 넘어가기 전에 정적 소스와 상태 스냅샷으로 처치 충실도부터 확보해야 한다. 충실도가 없는 A/B 비교는 옵션 효과가 아니라 우연히 달라진 부하 배합을 비교한 결과일 가능성이 높다.
 
-여덟째, threshold에 닿지 않은 fixture로 “성능 차이 없음”을 선언하지 않는다. 경계 아래·경계·경계 위와 충분한 backlog를
-둔다. 아홉째, disable을 단순 제거로 설명하지 않는다. Prefix cache off는 lookup/hash 비용을 없애지만 normal KV allocation은
-남긴다. Graph off는 eager buffer와 launch 비용을 선택한다. P/D off는 local prefill 계산을 되살린다. Fallback 비용과
-정합성 invariant를 함께 기록한다.
+여덟째, 문턱값에 발끝도 닿지 않은 얌전한 모의 요청만 돌려 보고 "성능 차이 없음"을 선언하지 않는다. 문턱 아래·문턱·문턱 위 세 지점과 충분한 대기 물량을 반드시 넣는다. 아홉째, 기능 끄기(`disable`)를 비용이 깨끗이 사라지는 단순 제거로 설명하지 않는다. 접두사 캐시를 끄면 해시 조회 비용은 없어지지만 일반 KV 블록 할당은 그대로 남고, 그래프를 끄면 즉시 실행 버퍼와 런치 비용을 선택하며, 분리 서빙을 끄면 로컬 프리필 연산 부담이 되살아난다. 폴백 경로의 비용과 정합성 불변식을 함께 적는다.
 
-열째, construction-time option을 live mutation처럼 다루지 않는다. 이미 생성된 pool, graph, module과 worker copy를 찾고
-rollback plan을 작성한다. “API가 setter를 제공한다”는 안전 증거가 아니다. Generation barrier, drain, rebuild와 old state
-release가 구현되어야 한다.
+열째, 초기화 시점 옵션을 실시간 변경 변수처럼 다루지 않는다. 이미 만들어진 메모리 풀, 그래프, 모듈, 워커 설정 사본을 모두 찾아 롤백 계획을 세운다. "파이썬 세터 메서드가 열려 있다"는 사실은 안전 증거가 아니며 세대 장벽, 요청 배출, 재구성과 옛 상태 해제가 코드로 구현되어 있어야 한다. 롤백 검증 역시 설정 문자열만 되돌아갔는지 보는 데서 멈추지 않고 옛 요청 완전 배출, 스케줄러와 실행기의 새 세대 일치, 옛 그래프·캐시·어댑터·커넥터 할당의 참조 횟수 `0`, 새 프로세스 세대 시계열 분리, 정합성 카나리와 용량 수위의 기준선 복귀까지 확인한다. 비동기 정리가 지연되는 설계라면 마감 시한과 최종 불변식을 적고 그 전에는 사건을 닫지 않는다.
 
-Rollback verification은 문자열이 원래 값인지 확인하는 것으로 끝나지 않는다. Old request가 모두 drain됐고, 새 scheduler
-output과 runner가 같은 config generation을 쓰며, old graph/cache/adapter/connector allocation의 refcount가 0이고, metric이
-새 process generation으로 갈라졌는지 본다. Correctness canary와 capacity watermark가 baseline 범위로 돌아와야 한다.
-회수 지연이 설계된 asynchronous cleanup이면 deadline과 eventual invariant를 적고 그 전에는 종료하지 않는다.
+이 열 가지 실패를 나누어 살피는 목적은 점검표를 달달 외우게 하려는 것이 아니다. 각 실패가 옵션 사슬의 서로 다른 연결선을 끊기 때문이다. 검색 오용은 `심벌 → 소비자` 연결선을, 설정 세대 혼동은 `쓰기 → 읽기` 연결선을, 기동 로그 오용은 `내부 상태 → 관측` 연결선을, 문턱 미달 모의 요청은 `조건식 → 실행 분기` 연결선을 끊는다. 어느 연결선이 아직 미확인인지 적어 두면 다음에 무엇을 관측해야 할지가 저절로 정해진다.
 
-실패를 열 가지로 분류하는 목적은 checklist를 외우게 하는 데 있지 않다. 각 실패는 chain의 다른 edge를 끊는다. Search
-오용은 symbol→consumer edge, config generation 혼동은 write→read edge, startup log 오용은 state→observation edge,
-no-op fixture는 predicate→branch edge를 끊는다. 어떤 edge가 미확인인지 쓰면 필요한 다음 관측이 정해진다.
+### 74.6.3 30분이 지나도록 소비자를 못 찾았을 때의 역방향 탈출법
 
-### 74.6.3 30분이 지나도 consumer를 못 찾았을 때의 탈출법
+설정 필드에서 위에서 아래로만 파고들다 30분이 넘도록 길을 못 찾았다면 즉시 방향을 뒤집어 **예상되는 관측 지표에서 아래에서 위로 거슬러 올라온다.** 그래프 재생 지표를 올리는 코드가 실행기의 어느 상태 변수를 읽는지, 캐시 적중 카운터가 어느 조회 결과를 받는지, 양자화 연산자가 어느 모듈 객체에서 호출되는지를 역추적하면 위에서 내려오던 선과 만나는 상태 변경 기준점이 나타난다. 그래도 끝내 만나지 않는다면 죽은 옵션, 폐기된 별칭, 외부 플러그인, 혹은 빌드 시점 제외라는 네 가지 가설을 정직하게 명시하며, 모른다는 사실을 감추려고 이름만 비슷한 함수 목록을 잔뜩 붙여 놓지 않는다.
 
-Field에서 아래로만 내려가지 말고 예상 observable에서 위로 올라온다. Graph replay metric producer가 어느 runner state를
-읽는지, cache hit가 어느 lookup 결과를 받는지, quantized operator가 어느 method object에서 호출되는지 역추적한다. 두
-경로가 만나는 mutation이 semantic anchor다. 그래도 만나지 않으면 dead option, deprecated alias, out-of-tree plugin 또는
-build-time exclusion이라는 가설을 명시한다. 모른다는 사실을 숨기려고 비슷한 함수 목록을 붙이지 않는다.
+## 74.7 독자가 직접 채우는 두 시간 옵션 추적 기록철
 
-## 74.7 독자가 채우는 두 시간 trace dossier
+### 74.7.1 시간 상자별 필수 산출물과 중단 기준
 
-### 74.7.1 시간 상자별 산출물
+두 시간(120분)은 다섯 개의 시간 상자로 나누어 운영한다. **0–20분**에는 값의 출처와 우선순위, 해석기 저장 변수만 확정한다. **20–45분**에는 정규화 전후 값과 유효성 검증, 단계별 상속·덮어쓰기 순서를 그린다. **45–75분**에는 의미상 최종 소비자 하나 이상과 내부 상태 변경, 객체 수명을 찾는다. **75–100분**에는 문턱을 실제로 건드리는 대표 요청을 스케줄러 출력에서 실행 분기까지 통과시킨다. **100–120분**에는 예상 관측 흔적, 반증 조건, 부수 비용과 롤백 절차를 채운다.
 
-0~20분에는 provenance와 precedence, parser destination만 확정한다. 20~45분에는 normalization 전후 값과 validation,
-inheritance/override 순서를 그린다. 45~75분에는 의미 consumer 하나 이상, mutation과 lifetime을 찾는다. 75~100분에는
-경계를 건드리는 대표 request를 scheduler output에서 dispatch까지 통과시킨다. 100~120분에는 expected signature,
-falsifier, collateral effect와 rollback을 채운다.
+약속한 두 시간이 다 지났는데 네이티브 연산자까지 닿지 못했다면 억지로 "완료"라 적지 않고 **마지막으로 확인한 기준점**과 **첫 번째 미확인 연결선**을 나란히 적는다. 예를 들어 `선택된 백엔드 클래스 확인 완료, 메타데이터 빌더 → 연산자 호출 연결 미확인`처럼 남겨 두면 다음 조사자가 똑같은 명령줄 해석기 검색을 처음부터 되풀이하지 않는다. 모든 코드 위치는 함수 이름만 적지 않고 고정 커밋 URL과 줄 범위로 박제해 다음 버전에서 이름이 바뀌어도 상태 변경과 관측 흔적을 비교할 수 있게 한다.
 
-시간이 끝났는데 operator까지 닿지 못했다면 “완료”로 표시하지 않는다. 마지막 verified anchor와 첫 미확인 edge를 쓴다.
-예를 들어 `selected backend class 확인, metadata builder→operator call 미확인`처럼 남기면 다음 사람이 같은 parser 검색을
-반복하지 않는다. 소스 line은 고정 revision URL로 저장하고, 함수 이름만 적지 않는다. 다음 release에서 이름이 바뀌어도
-state mutation과 observation signature를 비교할 수 있어야 한다.
+각 시간 상자마다 분명한 정지 규칙(중단 기준)도 둔다. 20분 시점에 두 출처가 충돌하는데 우선순위 병합 코드를 못 찾았다면 소비자로 내려가지 말고 진입점 생성자와 병합 보조 함수부터 먼저 판다. 45분에 정규화 세대를 확정하지 못했으면 설정 덤프를 유효값 증거로 쓰지 않는다. 75분에 상태 변경을 못 찾으면 옵션 이름 검색을 멈추고 예상 연산자·지표에서 거꾸로 올라온다. 100분에 모의 요청이 문턱을 건드리지 못하면 성능 측정을 하지 않으며, 120분에 롤백 증명이 비어 있으면 운영 배포 승인을 내리지 않는다.
 
-각 시간 상자에는 중단 기준도 있다. 20분에 provenance가 둘 이상 충돌하는데 precedence code를 못 찾았다면 consumer로
-내려가지 않고 entrypoint constructor와 merge helper를 우선한다. 45분에 normalized generation을 확정하지 못하면 config
-dump를 effective 증거로 사용하지 않는다. 75분에 mutation을 못 찾으면 option 이름 검색을 멈추고 예상 operator·metric에서
-역추적한다. 100분에 fixture가 threshold를 건드리지 않으면 측정하지 않는다. 120분에 rollback proof가 없으면 production
-변경 승인을 내리지 않는다.
+산출물에는 음성 증거(negative evidence)도 빠짐없이 보존한다. 어떤 후보가 어느 조건식에서 탈락했는지, 어떤 지표가 예상과 달리 꿈쩍도 하지 않았는지, 어떤 메모리 할당이 생성되지 않았는지를 적는다. "검색 결과 없음"이라는 메모는 검색 범위·커밋 리비전·별칭 목록을 함께 적었을 때만 증거 자격이 있으며, 동적 임포트나 플러그인 등록부가 쓰이는 구간에서는 정적 문자열 검색만으로 부재를 단정할 수 없으므로 등록 테이블과 빌드 명세를 추가로 확인한다.
 
-Artifact에는 negative evidence도 보존한다. 어떤 후보가 어떤 predicate에서 탈락했는지, 어떤 metric이 예상과 달리 변하지
-않았는지, 어떤 allocation이 생성되지 않았는지를 적는다. “검색 결과 없음”은 검색 범위와 revision, symbol alias를 함께
-기록할 때만 증거다. Dynamic import와 plugin registry가 있으면 static 검색만으로 부재를 증명할 수 없으므로 registration
-table과 build manifest를 추가로 본다.
-
-### 74.7.2 제출 양식과 작성 예
+### 74.7.2 제출 양식과 작성 예시
 
 ```yaml
 option:
@@ -343,756 +230,205 @@ no_op_conditions: [runnable_total_below_8192]
 rollback: {requires_restart: true, state_to_rebuild: [scheduler, graph_profiles]}
 ```
 
-이 예의 숫자와 precedence는 대상 entrypoint의 실제 merge 코드로 다시 확인해야 한다. 양식은 사실을 대신하지 않는다.
-특히 `requires_restart`는 구현이 generation-safe dynamic update를 제공하면 false일 수 있다. 독자는 그 경우 update barrier와
-worker acknowledgement를 proof에 넣는다.
-
-여덟 family를 제출할 때 모든 card를 같은 길이로 만들 필요는 없다. 대신 각 family의 고유 위험을 하나 이상 가져야 한다.
-Scheduler는 fairness와 token unit, graph는 pointer/key lifetime, attention은 phase selector와 representation, cache는
-provenance와 eviction, connector는 distributed commit, quantization은 packed loader와 runtime fallback, adapter/grammar는
-slot/state 정합성, observability는 cardinality와 export acceptance를 닫는다. 같은 문장을 option 이름만 바꿔 반복한 card는
-완료로 세지 않는다.
-
-Review pair는 card를 거꾸로 읽는다. Metric signature에서 시작해 어느 mutation이 그것을 만들고, 어느 consumer predicate가
-mutation을 선택하며, effective value가 어느 source에서 왔는지 되짚는다. Forward trace와 reverse trace가 같은 anchor에서
-만나지 않으면 join이 약하다. 특히 dashboard label이 requested 값을 읽고 operator trace가 effective method를 읽는 O74 같은
-사건은 역방향 검토에서 즉시 드러난다.
-
-제출물에는 변경 전·후 effective value와 consumer evidence를 같은 행에 둔다. 값만 두 행으로 비교하면 option이 dead였는지,
-override에 가려졌는지 알 수 없다. Consumer evidence만 두면 그 branch가 사용자의 treatment 때문에 바뀌었는지 알 수 없다.
-따라서 `(requested provenance, effective owner/value, predicate inputs, selected branch, mutation ID, signature)`를 한 comparison
-key로 삼는다. Old/new에서 key가 처음 달라지는 열이 first semantic divergence다.
-
-두 시간 종료 시 reviewer가 던질 질문은 간단하다. “내가 option 문자열을 가리고 이 artifact만 보아도 어떤 state가 왜
-달라졌는지 알 수 있는가?” 답이 아니면 help text를 다시 붙이지 말고 빠진 edge를 찾는다. State는 달라졌지만 사용자 효과가
-없다면 no-op/downstream bottleneck으로, state조차 같다면 precedence/dead consumer로 분기한다. 효과만 있고 state diff가
-없다면 workload confounder나 관측 join 오류를 먼저 의심한다.
-
-Production 승인용 artifact에는 rollback trigger도 수치로 둔다. Correctness mismatch 한 건, OOM headroom 임계치, TTFT·ITL
-p99 회귀율, queue starvation window, exporter drop rate처럼 service objective에 맞춘다. Trigger가 발생하면 어느 generation을
-drain하고 어떤 object를 rebuild할지 미리 연결한다. Incident 중에 “원래 값”을 기억에 의존해 복원하지 않는다. Requested
-source와 effective state, binary revision과 capture/cache generation을 함께 보존한다.
-
-이렇게 제출하면 option trace는 일회성 디버깅 메모가 아니라 다음 release의 regression fixture가 된다. 75장은 동일한
-predicate fixture를 old/new source에 통과시켜 consumer가 이동했는지, default와 ABI가 달라졌는지를 판단한다. Observation
-환경이 없어도 source-level expected transition을 비교할 수 있고, 배포가 가능해지면 같은 signature 칸을 채워 정적 가설과
-실제 path를 합류시킬 수 있다.
-
-### 74.7.3 semantic anchor의 합격 기준
-
-Anchor 하나는 `(input generation, consumer predicate, mutation, downstream invariant, observation)` 다섯 요소를 가진다.
-함수 URL 하나만 있으면 불합격이다. 반대로 모든 helper를 수집할 필요도 없다. Scheduler budget anchor라면 parser helper
-열 개보다 budget 차감 branch, scheduler output field와 metric unit 세 곳이 중요하다. Attention anchor라면 registry 전체보다
-phase selector, metadata representation과 operator call이 중요하다.
-
-## 74.8 O74 종결: X·Y·Z는 모순이 아니었는가
-
-### 74.8.1 첫 불일치는 backend가 아니라 세대 label이었다
-
-O74 ledger를 채우자 startup X는 global requested policy를 출력한 값이었다. Prefill Y와 decode Z는 요청별 effective
-method label이었다. 서로 같은 층의 값을 비교한 것이 아니므로 X·Y·Z가 보였다는 사실만으로 option 무시를 말할 수 없다.
-Global policy는 양 phase의 후보 집합에 전달되었고, long-context prefill은 mask/layout capability 때문에 Y를, paged
-single-token decode는 Z를 선택했다고 가정할 수 있다. 이 문장은 아직 결론이 아니라 검증할 causal chain이다.
-
-증거가 되는 것은 global→phase inheritance mutation, 각 selector의 rejection reason, selected backend object와 실제
-operator signature다. 만약 forced X 계약이 fallback을 금지한다면 이 chain은 reject되어야 하고 precedence 오류를 찾아야
-한다. 반대로 X가 family policy이고 Y·Z가 method라면 label vocabulary를 고쳐야 한다. 운영 dashboard에는 requested policy와
-effective method를 서로 다른 필드명과 generation으로 노출한다.
-
-사건 타임라인을 다시 쓰면 다음과 같다. 배포 generation G17이 X를 요청해 parser와 global config에 저장했다. Worker
-construction에서 per-kind override와 model metadata를 결합해 prefill/decode selector 입력을 만들었다. 첫 long-context
-request R1의 prefill step S0은 query length와 mask/layout 조건으로 method Y를 골랐고, 이후 decode step S1은 paged KV와
-single-token 조건으로 Z를 골랐다. Startup log는 G17 global field를, profiler label은 S0/S1 method를 읽었다. 세 값은
-동시에 참일 수 있다. 이 시간축을 확보하기 전에는 어느 것도 fallback 증거가 아니다.
-
-이 가설의 첫 반증점은 global 값이 phase config로 복사되는 assignment다. X가 복사되지 않았거나 다른 source가 덮었다면
-precedence 문제다. 두 번째는 selector 입력이다. 예상한 shape·dtype·KV layout이 아니면 metadata construction 문제다.
-세 번째는 selected class와 operator다. Selector가 Y를 반환했는데 operator Z가 실행되면 wrapper 내부 dispatch 또는 trace
-label join을 본다. 네 번째는 completion과 user-visible TTFT다. Operator가 느려지지 않았는데 TTFT가 악화하면 scheduler,
-cache나 queue로 원인 축을 옮긴다.
-
-이 순서가 중요한 이유는 뒤의 관측이 앞의 가설을 대신하지 않기 때문이다. TTFT가 20% 느려졌다는 사실은 X가 무시됐다는
-증거가 아니며, startup X는 Y operator가 실행되지 않았다는 증거가 아니다. 각 관측은 chain의 한 edge만 검증한다.
-Evidence table에는 `edge`, `expected`, `observed`, `falsifies`, `next branch`를 둔다. 한 관측으로 전체 chain을 초록색으로
-칠하지 않는다.
-
-### 74.8.2 long-context TTFT와 replay 비율을 한 원인으로 묶지 않는다
-
-Long-context 요청은 큰 prefill token shape를 만들고 Y workspace를 사용한다. 동시에 scheduler budget 증가나 phase-specific
-metadata 때문에 capture key 밖으로 나갈 수 있다. TTFT 악화와 replay 비율 하락이 함께 보이더라도 하나가 다른 하나의
-원인이라고 바로 결론 내리지 않는다. `backend policy old/new × graph coverage old/new` 2×2 cohort에서 selected method,
-workspace peak, eager/replay와 TTFT를 관찰한다.
-
-첫 divergence가 selector에서 Y로 바뀐 뒤 graph mismatch라면 backend representation이 graph compatibility를 바꾼 chain을
-지지한다. Selector는 같은데 batch shape가 먼저 바뀌었다면 scheduler/config interaction이다. Replay는 같은데 TTFT만
-악화하면 Y kernel/workspace 또는 cache reuse를 본다. 각 분기는 다른 rollback을 요구한다.
-
-수치 예를 들어 baseline long-context cohort 1,000건의 TTFT p50/p99가 1.8/4.5초, change가 2.0/7.2초이고 replay hit가
-90%에서 55%로 떨어졌다고 하자. 이 두 비율만으로 graph가 원인이라고 선언하지 않는다. Cohort 안의 prompt token 분포,
-scheduled batch와 prefix hit가 같아야 한다. Change에서 prompt p99가 더 길어졌다면 workload shift만으로 두 metric이 함께
-움직일 수 있다. Matched fixture에서 Y 선택률, graph key miss reason과 workspace peak를 비교한다.
-
-2×2 결과를 해석할 때 backend new/graph old에서만 회귀하고 graph new가 회복시키면 새 representation에 capture coverage가
-부족했다는 가설을 지지한다. Backend old 두 cell이 같은데 backend new 두 cell이 모두 느리면 Y kernel/workspace가
-주원인이다. Graph new가 old backend까지 악화하면 capture set 자체의 startup/static memory pressure를 본다. Interaction을
-보지 않고 두 option을 동시에 rollback하면 어느 semantic anchor가 문제였는지 영원히 모른다.
-
-Rollback도 branch별이다. Coverage 문제면 X를 포기하지 않고 capture key를 보강하거나 long-prefill만 eager routing할 수
-있다. Y correctness 또는 workspace 문제면 backend policy를 이전 generation으로 돌리고 관련 graph를 폐기·recapture한다.
-Scheduler shape shift면 budget을 되돌리고 queue cohort를 정상화한다. 모든 경우 old request drain과 allocation release를
-확인한 뒤 baseline을 다시 측정한다.
-
-### 74.8.3 종료 조건과 남은 불확실성
-
-O74는 다음 조건이 모두 참일 때 닫힌다. 첫째, X의 provenance와 merge precedence가 고정 소스로 확인됐다. 둘째, prefill과
-decode consumer가 읽은 generation과 값이 확인됐다. 셋째, Y·Z 선택 predicate와 탈락 후보가 설명됐다. 넷째, metadata와
-operator signature가 selected method와 일치했다. 다섯째, TTFT/replay 변화가 같은 workload cohort에서 재현되고 경쟁
-가설 하나 이상이 반증됐다. 여섯째, rollback 후 object·graph·metric generation이 모두 원래 상태로 돌아왔다.
-
-종료 dossier에는 “원인” 한 줄 대신 검증된 가장 짧은 causal chain을 쓴다. 예를 들어 `global policy X 유지 → long-prefill
-shape가 Y method 선택 → Y metadata key가 기존 capture set과 불일치 → eager fallback 증가 → matched long-context cohort의
-TTFT tail 증가`다. 각 화살표는 source anchor와 observation 하나 이상을 가진다. Cache hit나 queue composition이 같았다는
-negative evidence는 경쟁 가설을 닫는다. 이 중 한 화살표가 미확인이면 probable cause로 낮추고 종료하지 않는다.
-
-수정 뒤에는 collateral check를 수행한다. Replay가 회복됐어도 static memory가 늘어 OOM headroom이 줄지 않았는지,
-short-decode ITL과 tenant fairness가 유지되는지, logits canary가 허용오차 안인지, startup 시간이 release SLO를 넘지
-않는지 본다. 문제 metric 하나를 원복한 것은 service invariant 전체의 회복과 다르다. 최소 두 번의 steady observation
-window에서 old generation request와 allocation이 사라진 것을 확인한다.
-
-관측 signature가 예상과 다르지만 service가 정상인 경우도 기록 가치가 있다. 예를 들어 replay counter의 분모가 batch가
-아니라 token이어서 예상 비율이 틀렸다면 원인은 option이 아니라 관측 정의다. Metric producer source와 dashboard query를
-고치고 과거 기간의 해석 가능 여부를 남긴다. Label rename만으로 historical series를 자동 연결하지 않는다.
-
-반대로 signature는 예상대로인데 correctness canary가 어긋나면 성능 chain을 성공으로 종료할 수 없다. Y method가 선택되고
-replay가 늘었다는 treatment fidelity는 입증됐지만, mask valid region이나 static buffer freshness가 깨졌을 수 있다. 이
-경우 70장의 first-wrong-value 절차로 넘어가 layer·tensor·index에서 최초 divergence를 찾는다. Option trace는 어떤
-representation과 graph generation을 조사할지 정확히 넘겨준다.
-
-정적 감사와 실제 관측의 경계도 dossier에 명시한다. Source로 확인한 것은 predicate, mutation과 expected invariant이고,
-배포에서 확인할 것은 selected branch, pointer/key, metric과 latency다. 이 장에서는 모델·서버·CUDA runtime을 실행하지
-않았으므로 예시 수치는 측정 결과가 아니라 계산과 판정법이다. 독자는 자신의 pinned binary와 workload에서 observation
-칸을 채운 뒤에만 사건을 닫는다.
-
-실행하지 않은 정적 소스 감사만으로는 실제 latency와 device dispatch를 관측했다고 주장하지 않는다. 이 장이 제공하는
-것은 어떤 관측을 수집해야 인과를 닫을 수 있는지와, 관측 전에도 거짓 설명을 제거하는 source trace다. 실제 배포 결과는
-72장의 실험 dossier에 넣어 cohort와 통계적·운영적 종료 기준을 적용한다.
-
-최종 검토자는 O74 카드를 순방향과 역방향으로 각각 읽는다. 순방향에서는 requested X가 Y·Z dispatch와 TTFT/replay
-signature까지 끊기지 않는지 본다. 역방향에서는 TTFT tail에서 시작해 eager fallback, graph key, Y representation,
-selector와 provenance로 돌아간다. 두 방향이 같은 mutation에서 만나고 경쟁 경로가 반증될 때 설명은 비로소 설득력을
-얻는다. “옵션이 무시됐다”는 최초 문장은 이 검토를 통과한 더 정확한 causal chain으로 대체된다.
-
-## 74.9 EFF-74 완성본: 16,384가 8,192가 된 두 시간
-
-EFF-74 배포는 vLLM engine V17과 SGLang canary S17에 “한 step token budget 16,384”를 요청했다. 배포 manifest와
-startup banner에는 16,384가 보였다. 그러나 long-prefill fixture는 계속 8,192에서 chunk됐고 scheduled-token
-분포의 경계도 8,192였다. 운영자는 scheduler가 CLI를 무시한다고 결론냈지만, requested 문자열과 worker가 소비한
-effective field 사이에는 세 번의 쓰기가 있었다.
-
-대표 카드는 여섯 행으로 고정한다. Parser 행은 option spelling, alias, destination, type/default를 가진다. Precedence
-행은 CLI, config file, environment, programmatic constructor와 model/platform default의 write order를 가진다.
-Normalization 행은 validation, derived cap과 phase inheritance를, ownership 행은 engine/worker generation을 가진다.
-Consumer 행은 scheduler branch와 downstream allocation/runner input을, signature 행은 state·kernel·metric 변화를 가진다.
-
-0~10분에 실제 process argv와 deployment-rendered config를 고정한다. Operator가 본 manifest에는
-`--max-num-batched-tokens 16384`가 있었다. 그러나 entrypoint wrapper는 CLI를 parsing한 뒤 tenant profile JSON을
-programmatic `SchedulerConfig` constructor에 전달했다. Profile에는 이전 세대의 `max_num_batched_tokens:8192`가
-명시돼 있었다. 어느 source가 우선하는지는 문서 감상이 아니라 constructor/merge 호출 순서로 판정한다.
-
-Parser 카드에는 `requested_cli=16384`, `parsed_cli=16384`, canonical destination과 explicitness를 적는다. Omitted,
-null과 auto를 16,384와 구분한다. Deprecated alias가 canonical destination을 한 번 더 쓰는지 확인한다. Startup
-banner가 parser namespace를 출력했다면 그것은 merge 전 값일 수 있다. Banner 문자열과 consumer object를 같은
-generation으로 오인하지 않는다.
-
-10~20분 provenance 표는 write ordinal을 붙인다. `W1 compiled default`, `W2 CLI parse=16384`, `W3 profile
-load=8192`, `W4 platform normalization`, `W5 worker deserialize` 순이다. EFF-74의 first value divergence는 W3다.
-W4가 16,384를 capability 때문에 cap한 것이 아니며 W5도 8,192를 그대로 받았다. “scheduler가 나중에 줄였다”는
-초기 가설은 이 표에서 반증된다.
-
-20~30분에는 profile overwrite가 의도된 precedence인지 bug인지 source consumer를 읽는다. Generic merge가
-explicit CLI를 profile default보다 먼저 쓰고 뒤 profile 값을 무조건 assign했다면 explicitness가 사라진다.
-반대로 API contract가 programmatic config를 최상위로 정의했다면 동작은 설계대로이고 deployment wrapper가 두
-source를 동시에 제공한 것이 운영 오류다. 수정 owner를 정하려면 이 차이가 필요하다.
-
-30~40분 normalized card는 vLLM의 scheduler config owner와 SGLang의 대응 budget field를 각각 추적한다. 두 stack의
-option 이름이 비슷하다고 같은 parser나 precedence를 주장하지 않는다. Canonical 의미는 한 iteration에서 scheduler가
-배분 가능한 model-input token budget인지 확인한다. Encoder/speculative tokens와 phase별 reserve가 있으면 effective
-scheduled total의 단위를 카드에 명시한다.
-
-S17 canary에서는 CLI 16,384가 그대로 effective였고 V17만 8,192였다. 이 비교는 “SGLang이 옵션을 잘 지킨다”는
-제품 결론이 아니다. S17 wrapper에는 tenant profile merge가 없었기 때문이다. Stack 구현과 deployment composition을
-분리한다. 동일 wrapper precedence fixture를 두 stack에 적용하기 전에는 일반화하지 않는다.
-
-40~50분 owner-generation 표는 API process A17, engine core E17, workers W17-0..7을 펼친다. API config dump에는
-parser namespace 16,384가 남았고 engine core가 직렬화한 SchedulerConfig는 8,192였다. Workers도 8,192를 받았다.
-같은 pod에서 두 값이 동시에 참이므로 process와 object generation을 붙이지 않은 `effective_config` log는 오해를
-만든다.
-
-50~65분에는 진짜 consumer를 찾는다. vLLM scheduler는 남은 token budget을 만들고 runnable requests의
-`num_scheduled_tokens`를 제한한다. Fixture backlog는 12,288-token prefill과 256 decode tokens라 8,192와 16,384가
-다른 branch를 반드시 만든다. Logging/serialization reads는 제외하고 selected/chunk/defer state를 바꾸는 branch를
-semantic anchor로 고정한다.
-
-Consumer 입력은 requested CLI가 아니라 W17가 소유한 SchedulerConfig 8,192다. Iteration 900에서 prefill 7,936과
-decode 256을 선택해 합 8,192, remaining prefill 4,352를 다음 step으로 넘겼다. Hypothetical 16,384 path라면 다른
-constraint가 없는 이 fixture에서 12,288+256을 한 step에 담을 수 있다. 실제 state mutation이 effective value를
-역으로 증명한다.
-
-65~75분 downstream card는 allocation과 runner shape를 연결한다. 첫 path는 8,192 token slots와 그에 대응하는
-input/position rows를 준비하고 두 번째 prefill continuation을 만든다. 16,384 path는 더 큰 step activation/workspace
-pressure와 다른 graph/eager eligibility를 만들 수 있다. 특정 kernel이 반드시 바뀐다고 과장하지 않고 actual dispatch
-signature와 shape predicate를 관측한다.
-
-Metric signature는 scheduled-token histogram mode 8,192, long-request chunk continuation count, scheduler step
-duration, decode ITL, peak memory와 preemption이다. Config gauge 하나만 보지 않는다. EFF-74에서 mode가 8,192이고
-iteration state도 같은 cap을 보여 consumer path가 닫힌다. Kernel label이 같아도 token dimension과 launch count가
-달라 option 효과는 존재할 수 있다.
-
-75~85분 competing hypothesis A는 model length cap이다. Model max length가 32k이고 fixture total 12,544라 8,192 cap을
-설명하지 못한다. B는 free KV 부족이다. 충분한 blocks와 no-preemption fixture에서도 같은 경계라 약해진다. C는
-graph capture maximum이다. Eager forced fixture에서도 scheduler가 8,192에서 자르므로 consumer보다 downstream인
-graph가 first divergence가 아니다.
-
-Hypothesis D는 metric bucket artifact다. Scheduler output raw state와 runner input rows가 실제 8,192이므로 histogram
-표시 문제만은 아니다. E는 long request 자체가 8,192뿐이라는 주장이다. Fixture token count와 remaining4,352가
-반증한다. 경쟁 가설을 지운 뒤 W3 profile overwrite가 first divergence로 남는다.
-
-85~95분 fix canary는 merge precedence를 `explicit CLI > explicit programmatic profile > defaults`처럼 무작정
-재정의하지 않는다. Product contract에 맞춰 wrapper가 conflicting sources를 reject하고 하나만 선택하게 한다.
-EFF-74에서는 CLI가 명시됐을 때 profile의 해당 field를 default contribution으로 취급하지 않는 작은 수정과 conflict
-log를 적용한다. Effective E18/W18 config는 16,384다.
-
-Canary iteration 901에서 같은 backlog의 scheduled sum은 12,544이고 continuation은 0이다. Peak memory는 1.42GiB
-늘고 step duration은 41→58ms, long-prefill TTFT는 1.8→1.2s지만 concurrent decode ITL p99는 52→69ms다. 옵션이
-“작동했다”는 사실과 production objective에 유리하다는 판단은 별이다. Allocation과 latency collateral을 함께 본다.
-
-95~105분 rollback threshold는 decode ITL p99 65ms, memory headroom 8%, preemption rate 1%로 둔다. Canary는 ITL
-69ms라 production rollout을 중단한다. Requested 16,384가 정확히 effective가 됐어도 성능 목표를 위반했으므로
-known-good 8,192로 돌아간다. 이를 precedence bug fix 실패로 기록하지 않는다. Correctness와 policy choice를 분리한다.
-
-Rollback은 parser string만 8,192로 바꾸는 일이 아니다. E18 requests를 drain하고 scheduler/worker가 모두 E19
-generation 8,192를 받게 재시작한다. E18의 큰 runner buffers, graph capture keys와 pending scheduler outputs가
-E19에 섞이지 않게 회수/폐기한다. API banner, engine effective dump, worker config digest와 iteration state가 모두
-8,192인지 확인한다.
-
-105~115분에는 requested/effective observability를 고친다. Startup record에 provenance별 requested values, winning
-write ordinal, normalized reason, owner generation과 effective digest를 둔다. Raw tenant/profile name이나 secret은
-노출하지 않는다. Conflict는 bounded reason으로 알리고 exact source path는 접근 통제된 deployment artifact에서
-확인한다. Log 한 줄이 consumer evidence를 대신하지 않게 iteration signature도 유지한다.
-
-115~120분 terminal은 네 문장이다. CLI 16,384는 W2까지 보존됐으나 W3 profile 8,192가 engine config를 덮었다.
-W17 scheduler consumer가 실제 8,192에서 chunk했으며 graph/model/memory 가설은 threshold fixture로 반증됐다.
-Precedence 수정 E18은 16,384 path를 만들었지만 decode ITL rollback gate를 넘었다. E19는 명시적 8,192 policy로
-전 process generation과 allocations를 정리하고 baseline을 회복했다.
-
-이 incident가 대표 20개 옵션 카드에 주는 요구는 동일하다. 각 카드에는 parser destination과 alias, source precedence,
-normalization before/after, effective owner generation, semantic consumer predicate, state mutation, downstream allocation/
-operator/metric signature, no-op condition, falsifier와 rollback set이 있어야 한다. 옵션 이름과 기본값 두 열만 있는
-행은 trace 카드로 세지 않는다.
-
-Scheduler 옵션은 selected tokens/queue state, graph 옵션은 capture table/static buffers, attention 옵션은 phase backend/
-workspace/operator, KV 옵션은 layout/block capacity, connector 옵션은 descriptor/protocol generation을 바꾼다.
-Quantization은 module/packed weights와 kernel eligibility, adapter는 slots/batch isolation, grammar는 request guard,
-observability는 hot-path work와 series를 바꾼다. 이 downstream mutation이 각 카드의 소비 증거다.
-
-같은 method를 vLLM과 SGLang에 적용하되 field correspondence를 추정하지 않는다. Parser, config constructor, worker
-serialization과 runtime selector를 각 pinned revision에서 독립적으로 잇는다. 공통 좌표는 requested→effective→consumer→
-state/signature이고 option spelling은 구현별이다. 한 구현의 precedence를 다른 구현의 default로 복사하지 않는다.
-
-20개 카드는 family별 개수를 채우는 목표가 아니라 서로 다른 consumer 수명을 덮는 표본이다. Construction-time
-options, scheduler-step options, layer/phase selectors, request-time guards와 observability controls가 모두 있어야 한다.
-같은 parser에서 나온 두 alias를 별 카드로 세지 않는다. Downstream state owner나 predicate가 같으면 하나의 카드에
-aliases로 묶고, 같은 option이 phase별 다른 consumer를 가지면 한 카드 안에 두 branch를 둔다.
-
-카드 합격 검사는 request fixture가 predicate의 양쪽을 지나가는지 본다. Budget 카드는 runnable total이 threshold
-아래/위, graph 카드는 captured/uncaptured shape, attention은 supported/unsupported head·dtype·phase, connector는
-normal/timeout/stale generation, adapter와 grammar는 admitted/rejected/fallback을 포함한다. Happy path 한 행만 있으면
-normalization이나 fallback을 확인하지 못한다.
-
-Precedence 회귀표는 CLI only, file only, environment only, programmatic only, CLI+profile conflict, explicit null,
-omitted와 auto를 행으로 둔다. 각 행의 winner, parsed/normalized/effective 값과 conflict disposition을 고정한다. 모든
-stack이 이 sources를 지원한다고 가정하지 않고 존재하는 입력만 쓴다. Unsupported source는 N/A이며 default로
-채우지 않는다.
-
-Worker propagation 회귀는 single-process 성공에서 끝내지 않는다. Parent/API와 engine core, tensor/pipeline workers,
-rolling old/new generations가 같은 effective digest를 갖는지 본다. Option이 rank별 값을 의도한다면 common fields와
-rank-local derived fields를 분리한다. Digest mismatch가 허용되는 이유를 설명하지 못하면 request admission 전에
-fail-fast한다.
-
-Normalization reason은 bounded enum으로 남긴다. `explicit`, `default`, `alias-mapped`, `profile-overwrite`,
-`capability-cap`, `phase-inherited`, `compatibility-fallback`, `rejected` 정도의 reason이 mutation을 설명한다. Raw exception
-text를 reason label로 쓰지 않는다. Reason이 없으면 requested/effective 차이는 다음 incident에서 다시 “무시됨”으로
-보인다.
-
-Consumer evidence에는 source line뿐 아니라 input/output state example이 필요하다. Scheduler branch는 budget과 selected
-tokens, backend selector는 capability tuple과 selected method, cache constructor는 requested capacity와 blocks, loader는
-format/dtype와 resulting module class를 둔다. Source가 읽었다는 사실과 fixture가 branch를 실행했다는 사실을 함께
-제출한다.
-
-Allocation signature는 peak memory 한 값보다 owner별 delta를 쓴다. KV blocks, static graph buffers, backend workspace,
-adapter slots, connector registrations와 metric series를 나눈다. Option 변경 전후 total delta가 예상과 달라도 어느
-owner가 상쇄했는지 볼 수 있다. Memory가 그대로라는 이유로 option no-op를 선언하지 않는다. Allocation reuse가
-차이를 감췄을 수 있다.
-
-Kernel signature도 kernel 이름 한 줄보다 dispatch tuple을 쓴다. Phase, dtype, head/layout, batch/token shape,
-quantization, graph/eager와 selected operator revision을 포함한다. 같은 kernel family가 다른 launch shape로 실행될 수
-있고 다른 이름이 같은 representation 비용을 가질 수 있다. Option effect가 scheduler/allocation에서 끝나 kernel을
-바꾸지 않는 카드도 정상이다.
-
-Metric signature는 검증 보조물이다. Scheduled token, graph replay/fallback, backend choice, cache hit/eviction,
-connector retry, adapter rejection과 observation overhead의 expected direction을 적는다. Metric이 없거나 population이
-불완전하면 raw state/trace를 사용한다. 예상과 다른 metric을 맞추려고 consumer branch 설명을 바꾸지 않고 producer
-semantics를 별로 감사한다.
-
-No-op condition은 모든 카드의 필수 열이다. Backlog가 budget 아래, request shape가 이미 capture bucket 안, model이
-backend를 지원하지 않음, cache lookup 대상 없음, adapter request 없음처럼 option 차이가 실행에 나타나지 않는 조건을
-쓴다. 이 열이 있어야 실험이 경계를 건드리지 않은 거짓 음성과 option이 실제 무시된 경우를 구분한다.
-
-Rollback set도 수명에 따라 다르다. Parser-only routing 값은 새 request부터 바뀔 수 있지만 construction-time cache,
-graph, quantization이나 connector registrations는 drain/restart/rebuild가 필요할 수 있다. Scheduler output과 request
-metadata는 한 step 또는 request generation을 가로지른다. Card는 restart boolean 대신 exact owners, inherited state와
-no-cross-generation assertion을 쓴다.
-
-EFF-74 회귀에서 conflict fix와 8,192 policy rollback을 별 commits로 둔다. 첫 commit은 requested provenance를
-보존하고 precedence ambiguity를 제거한다. 둘째 deployment decision은 성능 gate 때문에 effective policy를 8,192로
-선택한다. 두 결과를 합쳐 “fix를 되돌렸다”고 쓰면 다음 운영자가 precedence bug를 다시 도입할 수 있다.
-
-Incident 종료 뒤 16,384는 rejected value가 아니다. Memory와 correctness fixture를 통과했지만 current interactive
-decode SLO에는 부적합한 tested policy다. Long-prefill 전용 pool이나 phase-specific budget 같은 후속 실험 후보로
-남길 수 있다. 다만 그 설계가 구현돼 있지 않다면 현재 feature처럼 설명하지 않는다.
-
-최종 review는 카드마다 세 질문을 한다. 어느 write가 effective owner에 승리했는가. 어느 predicate와 state mutation이
-그 값을 실제 소비했는가. 원복하면 어떤 old generation state를 폐기해야 하는가. 세 답이 source와 threshold fixture,
-관측 signature로 연결되면 옵션 문자열은 조사 가능한 실행 계약이 된다.
-
-두 시간 제한이 끝날 때 source를 전부 읽지 못했더라도 열린 칸을 숨기지 않는다. Parser와 effective worker field는
-확정됐지만 downstream operator가 unknown이면 scheduler/allocation effect까지만 claim한다. 반대로 operator trace는
-있지만 provenance가 없으면 어떤 requested source가 그것을 선택했는지 확정하지 않는다. 다음 조사 owner와 가장 작은
-falsifier를 남긴다.
-
-Option card version은 code commit, deployment wrapper revision, model/platform identity와 함께 움직인다. Upstream에서
-option name이 유지돼도 default, validation, compatibility rewrite나 consumer predicate가 바뀔 수 있다. Upgrade
-diff는 parser declaration뿐 아니라 merge constructor, derived field assignment, worker serialization과 runtime guard를
-다시 걷는다. 이전 카드의 line number를 현재 의미로 자동 상속하지 않는다.
-
-Rolling upgrade fixture에서는 old E17=8,192와 new E18=16,384가 동시에 traffic을 받을 수 있다. Dashboard aggregate만
-보면 scheduled-token 분포가 두 mode를 가져 workload bimodality처럼 보인다. Request에 actual engine generation을
-연결하고 cohort를 분리한다. Router desired generation과 engine-consumed generation이 같다는 보장이 없으므로 readiness
-전에 effective digest를 확인한다.
-
-Conflict detection 자체도 availability 비용이 있다. 이전에는 ambiguous config가 조용히 시작됐지만 이제 startup이
-거절될 수 있다. Canary와 deployment validation에서 conflicts를 미리 찾고 rollback artifact에는 known-good explicit
-single-source config를 둔다. 긴급 상황에 conflict check를 끄기보다 모호성을 제거한 설정을 제공한다. Fail-fast가
-서비스 전체 outage로 번지지 않게 rollout 순서를 설계한다.
-
-EFF-74의 reader exercise는 startup log 세 줄만 주고 끝나지 않는다. CLI16,384, API banner16,384, engine digest8,192,
-worker iteration8,192, canary E18 iteration12,544와 ITL69ms를 시간순으로 제시한다. 독자는 value divergence W3와
-performance rollback gate를 별 사건으로 표시해야 한다. “옵션이 무시됐다” 또는 “16,384가 나쁘다” 한 문장만 쓰면
-두 인과를 섞은 것이다.
-
-영구 artifact는 provenance/write table, normalization table, owner-generation propagation, consumer/state diff,
-threshold fixture와 rollback graph 여섯 장이다. 20개 카드는 이 동일한 열을 사용하므로 서로 검색하고 비교할 수
-있지만 option별 predicate와 lifetime은 그대로 보존한다. 공통 template가 개별 의미를 지우는 lowest-common-denominator가
-되지 않게 한다.
-
-마지막 terminal assertion은 `requested==effective`가 아니다. Requested source와 precedence가 의도대로 해석되고,
-effective value가 모든 required owners에 일관되며, consumer branch와 side effect가 예측 가능하고, SLO에 맞지 않을
-때 old/new state를 섞지 않고 원복할 수 있어야 한다. EFF-74는 이 네 조건을 모두 검산한 뒤 끝난다.
-
-다음 release의 smoke test도 requested 문자열 확인으로 끝내지 않는다. Conflict fixture, worker effective digest와
-threshold request의 state mutation을 함께 재실행하고, rollback generation의 allocation residue가 0인지 확인한다.
-
-## 74.10 회고: 옵션을 바꾼다는 것은 상태 기계를 바꾼다는 뜻이다
-
-### 74.10.1 독자가 이제 할 수 있어야 하는 일
-
-옵션은 문자열에서 시작하지만 문자열로 끝나지 않는다. Parser가 만든 값은 정규화와 상속을 지나 owner가 있는 generation이
-되고, consumer predicate가 class·buffer·batch·representation을 바꾼다. 같은 effective policy도 request shape에서 다른
-method로 dispatch될 수 있다. 따라서 문제를 만났을 때 “설정이 먹었나” 대신 “어느 generation을 누가 읽었고 어떤 state
-invariant가 달라졌는가”라고 묻는다.
-
-여덟 drill은 서로 다른 표면 아래 같은 작업을 보여 주었다. Scheduler budget은 batch token 수와 activation shape를,
-graph sizes는 static reservation과 replay key를, attention은 metadata·workspace와 operator를, KV 설정은 page/address와
-reuse 수명을 바꾼다. Connector는 export/import/commit protocol을, quantization은 module·packed weight·scale과 kernel을,
-adapter/grammar는 admission·buffer·logits mutation을, 관측 설정은 producer·cardinality·export cost를 바꾼다.
-
-### 74.10.2 실무에서 지켜야 할 최소 규율
-
-항상 provenance를 먼저 적고, config dump보다 consumer를 믿되 consumer read만으로 branch 변경을 단정하지 않는다.
-대표 fixture는 option threshold를 건드리게 만들고, expected state diff와 metric unit을 실행 전에 적는다. 성능 하나만 보지
-말고 capacity, correctness, fairness와 lifecycle side effect를 함께 본다. Construction-time state를 바꾸는 rollback에는
-drain·rebuild·release와 generation 합류가 필요하다.
-
-무엇보다 모르는 edge를 숨기지 않는다. 마지막 확인 anchor와 첫 미확인 edge는 실패 기록이 아니라 다음 디깅을 빠르게
-만드는 자산이다. 이름과 line은 release마다 바뀌지만 provenance→predicate→mutation→invariant→observation이라는 좌표는
-비교 가능한 상태로 남는다.
-
-### 74.10.3 75장으로 넘길 비교 좌표
-
-이제 한 revision 안의 semantic trace가 닫혔다. 다음 장에서는 old/new release에서 함수 이름 diff를 세는 대신 이 anchor가
-이동했는지 본다. Default precedence가 바뀌었는가, normalization이 새 값을 만들었는가, consumer가 다른 owner로
-이동했는가, state representation과 ABI가 달라졌는가, 같은 fixture의 signature가 유지되는가를 비교한다.
-
-74장의 제출물은 option catalog가 아니다. 여덟 completed card, O74 incident chain, 수치 경계와 no-op 조건, falsifier,
-rollback proof, 고정 source span을 가진 trace dossier다. 이것이 있으면 release diff는 무작정 전체 repository를 읽는 일이
-아니라 의미 좌표가 끊어진 첫 지점을 찾는 작업이 된다.
-
-다만 정적 consumer 증거는 runtime에서 그 branch가 선택됐음을 자동으로 증명하지 않는다. 독자는 실제 binary revision,
-effective config generation, selector 입력·결과, state snapshot, dispatched operator와 completion, 동일 cohort의 metric을
-추가로 수집해야 한다. 정적 감사는 무엇을 관측해야 하는지와 어떤 설명이 불가능한지를 정하고, 런타임 증거는 해당 요청이
-그 경로를 실제 통과했음을 확정한다. 두 증거를 같은 request·step·process generation으로 join할 때만 “옵션이 효과를
-냈다”는 결론을 승인한다.
-
-## 74.11 참고 변형 1·2: scheduler budget와 CUDA graph
-
-### 74.11.1 `max_num_batched_tokens`의 완성 trace
-
-Requested 값은 CLI 또는 programmatic config에서 들어와 scheduler config의 정수로 정규화된다. Validation은 양수와 model
-length 관계를 검사하며, effective owner는 engine이 생성한 scheduler generation이다. Runtime consumer는 남은 budget을
-요청에 배분하고 chunked prefill이 허용되면 긴 prompt를 step 경계에서 자른다. Mutation은 모델 weight가 아니라
-`scheduled_req_ids`, 요청별 `num_scheduled_tokens`, encoder budget과 common-prefix 관련 metadata다.
-
-Concrete card는 다음과 같다. `requested=8192`, backlog의 runnable total은 12,288, decode reserve를 포함한 실제 소비가
-8,192라면 다음 step으로 4,096 이상이 넘어간다. `requested=16384`에서는 다른 constraint가 없다면 한 step에 모두 들어갈
-수 있다. Expected signature는 첫 설정의 chunk continuation과 더 작은 runner M, 두 번째 설정의 큰 M과 높은 activation
-peak다. No-op 조건은 runnable total이 8,192 이하이거나 model/device constraint가 더 작은 상한을 부과하는 경우다.
-Falsifier는 config generation에 8,192가 남아 있는데 scheduler output 합이 지속적으로 이를 초과하고 speculative token 등
-분모 차이로도 설명되지 않는 경우다.
-
-Side effect는 throughput 하나가 아니다. 큰 budget은 긴 prefill 효율을 높일 수 있지만 decode 요청의 step duration을 늘려
-ITL tail을 악화할 수 있다. 작은 budget은 memory peak를 줄이지만 prompt completion까지 더 많은 scheduling round를
-요구한다. Rollback에는 scheduler/worker가 동일 generation을 보도록 drain 후 재시작하거나 구현이 지원하는 명시적 config
-교체 절차가 필요하다. 한 process의 Python field만 수정해서는 worker와 graph shape가 갈라질 수 있다.
-
-이 trace를 실무 표로 쓰면 다음처럼 된다. Input predicate는 `remaining_budget`, request priority, remaining prompt tokens, chunking 허용 여부와 encoder budget이다. Selected branch는 `schedule whole`, `schedule chunk`, `defer`, `preempt` 중 하나다. Mutation은 request 진행 위치와 이번 step token 수이고 lifetime은 한 scheduling step이지만, preemption과 cache allocation은 다음 step에도 흔적을 남긴다. Downstream consumer는 runner의 input preparation과 KV slot allocation이다.
-
-그래서 `num_scheduled_tokens`만 보고 끝내지 않고 `input_ids/positions` 행 수, slot 수와 model forward token count가 같은 단위를 가지는지 검산한다.
-
-Speculative decoding이 있으면 단위가 더 까다롭다. Scheduled token에 draft token, accepted token 또는 bonus token이
-어디까지 포함되는지 코드의 field 정의를 읽는다. Prompt와 decode token을 합산한 metric을 prompt-only budget과 직접
-비교하면 “상한 초과”라는 거짓 경보가 난다. Multimodal encoder input도 별 budget을 가질 수 있다. 따라서 card의 숫자에는
-`unit=logical model input tokens per scheduler step`, `includes=...`, `excludes=...`를 붙인다. 단위를 설명하지 못하면
-falsifier를 실행할 준비가 안 된 것이다.
-
-Fairness side effect는 평균 queue time으로 보이지 않을 수 있다. 긴 prompt cohort와 짧은 decode cohort를 분리하고 각
-cohort의 wait p50/p99, service share와 starvation window를 본다. 큰 budget에서 전체 throughput이 10% 올라도 interactive
-decode p99가 두 배라면 deployment objective에 따라 실패다. 작은 budget으로 rollback했을 때 cache block과 graph key가
-즉시 이전 분포로 돌아오지 않을 수 있으므로 warmup window를 분리한다. Rollback 직후 수치를 steady-state와 섞지 않는다.
-
-### 74.11.2 graph option은 capture 목록과 replay 적합성을 바꾼다
-
-CUDA graph option의 consumer는 `torch.cuda.graph` 문자열을 만나는 곳이 아니다. Engine config가 graph mode와 capture
-sizes를 정규화하고 runner가 size별 input buffer와 graph object를 만든 뒤, request-time batch가 capture key에 맞는지
-검사하는 경로다.
-
-vLLM의 [CUDA graph wrapper와 capture options](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/compilation/cuda_graph.py#L128-L180)와 SGLang의
-[`BaseCudaGraphRunner` 초기화·bucket contract](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/model_executor/runner/base_cuda_graph_runner.py#L105-L160)는
-왜 startup 설정과 request replay가 다른 generation인지 보여 준다.
-
-Base class 자체가 모든 replay를 구현한다고 읽지 않고,
-subclass가 input을 준비하고 실제 backend를 호출하는 지점까지 내려간다.
-
-`capture_sizes=[1,2,4,8]`에서 batch 5가 8 bucket으로 padding된다면 static row의 3/8, 즉 37.5%는 유효 request가 아니다.
-이것은 연산 전체가 37.5% 낭비된다는 등식은 아니지만 shape 고정 비용과 metadata padding을 찾을 출발점이다. Size 6을
-추가하면 padding은 1/6, 약 16.7%로 줄 수 있지만 graph object와 private allocation 하나가 더 상주한다. Completed trace는
-`requested sizes → sorted/validated sizes → runner graph table → padded batch/key → replay 또는 eager → graph hit·fallback·
-startup memory`를 모두 가진다.
-
-Graph trace에는 pointer stability도 들어간다. Replay는 단지 shape가 같다고 성립하지 않는다. Capture 때 참조한 static
-input/output buffer와 workspace address, stream·collective ordering 같은 조건을 runtime이 지켜야 한다. Runner가 dynamic
-tensor를 static buffer로 copy하는지, input pointer 자체를 등록하는지에 따라 option 변경의 수명이 달라진다. Capture
-size 목록을 live로 바꿔 table만 갱신하면 옛 graph가 새 buffer를 가리킨다는 보장이 없다. 따라서 rollback proof에는
-graph object 폐기뿐 아니라 private pool과 static buffer release, recapture 완료 후 traffic 합류가 포함된다.
-
-Batch size도 capture key 전체가 아닐 수 있다. Decode token 수, encoder input, LoRA slot, speculative mode, uniform decode
-여부와 attention metadata가 key 또는 replay guard에 참여할 수 있다. “batch 8 graph가 존재한다”는 관측과 “이 batch 8
-request가 replay됐다”는 관측을 분리한다. Key lookup 직전의 effective tuple과 replay 직후 counter를 같은 step ID로
-join한다. Eager fallback이 정상 safety path라면 경고 하나가 없어도 된다. 그 경우 fallback reason counter 또는 trace
-attribute를 보강하되 hot path cardinality를 통제한다.
-
-Startup 비용도 수치 dossier에 넣는다. Capture bucket이 8개에서 16개로 늘어 startup 시간이 40초에서 70초가 됐다면
-추가 bucket당 3.75초라는 단순 평균은 비교용 관측일 뿐 예측식이 아니다. 큰 bucket일수록 workspace와 compile 시간이
-비선형이고 첫 capture가 library initialization을 부담한다. Bucket별 capture duration, cumulative memory와 실패 bucket을
-기록해야 어느 크기를 제거할지 판단할 수 있다. Capture 실패 뒤 부분적으로 생성된 graph가 남는지도 cleanup path에서
-확인한다.
+위 예시의 숫자와 우선순위는 대상 진입점의 실제 병합 코드로 반드시 다시 확인해야 한다. 서식이 사실을 대신해 주지는 않는다. 특히 `requires_restart` 항목은 엔진이 세대 안전 동적 갱신을 지원한다면 `false`가 될 수 있으며, 그때는 갱신 장벽과 전 워커 확인 응답을 롤백 증명에 넣는다.
+
+여덟 가지 옵션 부류를 카드로 정리할 때 모든 카드의 분량을 기계적으로 맞출 필요는 없지만, 각 부류의 고유 위험을 하나 이상 반드시 닫아야 한다. 스케줄러는 공정성과 토큰 단위를, 그래프는 포인터·키 수명을, 어텐션은 단계별 선택기와 텐서 표현을, 캐시는 키 출처와 축출을, 커넥터는 분산 규약 확정을, 양자화는 패킹 로더와 런타임 폴백을, 어댑터·문법은 슬롯·상태 정합성을, 관측성은 시계열 가짓수와 수집 수락률을 닫는다.
+
+검토 짝(review pair)은 제출된 카드를 맨 아래에서 위로 거꾸로 읽는다. 지표 흔적에서 출발해 어느 상태 변경이 그 흔적을 만들었고, 어느 소비자 조건식이 그 변경을 골랐으며, 유효값이 어느 출처에서 왔는지 되짚어 올라간다. 순방향 추적과 역방향 추적이 정확히 같은 기준점에서 만나지 않으면 결합이 약한 카드다. 특히 대시보드 라벨은 요청값을 읽고 연산자 추적은 유효 메서드를 읽었던 `O74` 같은 사건은 이 역방향 검토 한 번으로 즉시 정체가 드러난다.
+
+제출물에는 변경 전·후의 유효값과 소비자 증거를 반드시 같은 행에 나란히 놓는다. 그래서 `(요청 출처, 유효 소유자·값, 조건식 입력, 선택 분기, 상태 변경 ID, 관측 흔적)` 여섯 항목을 하나의 비교 키로 묶고 구버전·신버전에서 처음으로 값이 갈라지는 열을 최초 의미 분기로 찍는다. 두 시간 종료 시 검토자가 던지는 핵심 질문은 단 하나다. **"옵션 이름 문자열을 손으로 가리고 이 카드만 읽어도 내부의 어떤 상태가 왜 달라졌는지 단번에 알 수 있는가?"** 대답이 '아니오'라면 도움말 문구를 더 복사해 붙이지 말고 빠진 연결선을 찾는다. 운영 배포 승인용 산출물에는 정합성 불일치 1건, 메모리 여유 임계치, `TTFT/ITL p99` 회귀율, 대기열 기아 시간, 수집 유실률 같은 수치화된 롤백 방아쇠와 배출·재구성 대상을 미리 연결해 두어, 일회성 디버깅 메모가 다음 75장 릴리스 비교의 회귀 시험 자산으로 그대로 이어지게 만든다.
+
+### 74.7.3 의미 기준점(semantic anchor)의 합격 기준
+
+합격 기준점 하나는 `(입력 세대, 소비자 조건식, 상태 변경, 하류 불변식, 관측 흔적)` 다섯 요소를 빠짐없이 가진다. 깃허브 함수 링크 한 줄만 달랑 있으면 불합격이고, 반대로 사소한 보조 함수를 수십 개씩 긁어모을 필요도 없다. 스케줄러 예산 기준점이라면 해석기 보조 함수 열 개보다 예산 차감 분기·스케줄러 출력 필드·지표 단위 세 곳이 핵심이고, 어텐션 기준점이라면 등록부 전체보다 단계별 선택기·메타데이터 표현·연산자 호출 세 곳이 핵심이다.
+
+## 74.8 O74 사건 종결: X·Y·Z는 애초에 모순이 아니었는가
+
+### 74.8.1 첫 번째 어긋남은 백엔드 버그가 아니라 세대와 이름표의 층위 차이였다
+
+`O74` 원장을 한 칸씩 채우자 수수께끼가 풀렸다. 기동 로그의 `X`는 서버 전체에 요청된 전역 정책을 출력한 값이었고, 프리필 추적의 `Y`와 디코드 추적의 `Z`는 요청마다 실제로 선택된 하위 실행 메서드 이름표였다. 서로 다른 층위의 값을 나란히 놓고 비교했으니 `X·Y·Z`가 함께 찍혔다는 사실만으로 옵션 무시를 주장할 수 없었던 것이다. 전역 정책은 두 단계의 후보 집합에 정상 전달됐고, 긴 문맥 프리필은 마스크·배치 지원 조건 때문에 `Y`를, 페이지 단위 단일 토큰 디코드는 `Z`를 골랐다는 검증 가능한 인과 사슬이 세워진다.
+
+이 사슬을 뒷받침하는 증거는 전역→단계별 상속 대입문, 각 선택기의 후보 탈락 사유, 선택된 백엔드 객체, 실제 연산자 흔적이다. 만약 강제 지정 `X`의 계약이 폴백을 절대 금지하는 규칙이었다면 이 경로는 거부됐어야 하므로 우선순위 오류를 찾아야 하고, 반대로 `X`가 상위 계열 정책이고 `Y·Z`가 그 안의 세부 메서드라면 대시보드의 이름표 어휘를 고쳐 `요청된 정책`과 `실행된 메서드`를 별도 필드로 분리해야 한다.
+
+사건 시간선을 다시 복원하면 이렇다. 배포 세대 `G17`이 `X`를 요청해 해석기와 전역 설정에 담았다. 워커 초기화 과정에서 단계별 덮어쓰기와 모델 메타데이터가 합쳐져 프리필·디코드 선택기 입력을 만들었다. 첫 긴 문맥 요청 `R1`의 프리필 스텝 `S0` 단계는 질의 길이와 마스크 배치 조건으로 메서드 `Y`를 골랐고, 뒤이은 디코드 스텝 `S1` 단계는 페이지 KV와 단일 토큰 조건으로 `Z`를 골랐다. 기동 로그는 `G17` 전역 필드를, 프로파일러 라벨은 `S0/S1` 메서드를 읽었으므로 세 값은 동시에 모두 참일 수 있다.
+
+반증 순서도 앞단부터 한 계단씩 밟는다. 첫째는 전역값이 단계별 설정으로 복사되는 대입문(복사 안 됐거나 덮어써졌으면 우선순위 문제), 둘째는 선택기 입력 메타데이터(모양·자료형·KV 배치가 예상과 다르면 메타데이터 조립 문제), 셋째는 선택된 클래스와 실제 연산자(`Y`를 반환했는데 `Z` 연산자가 돌면 래퍼 내부 분기나 추적 결합 문제), 넷째는 완료와 사용자 체감 `TTFT`(연산자는 안 느려졌는데 `TTFT`만 악화했으면 스케줄러·캐시·대기열로 원인 축 이동)다. 각 관측은 사슬의 딱 한 연결선만 검증하므로 증거 표에 `연결선 · 예상 · 실측 · 반증 대상 · 다음 분기`를 적어 한 관측으로 전체 사슬을 초록색으로 칠하지 않는다.
+
+### 74.8.2 긴 문맥 TTFT 악화와 그래프 재생률 하락을 성급히 한 원인으로 묶지 않는다
+
+긴 문맥 요청은 덩치 큰 프리필 토큰 모양을 만들어 `Y` 작업 공간을 쓰는 동시에 스케줄러 예산 변화나 단계별 메타데이터 때문에 기존 그래프 갈무리 키 밖으로 벗어날 수 있다. 예를 들어 기준선 긴 문맥 집단 `1,000건`의 `TTFT p50/p99`가 `1.8 / 4.5초`에서 변경 후 `2.0 / 7.2초`로 나빠지고 그래프 재생 적중률이 `90%`에서 `55%`로 떨어졌다고 하자. 이 두 숫자만 보고 곧장 그래프가 범인이라 선언해서는 안 된다. 변경 구간에 더 긴 프롬프트가 많이 들어왔다면 부하 쏠림 하나만으로도 두 지표가 나란히 나빠질 수 있기 때문이다.
+
+반드시 조건을 똑같이 맞춘 모의 시험 위에서 **`백엔드 정책(구/신) × 그래프 갈무리 범위(구/신)`의 `2×2` 교차 집단**을 돌려 해석한다.
+- `백엔드 신 + 그래프 구` 칸에서만 느려지고 `그래프 신`이 이를 회복시키면 → 새 `Y` 표현 방식에 대한 갈무리 범위가 부족했다는 가설이 뒷받침된다(이때는 `X`를 버리지 않고 갈무리 키를 보강하거나 긴 프리필만 즉시 실행으로 분리 라우팅한다).
+- `백엔드 구` 두 칸은 똑같은데 `백엔드 신` 두 칸이 모두 느리면 → `Y` 커널이나 작업 공간 자체가 주원인이다(백엔드 정책을 이전 세대로 돌리고 관련 그래프를 폐기·재갈무리한다).
+- `그래프 신`이 기존 `백엔드 구`까지 악화시키면 → 넓어진 갈무리 집합 자체의 기동·정적 메모리 압박을 살핀다.
+
+교차작용을 확인하지 않고 두 옵션을 한꺼번에 롤백해 버리면 어느 기준점이 진짜 문제였는지 영원히 알 수 없게 된다.
+
+### 74.8.3 종료 조건과 남은 불확실성의 정직한 기록
+
+`O74`는 ① `X`의 출처·병합 우선순위 고정 소스 확인, ② 프리필·디코드 소비자가 읽은 세대와 값 확인, ③ `Y·Z` 선택 조건식과 탈락 후보 설명, ④ 메타데이터와 연산자 흔적 일치, ⑤ 동일 집단에서 `TTFT`/재생률 변화 재현 및 경쟁 가설 1개 이상 반증, ⑥ 롤백 후 객체·그래프·지표 세대 원상 복귀 여섯 조건이 모두 참일 때 닫힌다. 종료 기록철에는 막연한 "원인 한 줄" 대신 `전역 정책 X 유지 → 긴 프리필 모양이 Y 메서드 선택 → Y 메타데이터 키가 기존 갈무리 집합과 불일치 → 즉시 실행 폴백 증가 → 동일 조건 긴 문맥 집단 TTFT 꼬리 증가`처럼 모든 화살표에 소스 기준점과 실측이 붙은 가장 짧은 인과 사슬을 적는다(한 화살표라도 미확인이면 '유력 원인'으로 낮추고 종결하지 않는다).
+
+수정 뒤에는 재생률이 돌아왔더라도 정적 메모리가 늘어 `OOM` 여유분이 깎이지 않았는지, 짧은 디코드 `ITL`과 고객사 공정성이 유지되는지, 로짓 카나리가 허용 오차 안인지, 기동 시간이 배포 목표를 넘지 않는지 최소 두 번의 안정 시간 창에서 점검한다. 만약 재생률 카운터의 분모가 배치가 아니라 토큰 수여서 예상 비율과 달랐다면 옵션이 아닌 관측 정의를 고치고, 반대로 흔적은 맞는데 정합성 카나리가 틀어졌다면 70장의 최초 오답 추적 절차로 넘긴다. 아울러 이 장에서는 실제 서버와 GPU를 구동하지 않았으므로 본문 수치는 계산과 판정법 예시임을 명시하며, 독자는 자신의 고정 바이너리와 부하에서 런타임 관측 칸을 채워 72장 기록철 기준을 통과한 뒤에야 사건을 닫는다. 순방향과 역방향 검토가 정확히 같은 상태 변경에서 만날 때 비로소 "옵션이 무시됐다"는 첫 인상이 단단한 인과 사슬로 대체된다.
+
+## 74.9 EFF-74 두 시간 완주본: 요청한 16,384가 8,192로 반토막 난 두 시간
+
+배포 사건 `EFF-74`는 vLLM 엔진 `V17`과 SGLang 카나리 `S17`에 "한 단계 토큰 예산 `16,384`"를 요청하면서 시작됐다. 배포 명세서와 기동 배너에는 분명히 `16,384`가 찍혔다. 그러나 긴 프리필 모의 요청은 계속 `8,192`에서 조각났고 배정 토큰 히스토그램의 상한선도 `8,192`에 못 박혀 있었다. 운영자는 스케줄러가 CLI 옵션을 무시한다고 단정했지만, 요청 문자열과 워커가 실제로 소비한 유효 필드 사이에는 여러 번의 덮어쓰기가 숨어 있었다.
+
+대표 추적 카드는 여섯 행—① 해석기(철자·별칭·저장 변수·기본값), ② 우선순위(CLI·설정 파일·환경·프로그래밍 생성자·플랫폼 기본값의 쓰기 순서), ③ 정규화(검증·파생 상한·단계별 상속), ④ 소유권(엔진·워커 세대), ⑤ 소비자(스케줄러 분기와 하류 할당·실행기 입력), ⑥ 관측 흔적(상태·커널·지표 변화)—으로 고정하고 120분 시계를 켠다.
+
+**0–10분**: 실제 프로세스 `argv`와 배포 렌더링 설정을 떠낸다. 운영자가 본 명세서에는 `--max-num-batched-tokens 16384`가 있었지만, 컨테이너 진입점 래퍼가 CLI를 해석한 직후 고객사 프로필 JSON 파일을 읽어 파이썬 `SchedulerConfig` 생성자에 프로그래밍 인자로 넘기고 있었다. 그 프로필 파일 안에 이전 세대 값인 `max_num_batched_tokens: 8192`가 명시되어 있었던 것이다! 기동 배너는 병합 전의 해석기 이름공간을 찍었을 뿐이므로 배너 문자열과 소비자 객체를 같은 세대로 착각해서는 안 된다.
+
+**10–20분**: 출처 원장에 쓰기 순번(`W1–W5`)을 매긴다. `W1 컴파일 기본값` → `W2 CLI 해석 = 16,384` → `W3 프로필 적재 = 8,192` → `W4 플랫폼 정규화` → `W5 워커 역직렬화` 순서다. `EFF-74`에서 값이 처음으로 갈라진 지점은 정확히 **`W3`**다. `W4`가 하드웨어 한계 때문에 `16,384`를 깎은 것도 아니고 `W5`도 `8,192`를 그대로 넘겨받았을 뿐이므로 "스케줄러가 런타임에 줄였다"는 초기 가설은 이 표에서 즉시 반증된다.
+
+**20–30분**: 프로필 덮어쓰기가 의도된 우선순위 규약인지 구현 버그인지 병합 코드를 읽는다. 범용 병합 로직이 명시적 CLI 값을 먼저 쓴 뒤 프로필 값을 무조건 덮어썼다면 명시성 소실 버그이고, API 계약 자체가 프로그래밍 생성자 인자를 최상위로 정의했다면 엔진은 설계대로 돌았고 두 출처를 동시에 밀어 넣은 배포 래퍼가 운영 오류를 낸 것이다. 코드를 고칠 주인을 정하려면 이 구분이 필수다.
+
+**30–40분**: 정규화 카드에서 vLLM의 스케줄러 설정 소유자와 SGLang의 대응 예산 필드를 각각 독립적으로 추적한다(옵션 이름이 비슷하다고 같은 해석기나 우선순위를 가정하지 않으며 인코더·추측 토큰 예약분 포함 단위를 명시한다). 흥미롭게도 `S17` 카나리에서는 CLI `16,384`가 그대로 유효값이 되었고 `V17`만 `8,192`였는데, 이는 "SGLang이 옵션을 더 잘 지킨다"는 제품 결론이 아니라 단지 `S17` 배포 래퍼에 프로필 병합 단계가 없었기 때문이었다. 엔진 구현과 배포 구성을 분리해야 하는 이유다.
+
+**40–50분**: 소유 세대 표에 앞단 API 프로세스 `A17`, 엔진 코어 `E17`, 워커 `W17-0..7`을 펼친다. `A17`의 덤프에는 해석기 값 `16,384`가 남았고 `E17`이 직렬화한 `SchedulerConfig`와 워커들은 모두 `8,192`였다. 한 파드 안에서 두 숫자가 동시에 참이므로 프로세스와 객체 세대를 적지 않은 `유효 설정 로그`는 오히려 혼란만 키운다.
+
+**50–65분**: 진짜 소비자를 검증한다. 대기 물량으로 `12,288` 토큰 프리필과 `256` 토큰 디코드를 넣어 `8,192`와 `16,384`가 반드시 다른 분기를 타게 만든다. `900`번 반복 단계에서 `W17` 스케줄러는 프리필 `7,936`과 디코드 `256`을 골라 합계 `8,192`를 채우고 남은 프리필 `4,352`를 다음 스텝으로 넘겼다. 만약 `16,384` 경로였다면 `12,288 + 256 = 12,544` 토큰이 한 스텝에 모두 담겼을 것이다. 실제 상태 변경이 유효값 `8,192`를 역으로 증명했다.
+
+**65–75분**: 하류 할당과 실행기 모양, 지표 흔적을 잇는다. `8,192` 경로는 `8,192` 토큰 슬롯과 두 번째 프리필 이어하기를 만들고, 배정 토큰 히스토그램 최빈값 `8,192`·조각 이어하기 횟수·스텝 시간·디코드 `ITL`·최대 메모리·선점 지표가 한 묶음으로 소비자 경로를 닫는다.
+
+**75–85분**: 다섯 가지 경쟁 가설을 차례로 반증해 지운다. ① 모델 최대 길이 제한 가설(모델 한도는 `32k`이고 총입력은 `12,544`라 기각), ② 빈 KV 블록 부족 가설(충분한 블록과 무선점 시험에서도 동일 경계라 기각), ③ 그래프 갈무리 최대치 가설(즉시 실행 강제 모드에서도 스케줄러가 `8,192`에서 자르므로 기각), ④ 히스토그램 구간 착시 가설(원시 상태와 실행기 행 수가 실제 `8,192`라 기각), ⑤ 입력 요청 자체가 `8,192`뿐이었다는 가설(남은 토큰 `4,352`로 기각). 결국 `W3` 프로필 덮어쓰기만 유일한 최초 분기로 남는다.
+
+**85–95분**: 수정 카나리 `E18`에서는 제품 규약에 맞춰 명시적 CLI가 있을 때 프로필 해당 필드를 기본값 기여분으로만 다루고 충돌 로그를 남기게 고쳐 `E18 / W18` 유효값을 `16,384`로 만든다. `901`번 반복에서 똑같은 대기 물량의 배정 합계는 `12,544`, 이어하기는 `0회`가 되었고 긴 프리필 `TTFT`는 `1.8초 → 1.2초`로 줄었다. 그러나 최대 메모리가 `1.42 GiB` 늘고 스텝 시간이 `41 ms → 58 ms`로 길어지면서 동승 디코드 `ITL p99`가 `52 ms → 69 ms`로 악화했다. 옵션이 정확히 작동했다는 사실과 운영 목표에 유리하다는 판단은 별개다.
+
+**95–105분**: 사전 롤백 기준선이 디코드 `ITL p99 65 ms`, 메모리 여유 `8%`, 선점률 `1%`였으므로 `69 ms`가 나온 카나리의 운영 확대를 중단하고 검증된 `8,192` 정책으로 돌아간다. 이때 이를 '우선순위 버그 수정 실패'로 기록하지 않고 정합성 수리와 정책 선택을 분리한다. 롤백 세대 `E19`는 `E18` 요청을 모두 비워 내고 워커들을 재시작해 `E18` 시절의 큰 버퍼와 그래프 키를 모두 회수한 뒤 배너·엔진 덤프·워커 해시·반복 상태가 모두 `8,192`로 일치함을 확인한다.
+
+**105–120분**: 기동 기록에 출처별 요청값·승리 쓰기 순번·정규화 사유 열거형(`explicit`, `default`, `alias-mapped`, `profile-overwrite`, `capability-cap`, `phase-inherited`, `compatibility-fallback`, `rejected`)·소유 세대 해시를 비밀값 노출 없이 남기고 네 문장(① `W2` CLI `16,384`를 `W3` 프로필 `8,192`가 덮어씀, ② `W17` 소비자 조각 확인 및 경쟁 가설 반증, ③ 수정본 `E18` 작동 확인 후 `ITL` 한계선 초과, ④ `E19` 명시적 `8,192`로 전 세대·할당 정리 및 기준선 회복)으로 종결한다.
+
+이 규율은 실무 대표 옵션 카드 20장을 만들 때도 똑같이 적용된다. 초기화·스케줄러·단계 선택기·요청 보호문·관측성 다섯 수명을 고루 덮고(별칭 두 개를 두 카드로 세지 않고 한 카드에 묶음), 문턱 양쪽을 모두 지나는 모의 요청, 출처 우선순위 회귀표(미지원 출처는 `N/A`로 표기), 부모·코어·텐서 병렬 워커 전파 해시 일치, 소유자별 메모리 증감, 커널 분기 튜플, 무효과 조건, 수명별 롤백 집합을 빠짐없이 담는다. 특히 충돌 수정 커밋과 `8,192` 정책 선택 커밋을 분리해 버그 재도입을 막고, `16,384`는 '버려진 틀린 값'이 아니라 '정합성은 통과했으나 현재 대화형 디코드 목표에는 맞지 않는 검증된 후보(향후 프리필 전용 풀 등에서 재검토 가능)'로 남긴다. 순차 업그레이드 도중 `E17(8,192)`과 `E18(16,384)`이 공존해 생기는 쌍봉 분포 착시와 충돌 즉시 거부(`fail-fast`)의 가용성 위험까지 카나리에서 점검하면, 마침내 옵션 문자열은 추측이 아닌 검증 가능한 실행 계약이 된다.
+
+## 74.10 회고: 옵션을 바꾼다는 것은 곧 내부 상태 기계를 바꾼다는 뜻이다
+
+### 74.10.1 이 장을 읽은 독자가 이제 해낼 수 있는 일
+
+옵션은 명령줄의 짧은 문자열에서 출발하지만 결코 문자열로 끝나지 않는다. 해석기가 읽어들인 값은 보정·정규화와 단계별 상속을 거쳐 명확한 소유자를 가진 실행 세대가 되고, 소비자 조건식이 클래스·버퍼·배치·텐서 표현을 실제로 바꾸어 놓는다. 똑같은 유효 정책 아래에서도 매 순간 들어오는 요청 모양에 따라 서로 다른 메서드로 분기될 수 있다. 그러므로 현장에서 이상 현상을 만났을 때 "내가 넣은 설정이 먹혔나?"라고 막연히 묻는 대신, **"어느 세대의 값을 누가 읽었고 그 결과 어떤 상태 불변식이 달라졌는가?"**라고 정확히 묻게 된다.
+
+여덟 가지 실전 변형 훈련은 서로 다른 겉모습 아래 똑같은 작업을 보여 준다. 스케줄러 예산은 배치 토큰 수와 활성화 모양을, 그래프 크기는 정적 예약과 재생 키를, 어텐션은 메타데이터·작업 공간과 연산자를, KV 설정은 페이지·주소와 재사용 수명을 바꾼다. 커넥터는 송출·반입·확정 규약을, 양자화는 모듈·패킹 가중치·스케일과 커널을, 어댑터·문법은 입장·버퍼·로짓 마스킹을, 관측성 설정은 생산자·시계열 가짓수·수집 내보내기 비용을 바꾼다.
+
+### 74.10.2 실무에서 반드시 지켜야 할 최소 규율
+
+언제나 값의 출처부터 먼저 적고, 시작 설정 덤프보다 실제 소비자 코드를 믿되 소비자가 값을 한 번 읽었다는 사실만으로 분기가 바뀌었다고 단정하지 않는다. 대표 모의 요청은 반드시 옵션의 문턱값을 실제로 밟고 지나가게 설계하고, 실행 전에 예상되는 상태 차이와 지표 단위를 먼저 적어 둔다. 속도 숫자 하나만 보지 말고 메모리 용량, 정합성, 공정성, 자원 수명 부작용을 한 묶음으로 살피며, 초기화 시점 상태를 건드리는 롤백에는 배출·재구성·해제와 세대 합류 절차를 빠짐없이 붙인다.
+
+무엇보다 아직 확인하지 못한 연결선을 추측으로 덮지 않는다. '마지막으로 확인한 기준점'과 '첫 번째 미확인 연결선'을 또렷이 남기는 정직함은 실패 기록이 아니라 다음 동료를 가장 빠르게 목표 지점으로 안내하는 자산이다. 함수 이름과 줄 번호는 버전이 오를 때마다 바뀌어도 **`출처 → 조건식 → 상태 변경 → 불변식 → 관측 흔적`**이라는 다섯 좌표는 비교 가능한 상태로 남는다.
+
+### 74.10.3 다음 75장(릴리스 비교)으로 넘기는 비교 좌표
+
+이제 단일 리비전 안에서의 의미 추적이 닫혔다. 다음 75장에서는 구버전과 신버전 사이에서 바뀐 함수 이름 개수를 세는 대신 이 다섯 기준점이 어디로 옮겨 갔는지를 본다. 기본 우선순위가 바뀌었는가, 정규화가 새 값을 만들었는가, 소비자가 다른 소유자로 이동했는가, 상태 표현과 바이너리 인터페이스(`ABI`)가 달라졌는가, 똑같은 모의 요청의 관측 흔적이 유지되는가를 비교하면 무작정 저장소 전체를 읽는 대신 의미 좌표가 끊어진 첫 지점을 곧바로 짚어낼 수 있다. 다만 정적 소비자 증거는 런타임 선택을 자동으로 증명하지 않으므로, 반드시 실제 바이너리 리비전·유효 설정 세대·선택기 입출력·상태 스냅샷·실행 연산자·동일 집단 지표를 같은 요청·단계·프로세스 세대로 결합했을 때만 "옵션이 효과를 냈다"는 결론을 최종 승인한다.
+
+## 74.11 참고 변형 1·2: 스케줄러 토큰 예산과 CUDA 그래프
+
+### 74.11.1 `max_num_batched_tokens`의 완성 추적 카드
+
+요청값은 CLI 또는 프로그래밍 설정에서 들어와 스케줄러 설정의 정수로 정규화된다. 유효성 검증은 양수 여부와 모델 최대 길이 관계를 검사하며 유효 소유자는 엔진이 생성한 스케줄러 세대다. 런타임 소비자는 남은 예산을 실행 가능한 요청들에 배분하고 조각 프리필이 허용되면 긴 프롬프트를 스텝 경계에서 자른다. 이때 바뀌는 상태는 모델 가중치가 아니라 `scheduled_req_ids`, 요청별 `num_scheduled_tokens`, 인코더 예산, 공통 접두사 메타데이터다.
+
+구체적인 카드로 적어 보자. 요청값이 `8,192`이고 실행 가능 대기 총량이 `12,288` 토큰이면 디코드 예약분을 포함한 이번 스텝 소비가 `8,192`에서 잘려 다음 스텝으로 `4,096` 토큰 이상이 넘어간다. 요청값이 `16,384`라면 다른 제약이 없을 때 한 스텝에 모두 들어간다. 예상 흔적은 첫 설정의 조각 이어하기와 작은 실행기 행 수 `M`, 두 번째 설정의 큰 `M`과 높은 활성화 메모리 최고치다. 무효과 조건은 대기 총량이 `8,192` 이하이거나 모델·장치 제약이 더 작은 상한을 먼저 부과하는 경우이며, 반증 조건은 설정 세대에 `8,192`가 남아 있는데 배정 합계가 단위 차이를 감안하고도 지속적으로 이를 넘어서는 경우다.
+
+부수 효과는 처리량 하나만이 아니다. 큰 예산은 긴 프리필 효율을 높일 수 있지만 디코드 스텝 시간을 늘려 `ITL` 꼬리를 악화시킬 수 있고, 작은 예산은 메모리 최고치를 낮추는 대신 프롬프트 완료까지 더 많은 스케줄링 회전을 요구한다. 롤백 시에는 한 프로세스의 파이썬 속성만 고치다 워커와 그래프 모양이 갈라지지 않도록 배출 후 재시작하거나 세대 안전 설정 교체 절차를 밟는다.
+
+실무 표로 정리하면 입력 조건식은 남은 예산·우선순위·남은 프롬프트 토큰·조각 허용 여부·인코더 예산이고, 선택 분기는 `통째 배정 / 조각 배정 / 연기(defer) / 선점(preempt)` 넷 중 하나이며, 하류 소비자는 실행기 입력 준비와 KV 슬롯 할당이다. 따라서 `num_scheduled_tokens`만 보지 않고 `input_ids/positions` 행 수, 슬롯 수, 순전파 토큰 수가 모두 같은 단위인지 검산한다. 추측 디코딩(초안·수락·보너스 토큰 포함 범위)이나 멀티모달 인코더 별도 예산이 있으면 단위가 더욱 까다로워지므로 반드시 `단위 = 스케줄러 스텝당 논리 모델 입력 토큰, 포함 = …, 제외 = …`를 명시해야 거짓 상한 초과 경보를 막을 수 있다. 공정성 부작용 역시 평균 대기 시간으로는 가려지므로 긴 프롬프트 집단과 짧은 디코드 집단을 나누어 대기 `p50/p99`·서비스 점유율·기아 시간 창을 살피고 롤백 직후의 예열 구간을 정상 상태와 섞지 않는다.
+
+### 74.11.2 CUDA 그래프 옵션은 갈무리 목록과 재생 적합성을 바꾼다
+
+CUDA 그래프 옵션의 소비자는 `torch.cuda.graph` 문자열이 처음 등장하는 줄이 아니다. 엔진 설정이 그래프 모드와 갈무리 크기 목록을 정규화하고 실행기가 크기별 정적 입력 버퍼와 그래프 객체를 미리 만든 뒤, 요청 시점 배치가 갈무리 키에 맞는지 검사하는 전체 경로다. vLLM의 고정된 [CUDA 그래프 래퍼와 갈무리 옵션](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/compilation/cuda_graph.py#L127-L179)과 SGLang의 고정된 [`BaseCudaGraphRunner` 초기화·버킷 규약](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/model_executor/runner/base_cuda_graph_runner.py#L136-L219)은 기동 설정과 요청 재생이 왜 다른 세대인지 잘 보여 주며, 추상 부모 클래스에서 멈추지 않고 하위 클래스의 입력 채움과 백엔드 호출까지 내려간다.
+
+`capture_sizes=[1, 2, 4, 8]`에서 실제 배치 `5`가 크기 `8` 버킷으로 패딩된다면 정적 행의 `3/8`, 즉 `37.5%`는 유효 요청이 아니다(연산 전체가 정확히 `37.5%` 낭비된다는 등식은 아니지만 모양 고정 비용과 메타데이터 패딩을 따질 출발점이다). 여기에 크기 `6`을 추가하면 패딩은 `1/6`(약 `16.7%`)로 줄지만 그래프 객체와 전용 할당 하나가 더 상주한다. 또한 그래프 재생에는 포인터 주소 불변성이 필수이므로 갈무리 때 참조한 정적 입출력 버퍼·작업 공간 주소와 스트림·집합 통신 순서를 런타임이 그대로 지켜야 하며, 롤백 증명에는 그래프 폐기·전용 풀 해제·재갈무리 완료 후 트래픽 합류가 포함되어야 한다.
+
+배치 크기 하나가 갈무리 키의 전부도 아니다. 디코드 토큰 수, 인코더 입력, LoRA 슬롯, 추측 모드, 균일 디코드 여부, 어텐션 메타데이터가 모두 재생 보호문에 참여하므로 "크기 8 그래프가 존재한다"는 사실과 "이번 크기 8 요청이 재생됐다"는 사실을 구분해 같은 스텝 ID로 결합한다. 기동 비용 역시 갈무리 버킷이 `8개 → 16개`로 늘어 기동 시간이 `40초 → 70초`가 됐다면(단순 평균 추가 버킷당 `3.75초`), 큰 버킷일수록 작업 공간과 컴파일 시간이 비선형으로 커지므로 버킷별 갈무리 시간·누적 메모리·실패 시 반쪽 그래프 뒷정리 여부를 함께 기록한다.
 
 ### 74.11.3 두 옵션의 교차작용을 분리한다
 
-Budget을 키우면 전에 없던 batch shape가 만들어져 capture 범위를 벗어날 수 있다. 이 경우 throughput 회귀를 graph
-option 탓으로만 돌리면 안 된다. Scheduler treatment가 runner의 shape cohort를 바꿨기 때문이다. 두 옵션을 동시에
-바꾸는 실험은 `budget old/new × graph sizes old/new` 2×2로 나눈다. Treatment fidelity는 각 cell에서 scheduled token
-분포와 replay key를 모두 확인한다.
+예산을 키우면 전에 없던 큰 배치 모양이 만들어져 갈무리 범위를 벗어날 수 있으므로 처리량 회귀를 그래프 옵션 탓으로만 돌리지 않는다. 두 옵션을 함께 바꿀 때는 `예산(구/신) × 갈무리 크기(구/신)`의 `2×2` 실험으로 나누어 각 칸에서 배정 토큰 분포와 재생 키를 모두 확인한다.
 
 ```mermaid
 flowchart LR
-  T[token budget] --> BS[batch/token shape]
-  CS[capture sizes] --> K[capture key set]
-  BS --> G{key match?}
+  T[토큰 예산 옵션] --> BS[배치 / 토큰 모양]
+  CS[갈무리 크기 목록] --> K[갈무리 키 집합]
+  BS --> G{갈무리 키 일치?}
   K --> G
-  G -->|yes| R[replay]
-  G -->|no| E[eager fallback]
-  R --> P[latency+static memory]
+  G -->|예| R[그래프 재생]
+  G -->|아니오| E[즉시 실행 폴백]
+  R --> P[지연 시간 + 정적 메모리]
   E --> P
 ```
 
-**두 시간 종료 결정 트리.** parser가 option을 받지 않으면 surface mismatch, config field까지 같고 selected object가 다르면 validation/default precedence, object는 같고 runtime branch가 다르면 dynamic predicate를 조사한다. requested/effective가 같고 결과만 다르면 downstream tensor·resource effect를 비교한다. 두 시간 안에 consumer를 못 찾으면 “효과 없음”으로 판정하지 않고 마지막 확인 좌표와 다음 probe를 `Inconclusive`로 인계한다.
+**두 시간 종료 결정 나무**: 해석기가 옵션을 못 받으면 인터페이스 불일치, 설정 필드는 같고 선택 객체가 다르면 검증·기본값 우선순위, 객체는 같고 런타임 분기가 다르면 동적 조건식, 요청·유효값이 모두 같고 결과만 다르면 하류 텐서·자원 부수 효과를 비교한다. 두 시간 안에 소비자를 못 찾으면 "효과 없음"이라 단정하지 않고 마지막 확인 좌표와 다음 탐색 지점을 `미확정(Inconclusive)`으로 인계한다.
 
-## 74.12 참고 변형 3·4: attention backend와 KV cache
+## 74.12 참고 변형 3·4: 어텐션 백엔드와 KV 캐시
 
-### 74.12.1 O74의 X·Y·Z를 phase selector로 해부한다
+### 74.12.1 O74의 X·Y·Z를 단계별 이중 선택기로 해부한다
 
-Backend 강제값 X는 먼저 candidate를 제한한다. 그러나 실제 attention layer는 decoder self-attention인지 cross-attention인지, prefill인지 decode인지, head dimension과 dtype, KV cache layout, quantization과 device capability를 본다. vLLM의 attention selector는 [backend 후보와 조건을 결정하는 모듈](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/v1/attention/selector.py#L101-L198)에서 시작하지만 최종 증거는 layer가 받은 backend class와 metadata builder, forward call이다.
+백엔드 강제값 `X`는 먼저 후보군을 제한하지만, 실제 어텐션 층은 자기 어텐션인지 교차 어텐션인지, 프리필인지 디코드인지, 헤드 차원과 자료형, KV 캐시 배치, 양자화, GPU 지원 여부를 다시 따진다. vLLM의 어텐션 선택기는 고정된 [백엔드 후보와 조건을 결정하는 모듈](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/v1/attention/selector.py#L111-L232)에서 시작하지만 최종 증거는 층이 받은 백엔드 클래스·메타데이터 빌더·순전파 호출이다. Transformers에서도 `attn_implementation`은 단순 이름표가 아니며 [마스크 인터페이스가 `_attn_implementation`으로 선택되는 지점](https://github.com/huggingface/transformers/blob/550d7b3834670483a4df436541272c055dc364bf/src/transformers/masking_utils.py#L930-L950)과 각 모델 층의 어텐션 함수 분기를 함께 봐야 한다.
 
-Transformers에서도 `attn_implementation`은 단순 label이 아니다. [mask interface가 `_attn_implementation`으로 선택되는 지점](https://github.com/huggingface/transformers/blob/550d7b3834670483a4df436541272c055dc364bf/src/transformers/masking_utils.py#L930-L950)과 각 model layer의 attention function dispatch를 함께 봐야 한다.
+핵심 함정은 선택기가 두 번 작동한다는 점이다. 첫 선택기는 초기화 시 백엔드 계열·클래스를 고르고, 두 번째 선택기는 그 클래스 안에서 런타임 모양으로 프리필 래퍼 `Y`나 디코드 커널 변종 `Z`를 고른다. 따라서 먼저 라벨 생산자 코드를 읽어 `X·Y·Z`가 계열·클래스·연산자 중 어느 층위 어휘인지 사전을 만들고 대시보드 지표 이름을 분리한다. 후보 탈락 원장에도 막연한 `미지원` 한 단어 대신 교차 어텐션 요구(모델 조건), 미지원 KV 자료형, 헤드 차원 정렬, 패키지 빌드 커널 누락(`wheel` 교체 필요), 그래프 갈무리 불가, 모양 제약(라우팅 회피 가능)을 구분해 적고, 프리필과 디코드 모의 요청 역시 실제 긴 질의 길이와 채워진 KV 페이지 테이블(접두사 재사용 시 전체 프롬프트 길이와 신규 계산 질의 길이 분리)로 각각 검증한다.
 
-O74에서 startup의 X는 requested policy, prefill의 Y는 long-context와 mask/layout을 만족한 method, decode의 Z는 single-token
-paged KV path에 맞는 method라고 가정한다. 확인 순서는 phase별 backend field, candidate rejection reason, selected class,
-workspace/metadata shape, operator signature다. X가 양 phase를 반드시 직접 실행한다는 문서 계약이 없다면 Y·Z는 “무시”의
-증거가 아니다. 반대로 forced X가 unsupported shape에서 silent fallback하지 않고 reject해야 한다는 계약이라면 계속된
-service 자체가 다른 precedence 또는 label join 오류의 단서다.
+### 74.12.2 텐서 표현이 바뀌었는지를 숫자로 확인한다
 
-여기서 중요한 failure mode는 selector가 두 번 있다는 사실이다. 첫 selector는 backend class나 family를 construction 때
-고르고, 두 번째 selector는 그 class 내부에서 prefill/decode wrapper 또는 kernel variant를 runtime shape로 고를 수 있다.
-Startup X와 trace Y·Z가 vocabulary 층부터 다르다면 값 비교 자체가 무의미하다. 먼저 label producer를 읽어 X가 class,
-family, implementation 또는 operator 중 무엇인지 사전을 만든다. Dashboard에서 모두 `backend`라는 label로 노출되면
-requested policy, selected class와 dispatched operator로 metric 이름을 분리한다.
+KV 캐시가 `[블록 수, 블록 크기, KV 헤드 수, 헤드 차원]`이고 `K`와 `V`, `FP16`(2바이트)을 저장할 때 블록 `4,096`개, 블록 크기 `16`, KV 헤드 `32`개, 헤드 차원 `128`이면 순수 데이터 크기는 `4,096 × 16 × 32 × 128 × 2 × 2 = 1,073,741,824 바이트`, 정확히 `1 GiB`다. 블록 크기를 `32`로 키우고 블록 수를 그대로 두면 `2 GiB`가 되지만 같은 토큰 수용량을 유지하도록 블록 수를 `2,048`개로 줄이면 순수 크기는 `1 GiB` 그대로다. 따라서 `block_size` 하나만 보고 용량이 두 배라고 말하면 틀리며 블록 수·정렬·스케일 텐서·메타데이터를 함께 본다.
 
-Candidate rejection ledger에는 이유의 출처도 남긴다. Model architecture가 cross-attention을 요구해 탈락했는지, KV dtype이
-지원되지 않는지, head dimension alignment가 맞지 않는지, 현재 GPU capability 또는 package build에 kernel이 없는지,
-graph capture가 허용되지 않는지 구분한다. `unsupported` 한 단어는 rollback 결정을 돕지 못한다. Model predicate는 옵션을
-되돌려도 그대로지만 package/build predicate는 wheel 교체가 필요하고 shape predicate는 routing으로 회피할 수 있다.
+접두사 캐싱 옵션 역시 vLLM 어텐션 초기화에 백엔드가 미지원일 때 [설정을 검사하고 비활성화하는 호환성 보정 경로](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/model_executor/layers/attention/attention.py#L405-L449)가 있어 `요청 true → 해석 true → 유효 false`가 합법적으로 나타날 수 있다(단, 기동 산출물에 사유를 남겨 조회 경로 자체가 없는 상태와 고유 프롬프트만 들어와 미적중만 쌓이는 무효과 상태를 구별한다). 또한 부분 블록이 아닌 가득 찬 블록 완료 후에만 해시 색인에 올리는지, 대화 템플릿·토크나이저 버전·어댑터 ID·멀티모달·솔트가 해시 키에 포함되어 잘못된 교차 적중 정합성 사고를 막는지, 재사용 블록이 오래 고정되어 새 요청의 빈 연속 공간을 압박하지 않는지, 옵션을 껐을 때 참조 횟수 `0`과 블록 회수가 끝나는지까지 확인한다.
 
-Prefill Y와 decode Z를 검증하는 fixture도 달라야 한다. Prompt 32 token, output 1 token만으로는 long-prefill path를 검증할
-수 없다. Prompt 길이, query 길이, KV 길이, batch와 head dimension을 trace에 모두 적는다. Decode fixture는 기존 KV page가
-실제로 채워진 상태와 page table 길이를 가진다. Prefix reuse가 있으면 logical prompt length와 newly computed query length를
-분리한다. Selector가 어느 길이를 읽는지 모르면 threshold를 잘못 건드린다.
+### 74.12.3 llama.cpp의 플래시 어텐션은 그래프 표현까지 바꾼다
 
-### 74.12.2 representation이 바뀌었는지를 숫자로 확인한다
+llama.cpp에서 `flash_attn`은 CLI를 지나 [공통 매개변수가 컨텍스트 매개변수로 복사되는 경계](https://github.com/ggml-org/llama.cpp/blob/bb4caa7540188872173c44d161602d9271386413/common/common.cpp#L1690-L1732)를 통과한 뒤, 그래프 조립기가 [조건이 참이고 추가 편향이 없을 때 `ggml_flash_attn_ext`를 만드는 경로](https://github.com/ggml-org/llama.cpp/blob/bb4caa7540188872173c44d161602d9271386413/src/llama-graph.cpp#L2530-L2570)를 타거나 거짓일 때 별도 `KQ` 행렬곱·소프트맥스 경로와 `F16/F32` 마스크 자료형을 구성한다. 즉 단순 속도 스위치가 아니라 그래프 노드 계열·마스크 표현·`V` 배치·백엔드 오프로드 가능성의 묶음이다. `offload_kqv`, 논리 배치 상한 `n_batch`, 물리 마이크로배치 상한 `n_ubatch`(예: 논리 `2,048`·물리 `512`면 최소 4조각 이상으로 쪼개지며 시퀀스 분할에 따라 그래프 실행 횟수가 더 늘어남)와 장치 위상을 고정한 채 연산 종류·장치 배정·전송 바이트·로짓 허용 오차를 함께 검증한다.
 
-KV cache가 `[num_blocks, block_size, num_kv_heads, head_dim]`이고 K와 V, FP16을 저장한다고 하자. 4,096 blocks, block 16,
-32 KV heads, head dimension 128이면 raw payload는 `4096 × 16 × 32 × 128 × 2 × 2 = 1,073,741,824 byte`, 정확히 1 GiB다.
-Block size를 32로 바꾸고 block 수를 유지하면 2 GiB가 되지만, 같은 token capacity를 유지하도록 block 수를 2,048로
-줄이면 raw payload는 그대로다. 따라서 `block_size`만 보고 capacity가 두 배라고 말하면 틀린다. Allocator가 정한 block
-수, alignment, scale tensor와 metadata까지 보아야 한다.
+## 74.13 참고 변형 5·6: 프리필·디코드 커넥터와 양자화
 
-Prefix caching option은 cache 존재 여부를 바꾸는 스위치가 아니다. vLLM attention 초기화에는 backend가 prefix caching을 지원하지 않을 때 [설정을 검사하고 비활성화하는 compatibility 경로](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/model_executor/layers/attention/attention.py#L360-L395)가 있다. 그러므로 requested true, parsed true, effective false가 모두 정상적으로 나타날 수 있다. Completed trace는 hash key 구성, full-block commit 조건, lookup hit, refcount/pin, eviction과 slot mapping까지 이어져야 한다.
+### 74.13.1 커넥터 옵션은 네트워크 주소보다 분산 규약 상태를 만든다
 
-Hit counter만 늘고 scheduled computed token이 줄지 않으면 counter의 분모나 실제 reuse commit을 반증한다.
+분리 서빙에서 `role=prefill` 또는 `decode`는 커넥터 클래스, 요청 메타데이터 스키마, KV 송출·반입 소유자, 메모리 등록과 확정 순서를 고른다. vLLM 서빙 계층은 [KV 커넥터 존재 여부와 요청의 전송 매개변수를 결합하는 경로](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/entrypoints/generate/base/serving.py#L134-L151)를 거치며 유효값은 기동 로그 이름이 아니라 요청별 전송 메타데이터와 반입 세대다. 예컨대 `32`개 층, 한 층당 토큰 1개 전송 KV가 `128 KiB`(층당 단위인지 전체 단위인지 스키마·텐서 모양으로 반드시 독립 검산)이고 `4,096` 토큰 접두사를 옮기면 순수 크기는 `32 × 128 KiB × 4,096 = 16 GiB`, `100 Gb/s` 링크 이론 하한은 약 `1.28초`이며 직렬화·등록·확정이 더해진다. 시간 초과 뒤 같은 물리 주소가 다른 페이지에 재사용될 때 뒤늦은 옛 기술자를 거부하는 세대 번호 보호문과, 반입 대기 요청이 스케줄러 앞머리를 막아 꼬리 지연을 키우는 공정성 부작용, 양쪽 역할 동시 배출 롤백까지 함께 닫는다.
 
-Cache trace는 key와 value payload보다 먼저 “언제 재사용 가능해지는가”를 묻는다. Partial block을 hash index에 올리는지,
-full block completion 뒤에만 commit하는지, adapter ID·multimodal input·cache salt가 key에 포함되는지 읽는다. 같은 token
-prefix라도 chat template, tokenizer version 또는 adapter가 다르면 hidden state가 같다는 보장이 없다. Key가 provenance를
-포함하지 않는데 서로 다른 요청이 hit한다면 성능 문제가 아니라 correctness incident다. 반대로 key가 지나치게 세분되면
-안전하지만 hit rate가 예상보다 낮다.
+### 74.13.2 양자화 이름에서 패킹된 매개변수와 런타임 커널까지 내려간다
 
-Requested true가 compatibility rewrite로 false가 된 경우 rollback은 필요하지 않을 수 있지만, 사용자가 강제했다고 믿은
-상태를 조용히 운영해서는 안 된다. Effective config와 reason을 startup artifact에 남기고, cache lookup counter가 생성되지
-않는 것이 예상 signature다. True인데 workload가 unique prompt뿐인 no-op과 구별한다. 전자는 lookup path 자체가 없고
-후자는 lookup miss가 늘어난다. 이 두 상태를 hit rate 0 하나로 합치면 option consumer를 검증할 수 없다.
+vLLM의 `quantization`은 생략 시 모델 `quantization_config` 조회, 플랫폼 지원 검증, 층 접두사별 양자화 방식 선택, 가중치 로더로 이어지며, 어텐션 층도 [양자화 설정에서 캐시 방식과 스케일 매개변수를 구성하는 경로](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/model_executor/layers/attention/attention.py#L183-L258)를 따로 가지므로 가중치 양자화와 KV 양자화를 한 필드로 합치지 않는다. Transformers `BitsAndBytes` 역시 [4비트 교체 로직이 연산 자료형, 이중 양자화, 양자화 종류와 저장 자료형을 모듈 생성자에 넘기는 부분](https://github.com/huggingface/transformers/blob/550d7b3834670483a4df436541272c055dc364bf/src/transformers/integrations/bitsandbytes.py#L165-L220)에서 문자열 `nf4`가 실제 모듈 클래스와 패킹 저장소로 바뀐다.
 
-Eviction side effect도 본다. Prefix hit가 늘면 compute는 줄지만 reused block이 더 오래 pinned되어 free extent가 작아질 수
-있다. Capacity가 같은 상태에서 긴 공유 prefix 몇 개가 tail tenant의 새 allocation을 압박할 수 있다. Hit token, saved
-compute, pinned blocks, eviction age와 allocation failure를 cohort별로 본다. Prefix cache를 껐을 때 refcount가 0으로
-돌아오고 index와 block이 회수되는지 cleanup evidence가 필요하다.
+`8B` 매개변수 4비트 가중치의 순수 하한은 `8 × 10^9 × 4 / 8 = 4 GB`지만, 64개 가중치당 `FP16` 스케일 하나만 잡아도 `1억 2,500만 개 = 250 MB`, 영점까지 붙으면 `500 MB`(하한의 `12.5%`)가 추가되고 비양자화 층(`embedding`, `lm_head`)과 할당기 여유분까지 더해지므로 하한을 전체 메모리 예측으로 오용하지 않는다. 또한 로더는 성공했는데 런타임 배치 `M`·정렬·활성화 자료형이 특화 커널 보호문을 못 넘어 프리필에서는 양자화 커널을 쓰고 단일 토큰 디코드에서는 실시간 역양자화 폴백을 타는 함정을 잡기 위해 단계별 연산자와 첫 분기 층 로짓·상위 `k`개 토큰 교집합을 함께 확인한다.
 
-### 74.12.3 llama.cpp의 flash attention은 graph 표현까지 바꾼다
+### 74.13.3 강제 지정 값의 실패가 자동 선택과 다른 이유
 
-llama.cpp에서 `flash_attn`은 CLI 문구를 지나 [common params가 context params로 복사되는 경계](https://github.com/ggml-org/llama.cpp/blob/bb4caa7540188872173c44d161602d9271386413/common/common.cpp#L1690-L1732)를 통과한다. Graph builder는 [조건이 참이고 추가 bias가 없을 때 `ggml_flash_attn_ext`를 만들고](https://github.com/ggml-org/llama.cpp/blob/bb4caa7540188872173c44d161602d9271386413/src/llama-graph.cpp#L2530-L2570), 그렇지 않으면 별도의 KQ matmul·softmax 경로를 구성한다. 더 앞에서는 mask tensor type도 F16 또는 F32로 달라진다.
-
-즉 효과는 “빠른 attention on/off”가 아니라 graph node family, mask representation, V layout 조건과 backend offload 가능성의 묶음이다.
-
-No-op 조건은 build backend가 해당 op를 지원하지 않아 reject/fallback하거나, 문제 shape에서 두 graph가 같은 lower-level
-backend로 귀결되거나, attention이 전체 latency의 작은 부분인 경우다. Expected signature는 graph op kind, mask dtype,
-backend assignment와 memory/time cohort다. 정확도 검증에서는 같은 token output만 보지 말고 logits 허용오차와 long-context
-fixture를 둔다. 다른 accumulation·mask representation은 작은 수치 차이를 만들 수 있기 때문이다.
-
-llama.cpp의 `flash_attn`과 `offload_kqv`도 독립이라고 가정하지 않는다. Graph node가 어느 backend에 배치되는지와 KV
-cache가 어느 device에 놓이는지가 함께 달라지면 host-device transfer와 scratch allocation이 바뀐다. 한 옵션만 비교하려면
-`n_batch`, `n_ubatch`, cache K/V type, GPU layer offload와 device topology를 고정한다. 출력 token/s 하나만 보면 graph
-construction 차이와 cache placement 차이를 분리할 수 없다. Graph의 op kind·backend assignment, transfer bytes와 memory
-allocation을 함께 예측한다.
-
-`n_batch`와 `n_ubatch`는 이름이 비슷하지만 같은 generation이 아니다. Common params는 두 값을 context params에 각각
-복사하고, graph/cache construction은 micro-batch 상한을 별도로 소비한다. Logical batch를 2,048로 두고 physical
-micro-batch를 512로 두면 최소 네 조각이 필요하다는 계산은 시작점일 뿐이다. Sequence splitting, encoder constraint와
-backend scheduler 때문에 실제 graph 실행 수가 더 많을 수 있다. Completed trace는 input batch가 어느 함수에서
-micro-batch로 나뉘고 각 graph의 `n_tokens`가 무엇인지 센다.
-
-## 74.13 참고 변형 5·6: P/D connector와 quantization
-
-### 74.13.1 connector option은 네트워크 주소보다 protocol state를 만든다
-
-P/D 설정에서 `role=prefill` 또는 `decode`는 문자열 tag가 아니다. Connector class와 request metadata schema, KV export/import owner, registration과 commit 순서를 고른다. vLLM serving 계층은 [KV connector 존재 여부와 request의 transfer params를 결합](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/entrypoints/generate/base/serving.py#L128-L145)하고, engine 내부에서는 connector config가 scheduler와 worker의 send/receive path를 만든다.
-
-Effective value는 startup log의 connector 이름이 아니라 해당 request에 생성된 transfer metadata와 import generation이다.
-
-예를 들어 32 layers, 한 layer당 전송 KV가 token당 128 KiB이고 4,096-token prefix를 옮기면 payload 근사치는
-`32 × 128 KiB × 4096 = 16 GiB`다. 실제 architecture에서는 128 KiB 정의에 layer가 이미 포함됐는지 반드시 확인해야 하며,
-이 예에서는 의도적으로 layer당 단위로 두었다. 100 Gb/s link의 이론 하한은 약 1.28초지만 serialization, registration,
-topology와 protocol commit이 더해진다. 옵션 효과를 “P/D 켜짐”으로 기록할 수 없는 이유다.
-
-Completed trace는 `requested connector/role → canonical config → connector instance → buffer registration → export descriptor → decode import → layer/page ownership → commit → release`다. Expected signature는 transfer bytes, bootstrap/transfer duration, imported block 수와 first decode 시점이다. No-op은 같은 node에서 local path가 선택되거나 prefix가 전혀 없거나 request에 transfer params가 없는 경우다. Falsifier는 imported block과 commit generation이 없는데 cache hit label만 P/D로 찍히는 경우다.
-
-Rollback은 양쪽 role을 함께 drain하고 미완 descriptor와 pin을 회수해야 한다.
-
-Connector에서 흔한 failure mode는 endpoint가 연결됐지만 generation이 맞지 않는 경우다. Prefill producer가 page A의
-descriptor를 발행한 뒤 timeout으로 회수하고 같은 address를 page B에 재사용했는데 decode consumer가 늦은 descriptor를
-받으면 주소만으로는 안전하지 않다. Descriptor에는 request/transfer generation, tensor 또는 layer identity, byte range,
-dtype/layout과 lifetime token이 필요하다. Option trace는 이 schema를 connector 이름보다 우선한다. Role을 바꾸거나
-restart할 때 old generation descriptor를 reject하는 guard가 rollback proof다.
-
-P/D는 scheduler 효과도 갖는다. Decode가 imported KV commit을 기다리는 동안 runnable인지 blocked인지, timeout 뒤 local
-recompute로 fallback하는지, admission slot과 KV capacity를 미리 점유하는지에 따라 fairness가 달라진다. Transfer throughput이
-좋아져도 blocked requests가 scheduler head를 막으면 TTFT tail이 나빠질 수 있다. Transfer bytes/s와 함께 import wait,
-blocked queue age, reserved pages와 fallback recompute tokens를 본다.
-
-Role option이 올바르게 소비됐다는 최소 증거는 양쪽 로그에 같은 이름이 보이는 것이 아니다. Prefill 쪽에는 export ownership과
-descriptor publish, decode 쪽에는 import allocation과 commit이 있어야 한다. 각 layer/page의 byte count 합이 descriptor
-total과 맞는지 검산한다. Layer당 단위를 모델 전체 단위로 다시 곱하는 실수를 막기 위해 schema field의 정의와 tensor
-shape에서 독립적으로 payload를 계산한다.
-
-### 74.13.2 quantization 이름에서 packed parameter까지 내려간다
-
-vLLM의 `quantization` 값은 model metadata보다 CLI가 항상 이긴다고 외워서는 안 된다. 값이 없을 때 model의
-`quantization_config`를 읽는 경로, platform capability 검증, layer prefix별 quant method 선택과 loader가 이어진다.
-Attention layer도 [quant config에서 cache method와 scale parameter를 구성](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/model_executor/layers/attention/attention.py#L150-L225)한다.
-따라서 weight quantization과 KV quantization을 같은 effective field로 합치면 안 된다.
-
-Transformers의 BitsAndBytes 경로는 이 차이를 더 선명하게 보여 준다. [4-bit replacement가 compute dtype, double
-quantization, quant type과 storage dtype을 모듈 생성자에 넘기는 부분](https://github.com/huggingface/transformers/blob/550d7b3834670483a4df436541272c055dc364bf/src/transformers/integrations/bitsandbytes.py#L165-L220)에서
-문자열 `nf4`가 실제 module class와 packed storage로 바뀐다. Consumer는 help text가 아니라 module replacement와 weight
-loading이다. 이후 forward가 그 module을 호출하는 것이 runtime selection 증거다.
-
-4-bit weight가 8B parameters라면 순수 payload 하한은 `8×10^9×4/8 = 4 GB`다. 하지만 group scale, zero point, double-
-quant metadata, unquantized embedding/lm_head와 allocator overhead가 붙는다. “FP16 16 GB가 4 GB가 된다”는 말은 lower
-bound를 capacity prediction으로 오용한다. Completed card는 method별 제외 layer, packed shape, scale group, compute dtype,
-kernel support와 fallback을 적는다. Correctness side effect는 calibration/domain과 accumulation dtype, performance side
-effect는 dequantization·small-M kernel과 workspace다.
-
-Quantization trace의 고유 failure mode는 loader는 성공했지만 runtime이 dequantize fallback을 쓰는 경우다. Packed parameter가
-있다는 사실만으로 quantized GEMM 실행을 증명하지 않는다. Batch M, K/N alignment, GPU capability와 activation dtype이
-specialized kernel guard를 만족하는지 보고 operator를 확인한다. 큰 prefill M에서는 quant kernel, single-token decode에서는
-다른 GEMV 또는 dequantize path가 선택될 수 있다. 그래서 같은 model process에서도 phase별 effective operator가 갈린다.
-
-Scale overhead를 근사해 보자. 8B 4-bit weights를 64개 weight당 FP16 scale 하나로 단순화하면 scale 수는 125M, payload는
-250 MB다. Zero point가 같은 크기로 붙으면 500 MB다. 실제 scheme은 group axis, block shape와 double quantization이 달라 이
-수치를 그대로 적용할 수 없다. 그러나 raw 4 GB 하한과 12.5% 차이가 날 수 있다는 감각을 준다. Source에서 packed tensor
-shape와 scale dtype을 읽어 layer별 합계를 다시 계산해야 한다.
-
-Correctness dossier는 perplexity 같은 aggregate만 두지 않는다. 대표 prompt의 first-divergent layer/tensor, logits top-k
-교집합, selected token과 grammar constraint를 본다. Backend 교체가 attention KV scale까지 바꾸면 weight-only reference와
-비교해서는 원인을 분리할 수 없다. Weight method, KV dtype, compute dtype과 tokenizer/template를 독립 field로 고정한다.
-
-### 74.13.3 forced 값의 실패가 auto와 다른 이유
-
-Auto가 capability 검사를 거쳐 supported method를 고르는 것과 사용자가 특정 backend를 강제한 것은 운영 계약이 다르다.
-Auto fallback은 candidate order의 일부일 수 있지만 forced 값의 silent rewrite는 사용자 기대를 깨뜨린다. 소스가 어느
-정책을 구현하는지 예외와 warning, selected method를 함께 읽는다. “서버가 떴다”를 성공으로 삼지 않는다. 특정 quantized
-module 수, packed parameter dtype, 첫 layer operator와 memory footprint가 예상 signature다.
+자동 선택(`auto`)의 후보 순회 폴백과 사용자가 특정 백엔드를 강제 지정한 계약은 다르다. 강제 지정 값의 조용한 재작성은 사용자 기대를 깨뜨리므로 "서버가 떴다"를 성공으로 삼지 않고 양자화 모듈 수, 패킹 자료형, 첫 층 연산자, 메모리 사용량이 예상 흔적과 일치하는지 확인한다.
 
 ```mermaid
 flowchart LR
-  Q[quant option+model metadata] --> P{precedence}
-  P --> C[quant config]
-  C --> L[layer prefix lookup]
-  L --> M[module/method replacement]
-  M --> W[packed weight+scale load]
-  W --> K{shape/capability guard}
-  K -->|supported| O[quant operator]
-  K -->|unsupported| F[reject/fallback]
+  Q[양자화 옵션 + 모델 메타데이터] --> P{덮어쓰기 우선순위}
+  P --> C[정규화 양자화 설정]
+  C --> L[층 접두사별 규칙 조회]
+  L --> M[모듈 클래스 / 메서드 교체]
+  M --> W[패킹 가중치 + 스케일 적재]
+  W --> K{모양 / 하드웨어 보호문}
+  K -->|조건 충족| O[전용 양자화 연산자]
+  K -->|조건 미충족| F[거부 또는 역양자화 폴백]
 ```
 
-## 74.14 참고 변형 7·8: adapter·grammar와 관측성
+## 74.14 참고 변형 7·8: 어댑터·문법 제약과 관측성 설정
 
-### 74.14.1 LoRA capacity option은 입장 허가와 buffer shape다
+### 74.14.1 LoRA 수용량 옵션은 입장 허가와 상주 버퍼 모양이다
 
-SGLang의 `max_loras_per_batch`는 단순 동시 사용자 수가 아니다. LoRA memory pool은 이 값을 보존하고 A/B buffer의 첫
-차원과 slot-to-UID mapping을 만든다. [pool 초기화와 필드 보존](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/lora/mem_pool.py#L132-L223),
-[rank·added-token validation](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/lora/mem_pool.py#L240-L255),
+SGLang의 `max_loras_per_batch`는 단순 동시 사용자 수가 아니라 `A/B` 버퍼 첫 차원과 슬롯→`UID` 대응을 만든다. [메모리 풀 초기화와 필드 보존](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/lora/mem_pool.py#L131-L232), [랭크·추가 토큰 검증](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/lora/mem_pool.py#L249-L264), [A/B 버퍼 모양 계산](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/lora/mem_pool.py#L432-L602)이 하나의 의미 사슬이다. 은닉 차원 `8,192`, 랭크 `64`, `FP16`인 단일 투영 하나에서 어댑터 1개당 `(8,192 × 64 + 64 × 8,192) × 2 = 2,097,152 바이트`(`2 MiB`)이므로 풀 크기를 `4 → 8`로 올리면 이 투영 하나만 `8 MiB`가 추가되고 전체 `QKV/MLP`·추가 어휘·`MoE` 버퍼로 불어난다. 또한 고유 어댑터 5종이 `max_loras_per_batch=4`에 동시에 몰릴 때 연기·배치 분할·축출·거부 중 무엇을 택하는지, 슬롯 재사용 시 옛 요청 메타데이터가 다른 고객사 가중치 슬롯을 읽는 혼입 사고가 없는지, 최대 랭크 초과(`64` 대 `128`) 처리는 어떠한지를 확인한다.
 
-[A/B buffer shape 계산](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/lora/mem_pool.py#L382-L555)이
-하나의 semantic chain이다. 값 4를 8로 올리면 허용 adapter 종류뿐 아니라 여러 layer의 상주 buffer 첫 차원이 두 배가
-될 수 있다.
+문법 제약 역시 스키마 컴파일·캐시, 매 토큰 로짓 마스크 오토마타 상태, 배치 동승 여부를 바꾼다. SGLang 수집기가 [문법 컴파일·캐시 적중·중단·시간 초과를 각기 기록하는 수집기](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/observability/metrics_collector.py#L978-L1026) 지표를 제공하지만 컴파일 캐시 적중과 런타임 오토마타 상태는 별개이므로 샘플링 직전 로짓 변경과 추측 디코딩 중간 토큰 위반 시 KV 캐시와 문법 상태가 정확히 같은 지점으로 함께 되감기는지까지 잇는다.
 
-예를 들어 hidden 8,192, rank 64, FP16인 단일 projection의 A와 B를 단순화해 adapter 하나당
-`(8192×64 + 64×8192)×2 = 2,097,152 byte`, 2 MiB로 본다. Pool 4→8은 이 projection만 8 MiB 추가한다. 실제 QKV/MLP,
-TP shard와 padding을 모두 합치면 더 크거나 shard당 작아진다. 이 계산의 목적은 정확한 총량이 아니라 capacity option이
-admission-only라는 오해를 반증하는 것이다.
+### 74.14.2 관측성 옵션은 공짜 창문이 아니다
 
-Grammar도 request field만 붙는 기능이 아니다. Schema compile/cache, token마다 logits mask를 만드는 상태와 batch compatibility가 있다. Expected signature는 grammar compilation time/cache hit, mask 적용 전후 allowed-token count, grammar cohort의 scheduling과 abort/timeout이다. SGLang metric consumer는 [grammar compile·cache hit·abort·timeout을 각기 기록](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/observability/metrics_collector.py#L1420-L1444)한다.
+추적 종단점을 설정하면 vLLM의 `OTLP` 초기화가 [종단점을 환경에 반영하고 내보내기 객체와 처리기를 생성하는 경로](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/tracing/otel.py#L57-L88)를 실행해 스팬 생성·속성 구체화·배치 내보내기 큐를 띄운다. 표본 추출률 `1% → 100%` 변경의 부하는 속성 조립이 추출 결정 앞뒤 어디에 있는지에 따라 비선형이며, "UI에 추적이 안 보임" 증상에서도 추출 미적중·문맥 전파 단절·큐 넘침·전송 인증 실패·백엔드 조회 오류를 단계별로 분리해 반증하고 애플리케이션 지연과 내보내기 지연을 같은 히스토그램에 섞지 않는다. 다중 프로세스 프로메테우스 지표의 합산·최댓값·최신값 집계 방식과 워커 종료 시 잔류 시계열, 카운터 초기화 경계도 함께 확인한다.
 
-단, metric 존재만으로 mask가 적용됐다고 단정하지 않는다. Sampling 직전 logits mutation과 accepted token이 grammar를 만족하는지를 이어야 한다.
+특히 시계열 가짓수 예산을 숫자로 잡는다. 지표 하나에 `모델 10 × 워커 8 × 백엔드 3 × 단계 2 × 상태 5` 조합이 모두 생기면 최대 `2,400개` 시계열인데, 여기에 고유 요청 ID `1만 개`를 라벨로 붙이는 순간 단순 곱 상한은 `2,400만 개` 시계열로 폭발한다. 따라서 요청 신분은 반드시 예시 표본(`exemplar`)이나 추적 속성으로만 보내고 시계열 지표에는 유한한 집단과 폴백 사유 열거형만 둔다.
 
-LoRA trace의 독특한 failure mode는 admission은 성공했지만 잘못된 slot이 batch row에 매핑되는 경우다. Pool에 adapter가
-로드됐다는 로그는 충분하지 않다. Request의 adapter UID, pool slot, 각 token row의 adapter index와 kernel이 읽은 A/B
-buffer slice를 같은 batch generation으로 잇는다. Eviction과 overlap loading이 있으면 slot은 영구 identity가 아니다.
-Old request metadata가 재사용된 slot을 가리키지 않도록 version 또는 synchronization contract를 찾는다. 잘못되면 latency
-회귀가 아니라 tenant 간 weight 혼입이라는 correctness 문제다.
+### 74.14.3 깨끗한 관측성으로 다른 옵션 효과를 스스로 증명한다
 
-`max_loras_per_batch=4`인데 다섯 adapter 요청이 동시에 runnable일 때 가능한 결과는 하나가 아니다. 다섯째를 defer할 수도,
-batch를 4+1로 나눌 수도, pool eviction/load를 일으킬 수도, 명시적으로 reject할 수도 있다. Option help만으로 정책을
-정하지 않고 scheduler admission과 pool update call을 읽는다. Expected signature는 unique adapter count per batch,
-deferred queue, load/eviction count와 slot map이다. 모든 요청이 같은 adapter면 request 수가 100이어도 unique count는 1일
-수 있다. 따라서 “동시 LoRA 수”의 분모를 요청 수로 오해하지 않는다.
-
-Rank 제한도 별 predicate다. Pool이 최대 rank 64로 할당됐는데 rank 128 adapter가 들어오면 buffer를 동적으로 키우는지,
-reject하는지, truncate할 가능성이 없는지 확인한다. Rank를 두 배로 하면 A/B payload가 대체로 두 배지만 added vocabulary와
-MoE expert dimension은 다른 축으로 증가한다. Capacity 계산은 layer별 shape 함수를 따라 standard, embedding, lm_head와
-MoE buffer를 따로 합한다.
-
-Grammar에서는 compile cache hit와 runtime grammar state hit를 혼동하지 않는다. 같은 schema를 재사용해 compile time이
-0에 가까워도 각 sequence는 현재 automaton state와 허용 token 집합을 가진다. Speculative branch가 있다면 state copy와
-rollback이 필요하다. Accepted draft token 여러 개 가운데 중간 token이 grammar를 위반할 때 어느 지점까지 rollback하는지,
-KV와 grammar state가 함께 되감기는지 본다. `grammar cache hit` 하나로 이 정합성을 증명할 수 없다.
-
-### 74.14.2 관측 옵션은 공짜 창문이 아니다
-
-Trace endpoint를 설정하면 단지 exporter 주소가 저장되는 것이 아니다. vLLM의 OTLP 초기화는 [endpoint를 환경에 반영하고
-exporter와 processor를 생성](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/tracing/otel.py#L62-L90)한다.
-이후 span creation, attribute materialization, batching/export와 failure handling이 생긴다. Effective consumer를 증명하려면
-tracer provider가 존재하는지, 대표 request에 span이 생성되는지, exporter queue/drop이 무엇인지 확인해야 한다.
-
-Sampling 1%를 100%로 올렸다고 overhead가 정확히 100배가 되지는 않는다. Fixed exporter thread와 batch, attribute 생성이
-sampling decision 전후 어디에 있는지에 따라 비선형이다. Label cardinality도 마찬가지다. Request ID를 Prometheus label로
-넣으면 request 수만큼 time series가 늘지만 trace attribute로 넣으면 저장·검색 비용 모델이 다르다. Completed trace는
-`enablement → sampler → span/metric producer → labels/attributes → aggregation queue → exporter → backend acceptance`다.
-
-관측 path의 generation chain도 일반 option과 같다. Endpoint 문자열이 parsed되어 exporter를 만들었지만 credential이나
-protocol이 맞지 않아 backend acceptance가 0일 수 있다. Producer span count, processor queue, export attempt/success/drop과
-backend ingest를 분리한다. “trace가 UI에 없다”는 증상에서 sampling no-op, context propagation 단절, queue overflow,
-export failure와 backend query 오류를 차례로 반증한다. Application latency와 exporter latency를 같은 histogram으로 섞지
-않는다.
-
-Prometheus metric enablement는 producer 생성뿐 아니라 scrape topology를 가진다. Multi-process worker의 local series가
-어디서 합쳐지고 terminated worker의 stale series가 언제 사라지는지 확인한다. Gauge aggregation mode가 sum, max,
-most-recent 중 무엇인지 모르면 worker별 cache usage를 잘못 더할 수 있다. Counter reset은 service event이지 음수 rate를
-뜻하지 않는다. Option 변경 전후에는 process generation label 또는 restart annotation으로 시계열 경계를 표시한다.
-
-Cardinality budget을 수치로 잡는다. Metric 하나에 model 10, worker 8, backend 3, phase 2, status 5 label 조합이 모두
-발생하면 최대 2,400 series다. 여기에 request ID 1만 개를 label로 붙이면 단순 곱 상한은 2,400만 series가 된다. 실제
-조합이 희소하더라도 위험 규모는 분명하다. Request identity는 exemplar나 trace attribute로 보내고 bounded cohort만 metric
-label로 둔다. 관측 option의 side effect에는 memory, scrape payload, exporter CPU와 backend storage를 넣는다.
-
-Detailed tracing을 켰는데 selected backend label만 있고 fallback reason이 없으면 원인 추적에는 여전히 부족하다. 그렇다고
-predicate 입력 전체를 label로 노출하지 않는다. Bounded enum reason counter와 sampled trace에서만 shape detail을 기록한다.
-Metric은 fleet rate와 경보, trace는 한 request의 causal join, log는 드문 lifecycle event라는 역할을 나눈다. 세 신호의
-request/step/process generation join이 O74를 닫는다.
-
-### 74.14.3 observability로 option 효과를 스스로 증명한다
-
-관측 설정은 다른 option trace의 증거이면서 스스로 검증 대상이다. Backend label X가 startup requested value인지 request
-effective method인지 metric producer에서 확인한다. Graph hit counter의 분모가 request인지 batch인지 token인지 읽는다.
-Cache hit rate는 queried token, cache block 또는 request 중 무엇인지 정의를 붙인다. 이 단위가 없으면 O74에서 X·Y·Z를
-서로 join할 수 없다.
+관측 설정은 다른 옵션 추적의 증거이면서 동시에 스스로 검증받아야 할 대상이다. 백엔드 라벨 `X`가 기동 요청값인지 요청별 유효 메서드인지, 그래프 적중 카운터의 분모가 요청·배치·토큰 중 무엇인지, 캐시 적중률의 단위가 질의 토큰·블록·요청 중 무엇인지 지표 생산자 코드에서 먼저 확정해야만 `O74`의 `X·Y·Z`를 오차 없이 결합할 수 있다.
 
 ```mermaid
 flowchart TD
-  E[enable/sampling option] --> P[producer creation]
-  P --> H[hot-path observation]
-  H --> A[attribute/label materialization]
-  A --> Q[aggregation/export queue]
-  Q --> B[backend accepted]
-  H --> C[CPU/allocation cost]
+  E[활성화 / 표본 추출률 옵션] --> P[지표·스팬 생산자 생성]
+  P --> H[핵심 경로 런타임 관측]
+  H --> A[속성 / 라벨 구체화]
+  A --> Q[집계 / 내보내기 대기열]
+  Q --> B[수집 백엔드 최종 수락]
+  H --> C[CPU / 메모리 할당 비용]
   A --> C
-  Q --> D[drop/backpressure]
+  Q --> D[유실 / 역압력 위험]
 ```

@@ -1,8 +1,13 @@
 # 21장 이미지·음성·영상이 학습 신호가 되는 순간
 
-텍스트 모델에 이미지를 붙인다고 입력이 “조금 더 길어지는” 것은 아니다. JPEG의 가변 길이 바이트, 음성의 시간축, 영상의 공간·시간축을 Transformer가 소비할 수 있는 일정한 tensor로 바꾸는 순간부터 표본의 의미와 손실 분모가 달라진다. 이 장은 `MediaSampleID` 하나가 decoder의 loss-bearing token이 될 때까지를 추적한다.
+> **이 장의 킥** — 사진·음성·영상을 붙인다는 것은 단순히 입력 문장을 길게 늘이는 일이 아니다. 전혀 다른 물리 시계와 격자 좌표를 텍스트 좌석표 사이에 끼워 넣으면서도, **실제로 채점되는 정답 토큰의 분모가 수백 장의 배경 타일에 묽어지지 않도록 지키는 정밀한 회계 작업**이다.
+>
+> - **왜 읽는가:** 학습 손실은 순조롭게 내려가는데 정작 이미지를 덮어도 똑같은 답을 내놓는 시각 무시(shortcut), 고해상도 사진을 넣을수록 답변 학습 신호가 100분의 1로 약해지는 분모 희석, 가변 프레임 영상에서 입 모양과 소리가 따로 노는 시간 드리프트의 진짜 원인을 전처리·결합·손실 분모에서 단번에 찾아낸다.
+> - **읽기 가이드:** **꼭 읽을 때** — 비전·오디오·비디오 인코더를 언어 모델에 붙여 학습하거나, 다중 이미지 순서 뒤집힘·멀티모달 OOM·체크포인트 재개 불일치를 디버깅해야 할 때 지금 바로 정독한다 · **건너뛰어도 될 때** — 순수 텍스트 모델만 다루거나 이미 멀티모달 전처리·프로젝터 계약을 고정해 둔 채 잠재 공간 생성만 급하다면 `21.16`의 인계 표만 확인하고 곧바로 22장으로 넘어가도 좋다.
 
-책의 기준 실행 `GR-001`에서는 text `SampleID`가 곧바로 embedding row를 가리켰다. 이 장은 그 계약을 `GR-001/MM-021`로 fork한다. 달라지는 부분은 media decoder·processor·encoder·projector이며, 이후 `BatchID → ForwardID → LossID → UpdateID`의 commit 규칙은 그대로 유지한다.
+텍스트 모델에 이미지를 붙인다고 해서 입력 문장이 단순히 “조금 더 길어지는” 것은 아니다. 사진 한 장의 가변 길이 JPEG 바이트, 시간에 따라 흐르는 음성 파형, 공간과 시간이 함께 움직이는 영상을 트랜스포머(Transformer)가 읽을 수 있는 일정한 규격의 텐서(tensor)로 바꾸는 순간부터 표본 하나의 물리적 의미와 손실 함수(loss)를 나누는 분모가 송두리째 달라진다. 이 장은 원본 매체 표본 하나(`MediaSampleID`)가 디코더의 실제 학습 신호를 짊어지는 토큰(loss-bearing token)이 되기까지의 전 과정을 끝까지 추적한다.
+
+이 책의 기준 실행인 `GR-001`에서는 텍스트 `SampleID`가 곧바로 단어 사전의 임베딩 행(embedding row)을 일대일로 가리켰다. 이 장은 그 계약을 멀티모달 확장판인 `GR-001/MM-021`로 분기(fork)한다. 새롭게 끼어드는 구간은 매체를 풀고 자르고 변환하는 디코더·프로세서·인코더·프로젝터(projector)이며, 그 뒤에 이어지는 `BatchID → ForwardID → LossID → UpdateID`의 상태 확정(commit) 규칙은 흔들림 없이 그대로 유지한다.
 
 ```mermaid
 flowchart LR
@@ -17,9 +22,9 @@ flowchart LR
   L --> U[UpdateID]
 ```
 
-도식의 핵심은 “이미지가 token이 된다”는 비유가 아니라 loss 분모의 소유권이다. placeholder를 feature row로 치환하면 text sequence 길이와 encoder row 수가 언제 일치해야 하는지, cross-attention이면 어느 mask가 media memory를 가리는지 실제 shape 표로 판정한다.
+위 도식의 핵심은 “이미지가 토큰이 된다”는 느슨한 비유가 아니라, **누가 손실 함수의 분모를 소유하는가**다. 텍스트 한가운데 자리 표시자(placeholder)를 두고 그 자리를 시각 특징 행(feature row)으로 갈아 끼울 때 텍스트 길이와 인코더 출력 행 수가 언제 정확히 맞물려야 하는지, 혹은 교차 어텐션(cross-attention) 구조에서 어느 마스크가 매체 메모리의 빈칸을 가리는지를 실제 텐서 형상(shape) 표로 판정한다.
 
-먼저 한 줄의 상태 사슬을 세운다. 이 장의 모든 구현과 장애는 다음 사슬의 어느 화살표가 의미를 바꾸었는지 찾는 문제다.
+먼저 한 줄의 상태 사슬을 세워 보자. 이 장에서 다루는 모든 구현과 장애는 결국 아래 사슬 가운데 어느 화살표가 데이터의 원래 의미를 비틀었는지 찾아내는 문제로 귀결된다.
 
 ```text
 raw bytes·sample·PTS
@@ -35,13 +40,19 @@ raw bytes·sample·PTS
   → grounding·ASR·temporal·counterfactual evaluation
 ```
 
-이 사슬에는 서로 바꿔 쓸 수 없는 네 종류의 ‘token’이 등장한다. JPEG byte는 token이 아니다. ViT patch row는 연속 벡터이고 vocabulary ID가 아니다. RVQ code는 이산 ID지만 text vocabulary와 별도 codebook의 좌표다. `<image>`는 media 자체가 아니라 feature rows가 들어갈 자리를 표시하는 제어 기호다. 어느 종류인지 생략한 채 “이미지가 576 token이 된다”고 쓰면 cache key, embedding lookup, loss target과 메모리 계산 가운데 적어도 하나를 잘못 설명하게 된다.
+이 사슬에는 흔히 모두 ‘토큰’이라고 뭉뚱그려 부르지만 절대 서로 바꿔 쓸 수 없는 네 가지 단위가 등장한다. 비유하자면 종이 사전에서 단어 번호를 찾는 일과 사진을 바둑판 타일로 오려 붙이는 일만큼이나 결이 다르다.
+1. **원본 바이트(JPEG byte)**는 압축된 파일 조각일 뿐 토큰이 아니다.
+2. **비전 트랜스포머(ViT)의 패치 행(patch row)**은 사진을 작은 정사각형 타일로 자른 뒤 뽑아낸 연속적인 실수 벡터이지, 단어 사전에서 번호로 찾아 꺼내는 어휘 ID(vocabulary ID)가 아니다.
+3. **잔차 벡터 양자화(RVQ) 코드**는 분명 정수로 된 이산 ID이지만, 텍스트 어휘 사전과는 완전히 별개인 음향·시각 코드북(codebook)의 번호표다.
+4. **`<image>` 기호**는 이미지 데이터 자체가 아니라, 나중에 시각 특징 행들이 끼어들 좌석을 미리 맡아 두는 ‘자리 예약표(제어 기호)’다.
 
-따라서 이 장의 독해 순서도 구현의 순서를 따른다. 먼저 각 modality의 시계와 좌표를 고정하고, 그 좌표가 tensor shape로 어떻게 접히는지 확인한다. 다음으로 그 tensor의 어느 원소가 loss의 분자와 분모에 들어가는지 추적한다. 마지막으로 값·shape·소유권이 처음 갈라지는 경계에 실패를 주입하고, 그 경계를 재현하는 관측값으로 디버깅한다. 이 순서를 거꾸로 밟아 평균 loss부터 해석하면 전처리 결함을 optimizer 문제로 오인하기 쉽다.
+지금 말하는 토큰이 이 넷 중 어느 것인지 생략한 채 “이미지 한 장이 576토큰이 된다”고만 적어 놓으면 캐시 키 설계, 임베딩 조회(lookup), 손실 계산 대상, 메모리 사용량 계산 가운데 적어도 하나는 반드시 틀리게 된다.
 
-한 표본의 장부는 값보다 변환을 보존한다. `MediaSampleID`에서 시작해 각 경계마다 `입력 ID → 함수와 고정 revision → option → 출력 TensorID(shape·dtype·checksum) → 좌표 map → state owner`를 한 행으로 남긴다. 예컨대 crop 뒤 pixel checksum은 같아도 `image_grid_thw`가 다르면 위치 의미가 같지 않다. feature checksum은 같아도 두 이미지의 placeholder owner가 뒤바뀌면 조건이 달라진다. logits가 같아도 유효 label 수가 달라지면 update의 추정량이 다르다. 그러므로 “같다”는 판정은 bytes, 좌표, 순서, 분모, parameter owner 중 어느 층까지 같은지를 붙여 말한다.
+따라서 이 장의 독해 순서도 실제 코드가 데이터를 흘려보내는 순서를 그대로 따른다. 먼저 각 매체(modality)의 시간 시계와 공간 좌표를 고정하고, 그 좌표가 어떤 규칙으로 텐서 형상(shape)으로 접히는지 확인한다. 다음으로 그 텐서의 어느 칸이 손실의 분자와 분모에 실제로 산입되는지 추적한다. 마지막으로 값·형상·소유권이 처음 어긋나는 경계에 일부러 고장을 주입하고, 그 경계를 다시 잡아내는 관측값으로 디버깅한다. 이 순서를 거꾸로 밟아 최종 평균 손실 숫자부터 해석하려 들면, 앞단 전처리에서 잘려 나간 이미지 결함을 옵티마이저나 학습률 문제로 착각하기 쉽다.
 
-네 모델 패밀리를 같은 계약으로 읽는다.
+한 표본의 장부는 단순 결과값보다 변환의 족적을 보존해야 한다. `MediaSampleID`에서 출발해 각 경계를 지날 때마다 `입력 ID → 함수와 고정 revision → option → 출력 TensorID(shape·dtype·checksum) → 좌표 map → state owner`를 한 줄로 남긴다. 예를 들어 사진을 잘라낸(crop) 뒤 픽셀 체크섬이 우연히 같더라도 격자 크기 정보인 `image_grid_thw`가 다르면 공간 위치 의미는 같지 않다. 추출된 특징 체크섬이 같더라도 두 이미지의 자리 예약표 주인이 서로 뒤바뀌면 질문의 조건이 뒤집힌다. 모델이 낸 로짓(logits)이 같더라도 정답을 채점할 유효 라벨 수가 달라지면 파라미터 업데이트의 크기가 달라진다. 그러므로 두 실행이 “같다”고 판정할 때에는 원본 바이트, 좌표, 순서, 손실 분모, 파라미터 소유자 중 어느 층까지 일치하는지를 꼭 함께 밝혀 적어야 한다.
+
+이제 대표적인 네 가지 멀티모달 모델 계열을 동일한 계약의 잣대로 나란히 읽어 보자.
 
 모델 이름은 호출 사슬을 대신하지 않는다. 아래 표는 공개 구현에서 확인할 수 있는 경계를 같은 질문으로 맞춘 것이다. 학습 mixture처럼 공개 코드가 증명하지 않는 항목은 이 표에서 추론하지 않는다.
 
@@ -72,9 +83,9 @@ SDXL DreamBooth LoRA 예제에서는 VAE·두 text encoder·UNet base를 먼저 
 
 마지막으로 증거의 부정 경계도 기록한다. Diffusers의 layerwise casting은 `storage_dtype`, `compute_dtype`, skip pattern과 class를 hook 설치 함수에 넘기지만, 그 진입점만으로 optimizer state와 serialization 메모리가 얼마나 줄었다고 말할 수는 없다. ASR evaluator는 audio·label column과 generation option을 상위 evaluator에 전달하지만 WER 정규화 규칙을 그 절에서 정하지 않는다. `EvaluationModule.compute`는 feature schema를 검사하고 finalize한 뒤 rank 0에서만 metric을 계산한다. 이 세 사례처럼 “코드가 하는 일”과 “그 결과로 기대하는 효과” 사이에 별도 test·measurement 칸을 두면, 정적 소스 인용이 성능 실험인 것처럼 부풀려지는 일을 막을 수 있다.
 
-최초 불일치가 담당자를 정한다.
+가장 먼저 어긋난 지점, 즉 **최초 불일치(first divergence)**가 수리 담당자를 결정한다.
 
-최종 정답 하나만 비교하면 서로 다른 결함이 모두 ‘멀티모달 성능 저하’로 보인다. 같은 `MediaSampleID`의 두 실행을 아래 순서로 나란히 놓고 최초로 달라진 행에서 조사를 시작한다.
+최종 벤치마크 정답률 하나만 놓고 비교하면 코덱 오류든 마스킹 실수든 모두 막연한 ‘멀티모달 성능 저하’로 뭉뚱그려 보인다. 같은 `MediaSampleID`를 흘려보낸 두 실행 기록을 아래 표 순서대로 나란히 펼쳐 놓고, 처음으로 숫자가 갈라진 바로 그 줄에서 조사를 시작해야 한다.
 
 | 관측된 최초 불일치 | 먼저 고정할 상태 | 최소 분리 실험 | 성급하게 건드리지 않을 것 |
 |---|---|---|---|
@@ -105,43 +116,37 @@ SDXL DreamBooth LoRA 예제에서는 VAE·두 text encoder·UNet base를 먼저 
 
 ### 21.1.3 visual tokenizer와 feature encoder를 구분한다
 
-ViT feature는 대개 연속 벡터다. VQ-VAE·VQGAN·MAGVIT류 tokenizer는 codebook index라는 이산 symbol을 만든다. 둘 다 관습적으로 visual token이라 부르지만 학습 계약은 다르다. 연속 feature는 projector와 decoder loss를 통해 gradient를 받고, 이산 token은 codebook commitment·reconstruction·perceptual/adversarial loss와 token prediction objective를 가질 수 있다.
+ViT가 뽑아내는 특징(feature)은 연속적인 실수 벡터다. 반면 VQ-VAE·VQGAN·MAGVIT 계열의 시각 토크나이저는 가장 가까운 대표 벡터의 번호, 즉 코드북 인덱스(codebook index)라는 이산 기호를 출력한다. 현장에서는 둘 다 관습적으로 ‘비주얼 토큰(visual token)’이라 부르곤 하지만 학습 계약은 완전히 다르다. 연속 특징은 프로젝터와 디코더 손실을 거쳐 부드럽게 기울기(gradient)를 전달받는 반면, 이산 토큰은 코드북 밀착(commitment) 손실·복원 손실·지각/적대적 손실과 토큰 예측 목적함수를 별도로 거느린다.
 
-nearest code `k*=argmin_k ||z_e-e_k||²`는 미분 불가능하므로 straight-through estimator나 EMA codebook update가 들어간다. commitment coefficient를 높이면 encoder output이 codebook에 붙지만 reconstruction 자유도가 줄 수 있다. usage entropy, dead entry, reconstruction metric을 language loss와 함께 본다.
+특히 연속 벡터 $z_e$에서 가장 가까운 코드북 칸을 고르는 연산인 `k*=argmin_k ||z_e-e_k||²`는 계단처럼 딱딱하게 번호가 바뀌므로 미분 기울기가 존재하지 않는다. 비유하자면 매끄러운 비탈길이 아니라 구멍 뚫린 타공판에서 가장 가까운 구멍에 핀을 꽂는 동작과 같아서, 핀이 꽂힌 자리만 보고는 어느 쪽으로 조금 움직여야 할지 기울기를 잴 수 없다. 그래서 순전파(forward)에서는 선택된 코드북 벡터를 그대로 쓰되, 역전파(backward)에서는 양자화 단절 구간을 직통 전선처럼 건너뛰어 인코더 출력으로 기울기를 그대로 복사해 흘려보내는 **직통 추정기(straight-through estimator, STE)**나 지수이동평균(EMA) 코드북 갱신을 사용한다. 밀착 계수(commitment coefficient)를 너무 높이면 인코더 출력이 코드북 점들에 단단히 들러붙어 안정되지만 정교한 복원 자유도가 줄어들 수 있으므로, 코드북 사용 엔트로피(usage entropy), 한 번도 안 쓰이고 죽은 칸(dead entry), 복원 지표를 언어 손실과 나란히 관찰해야 한다.
 
-timestamp를 tensor index로 바꾸는 식.
+시간 시각(timestamp)을 텐서 칸 번호(index)로 바꾸는 공식도 정확히 세워 두어야 한다. 음성의 표본 추출 주파수(sample rate)가 `f_s`이고 단시간 푸리에 변환(STFT)의 이동 간격(hop)이 `h`라면, `j`번째 프레임이 가리키는 기준 시각은 대략 `jh/f_s`초다. 영상 프레임의 표시 시각(PTS, Presentation Timestamp)과 가장 가까운 음성 프레임을 짝지을 때는 컨테이너의 기본 시간 단위(time base)와 리샘플링 비율을 모두 반영해야 한다. 가변 프레임레이트(VFR) 영상은 장면마다 페이지 넘기는 속도가 빨라졌다 느려지는 플립북과 같아서, 프레임에 찍힌 실제 시계(PTS)를 보지 않고 단순히 배열의 몇 번째 칸인지만 세어 짝을 맞추면 뒤로 갈수록 입 모양과 소리가 따로 노는 드리프트(drift)가 벌어진다. 따라서 데이터 명세서(manifest)에는 원본 PTS와 최종 특징 인덱스를 둘 다 기록한다.
 
-audio sample rate가 `f_s`, STFT hop이 `h`라면 frame `j`의 기준 시간은 대략 `jh/f_s`다. video frame PTS와 가장 가까운 audio frame을 매핑할 때 container time base와 resampling을 반영한다. 단순 array index로 sync를 맞추면 variable frame rate 영상에서 드리프트한다. manifest에는 원 PTS와 최종 feature index를 모두 기록한다.
+논문이 설명하는 깔끔한 표현 단위가 실제 프로덕션 코드에서 달라지는 지점도 놓치지 말아야 한다. ViT 논문은 이미지를 정사각형 패치 열로 바꾸는 핵심 원리를 간결하게 보여 주지만, 실제 라이브러리의 프로세서는 크기 조절(resize), 짧은 변 기준 맞춤(shortest-edge policy), 잘라내기(crop), 채널 정규화, 여백 채우기(padding)를 그보다 먼저 수행한다. 논문의 `224×224` 예시만 떠올리고 원본 사진을 곧장 `14×14` 패치로 등분한다고 상상하면 실제 코드가 밟는 경로를 놓치게 된다. 프로세서 설정이 변환 후 해상도 `H'×W'`를 정하고, 비전 임베딩 층이 커널과 스트라이드로 패치를 뽑아낸 뒤 앞에 대표 토큰(class token)이나 레지스터 토큰(register token)을 덧붙일 수 있으므로 실제 출력 길이는 `(H'/P)(W'/P)+N_special`이 된다.
 
-논문의 표현 단위가 구현에서 바뀌는 지점.
+음성 역시 Whisper 논문에 적힌 log-Mel 설정과 라이브러리의 특징 추출기 기본값이 완전히 일치하는지 대조해야 한다. `center=True` 여백 옵션, 파형 정규화, 청크 길이, 어텐션 마스크 반환 여부에 따라 프레임 수가 달라진다. 영상 모델도 균일 간격 추출, 장면 전환 기반 추출, 고정 FPS 추출 중 무엇을 쓰느냐에 따라 똑같은 동영상 파일에서 전혀 다른 표본 텐서를 만들어 낸다. 논문은 모델의 핵심 아이디어를 설명할 뿐이고, 우리 학습 실행의 실제 텐서를 결정하는 것은 프로세서 소스 코드와 설정 파일이다.
 
-ViT 논문은 이미지를 patch sequence로 바꾸는 핵심 아이디어를 제시하지만 production processor는 resize, shortest-edge policy, crop, channel normalization과 padding을 먼저 수행한다. 논문의 `224×224` 입력을 읽고 원본 사진을 곧바로 `14×14` patch로 나눈다고 상상하면 실제 code path를 놓친다. processor config가 `H'×W'`를 결정하고 vision embedding이 kernel/stride로 patch를 만든 뒤 class token 또는 register token을 더할 수 있다. 따라서 실제 길이는 `(H'/P)(W'/P)+N_special`이다.
+대표 구현을 읽을 때에는 `processor.__call__→image/audio/video preprocess→batch feature→model forward` 순서로 호출 줄기를 따라간다. 각 경계에서 파이썬 리스트가 텐서로 바뀌는 순간, 배치 패딩을 책임지는 주체, 장치(device)와 자료형(dtype) 이동을 수행하는 주체를 메모한다. 데이터 워커가 섣불리 GPU 텐서를 만들거나 모델 순전파 안에서 정규화를 한 번 더 돌리면 불필요한 메모리 복사와 이중 전처리가 숨어든다.
 
-음성도 Whisper 논문의 log-Mel 설정과 library feature extractor default가 같은지 확인해야 한다. `center=True` padding, waveform normalization, chunk length와 attention mask 반환 여부가 frame 수를 바꾼다. 영상 모델은 uniform frame sampling, scene-aware sampling, fixed FPS 중 무엇을 쓰는지에 따라 동일 파일에서도 다른 표본을 만든다. 논문은 모델 아이디어를 설명하고, processor source와 config가 우리 run의 tensor를 결정한다.
+이산 토크나이저를 쓸 때에는 역전파(backward) 기울기의 소유권도 분명히 갈라 두어야 한다. 토크나이저를 언어 모델과 끝에서 끝까지(end-to-end) 함께 학습하는지, 아니면 미리 학습해 얼려 두는지(freeze)에 따라 계산 그래프가 완전히 달라진다. 얼려 둔 VAE나 RVQ를 쓴다면 코드 번호나 잠재 텐서는 고정된 데이터셋 부품처럼 다뤄지고 토크나이저용 옵티마이저 상태도 생기지 않는다. 반대로 공동 학습을 한다면 복원·적대적·밀착 손실과 언어 손실이 토크나이저의 인코더·디코더·코드북에 어떤 비율로 흘러들어 가는지 정확히 기록해야 한다.
 
-대표 구현을 읽을 때에는 `processor.__call__→image/audio/video preprocess→batch feature→model forward`를 따라간다. 각 경계에서 Python list가 tensor로 바뀌는 시점, batch padding의 owner, device/dtype 이동의 owner를 적는다. data worker가 GPU tensor를 만들거나 model forward가 다시 normalize하면 복사와 중복 전처리가 생길 수 있다.
+앞서 본 직통 추정기(STE) 양자화에서는 순전파 때 선택된 코드 벡터를 내보내고 역전파 때 인코더 출력 쪽으로 항등 기울기(identity gradient)를 건네주는 근사를 쓴다. 이를 두고 “미분 불가능한 argmin을 실제로 미분했다”고 설명하면 틀린 말이다. 코드북을 기울기 강하로 갱신하는지, 아니면 선택 횟수와 합계의 지수이동평균(EMA)으로 갱신하는지에 따라서도 체크포인트에 담아야 할 항목이 달라진다. EMA 방식에서 각 코드북 칸의 누적 선택 횟수(count)와 합계(accumulator)를 저장하지 않으면 학습을 재개(resume)한 직후 코드북의 이동 궤적이 끊어진다.
 
-tokenizer backward의 소유권.
-
-이산 tokenizer를 end-to-end로 함께 학습하는지, 사전학습 후 freeze하는지에 따라 backward graph가 달라진다. frozen VAE/RVQ라면 code index 또는 latent가 dataset artifact처럼 취급되고 tokenizer optimizer state가 없다. 공동 학습이면 reconstruction/adversarial/commitment loss와 language loss가 tokenizer encoder·decoder·codebook에 어떤 비율로 흘러가는지 기록해야 한다.
-
-straight-through quantization에서는 forward가 선택된 code vector를 쓰지만 backward는 encoder output으로 identity gradient를 흘리는 식의 근사를 쓴다. “argmin을 미분했다”고 설명하면 틀린다. codebook을 gradient로 업데이트하는지 EMA count/sum으로 업데이트하는지도 checkpoint state를 바꾼다. EMA 방식은 entry별 count와 accumulator를 저장하지 않으면 resume 뒤 codebook trajectory가 달라진다.
-
-vision tower를 freeze해도 projector 입력 activation은 projector gradient 계산에 필요하다. activation checkpointing 경계를 vision tower 안/밖 어디에 두는지에 따라 memory와 recompute 비용이 달라진다. freeze는 parameter gradient를 없애지만 모든 activation 저장을 자동으로 없애지는 않는다.
+또한 비전 타워(vision tower)의 가중치를 얼려 두더라도, 그 뒤에 붙은 프로젝터의 기울기를 계산하려면 프로젝터로 들어가는 입력 활성화값(activation) 자체는 메모리에 남아 있어야 한다. 활성화 체크포인팅(activation checkpointing) 경계를 비전 타워 안쪽에 둘지 바깥쪽에 둘지에 따라 메모리 절감량과 재계산 비용이 달라진다. 가중치 동결(freeze)은 파라미터 기울기와 옵티마이저 상태를 없애 줄 뿐, 순전파 활성화 저장을 저절로 모두 없애 주지는 않는다.
 
 ## 21.2 encoder·projector·resampler가 decoder 좌표를 만든다
 
 ### 21.2.1 연속 feature와 token ID를 혼동하지 않는다
 
-텍스트 ID를 embedding lookup해 얻은 `[B,L_t,D]`와 vision tower의 `[B,L_v,D_v]`는 projector를 거쳐 같은 hidden width `D`가 된다. placeholder ID의 위치에 feature를 splice할 때 `L_v`가 placeholder 수와 다르면 이후 label, attention mask, position ID가 모두 밀린다. 올바른 검사는 “forward가 성공했다”가 아니라 splice 전후 각 text token의 byte offset과 최종 position을 비교하는 것이다.
+텍스트 토큰 ID로 단어 임베딩 표를 조회해 얻은 `[B,L_t,D]` 텐서와 비전 타워가 뽑아낸 `[B,L_v,D_v]` 시각 특징은, 중간 다리인 프로젝터(projector)를 거치며 비로소 언어 모델과 같은 은닉 폭 `D`로 맞춰진다. 이제 텍스트 한가운데 심어 둔 자리 예약표(placeholder ID) 위치에 시각 특징 열을 끼워 넣을(splice) 차례다. 기차 한 칸짜리 예약석을 빼고 그 자리에 `L_v`칸짜리 화물칸을 끼워 넣는 상황을 떠올려 보자. 만약 들어온 시각 특징 길이 `L_v`가 미리 비워 둔 예약석 수와 어긋나면, 그 뒤에 연결된 모든 텍스트 객차의 정답 라벨, 어텐션 마스크, 위치 번호(position ID)가 도미노처럼 한꺼번에 밀려난다. 따라서 올바른 검증은 단순히 “순전파가 에러 없이 끝났다”를 보는 것이 아니라, 끼워 넣기 전후 각 텍스트 토큰의 원본 바이트 위치와 최종 좌석 번호가 한 치의 밀림도 없이 대응하는지 대조하는 일이다.
 
 ### 21.2.2 placeholder·mask·loss denominator를 함께 바꾼다
 
-vision feature가 context만 제공한다면 그 위치의 label은 ignore index여야 한다. 유효 label 수 `M=Σ1[label≠ignore]`로 loss를 나누지 않고 전체 sequence 길이로 나누면 이미지 해상도가 높을수록 같은 답변의 gradient가 작아진다. 반대로 discrete image token을 예측하는 모델은 modality별 loss weight와 vocabulary partition을 명시해야 한다. `GoldenBatchID`에는 modality별 유효 target 수를 따로 기록한다.
+시각 특징이 질문을 풀기 위한 배경 문맥(context)만 제공한다면, 그 자리에 해당하는 정답 라벨은 반드시 채점 제외 기호(ignore index, 흔히 `-100`)로 가려져야 한다. 이때 손실 합계를 실제 채점 대상인 유효 라벨 수 `M=Σ1[label≠ignore]`로 나누지 않고 전체 시퀀스 길이로 나눠 버리면 심각한 착시가 생긴다. 예를 들어 정답 토큰은 단 3개뿐인데 고해상도 이미지 타일 576개가 앞에 붙어 전체 길이가 591이 되었다고 하자. 손실을 3이 아니라 591로 나누면 똑같은 정답을 배우는데도 학습 신호(기울기)가 무려 197분의 1로 묽어진다. 사진 해상도를 선명하게 높일수록 모델이 답변을 배우는 힘은 오히려 약해지는 역설이 벌어지는 것이다. 반대로 이산 이미지 토큰 자체를 생성·예측하는 모델이라면 매체별 손실 가중치와 어휘 사전 구획을 명시해야 한다. 기준 배치인 `GoldenBatchID`에는 언제나 매체별 유효 채점 대상 수를 따로 떼어 기록한다.
 
 ### 21.2.3 projector의 shape·값·gradient를 검산한다
 
-첫째, placeholder span과 feature length를 확인한다. 둘째, splice 뒤 원 text token의 상대 순서와 label이 보존되는지 확인한다. 셋째, projector parameter에 gradient가 도달하고 frozen vision tower에는 정책대로 도달하지 않는지 본다. forward 성공은 셋 중 아무것도 보장하지 않는다.
+프로젝터 경계에서는 세 가지를 차례로 검산한다. 첫째, 자리 예약표 구간과 시각 특징 길이가 정확히 맞물리는지 확인한다. 둘째, 끼워 넣은 뒤에도 원래 텍스트 토큰들의 상대 순서와 정답 라벨이 온전히 보존되는지 확인한다. 셋째, 프로젝터 가중치에는 기울기가 정상 도달하고 얼려 둔 비전 타워에는 정책대로 기울기가 멈추는지 확인한다. 순전파가 돌아간다는 사실만으로는 이 셋 중 어느 하나도 보장되지 않는다.
 
 ```python
 assert image_features.shape[-1] == text_embeds.shape[-1]
@@ -149,97 +154,76 @@ assert inserted_positions.numel() == image_features.shape[-2]
 assert labels[inserted_positions].eq(ignore_index).all()
 ```
 
-이 코드는 라이브러리 소개이 아니라 golden invariant다. 실제 Transformers 고정 revision의 multimodal model별 merge 함수는 placeholder 확장 방식과 position 계산이 다르므로 소스 기록의 revision에서 확인한다.
+위 세 줄의 코드는 특정 라이브러리 사용법 소개가 아니라 모든 멀티모달 결합부가 지켜야 할 황금 불변식(golden invariant)이다. 실제 Transformers 고정 리비전의 모델별 병합 함수는 자리 예약표를 넓히는 방식과 위치 번호 계산법이 저마다 다르므로 소스 기록에 고정된 리비전에서 직접 확인한다.
 
-position과 attention 좌표.
+위치 번호와 어텐션 좌표계도 서로 아귀가 맞아야 한다. 2차원·3차원 회전 위치 임베딩(RoPE)을 쓰는 비전 타워와 1차원 일련번호를 쓰는 언어 디코더는 기본적으로 같은 자(ruler)를 공유하지 않는다. 프로젝터를 거친 시각 특징이 디코더의 좌석 번호 `17–272`번을 차지한다면, 그 뒤에 오는 텍스트 토큰들의 좌석 번호는 그만큼 뒤로 밀려난다. 어떤 모델은 아예 매체별로 시간·행·열 세 칸짜리 위치 묶음(tuple)을 따로 쓰기도 한다. 따라서 KV 캐시, 시퀀스 패킹(packing), 학습 재개(resume)를 다룰 때는 위치 텐서의 형상과 생성 규칙을 저장 산출물(artifact) 계약의 일부로 엄격히 취급해야 한다.
 
-2D/3D RoPE를 쓰는 vision tower와 1D text position을 쓰는 decoder는 좌표계를 공유하지 않을 수 있다. projector 뒤 feature가 decoder position 17~272를 차지한다면 이후 text position이 밀린다. 일부 모델은 modality별 position tuple을 쓴다. cache·packing·resume에서 position tensor shape와 생성 규칙을 artifact 계약으로 취급한다.
+실제 코드에서 매체 특징을 결합하는 구현은 크게 세 갈래로 나뉜다.
+1. **단일 예약표 확장(splice expansion)**: 문장 안에 이미지 예약표 1개만 넣어 두고, 모델 내부에서 그 한 칸을 벌려 `L_v`개의 임베딩 열을 끼워 넣는 방식이다.
+2. **사전 반복 후 일대일 치환(`masked_scatter`)**: 전처리 단계에서 프로세서가 아예 예약표 토큰을 `L_v`개만큼 미리 깔아 두고, 모델은 개수 일치 검사를 거친 뒤 빈자리에 일대일로 값을 채워 넣는 방식이다.
+3. **별도 스트림 교차 어텐션(cross-attention)**: 텍스트 열과 시각 특징 열을 섞지 않고 나란히 분리해 둔 채, 디코더가 옆 화면을 참고하듯 교차 어텐션으로만 시각 메모리를 읽어 오는 방식이다.
 
-실제 splice 구현을 읽는 법.
+이 세 방식은 라벨 이동(shift), 시퀀스 길이, KV 캐시 구조, 패킹 규칙이 모두 다르다. 확장 방식에서는 원래 텍스트 `i`번째 칸 뒤에 있던 모든 토큰이 `L_v-1`칸씩 뒤로 밀리므로 위치 번호와 라벨을 똑같이 이동시켜야 한다. 사전 반복 치환 방식에서는 예약표 개수와 특징 행 개수가 단 한 칸의 오차도 없이 일치해야 한다. 교차 어텐션 방식에서는 디코더 자기 어텐션(self-attention) 길이가 텍스트 길이로 짧게 유지되는 대신 별도의 인코더 마스크와 교차 KV 메모리가 생긴다. 그러므로 결합 방식을 묻지 않고 “멀티모달 토큰 256개”라는 숫자 하나만으로 메모리 비용을 단순 비교할 수는 없다.
 
-대표적인 구현은 세 부류다. 첫째, 하나의 image placeholder를 `L_v`개 embedding으로 확장한다. 둘째, 전처리 단계에서 placeholder ID를 이미 `L_v`개 넣고 model이 정확히 치환한다. 셋째, text sequence와 vision sequence를 별도 stream으로 유지하며 cross-attention한다. 세 방식은 label shift, sequence length, KV cache와 packing이 다르다.
+Transformers의 고정 리비전에서는 모델별 `get_image_features`, 특징 층 선택, `masked_scatter` 및 병합 경로를 직접 따라가며 읽는다. 설정 파일이 고르는 비전 특징 층과 선택 전략이 맨 앞 대표 토큰(class token)을 포함하는지 아닌지도 확인해야 한다. 공식 단위 테스트가 예약표 개수 불일치를 명확한 예외로 잡아내는지, 배치 안의 표본마다 이미지 장수가 다를 때 패딩 처리를 검증하는지도 살펴본다. 테스트가 이미지 한 장에 질문 하나짜리 예시만 다룬다면 다중 이미지 패킹까지 검증되었다고 적어서는 안 된다.
 
-확장 방식에서는 원 text index `i` 뒤의 모든 token 위치가 `L_v-1`만큼 밀린다. position과 labels를 함께 이동해야 한다. 치환 방식에서는 placeholder count와 feature count가 exact match여야 한다. cross-attention 방식에서는 decoder self-attention length는 text만 포함하지만 별도 encoder mask와 KV가 생긴다. “multimodal token 256개”라는 숫자만으로 memory를 비교할 수 없다.
+프로젝터의 역전파 경로와 표현 병목도 함께 들여다보자. 선형 프로젝터 `Y=XWᵀ+b`라면 가중치 기울기는 `∂L/∂W=(∂L/∂Y)ᵀX`로 깔끔하게 떨어진다. 다층 퍼셉트론(MLP) 프로젝터는 여기에 비선형 활성화와 정규화 층이 덧붙는다. 만약 매체 종류나 이미지 해상도에 따라 프로젝터 입력 벡터의 크기(norm)가 들쭉날쭉하면 언어 디코더의 잔차 스트림(residual stream) 눈금과 정면으로 충돌할 수 있다. 따라서 비전 특징 크기, 프로젝터 출력 크기, 첫 디코더 블록 직후의 벡터 크기를 나란히 비교해야 한다.
 
-Transformers의 고정 revision에서 model별 `get_image_features`, feature selection, masked scatter/merge 경로를 읽는다. config의 vision feature layer와 selection strategy가 class token을 포함하는지 확인한다. upstream test가 image placeholder count mismatch를 예외로 만드는지, batch별 image 수가 다를 때 padding을 검증하는지 본다. test가 한 image 한 prompt만 다루면 multi-image packing까지 증명한다고 쓰지 않는다.
+비전 타워와 언어 디코더를 동시에 학습할 때에는 두 모듈에 서로 다른 학습률과 가중치 감쇠(weight decay) 그룹을 배정하는 경우가 흔하다. 이때 그룹 명세서는 모듈 이름 앞글자(prefix)로 대충 짐작하지 않고 실제 파라미터 식별자와 학습 가능 플래그(`requires_grad`)를 전수 나열해 검증한다. 이름 규칙에서 빠진 프로젝터가 엉뚱한 기본 옵티마이저 그룹으로 흘러 들어가거나, 얼려 둔 타워가 옵티마이저 상태 메모리를 헛되이 차지하고 있지 않은지 확인한다.
 
-projector의 backward와 병목.
-
-선형 projector라면 `Y=XWᵀ+b`에서 `∂L/∂W=(∂L/∂Y)ᵀX`다. MLP projector는 activation과 normalization이 추가된다. projector 입력 norm이 modality/해상도에 따라 크게 달라지면 decoder residual scale과 충돌할 수 있다. feature norm, projector output norm, 첫 decoder block 뒤 norm을 비교한다.
-
-vision tower와 decoder를 모두 학습하면 서로 다른 LR/weight decay parameter group을 쓰는 경우가 많다. group manifest는 module prefix 추측이 아니라 실제 parameter identity와 trainable flag를 나열한다. 누락된 projector가 default optimizer group으로 들어가거나 frozen tower가 optimizer state를 차지하는지 검사한다.
-
-backward hook에서 tower 마지막 layer, projector, decoder 첫 layer의 gradient norm을 기록한다. projector gradient는 있는데 tower가 0이면 freeze policy와 맞는지 확인한다. decoder는 학습되는데 projector가 0이면 feature detach, label mask, modality branch를 의심한다. gradient norm 하나가 작다는 이유로 고장이라 하지 않고 작은 overfit fixture에서 loss와 grounding이 실제 변하는지 본다.
+역전파 훅(hook)을 걸어 비전 타워 마지막 층, 프로젝터, 디코더 첫 층의 기울기 크기를 함께 기록해 두면 진단에 큰 도움이 된다. 프로젝터 기울기는 살아 있는데 타워가 0이라면 의도한 동결 정책과 일치하는지 대조한다. 반대로 디코더는 학습되는데 프로젝터 기울기가 0이라면 중간에 텐서가 끊겼는지(`detach`), 라벨 마스크가 잘못 덮였는지, 매체 분기 조건이 빠졌는지를 의심한다. 다만 기울기 숫자 하나가 작다는 이유만으로 고장이라 단정하지 말고, 아주 작은 과적합 시험 표본(overfit fixture)에서 손실이 내려가고 시각 근거 반응(grounding)이 실제로 살아나는지 함께 확인한다.
 
 ## 21.3 multimodal loss·mixture·resume를 같은 상태로 관리한다
 
 ### 21.3.1 sample·token·loss 질량을 분리한다
 
-이미지-텍스트 50%, 순수 텍스트 50%로 표본을 뽑아도 이미지 표본의 visual sequence가 길면 실제 attention FLOP과 token 비율은 50:50이 아니다. manifest에는 configured sample weight, realized text/vision/audio token, 유효 label, GPU seconds를 함께 남긴다. curriculum이 resolution이나 frame 수를 올리는 step은 scheduler state이므로 checkpoint에 포함한다.
+데이터 추출 비율을 이미지-텍스트 50%, 순수 텍스트 50%로 맞췄다고 해서 모델이 쓰는 계산량도 반반이 되는 것은 아니다. 이미지 한 장이 수백 개의 시각 토큰으로 펼쳐지면 실제 어텐션 연산량(FLOP)과 토큰 점유율은 50:50에서 크게 기운다. 따라서 실행 명세서에는 설정한 표본 추출 가중치뿐 아니라 실제로 소비된 텍스트·비전·오디오 토큰 수, 채점에 들어간 유효 라벨 수, 소비한 GPU 시간(GPU seconds)을 나란히 남겨야 한다. 학습 도중 해상도나 영상 프레임 수를 단계적으로 끌어올리는 커리큘럼(curriculum) 전환 시점 역시 스케줄러의 핵심 상태이므로 반드시 체크포인트에 포함시킨다.
 
-분산 batching과 padding 낭비.
-
-길이와 해상도로 bucket을 나누면 padding은 줄지만 shard마다 modality 분포가 달라질 수 있다. 모든 rank가 같은 수의 optimizer contribution을 만드는지, loss denominator를 global reduce하는지 확인한다. 한 rank의 빈 audio batch를 0 loss로 처리하면서 분모에는 넣으면 조용한 bias가 생긴다.
+분산 배치 구성과 여백(padding) 낭비도 세심하게 따져야 한다. 비슷한 길이와 해상도끼리 바구니(bucket)로 묶으면 빈칸 패딩은 줄어들지만, 데이터 조각(shard)마다 매체 분포가 한쪽으로 쏠릴 수 있다. 모든 분산 프로세스(rank)가 동일한 수의 옵티마이저 기여를 만드는지, 손실의 분모인 유효 토큰 수를 전 프로세스에 걸쳐 전역 합산(global reduce)하는지 확인해야 한다. 만약 어느 한 프로세스에 오디오가 비어 있는 배치가 들어왔을 때 손실 분자만 0으로 두고 분모에는 카운트를 보태 버리면, 전체 기울기 크기를 조용히 깎아 먹는 편향(bias)이 생긴다.
 
 ### 21.3.2 curriculum을 phase 상태 기계로 만든다
 
-curriculum을 `phase0:text`, `phase1:low-res image`, `phase2:video/audio`로 나누면 phase ID, 전환 token 수, resolution/frame/audio-rate config가 checkpoint state다. resume 시 global step만 보고 phase를 재계산하면 skipped sample이나 world-size 변경으로 realized token이 달라져 drift할 수 있다. 전환 조건이 optimizer step인지 consumed token인지 명시한다.
+학습 커리큘럼을 `phase0:text`, `phase1:low-res image`, `phase2:video/audio`처럼 단계별로 설계했다면 현재 단계 ID, 전환 기준 토큰 수, 해상도·프레임·오디오 샘플레이트 설정 전체가 체크포인트 상태다. 학습을 재개할 때 단순히 전역 스텝 번호만 보고 현재 단계를 역산하면, 중간에 건너뛴 손상 표본이나 GPU 대수(world size) 변경 때문에 실제 소비된 토큰 수가 어긋나 단계 전환 시점이 밀릴 수 있다. 전환 방아쇠가 옵티마이저 스텝 수인지 실제 소비된 토큰 수인지부터 명확히 못 박아 둔다.
 
-mixture 결정 트리.
+매체 혼합비(mixture)를 조정하기 전에는 다음 진단 갈래를 먼저 밟는다. 텍스트 품질만 유독 떨어진다면 실제로 소비된 매체별 토큰 비율과 기울기 크기를 살핀다. 시각 근거 파악(vision grounding)만 제자리걸음이라면 프로젝터 기울기와 이미지-텍스트 정렬 상태를 확인한다. 모든 매체의 학습이 한꺼번에 둔해졌다면 패딩 및 연산량 급증과 학습률 스케줄러의 토큰 시계를 점검한다. 표본 추출 가중치를 성급히 만지기 전에 어느 손실 분모가 달라졌는지부터 확인하는 것이 순서다.
 
-text 품질만 떨어지면 realized modality token과 gradient norm을 본다. vision grounding만 정체면 projector gradient와 image-text alignment를 본다. 모든 modality가 느려지면 padding/FLOP 증가와 LR schedule의 token clock을 본다. sample weight를 조절하기 전에 어떤 분모가 변했는지 확인한다.
+매체별 계산량도 장부로 정산해 두자. 자기 어텐션(self-attention) 연산 비용은 단순화하면 시퀀스 길이의 제곱에 비례한다. 텍스트 길이 `L_t`와 시각 길이 `L_v`를 한 줄로 이어 붙이면 어텐션 점수 행렬은 `(L_t+L_v)²` 규모로 불어난다. 사진의 가로세로 해상도를 2배로 키우면 패치 수는 4배가 되고, 시각 패치끼리 주고받는 어텐션 항목은 최대 16배까지 치솟는다. FlashAttention이 거대한 점수 행렬을 메모리에 통째로 펼쳐 놓지 않을 뿐, 곱셈·덧셈 연산량(FLOP) 자체가 사라지는 것은 아니다.
 
-modality별 계산량을 회계한다.
+반면 교차 어텐션 구조의 계산량은 텍스트 자기 어텐션인 `L_t²`과 텍스트 질의(query)·비전 키(key) 곱인 `L_tL_v`로 나뉜다. 어느 구조가 더 경제적인지는 전체 층수와 교차 어텐션을 몇 층마다 꽂아 넣었는지에 달려 있다. 커리큘럼에서 해상도나 프레임 수를 올리기 전에는 예상 FLOP, 활성화 메모리 바이트, 유효 채점 토큰 수를 미리 손으로 어림잡아 보고 실제 프로파일러 측정치와 대조한다.
 
-self-attention 비용은 단순화하면 sequence 길이 제곱에 비례한다. text `L_t`와 visual `L_v`를 concat하면 attention score는 `(L_t+L_v)²` 규모다. image resolution을 두 배로 하면 patch 수는 네 배, 해당 부분의 score 요소는 열여섯 배까지 늘 수 있다. FlashAttention이 score matrix를 materialize하지 않아도 FLOP이 사라지는 것은 아니다.
+또한 GPU 시간 1초당 처리한 유효 채점 토큰 수와 매체 표본 수를 함께 살핀다. 고해상도 표본 몇 개가 배치를 독차지하면 설정상 혼합 비율은 그대로여도 업데이트 주기와 큐 대기 시간이 확 달라진다. 동적 배칭(dynamic batching)이 형상이 비슷한 표본끼리 묶어 줄 때 특정 출처나 도메인 순서까지 한데 뭉치지 않는지도 확인한다.
 
-cross-attention 구조의 계산량은 text self-attention의 `L_t²`와 text-query/vision-key의 `L_tL_v`로 나뉩다. 어느 쪽이 싼지는 layer 수와 cross-attention 빈도에 달렸다. curriculum의 resolution/frame 변경 전에 예상 FLOP, activation bytes, valid target을 계산하고 실제 profiler와 비교한다.
+분산 학습 재개(resume)에서는 표본의 신원 보존이 특히 까다롭다. 매체 디코딩은 데이터 워커 수와 미리 읽어 오기(prefetch) 큐 깊이에 민감하기 때문이다. 체크포인트가 데이터셋의 진행 번호만 달랑 저장하고 워커 큐 안에 이미 디코딩되어 대기 중인 표본들을 관리하지 않으면, 재개 직후 일부 표본을 두 번 학습하거나 아예 건너뛰게 된다. 표본 단위까지 정확한 재개(exact resume)가 필요하다면 전역 표본 순서와 실제 업데이트에 확정(commit)된 경계를 영구 기록하고, 미리 읽어 온 대기열 표본은 확정 전까지 소비된 것으로 세지 않는다.
 
-GPU seconds당 loss-bearing token과 modality sample을 함께 본다. 고해상도 표본이 batch를 지배하면 configured mixture는 같아도 update frequency와 queue wait가 바뀐다. dynamic batching이 shape가 비슷한 표본을 묶을 때 domain order까지 상관되는지 확인한다.
+비디오 디코더가 특정 지점으로 탐색(seek)할 때 앞선 키프레임(keyframe)부터 복호화해 목표 표시 시각(PTS)까지 찾아가는 과정 역시 라이브러리 버전마다 미세하게 달라질 수 있다. 따라서 결정론적 재개 테스트는 `MediaSampleID`뿐만 아니라 추출된 프레임의 PTS와 픽셀·특징 체크섬까지 나란히 비교해야 한다. JPEG나 오디오 디코딩에서 최하위 비트(LSB)의 미세한 차이를 허용하기로 했다면 어느 경계부터 허용오차(tolerance)를 둘지 사전에 못 박는다.
 
-분산 resume에서의 sample identity.
-
-media decode는 worker 수와 prefetch에 민감하다. checkpoint가 dataset index만 저장하고 worker queue 안의 이미 decode된 표본을 저장하지 않으면 resume 뒤 일부 표본이 반복되거나 건너뛸 수 있다. exact resume가 필요하면 global sample order와 consumed boundary를 durable하게 만들고 prefetch 결과를 commit 전에 소비된 것으로 세지 않는다.
-
-video decoder가 seek 후 keyframe부터 복호화해 target PTS에 도달하는 과정도 library/version에 따라 달라질 수 있다. deterministic resume test는 `MediaSampleID`뿐 아니라 sampled frame PTS와 pixel/feature checksum을 비교한다. JPEG/audio decode의 하위 bit 차이를 허용한다면 어느 단계부터 tolerance를 적용할지 사전에 정한다.
-
-DP rank별 modality count와 global denominator를 비교한다. 한 rank가 corrupt media를 skip하고 다른 rank는 정상 batch를 처리하면 collective shape 또는 contribution 수가 달라질 수 있다. skip을 local control flow로 두지 말고 모든 rank가 공유하는 replacement/invalid-sample accounting을 사용한다.
-
-resume와 고장 진단.
+데이터 병렬(DP) 프로세스별 매체 개수와 전역 손실 분모도 대조한다. 한 프로세스가 깨진 미디어 파일을 혼자 건너뛰고 다른 프로세스는 정상 배치를 처리하면 집합 통신(collective) 텐서 형상이나 기여 표본 수가 어긋날 수 있다. 손상 표본 건너뛰기를 프로세스 개인의 국소 분기에 맡기지 말고, 모든 프로세스가 합의하는 대체 표본 규칙이나 무효 표본 회계를 사용한다.
 
 ### 21.3.3 AV sync와 deterministic resume를 검증한다
 
-영상-음성 표본은 container timestamp, decoder seek, augmentation seed가 함께 복원돼야 한다. checkpoint 뒤 첫 32개 `MediaSampleID`, sampled PTS, crop, token checksum을 uninterrupted run과 비교한다. 다르면 model RNG보다 sampler/decoder cursor를 먼저 의심한다.
+영상-음성 복합 표본은 컨테이너 타임스탬프, 디코더 탐색 위치, 데이터 증강 난수 시드(seed)가 한 묶음으로 복원되어야 한다. 체크포인트에서 재개한 뒤 첫 32개의 `MediaSampleID`, 추출된 PTS, 잘라낸 영역 좌표, 토큰 체크섬을 중단 없이 쭉 달린 기준 실행과 일대일로 비교한다. 여기서 어긋난다면 모델 내부 난수보다 샘플러와 디코더 커서 위치부터 먼저 의심해야 한다.
 
-현장 체크.
+현장에서는 증상에 따라 먼저 열어 볼 계기판이 정해져 있다. 손실은 순조롭게 내려가는데 이미지를 보고 답하는 능력(grounding)이 형편없다면 프로젝터 기울기 크기, 예약표 대 특징 행 개수, 매체별 유효 라벨 수를 확인한다. 생성된 음성이 같은 구간을 맴돌며 반복된다면 RVQ 코드북 사용률과 프레임 이동 간격(hop)을, 영상의 입 모양과 소리가 어긋난다면 PTS 차이 분포를 열어 본다. 이때 공개 소스 코드에서 정적으로 확인한 계약과 실제 클러스터 장비에서 돌려 본 결과는 엄격히 구분하며, 이 책의 골든 랩에서 로컬 실행 전인 항목은 `실행 예정`으로 정직하게 표시한다.
 
-loss가 내려가는데 grounding이 나쁘면 projector gradient norm, placeholder-feature count, modality별 label count를 본다. audio가 반복되면 RVQ usage와 frame hop을, 영상 lip-sync가 깨지면 PTS 차이 분포를 본다. 공개 코드에서 확인한 계약과 실제 장비 실행을 구분한다. 이 책의 golden lab에서 로컬 실행 전 항목은 `실행 예정`으로 표시한다.
+공식 저장소의 단위 테스트가 보장하는 범위와 독자가 직접 보태야 할 실험도 구분하자. 고정 리비전의 프로세서·모델 테스트가 검증하는 것은 주로 출력 형상, 예약표 개수, 순전파 실행 여부다. 똑같은 미디어 바이트가 디코더 백엔드나 워커 수가 바뀌고 학습을 멈췄다 재개한 뒤에도 동일한 특징 체크섬을 내놓는지는 별도의 실험으로 확인해야 한다. 독자는 3초짜리 합성 클릭 음성과 프레임마다 시각 숫자가 찍힌 8프레임짜리 합성 영상을 직접 만들어 잘라내기 좌표·PTS·토큰 지도(atlas)를 손으로 검산해 볼 수 있다.
 
-upstream test와 독자 실험.
+재생성한 특징 체크섬이 달라졌다면 가장 먼저 디코더 라이브러리의 비결정성과 증강 난수(RNG)를 분리해 판정한다. 특징 체크섬은 똑같은데 로짓이 다르다면 프로젝터·모델 자료형(dtype)과 커널을, 로짓까지 같은데 최종 출력 문장이 다르다면 샘플링과 정지 토큰 규칙을 살핀다. 최초로 갈라진 지점을 찾지 않은 채 최종 생성 캡션만 놓고 비교하지 않는다.
 
-고정 source의 processor/model test가 검증하는 것은 주로 shape, placeholder 수, forward output이다. 동일 media bytes가 decoder backend·worker 수·resume 뒤 같은 feature checksum을 만드는지는 별도 실험이다. 독자는 3초 synthetic audio와 timestamp가 그려진 8-frame video를 만들어 crop/PTS/token atlas를 손으로 검산한다.
+시스템이 조용히 망가지는 것을 막으려면 네 가지 고장 주입(failure injection) 실험을 미리 돌려 본다.
+1. **예약표 개수 불일치(placeholder mismatch)**: 이미지 두 장을 주면서 텍스트 안에는 예약표를 하나만 넣어, 앞 이미지를 조용히 재사용하거나 잘라 버리지 않고 명시적 오류로 멈추는지 확인한다.
+2. **손상된 프레임·오디오(corrupt media)**: 특정 워커만 손상 파일을 만났을 때 모든 분산 프로세스가 동일한 배치 카운트와 통신 순서를 유지하는지 확인한다.
+3. **큐가 가득 찬 시점의 재개(resume)**: 미리 읽어 오기 대기열이 꽉 찬 순간 체크포인트를 저장하고 재개해, 이어지는 64개 미디어 ID와 PTS가 중단 없는 실행과 일치하는지 비교한다.
+4. **죽은 코드북(dead codebook)**: 일부 코드북 칸이 전혀 선택되지 않도록 한쪽으로 쏠린 작은 데이터셋을 흘려보내 사용률 경보와 코드 부활(recovery) 정책이 제대로 작동하는지 확인한다.
 
-실패 판정.
+각 실험에는 기대 지표와 기각 기준을 미리 적어 둔다. 예약표 실험에서 즉각 예외가 나지 않더라도 라벨·위치 지도가 설계 의도대로 정확히 유지된다면 허용된 동작일 수 있다. 손상 매체가 대체 표본을 끌어왔다면 대체 표본 ID가 장부에 남아야 한다. 재개 후 체크섬 차이가 증강 시드 정책 차이로 명쾌하게 설명된다면 표본 완전 일치(sample-exact) 등급은 탈락이지만 통계적 재개(statistical resume)라는 한 단계 낮은 보증 등급으로는 분류할 수 있다.
 
-재생성 feature checksum이 다르면 먼저 decoder/library nondeterminism과 augmentation RNG를 분리한다. checksum은 같은데 logits가 다르면 projector/model dtype과 kernel, logits는 같은데 text가 다르면 sampling/stop을 본다. 최초 divergence가 없는 상태에서 최종 caption만 비교하지 않는다.
+체크포인트 재고 목록(inventory)도 빠짐없이 챙긴다. 공동 학습 시에는 비전·오디오 토크나이저, 프로젝터, 디코더 가중치와 각각의 옵티마이저 상태를 모두 담는다. 여기에 커리큘럼 단계, 매체 샘플러, 매체 증강 RNG, 코드북 EMA 누적치, 손실 스케일러, 스케줄러 시계가 함께 들어가야 한다. 프로세서 설정 파일과 외부 코덱 라이브러리는 텐서 파일 안에 들어가지 않더라도 산출물 명세서(artifact manifest)에 해시와 버전으로 단단히 묶어 둔다.
 
-네 가지 실패 주입 실험.
+어댑터(adapter)만 학습한 멀티모달 모델은 내보내기(export) 결과물에 프로젝터와 비전 어댑터가 빠짐없이 포함되었는지 확인한다. 언어 어댑터만 달랑 저장하고 새로 학습한 프로젝터를 빠뜨리면 모델 로딩은 멀쩡히 성공하면서도 시각 연결이 완전히 끊어져 버린다. 병합된 배포 산출물과 서빙 런타임 환경에서 동일한 미디어 바이트→특징→첫 로짓까지 단계별로 대조해야 안심할 수 있다.
 
-첫 실험은 placeholder mismatch다. image 두 장을 주고 placeholder를 하나만 넣어 silent reuse가 아니라 명시적 실패가 나는지 본다. 두 번째는 corrupt frame/audio다. local worker만 skip할 때 rank들이 같은 batch cardinality를 유지하는지 본다. 세 번째는 resume이다. prefetch가 가득 찬 시점에 checkpoint하고 재개해 다음 64개 media/PTS ID를 비교한다. 네 번째는 dead codebook이다. 일부 entry가 선택되지 않도록 편향된 작은 dataset을 주고 usage alert와 recovery policy가 작동하는지 본다.
+독자용 관측 추적표(trace)는 한 표본의 여정을 `decode 12ms→resize/crop 3ms→vision 18ms→projector 1ms→decoder 31ms→backward 72ms`처럼 구간별로 쪼개 기록한다. 시간 숫자 자체보다 각 구간을 건너가는 텐서의 신원을 하나로 잇는 것이 진짜 목적이다. 각 구간마다 미디어 ID, 특징 형상, 유효 라벨 수, 실행 장치와 스트림을 함께 붙이고, 데이터 로더의 미리 읽기와 GPU 연산이 제대로 겹쳐 돌아가는지(overlap) 보이도록 호스트와 디바이스 타임스탬프를 나란히 찍는다.
 
-각 실험에는 예상 metric과 기각 조건을 명시한다. placeholder 실험에서 예외가 없어도 label/position atlas가 정확하면 설계상 허용일 수 있다. corrupt media가 대체 표본을 쓰면 replacement ID가 기록돼야 한다. resume checksum 차이가 augmentation seed 변경으로 설명되면 sample-exact는 실패지만 statistical resume라는 더 낮은 등급은 가능하다.
-
-checkpoint inventory.
-
-공동 학습 시 vision/audio tokenizer, projector, decoder의 weight와 각 optimizer state를 저장한다. curriculum phase, modality sampler, media augmentation RNG, codebook EMA, loss scaler와 scheduler clock이 필요하다. processor config와 external codec/library는 checkpoint tensor가 아니지만 artifact manifest에 고정한다.
-
-adapter만 학습한 multimodal model은 projector/vision adapter가 export에 포함되는지 확인한다. language adapter만 저장하고 새 projector를 누락하면 load는 성공해도 grounding이 깨질 수 있다. merged artifact와 서빙 실행 환경에서 같은 media bytes→feature→first logits를 비교한다.
-
-독자용 관측 trace.
-
-한 표본의 trace는 `decode 12ms→resize/crop 3ms→vision 18ms→projector 1ms→decoder 31ms→backward 72ms`처럼 경계를 나눈다. 시간 수치 자체보다 tensor identity를 잇는 것이 목적이다. 각 span에 media ID, feature shape, valid label, device/stream을 붙인다. dataloader prefetch와 GPU compute overlap이 보이도록 host와 device timestamp를 같이 둔다.
-
-vision 시간이 길어졌을 때 input resolution/patch count가 같은지 먼저 본다. 같다면 kernel/dtype/clock, 다르면 workload drift다. decoder 시간이 길어졌다면 splice 후 sequence length와 padding을 본다. end-to-end 평균만 보면 둘을 구분할 수 없다.
+비전 구간 시간이 갑자기 길어졌다면 입력 해상도와 패치 수가 이전과 같은지부터 먼저 본다. 패치 수가 그대로라면 커널·자료형·클럭 변화이고, 패치 수가 늘었다면 입력 데이터 분포가 무거워진(workload drift) 탓이다. 디코더 구간이 느려졌다면 결합 후 시퀀스 길이와 패딩 비율을 확인한다. 전체 끝에서 끝(end-to-end) 평균 시간 하나만 쳐다보면 이 둘을 영영 구분할 수 없다.
 
 ## 21.4 한 표본을 processor에서 loss까지 종단 추적한다
 
@@ -273,53 +257,37 @@ network decode stall이 GPU idle로 나타나는지, 긴 video가 batch padding�
 
 corrupt media, zero-length audio, multiple images, odd resolution, missing placeholder, all-ignore label, dead codebook, variable frame rate를 최소 fixture로 둔다. production codec 전체를 재현하지 못하면 coverage 한계로 남긴다.
 
-옵션 변경의 상태 diff.
+옵션을 바꿀 때에는 설정 파일의 전후 차이만 볼 것이 아니라 실제 텐서와 상태 변화(diff)를 함께 기록해야 한다. `image_size`는 패치 수, 연산량(FLOP), 병합 후 시퀀스 길이와 메모리를 한꺼번에 바꾼다. `vision_feature_layer`는 프로젝터가 건네받는 표현의 추상화 수준과 형상을 바꿀 수 있다. `freeze_vision_tower`는 파라미터 소유권과 옵티마이저·체크포인트 상태를 바꾼다. `num_frames/FPS`는 PTS 명세서와 토큰 수를, `audio_hop_length`는 프레임 속도와 시간 정렬을, `codebook_count`는 비트레이트·타깃 형상·임베딩 표 크기를 바꾼다.
 
-`image_size`는 patch count, FLOP, merged sequence와 memory를 바꾼다. `vision_feature_layer`는 projector 입력 의미와 shape를 바꿀 수 있다. `freeze_vision_tower`는 parameter owner와 optimizer/checkpoint state를 바꾼다. `num_frames/FPS`는 PTS manifest와 token 수를 바꾼다. `audio_hop_length`는 frame rate와 alignment를 바꾼다. `codebook_count`는 bitrate, target shape와 embedding table을 바꾼다.
+옵션마다 설정 전후만 저장하지 않고 예상 패치 수와 실측 패치 수, 옵티마이저 파라미터 집합, 체크포인트 키 목록, 유효 타깃 수, 피크 메모리의 실제 차이를 대조한다. 옵션을 바꿨는데도 아무 변화가 없다면 코드에서 무시되는 분기(no-op branch)이거나 이전에 만들어 둔 전처리 캐시를 그대로 읽고 있을 가능성을 의심한다.
 
-옵션마다 config before/after만 저장하지 않고 실제 tensor/state diff를 만든다. 예상 patch count와 관측 count, optimizer parameter set, checkpoint key set, valid target 수, peak memory를 비교한다. 효과가 없으면 unsupported/no-op branch 또는 cached preprocessing을 의심한다.
+이로써 이 장의 전반부 판정 기준이 분명해진다. 같은 미디어 바이트가 고정된 프로세서 위에서 언제나 같은 특징·토큰 신원을 만들고, 자리 예약표·위치·라벨이 어긋남 없이 맞물리며, 역전파 소유권이 동결 정책과 일치하고, 학습 재개 뒤 표본과 PTS 흐름이 약속한 등급으로 복구되어야 한다. 벤치마크 평균 점수가 높다는 사실만으로 이 앞단 계약들을 대신할 수는 없다.
 
-장의 최종 판정.
+실제 대형 모델의 품질과 처리량을 읽을 때에는 공개 논문·모델 카드 수치와 로컬 재현 실행을 구분한다. 이 장의 텐서 계산은 독자용 소형 픽스처로 직접 실행해 볼 수 있지만, 프로덕션 클러스터의 디코더 비결정성과 코덱 버전 차이는 별도의 현장 검증 대상이다.
 
-이 장이 닫혔다고 말하려면 같은 media bytes가 고정 processor에서 같은 feature/token identity를 만들고, placeholder/position/label이 맞으며, backward owner가 정책과 같고, resume 뒤 sample/PTS stream이 요구 등급으로 복구돼야 한다. modality eval이 좋다는 사실만으로 앞 계약을 대신하지 않는다.
+모호한 설명을 만났을 때에는 다음 질문들로 숨은 주어를 걸러 낸다. “이미지를 토큰으로 바꾼다”는 문장을 만나면 연속 특징 벡터인지 이산 코드 번호인지 묻는다. “해상도를 높였다”면 크기 조절과 잘라내기 뒤의 실제 패치 격자와 어텐션 연산량을 묻는다. “오디오 토큰”이라면 log-Mel 프레임, 인코더 잠재 벡터, RVQ 인덱스 중 무엇인지 묻는다. “영상 32프레임”이라면 원본 PTS와 추출 정책을 묻는다. 그럴듯한 용어보다 텐서의 실제 신원이 언제나 먼저다.
 
-실제 대형 model의 품질과 throughput은 공개 보고 수치와 로컬 실행을 구분한다. 이 장의 tensor 계산은 독자 fixture로 실행할 수 있지만 production cluster의 decoder nondeterminism과 codec version 차이는 별도 검증 대상이다.
+마찬가지로 “비전 타워를 얼려서 메모리가 줄었다”면 파라미터 기울기, 옵티마이저 상태, 순전파 활성화 가운데 정확히 무엇이 줄었는지 묻는다. “멀티모달 손실”이라면 채점 위치와 분모, 매체별 가중치를 묻는다. “결정론적(deterministic) 재현”이라면 미디어 디코딩, 증강, 모델 커널, 생성 샘플링 중 어디까지 보장하는지 묻는다. 명확한 답이 없다면 주장의 범위를 정직하게 좁혀야 한다.
 
-잘못된 설명을 걸러내는 질문.
+실제 운영에서는 예외를 내며 멈추지 않고 조용히 스며드는 오류가 훨씬 위험하다. 프로세서 캐시 키에 잘라내기나 코덱 리비전이 빠져 낡은 특징이 재사용되거나, 예약표 개수는 딱 맞는데 두 이미지의 순서가 뒤바뀌거나, 다중 이미지 프롬프트에서 배치 펼치기·접기(flatten/unflatten) 인덱스가 엇갈리거나, 전부 무시(`-100`)된 표본이 분모만 부풀리거나, 손상 미디어 대체가 특정 프로세스에서만 일어나거나, 체크포인트에는 있던 프로젝터가 배포 내보내기에서 누락되는 사고들이다. 이런 오류들은 결과 문장도 그럴듯하게 나오고 평균 손실도 내려가기 때문에 신원, 순서, 분모, 소유권, 파생 산출물을 각각 단언문(assert)으로 잠가 두어야 잡을 수 있다.
 
-“이미지를 token으로 바꾼다”는 문장을 만나면 연속 feature인지 discrete code인지 묻는다. “해상도를 높였다”면 resize/crop 후 grid와 attention FLOP을 묻는다. “audio token”이면 log-Mel frame, encoder latent, RVQ index 중 무엇인지 묻는다. “영상 32 frame”이면 원 PTS와 sampling policy를 묻는다. 용어보다 tensor identity가 먼저다.
+다음 22장과의 인계 접점도 여기서 확정된다. 22장의 확산·플로 모델은 원본 픽셀 자체가 아니라 21장이 만들어 낸 연속 잠재 텐서(latent)나 이산 코드를 출발점 `x_0`로 건네받는다. 따라서 VAE·토크나이저의 정규화 범위, 잠재 스케일, 형상, 코드북 어휘와 마스크가 곧 노이즈 과정의 입력 계약이 된다. 이 눈금이 달라지면 똑같은 이름의 확산 스케줄러를 써도 전혀 다른 확률 궤적을 학습하게 된다.
 
-“vision tower를 freeze해 memory가 줄었다”면 parameter gradient, optimizer state, activation 중 무엇이 줄었는지 묻는다. “multimodal loss”면 target 위치와 denominator, modality별 weight를 묻는다. “deterministic”이면 media decode, augmentation, model kernel, sampling 중 어디까지인지 묻는다. 답이 없으면 주장을 좁힌다.
+이를 위해 `MediaSampleID→RepresentationID→NoiseTrajectoryID`를 하나의 추적 간선(edge)으로 묶는다. 원본 매체와 복원 기준 표본을 함께 보존해 두어야, 22장의 확산 생성 결과에 문제가 생겼을 때 표현 압축 단계의 정보 손실인지 디노이저·솔버 단계의 오류인지 깨끗하게 분리할 수 있다. 이 인계 기록이 없으면 22장의 품질 평가가 토크나이저 오류를 생성 모델 오류로 잘못 떠안게 된다.
 
-운영에서 자주 생기는 조용한 오류.
+마지막으로 인계 명세서(handoff manifest)를 실제로 열어 눈으로 검산한다. 이미지에는 원본·픽셀·패치·프로젝터 체크섬을, 오디오에는 파형·log-Mel 또는 RVQ 체크섬을, 영상에는 PTS·프레임·튜브릿 체크섬을 남긴다. 모든 매체에 정규화 수치, 유효 마스크, 위치 번호, 채점 대상 수와 프로세서 리비전을 함께 적는다. 텐서 형상만 있고 바이트 신원이 없거나, 체크섬만 있고 생성 설정이 빠져 있다면 재생성 계약은 아직 미완성이다.
 
-processor cache key에 crop/codec revision이 빠져 낡은 feature가 재사용될 수 있다. placeholder count는 맞지만 image order가 뒤바뀔 수 있다. multi-image prompt에서 batch flatten/unflatten index가 달라질 수 있다. all-ignore sample이 분모만 늘릴 수 있다. corrupt media replacement가 다른 rank에서만 일어날 수 있다. checkpoint에는 model이 있지만 projector가 export에서 누락될 수 있다.
-
-이 오류들은 exception보다 위험하다. output이 나오고 평균 loss도 내려갈 수 있기 때문이다. identity, order, denominator, owner, descendant artifact를 각각 assert하는 이유다.
-
-다음 장과의 접점.
-
-22장은 이미지 pixel 자체가 아니라 21장이 만든 latent 또는 discrete code를 `x_0`로 받는다. 따라서 VAE/tokenizer normalization, latent scale, shape, codebook vocabulary와 mask가 noise process의 입력 계약이다. 이 값이 달라지면 같은 diffusion scheduler 이름도 다른 확률 경로를 학습한다.
-
-`MediaSampleID→RepresentationID→NoiseTrajectoryID`를 한 edge로 묶는다. 원 media와 reconstruction fixture를 보존해 diffusion 결과의 문제가 representation 손실인지 denoiser/solver 문제인지 분리한다. 이 handoff가 없으면 22장의 품질 평가가 tokenizer 오류를 model 오류로 흡수한다.
-
-마지막으로 handoff manifest를 실제로 읽어 검산한다. image에는 original/pixel/patch/projector checksum, audio에는 waveform/log-Mel 또는 RVQ checksum, video에는 PTS/frame/tubelet checksum을 기록한다. 모든 modality에는 normalization, valid mask, position, target count와 processor revision을 기록한다. shape만 있고 bytes identity가 없거나, checksum만 있고 생성 config가 없으면 재생성 계약은 미완성이다.
-
-독자는 장을 마치기 전에 synthetic 표본 하나를 두 번 처리하고 worker 수를 바꿔 세 번째 처리한다. deterministic으로 선언한 경계까지 checksum이 같은지 확인하고, 다른 경계는 tolerance와 원인을 기록한다. projector 한 step 뒤 gradient owner와 checkpoint key를 대조한다. 이 세 검사가 통과해야 다음 장의 noise trajectory가 안정된 입력 위에서 출발한다.
-
-검사 결과에는 성공만 쓰지 않는다. 미지원 media 형식, 비결정적 decoder, 검증하지 못한 multi-node preprocessing과 production codec 차이를 구체적인 제한 사항과 후속 실행 과제로 남긴다. 이 목록은 실패가 아니라 주장의 경계다. 경계를 숨긴 높은 점수보다 재현 가능한 작은 fixture가 이후 디버깅에 더 큰 가치가 있다.
+독자는 다음 절로 넘어가기 전에 합성 표본 하나를 두 번 연속 처리해 보고, 데이터 워커 수를 바꾸어 세 번째로 처리해 본다. 결정론적으로 선언한 경계까지 체크섬이 정확히 일치하는지 확인하고, 달라지는 경계는 허용오차와 물리적 원인을 기록한다. 프로젝터를 한 스텝 갱신한 뒤 기울기 소유자와 체크포인트 키 목록도 대조한다. 이 세 가지 검사가 통과해야 다음 장의 노이즈 궤적이 흔들림 없는 바닥 위에서 출발하며, 미지원 코덱이나 비결정적 디코더, 다중 노드 전처리 차이는 숨기지 않고 명확한 지원 경계로 남겨 둔다.
 
 ## 21.5 patch·frame·projector gradient를 손으로 검산한다
 
-입력이 336×336이고 patch가 14×14라면 padding/crop 뒤 patch grid는 24×24, 즉 576개다. CLS token을 쓰면 577개가 될 수 있고, projector가 2×2 spatial merge를 하면 144개로 줄 수 있다. “image token 576”이라는 설명은 processor crop, vision tower 출력과 merge branch를 함께 고정해야 한다.
+입력 이미지가 `336×336`이고 패치 크기가 `14×14`라면 여백 채우기와 잘라내기 뒤 패치 격자는 `24×24`, 즉 576개가 된다. 맨 앞에 CLS 대표 토큰을 붙이면 577개가 될 수 있고, 프로젝터가 `2×2` 인접 공간 병합(spatial merge)을 수행하면 144개로 줄어든다. 따라서 “이미지 토큰 576개”라는 말은 프로세서 잘라내기 규칙, 비전 타워 출력 선택, 병합 분기를 함께 고정했을 때만 정확한 의미를 갖는다.
 
-두 이미지 prompt에서는 placeholder 하나가 144 token span 두 개로 확장되는지, image order가 batch flatten/unflatten 뒤 유지되는지 확인한다. text token 80과 image token 288이면 attention sequence는 architecture의 insertion rule에 따라 368 부근이지만 BOS·separator와 newline token이 추가될 수 있다. 실제 token/feature ledger가 기준이다.
-
-negative control은 두 이미지 feature 순서를 바꾸되 shape와 count는 그대로 유지한다. shape assertion만 있다면 통과하지만 image-ID→feature-span checksum은 실패해야 한다. 이 fixture가 multi-image grounding의 조용한 순서 오류를 잡는다.
+이미지 두 장이 들어간 프롬프트에서는 자리 예약표가 144토큰 구간 두 개로 정확히 펼쳐지는지, 배치 단위로 한데 펼쳤다 다시 접은(flatten/unflatten) 뒤에도 두 이미지의 순서가 뒤바뀌지 않는지 확인한다. 텍스트 토큰이 80개이고 이미지 토큰이 288개라면 어텐션 시퀀스 길이는 삽입 규칙에 따라 368 부근이 되지만, 문장 시작(BOS)·구분자·줄바꿈 토큰이 덧붙을 수 있으므로 언제나 실제 토큰·특징 장부를 기준으로 삼는다. 음성 대조군(negative control)으로는 형상과 개수는 그대로 둔 채 두 이미지의 특징 순서만 맞바꾸어 본다. 형상 검사만 있다면 조용히 통과하겠지만, `image-ID→feature-span` 체크섬 검사는 즉시 실패해야 다중 이미지 순서 뒤집힘을 잡을 수 있다.
 
 ### 21.5.1 audio frame과 mask를 수치로 맞춘다
 
-16kHz 음성 10초는 160,000 sample이다. 25ms window와 10ms hop이면 경계 처리 방식에 따라 약 998~1,001 frame이 나온다. center padding, resample과 trim이 frame 수를 바꾸므로 공식 processor source의 feature extractor symbol과 config를 고정한다.
+16kHz 음성 10초는 160,000개의 샘플이다. 25ms 창(window)과 10ms 이동 간격(hop)을 쓰면 양끝 경계 처리 방식에 따라 약 998–1,001개의 프레임이 나온다. 중앙 여백(`center` padding), 리샘플링, 무음 잘라내기(trim)가 프레임 수를 바꾸므로 공식 프로세서 소스의 특징 추출기 심볼과 설정값을 함께 고정한다.
 
 두 utterance를 1,000 frame으로 padding했지만 유효 frame이 700과 1,000이면 loss denominator는 target 설계에 따라 1,700이어야 한다. sample별 mean을 평균하면 짧은 음성이 과가중될 수 있다. CTC, autoregressive codec와 contrastive objective는 target 축이 다르므로 이름을 분리한다.
 
@@ -341,17 +309,9 @@ projector output 144×hidden에서 activation은 language dtype, vision output�
 
 finite-difference는 작은 float64 projector와 synthetic vision feature에서 selected scalar를 검사한다. production fused tower 전체를 수치 미분하지 않는다. checkpoint save/reload 뒤 projector key가 missing/unexpected 없이 복원되고 logits가 tolerance 안인지 본다.
 
-contrastive loss 분모.
+대조학습(contrastive loss)의 분모 역시 손으로 검산해야 한다. 배치 안에 이미지-텍스트 짝이 4개 들어 있다면 `4×4` 유사도 행렬이 만들어지고 대각선 칸이 정답 짝(positive)이 된다. 분산 수집(distributed gather)을 쓰면 전역 배치 크기, 중복 표본, 온도 계수가 목적함수 자체를 바꾼다. 프로세스별 국소 평균을 다시 평균 내지 말고 전역 행·열 손실의 분자와 분모를 직접 기록한다.
 
-batch에 image-text pair 4개가 있으면 4×4 similarity matrix와 대각 positive를 만든다. distributed gather를 쓰면 global batch와 duplicate sample, temperature가 objective를 바꾼다. rank별 local mean을 평균하지 않고 global row/column loss의 numerator와 denominator를 기록한다.
-
-같은 image의 두 caption이 batch에 들어오면 하나를 false negative로 취급할 수 있다. multi-positive mask와 family ID가 필요한지 objective contract에서 결정한다. padding/invalid media pair를 matrix에서 빼면서 index mapping이 흔들리지 않는지 fixture를 둔다.
-
-negative control은 pair order를 text 쪽만 바꿔 diagonal target이 잘못되는지 본다. 평균 similarity가 그럴듯해도 known 2×2 손계산 loss가 실패해야 한다. temperature가 learnable이면 parameter ownership과 checkpoint state를 포함한다.
-
-reward hacking이 red-team 회귀로 이어지는 경로.
-
-text-only row와 image row를 같은 block에 pack할 때 image feature span이 document boundary를 넘어 attention하지 않는지 architecture 계약을 확인한다. block-diagonal mask, position reset과 loss mask를 token/feature index 표로 만든다. 단순 causal mask는 앞 문서의 image를 다음 text가 볼 수 있게 할 수 있다.
+만약 똑같은 이미지를 설명하는 두 개의 캡션이 한 배치에 우연히 함께 들어오면 다른 하나를 오답(false negative)으로 밀어낼 수 있으므로 다중 정답 마스크와 계열 ID가 필요한지 목적함수 계약에서 결정한다. 또한 텍스트와 이미지를 한 블록에 이어 붙이는 시퀀스 패킹에서는 앞 문서의 이미지 특징 구간을 다음 문서의 질문이 훔쳐보지 못하도록 블록 대각선(block-diagonal) 마스크와 위치 번호 초기화(reset), 손실 마스크를 인덱스 표로 잠가 두어야 한다.
 
 contributing language token, modality token과 auxiliary loss denominator를 따로 기록한다. image token이 많다는 이유로 language loss의 sample weight가 달라지는지 확인한다. packing efficiency와 학습 의미를 함께 본다.
 
@@ -1100,9 +1060,7 @@ redaction 모델 revision, threshold, 검출 box나 time span, 실패 정책을 
 
 redaction은 label 의미를 깨뜨릴 수 있다. 얼굴 표정 질문에서 얼굴을 가리거나 발화자 식별 과제에서 음성을 변조하면 정답이 성립하지 않는다. privacy 변환 뒤 task validity를 다시 판정하고 해당 샘플을 다른 objective로 보내거나 제외한다.
 
-synthetic caption의 provenance를 보존한다.
-
-모델이 생성한 caption은 원본 관측이 아니라 추론된 label이다. 생성 모델·prompt·sampling 설정·후처리·검수 상태를 저장한다. 같은 생성 모델로 학생을 평가하면 오류가 상관돼 점수가 부풀 수 있다. human caption, synthetic caption, OCR transcript를 source type별로 slice한다.
+합성 캡션의 생성 계보(provenance) 역시 끝까지 보존해야 한다. 모델이 만들어 낸 캡션은 원본 매체를 직접 관측한 사실이 아니라 한 번 추론을 거친 라벨이다. 캡션을 만든 모델·프롬프트·샘플링 설정·후처리·검수 상태를 함께 저장한다. 특히 캡션을 합성해 준 상위 생성 모델과 똑같은 모델로 지식 전수를 받는 하위 모델을 채점하면, 두 모델이 저지르는 착각과 말버릇이 서로 닮아 있어 점수가 실제 실력보다 부풀어 오를 수 있다. 따라서 사람이 직접 쓴 캡션, 합성 캡션, OCR 전사문을 출처 유형별로 쪼개어 따로 평가한다.
 
 caption hallucination은 media와 모순되는 강한 supervision이 된다. entailment filter 하나에 맡기지 말고 asset 교체 counterfactual, OCR 일치, object grounding 표본 검수를 결합한다. filter 자체의 언어·문화 편향도 추적한다.
 
@@ -1236,31 +1194,21 @@ negative test의 오류 메시지는 기대값과 실제값, sample ID, 함수 �
 
 ## 21.12 contrastive geometry·resampler·position을 직관으로 연결한다
 
-이미지 embedding `v_i`와 텍스트 embedding `t_i`를 정규화하면 cosine similarity는 단위구면 위 각도의 cosine이다. InfoNCE류 loss는 positive pair의 각도를 줄이고 같은 배치의 negative들과 각도를 벌린다. temperature `τ`는 단순 확률 보정이 아니라 각도 차이를 logit 차이로 확대하는 배율이다. `τ`가 작을수록 가까운 hard negative가 gradient를 지배하고 잘못 짝지어진 caption의 피해도 커진다.
+이미지 임베딩 `v_i`와 텍스트 임베딩 `t_i`의 길이를 1로 정규화하면 코사인 유사도는 지구본 같은 단위구면 위에서 두 화살표가 이루는 각도의 코사인 값이 된다. InfoNCE 계열 대조 손실은 짝이 맞는 두 화살표 사이의 각도는 좁히고, 같은 배치 안의 짝이 아닌 화살표들과는 서로 밀어내 각도를 벌린다. 여기서 온도 계수 `τ`는 단순한 보정 상수가 아니라 각도 차이를 로짓 차이로 확대해 보는 ‘돋보기 배율’이다. `τ`를 작게 줄일수록 아슬아슬하게 헷갈리는 오답(hard negative)이 기울기를 강하게 지배하지만, 반대로 라벨이 잘못 붙은 캡션 하나가 주는 타격도 함께 커진다.
 
-한 방향 loss `L_i=-log exp(v_i·t_i/τ)/Σ_j exp(v_i·t_j/τ)`와 text-to-image 반대 방향을 구분한다. symmetric loss는 두 retrieval 방향을 함께 학습하지만 sample weighting과 distributed gather가 동일해야 한다. batch 안에 같은 이미지의 여러 올바른 caption이 있으면 다른 positive를 false negative로 밀 수 있다. asset family와 semantic-equivalence ID를 global negative mask에 반영할지 결정한다.
+이미지에서 텍스트를 찾는 한 방향 손실 `L_i=-log exp(v_i·t_i/τ)/Σ_j exp(v_i·t_j/τ)`와 텍스트에서 이미지를 찾는 반대 방향 손실도 구분한다. 양방향 대칭 손실은 두 검색 방향을 동시에 학습하지만 표본 가중치와 분산 수집 규칙이 양쪽에서 똑같이 맞물려야 한다. 배치 안에 같은 사진의 올바른 캡션이 여러 개 섞여 들어오면 진짜 정답을 오답(false negative)으로 억지로 밀어낼 수 있으므로 원본 자산 계열과 의미 동치 ID를 전역 오답 마스크에 반영할지 결정한다.
 
-global batch가 목적함수를 바꾸는 지점.
+전역 배치 크기는 곧 대조학습의 목적함수를 바꾸는 지점이다. 분산 프로세스별 특징을 `all-gather`로 모두 모으면 비교할 오답 풀이 GPU 대수(world size)배만큼 넓어진다. 이때 모아 온 원격 특징에 역전파 그래프를 살려 두는지, 아니면 끊어 놓는지(`detach`)에 따라 기울기 식이 달라진다. 프로세스별 국소 손실을 평균 낼 때 정답 대각선 인덱스의 오프셋과 마지막 자투리 배치 크기를 검산하고, 15장의 집합 통신·기울기 소유권 규율과 연결해 GPU 대수 변경을 단순한 처리량 변화로 가볍게 적지 않는다.
 
-rank별 feature를 all-gather하면 negative pool이 world size만큼 커진다. gather가 autograd를 보존하는지, remote feature는 detach되는지에 따라 gradient가 다르다. rank별 local loss를 평균할 때 positive index offset과 uneven last batch를 검산한다. 15장의 collective·gradient ownership과 연결해 world size 변경을 단순 throughput 변화로 기록하지 않는다.
-
-구면 collapse의 관측값.
-
-모든 embedding이 비슷한 방향에 몰리면 positive similarity도 높아 보일 수 있다. uniformity, covariance effective rank, pairwise cosine histogram과 retrieval recall을 함께 본다. modality별 norm은 normalization 전에도 기록한다. connector가 norm을 줄이고 normalization이 이를 숨길 수 있기 때문이다.
+구면 위 모든 화살표가 한쪽 구석으로 몰려 버리는 구면 붕괴(collapse)도 경계해야 한다. 모든 임베딩이 비슷한 방향을 가리키면 정답 짝끼리의 유사도 숫자 자체는 아주 높게 찍히는 착시가 생긴다. 따라서 구면 위 고른 퍼짐 정도(uniformity), 공분산 유효 계수(effective rank), 쌍별 코사인 히스토그램과 실제 검색 재현율(recall)을 나란히 봐야 하며, 정규화가 크기 붕괴를 가리지 않도록 정규화 직전의 매체별 벡터 크기도 함께 기록한다.
 
 ### 21.12.1 resampler query를 정보 병목으로 본다
 
-Q-Former나 learned resampler는 많은 media feature에서 고정 개수 query output을 만든다. query 수 `M`은 decoder가 받는 관측 슬롯의 상한이고 cross-attention은 각 query가 media의 어떤 조합을 읽을지 학습한다. `M`을 줄이면 decoder token 비용은 줄지만 작은 객체·짧은 음향 사건이 같은 slot에 겹칠 가능성이 커진다.
+Q-Former나 학습형 리샘플러(resampler)는 수백·수천 개의 매체 특징을 읽어들여 고정된 `M`개의 질의(query) 출력으로 추려 낸다. 비유하자면 현장 사진 타일 `N`장을 모두 회의실로 들여보내는 대신, `M`명의 요약 위원이 각자 현장 타일들을 둘러보고 핵심 메모 한 장씩만 작성해 디코더에 건네는 구조다. 위원 수 `M`은 곧 디코더가 건네받을 수 있는 독립 관측 슬롯의 상한선이 되며, `M`을 너무 줄이면 디코더 토큰 비용은 가벼워지지만 작은 글씨나 짧은 효과음이 한 슬롯에 겹쳐 뭉개질 가능성이 커진다.
 
-attention map을 예쁘게 그리는 데서 멈추지 않는다. query별 entropy, 서로 다른 query attention의 overlap, output covariance rank와 특정 region을 제거한 counterfactual effect를 본다. 여러 query가 동일한 global feature만 읽으면 nominal slot 수와 유효 정보량이 다르다.
+이때 어텐션 지도를 예쁘게 그려 보는 데서 멈추지 말고 질의별 엔트로피, 서로 다른 질의들이 똑같은 곳만 쳐다보는 중첩도(overlap), 출력 공분산 계수, 특정 영역을 지웠을 때 답이 바뀌는 반사실 효과를 함께 확인한다. 여러 위원이 똑같은 배경 특징만 중복해서 적어 온다면 명목상 슬롯 수 `M`보다 실제 전달되는 정보량은 훨씬 적다.
 
-고정 query와 동적 token merge의 차이.
-
-고정 query는 입력 크기와 무관하게 출력 수를 일정하게 만들고, 동적 merge는 입력 구조에 따라 token을 묶는다. 전자는 batching과 decoder budget이 예측 가능하지만 고해상도 정보가 같은 병목을 통과한다. 후자는 정보량에 적응할 수 있지만 rank별 길이와 kernel shape가 요동한다. 16장의 scheduler는 sample 수가 아니라 최종 media token budget으로 workload를 배분해야 한다.
-
-resampler pretraining의 target.
-
-caption loss만 쓰면 질문과 무관한 세부가 사라질 수 있다. contrastive, matching, reconstruction과 instruction loss가 query에 서로 다른 gradient를 보낸다. 7장의 embedding geometry와 20장의 multi-objective RL 관점처럼 gradient cosine과 effective rank를 함께 본다.
+고정 개수 질의 방식과 동적 토큰 병합(dynamic token merge) 방식의 장단점도 분명히 갈린다. 고정 질의는 입력 해상도와 무관하게 출력 길이를 일정하게 맞춰 주어 배치 구성과 디코더 예산 예측이 손쉽지만, 아무리 정밀한 고해상도 이미지도 똑같은 `M`칸짜리 병목을 통과해야 한다. 반대로 동적 병합은 이미지 복잡도에 맞춰 토큰 수를 유연하게 조절하지만 프로세스별 시퀀스 길이와 커널 형상이 매번 요동치므로 16장의 스케줄러가 표본 개수가 아니라 최종 매체 토큰 예산을 기준으로 일감을 배분해야 한다. 또한 캡션 생성 손실 하나만으로 리샘플러를 사전학습하면 질문과 당장 무관한 세부 시각 단서가 증발할 수 있으므로 대조·매칭·복원·지시 따르기 손실이 보내는 기울기 코사인과 유효 계수를 7장과 20장의 관점으로 함께 살핀다.
 
 ### 21.12.2 modality position을 공통 attention에 접속한다
 
@@ -1346,7 +1294,7 @@ Qwen2-Audio의 `modeling_qwen2_audio.py:414-429`의 projector 구성과 `:648-71
 
 추가된 설명은 기존 개념을 반복하지 않고 대조학습 기하, resampler 병목, multi-axis position, mixture·parallel state와 failure injection을 실제 함수 경계에 연결한다. 각 주제는 독자가 손계산하거나 작은 fixture로 반증할 수 있어야 한다. 설명이 model card의 홍보 문장을 그대로 옮기는 데 머물지 않는다.
 
-이 장을 다시 읽은 독자는 media signal이 token이 되는 전처리, 표현 공간을 바꾸는 connector, 위치와 attention, loss·optimizer, 분산 ownership과 운영 trace를 한 경로로 그릴 수 있어야 한다. 5·6·7·15~18·26·28~30장의 계약을 교차해 어느 층의 변경이 멀티모달 behavior를 바꾸는지 설명할 수 있어야 한다.
+이 장을 다시 읽은 독자는 매체 신호가 토큰이 되는 전처리, 표현 공간을 잇는 커넥터, 위치와 어텐션, 손실과 옵티마이저, 분산 소유권과 운영 추적표를 하나의 끊김 없는 경로로 그릴 수 있어야 한다. 나아가 5·6·7·15–18·26·28–30장의 계약을 교차해 어느 층의 작은 변경이 멀티모달 행동을 바꾸는지 명확히 설명할 수 있어야 한다.
 
 음성과 영상 tokenizer의 rate-distortion을 비교한다.
 
@@ -1456,9 +1404,7 @@ position phase에서는 좌표의 단위와 axis assignment를 보며, codec에�
 
 노트의 모든 주장은 함수 또는 config 좌표와 test·fixture를 참조한다. line number만 남기지 않고 symbol과 content hash를 쓴다. 논문 설명과 공개 inference code, 실제 training path에서 직접 확인한 사실을 구분한다.
 
-다른 장으로 가는 독해 경로.
-
-tokenizer·template 오류는 5장, mixture·packing은 6장, embedding geometry는 7장, attention·MoE는 8·9장, 실제 model config는 10장으로 간다. optimizer·precision·parallel·cluster·checkpoint는 11~17장, SFT·preference·RL은 18~20장으로 간다. evaluation·safety·monitoring과 재현 run은 24~30장으로 이어진다.
+다른 장으로 이어지는 독해 경로도 명확하다. 토크나이저·템플릿 오류는 5장, 데이터 혼합·패킹은 6장, 임베딩 기하는 7장, 어텐션·MoE는 8·9장, 실제 모델 설정 해부는 10장으로 거슬러 올라간다. 옵티마이저·정밀도·병렬화·클러스터·체크포인트는 11–17장, SFT·선호도·강화학습은 18–20장으로 연결되며, 평가·안전·모니터링과 재현 실행은 24–30장으로 이어진다.
 
 심화 실험의 승인 조건.
 
@@ -1498,107 +1444,37 @@ option은 maximum media count, decode policy, resize/clip, placeholder expansion
 
 Golden fixture는 text-only, image 하나/여러 장, audio, video, interleaved media와 corrupt/missing reference를 포함한다. media마다 고유 상수·impulse·frame pattern을 넣어 permutation을 검출한다. random media는 swap되어도 통계가 비슷해 오류를 숨긴다. raw→processor→model input까지 checksum과 offsets를 보존한다.
 
-alignment data failure
+특히 정렬 데이터가 깨진 실패 사례(alignment data failure)를 일부러 넣어 검증기를 시험한다. 캡션이 옆 이미지와 한 칸 밀려 짝지어진 표본, 타임스탬프가 전사 구간 바깥을 가리키는 표본, 영상 정답이 클립 종료 이후 사건을 언급하는 표본을 주입했을 때 스키마·시간 검증기와 대조 오답 판별기가 이를 정확히 걸러 내야 한다. 학습 손실이 내려간다는 사실만으로는 정렬이 올바르다는 증거가 되지 못한다.
 
-caption이 다른 image와 한 칸 밀린 sample, timestamp가 transcript 밖, video answer가 clip 뒤 사건을 참조하는 sample을 넣는다. schema/temporal validator와 contrastive hard-negative가 failure를 구분해야 한다. model loss가 내려간다는 사실은 alignment가 맞다는 증거가 아니다.
+학습·평가 세트 사이에 중복 매체나 캡션이 걸쳐 있는지, 같은 원본에서 파생된 유사 중복본이 벤치마크에 섞여 있는지도 4장의 계보·중복 제거 그래프로 확인하며, 텍스트와 매체 개별 체크섬뿐 아니라 짝·구간 관계 신원을 함께 관리한다.
 
-duplicate media·caption이 train/eval에 걸치거나 같은 source의 near duplicate가 benchmark에 있는지 4장의 lineage/dedup graph로 확인한다. text와 media 각각의 checksum만이 아니라 pair/segment relation identity를 둔다.
+비전 토크나이저와 인코더는 픽셀 좌표에서 특징 열까지 일관되게 추적한다. 비전 프로세서는 복호화, 방향·색 공간 보정, 크기 조절·잘라내기, 정규화, 배치 패딩을 차례로 수행하고, 패치 임베딩이 픽셀 격자를 패치 열로 바꾸면 인코더가 위치·어텐션·MLP를 거쳐 특징 열을 만든다. 이미지 `[B,3,H,W]`에 패치 크기 `P`라면 단순 격자는 `H/P × W/P`이지만 패딩, 타일 분할, 동적 해상도, 특수 토큰이 개수를 바꾸므로 실제 `grid_thw` 메타데이터와 특징 행 수를 대조해 자리 예약표 계약과 맞춘다. 옵션(`crop/resize`, 패치 크기, 선택 층, CLS 제거, 동결, 체크포인팅)이 픽셀 좌표·격자·학습 그래프를 어떻게 바꾸고 메모리와 기울기 소유자에 어떤 효과를 내는지 표로 고정한다.
 
-vision tokenizer·encoder를 pixel 좌표에서 feature sequence까지 추적한다.
+시각 기하 픽스처(vision geometry fixture)에는 네 모서리마다 다른 색상, 정중앙 점 신호(impulse), 홀수 크기, 극단적 종횡비, EXIF 회전 사진을 넣어 잘라내기 좌표와 패치 위치를 손계산과 대조하고, 동적 타일 경계인 `n-1, n, n+1` 지점에서 격자 전환을 확인한다. 출력 형상이 같다고 잘라낸 의미까지 같다고 보지 않으며, 동결된 인코더라도 `requires_grad`, `train/eval` 모드, 정규화 버퍼, LoRA 대상 모듈 일치 여부를 빠짐없이 점검한다.
 
-vision processor는 decode, orientation/color, resize/crop, normalization과 batch pad를 수행한다. patch embedding은 pixel grid를 patches/tokens로 바꾸고 encoder는 position·attention·MLP를 거쳐 feature sequence를 만든다. source card는 processor class/call, vision model `forward`, patch embed, encoder layer와 output selection을 fixed revision으로 잇는다.
-
-image `[B,3,H,W]`, patch `P`이면 단순 grid는 `H/P × W/P`지만 padding, tiling, dynamic resolution과 special tokens가 cardinality를 바꾼다. actual `grid_thw` 또는 image sizes metadata와 feature rows를 맞춘다. placeholder count가 feature count와 같거나 resampler-defined contract를 만족해야 한다.
-
-option은 crop/resize/interpolation, patch, selected layer, CLS 제거, feature strategy, freeze와 gradient checkpoint다. 상태는 pixel coordinates, grid, selected hidden, trainable graph와 saved activations다. 효과는 spatial coverage, feature/placeholder length, memory와 gradient owner다.
-
-vision geometry fixture
-
-corner마다 다른 색, 중앙 impulse, odd size, extreme aspect와 EXIF rotation을 넣는다. crop coordinates와 patch positions를 독립 계산한다. dynamic tiling threshold의 `n-1,n,n+1`에서 grid transition을 확인한다. same output shape라고 crop 의미가 같다고 보지 않는다.
-
-frozen encoder는 parameter gradient가 없어도 projector input gradient 또는 activation 저장 정책이 다를 수 있다. `requires_grad`, train/eval mode, dropout/norm buffer와 optimizer group을 확인한다. adapter/LoRA가 붙으면 exact target modules와 trainable count를 검증한다.
-
-audio·video 경로를 시간 좌표와 rate로 해부한다.
-
-audio processor는 decode, sample-rate/channel, normalization, window/hop 또는 codec tokenization을 수행한다. encoder output frame은 raw time span을 가져야 한다. source card는 feature extractor, codec/encoder `forward`, attention/convolution stack와 projector를 잇는다. declared sample rate와 actual waveform rate가 다르면 시간축 전체가 틀린다.
-
-video 처리는 container decode, actual frame timestamps, sampling, per-frame vision transform와 temporal fusion으로 구성된다. nominal FPS만으로 selected frames를 재현하지 않는다. variable frame rate, duplicate/missing timestamp, clip start/end와 decode backend를 fixture에 넣는다. frame count와 placeholder/video feature span을 맞춘다.
-
-rate-distortion과 objective
-
-audio codec bitrate/frame rate, video sampling FPS와 spatial resolution은 token rate와 정보 손실을 바꾼다. option→codes/features state→sequence/compute·quality effect를 기록한다. bitrate 하나를 바꿔도 tokenizer vocabulary, codebook state와 decoder target이 바뀔 수 있다.
-
-speech transcription loss가 text decoder에만 걸리는지 codec reconstruction/CTC/contrastive loss가 함께 있는지 numerator/denominator를 분리한다. silence, very short clip와 all-masked frames에서 0 denominator 정책을 정한다. timestamp alignment를 한 hop 이동해 detector가 실패하는지 본다.
+오디오·비디오 경로 역시 시간 좌표와 표본 속도로 해부한다. 오디오 프로세서가 선언한 샘플레이트와 실제 파형 속도가 어긋나면 시간축 전체가 틀어지며, 영상도 공칭 FPS 숫자만으로 추출 프레임을 재현할 수 없으므로 가변 프레임레이트와 실제 타임스탬프, 복호화 백엔드를 픽스처로 고정한다. 코덱 비트레이트나 추출 FPS를 바꾸는 속도-왜곡(rate-distortion) 선택은 곧 어휘 사전·코드북 상태·디코더 타깃을 함께 바꾸므로, 무음이나 전체 마스킹 구간에서 분모가 0이 될 때의 처리 정책과 타임스탬프 한 칸(`hop`) 이동 탐지 여부까지 확인한다.
 
 ### 21.13.1 projector·resampler를 좌표 bridge로 검증한다
 
-projector는 encoder width `Cv`를 language hidden `C`로 매핑한다. linear/MLP/gated projector, resampler/query transformer와 pooling은 state와 token cardinality가 다르다. model 이름만으로 구조를 추측하지 않고 config→module construction→checkpoint shapes→forward symbol을 잇는다.
+프로젝터는 인코더 폭 `Cv`를 언어 은닉 폭 `C`로 건너가게 해 주는 좌표 다리(bridge)다. 선형·MLP·게이트형 프로젝터와 리샘플러·풀링은 상태와 출력 토큰 수가 모두 다르므로 모델 이름만 보고 짐작하지 않고 설정→모듈 생성→체크포인트 형상→순전파 심볼을 직접 잇는다. 선형 프로젝터 입력 `[N,Cv]`와 가중치 `[C,Cv]`는 출력 `[N,C]`를 만들고, 리샘플러라면 학습 가능한 질의와 교차 어텐션 상태가 추가된다.
 
-linear projector input `[N,Cv]`와 weight `[C,Cv]`는 output `[N,C]`다. MLP면 activation/intermediate, resampler면 learned queries와 cross-attention state를 추가한다. query count option은 language sequence length와 bottleneck을 바꾼다. projector dtype/autocast와 norm 위치도 기록한다.
+프로젝터 역전파 픽스처(projector backward fixture)에서는 인코더 특징 행마다 서로 다른 기저 벡터를, 상류 언어 기울기마다 서로 다른 상수를 넣어 입력 기울기와 가중치 기울기를 손계산과 대조함으로써 매체 순서 뒤바뀜과 전치(transpose) 실수를 잡아낸다. 리샘플러 역시 마스킹된 패딩 특징을 쳐다보지 않는지, 전체 마스킹 입력이나 질의 누락·위치 매핑 불일치 고장을 주입해 검증한다.
 
-projector backward fixture
-
-encoder feature rows마다 서로 다른 basis vector, upstream language gradient마다 다른 constant를 넣어 dInput/dWeight를 손계산한다. wrong media ordering과 transpose를 찾는다. frozen encoder에서는 dInput 계산이 생략될 수 있어도 projector gradient가 맞아야 한다.
-
-resampler는 mask된/padded feature를 attend하지 않고 query output 수를 고정 또는 policy대로 만든다. all-masked media, variable grid와 query count를 test한다. learned query/checkpoint 누락, norm epsilon와 positional mapping mismatch를 failure로 주입한다.
-
-fusion을 early replacement·cross-attention·late objective로 구분한다.
-
-early fusion은 text placeholder span을 projected media features로 대체/삽입해 공동 self-attention sequence를 만든다. cross-attention은 language query가 별 media memory를 읽고 gate/layer pattern을 가질 수 있다. late fusion/contrastive는 separate encoders의 pooled representations와 objective에서 만난다. 세 방식의 mask·state·backward가 다르다.
-
-replacement contract에는 placeholder indices, media feature offsets, order, position IDs와 labels mask를 명시한다. feature count mismatch를 pad/truncate로 조용히 해결하지 않는다. cross-attention은 media attention mask, layer selection, gate와 cached memory owner를 기록한다. late objective는 pair IDs와 negative set을 기록한다.
-
-fusion failure suite
-
-두 images의 feature order swap, placeholder one-off, media padding unmask, cross-attention gate stale/zero와 negative pair duplicate를 각각 주입한다. text-only output이 맞아도 modality path가 틀릴 수 있다. selected media token에 대한 output sensitivity와 projector/encoder gradient를 확인한다.
-
-modality dropout은 intentional random missingness와 real decode failure를 분리한다. dropout mask/RNG와 fallback representation을 state로 저장한다. decode failure를 dropout으로 위장하면 data 품질과 objective distribution을 알 수 없다.
+결합 구조도 조기 치환(early replacement), 교차 어텐션(cross-attention), 후기 목적함수 결합(late objective)의 세 갈래로 명확히 구분한다. 조기 치환에서는 예약표 인덱스와 매체 오프셋·순서·위치 ID·라벨 마스크를 명시하고 개수 불일치를 패딩이나 잘라내기로 조용히 덮지 않는다. 결합 고장 시험 모음(fusion failure suite)으로 두 이미지 순서 교환, 예약표 1칸 오차, 매체 패딩 마스크 해제, 교차 어텐션 게이트 0 고정, 오답 쌍 중복을 각각 주입해 텍스트 전용 출력은 멀쩡해도 매체 민감도와 기울기 검증기가 즉시 잡아내는지 확인하며, 의도적 매체 드롭아웃과 실제 디코딩 실패를 엄격히 분리해 기록한다.
 
 ### 21.13.2 loss mask와 multi-objective denominator를 전수한다
 
-causal language loss는 prompt, media placeholders, padding과 assistant target을 mask한다. contrastive, matching, reconstruction, temporal alignment와 router/auxiliary loss가 추가될 수 있다. 각 loss에는 numerator, denominator, weight와 participating samples/ranks를 기록한다. scalar total만 저장하지 않는다.
+인과 언어 손실은 프롬프트, 매체 예약표, 패딩을 가리고 어시스턴트 응답 타깃만 채점하며, 여기에 대조·매칭·복원·시간 정렬·보조 라우터 손실이 덧붙을 수 있다. 총합 숫자 하나만 남기지 않고 각 손실의 분자, 분모, 가중치, 참여 표본과 프로세스를 따로 기록한다.
 
-option은 assistant-only, media reconstruction weight, contrastive temperature, hard negatives와 missing modality policy다. 상태는 labels/masks, pair matrix, negative queue와 running statistics다. 효과는 gradient owner와 committed objective mass다. schedule로 weights가 바뀌면 controller state를 checkpoint한다.
+불균형 매체 배치(uneven modality batch) 시험에서는 0번 프로세스에 이미지 2장과 유효 라벨 10개를, 1번 프로세스에 텍스트 전용 라벨 2개를 넣어 전역 토큰 평균과 매체 손실 분모를 단일 프로세스 연결 기준값(concatenated oracle)과 비교한다. 프로세스별 국소 평균을 다시 평균 내면 값이 틀어지며, 매체가 0개인 프로세스도 집합 통신에 동일한 순번으로 참여해야 한다. 대조학습 `all-gather`에서도 가변 배치 크기와 손상 표본 제외 속에서 정답 대각선 번호가 전역 오프셋과 맞는지 고정 `PairID`로 검증한다.
 
-uneven modality batch
-
-rank 0에는 images 2장과 valid labels 10, rank 1에는 text-only labels 2를 넣는다. global token mean과 modality loss denominator를 single-process concatenated oracle로 비교한다. local means rank average는 틀릴 수 있다. zero-participant rank도 collectives에 같은 ordinal로 참여한다.
-
-contrastive all-gather에서 positive index는 global batch offset과 맞아야 한다. variable local batch, dropped corrupt sample와 elastic world size를 넣는다. gather 순서가 pair identity와 다르면 loss는 finite하게 틀린다. stable PairID로 검증한다.
-
-variable-shape batching을 buckets·ragged metadata·kernel로 연결한다.
-
-image grids, audio frames, video frames와 text lengths가 다르면 batch는 padding, bucketing, flatten+offset 또는 nested/ragged representation을 쓴다. batch sampler option은 data order·mixture와 padding waste를 바꾼다. collator는 each sample media offsets, grids/timestamps, sequence placement와 labels를 반환한다.
-
-shape bucket state에는 pending samples, boundaries, max wait와 deterministic tie-break가 있다. checkpoint/resume에서 queue를 빼면 sample ordering과 realized modality mixture가 바뀐다. 6장의 DrawID/PackedSampleID ledger에 media shape class를 추가한다.
-
-batch permutation parity
-
-sample을 개별 처리한 결과와 batch 처리의 non-pad features/tokens/labels를 비교한다. batch 순서를 permutation하고 SampleID로 복원한다. longest neighbor 때문에 다른 sample crop/truncate가 달라지지 않아야 한다. feature flatten offsets와 placeholder offsets를 고유 pattern으로 검증한다.
-
-kernel fast path가 fixed grid/head/length만 지원하면 dispatch/fallback을 shape histogram에서 기록한다. padding으로 fast path를 강제할 때 added compute와 mask correctness를 본다. rare large sample 하나가 batch OOM을 만들면 admission/rebucket policy를 적용하고 조용히 drop하지 않는다.
+가변 형상 배칭에서도 바구니(bucket) 대기열을 체크포인트에 함께 담아 재개 뒤 표본 순서와 혼합비가 흔들리지 않게 한다. 배치 순열 동치 시험(batch permutation parity)을 통해 표본을 한 개씩 따로 처리한 결과와 패딩된 배치로 묶어 처리한 유효 구간 결과가 일치하는지, 이웃한 긴 표본 때문에 짧은 표본의 잘라내기가 달라지지 않는지 확인한다.
 
 ### 21.13.3 distributed ownership을 pipeline phase별로 쓴다
 
-data parallel은 complete sample replica owner, TP는 language/vision projections와 heads, sequence/context parallel은 joint/media sequence, pipeline parallel은 encoders/projector/language layers, expert parallel은 modality router/experts를 나눌 수 있다. logical tensor마다 global shape, local slice, replica axes, phase와 process group을 둔다.
+데이터 병렬(DP), 텐서 병렬(TP), 시퀀스·문맥 병렬(SP/CP), 파이프라인 병렬(PP), 전문가 병렬(EP)이 섞일 때는 논리 텐서마다 전역 형상, 국소 조각, 복제 축, 파이프라인 단계와 통신 그룹을 명시한다. 비전 인코더와 언어 모델이 서로 다른 파이프라인 단계에 놓이면 전송 규격과 마이크로배치 ID를 함께 묶어 같은 형상의 매체 뒤바뀜을 `SampleID` 체크섬으로 잡아낸다.
 
-vision encoder와 language model이 다른 pipeline stages에 있으면 projected features send/recv schema와 microbatch ID를 기록한다. variable shapes는 metadata message와 payload ordinal을 맞춘다. same shape media swap을 SampleID checksum으로 잡는다. encoder freeze가 stage backward communication을 어떻게 줄이는지도 확인한다.
-
-distributed failure
-
-wrong TP/CP group, empty-media rank, unequal contrastive batch, EP zero-token, PP metadata ordinal과 delayed feature transfer를 독립 주입한다. single-GPU reference의 output/loss/selected gradient와 global reconstruction을 비교한다. group size만 같아 silent wrong-axis가 가능하다.
-
-collective byte는 media features, text hidden, contrastive embeddings와 gradients별 numel·dtype으로 계산한다. overlap은 producer/consumer event DAG로 증명한다. asynchronous media transfer 완료 전 fusion buffer를 재사용하지 않는다.
-
-checkpoint와 processor bundle을 하나의 generation으로 묶는다.
-
-checkpoint root는 language, modality encoders/tokenizers, projector/resampler, adapters, optimizer/scheduler/scaler, RNG/data cursor와 processor BundleID를 묶는다. frozen encoder도 exact revision과 config가 필요하다. external registry alias를 load 시 다시 resolve하지 않는다.
-
-processor bundle에는 text/chat template, image/audio/video decode/transform, special placeholders와 feature cache schema가 포함된다. model checkpoint가 required digest를 선언한다. same file names와 shape는 호환성 근거가 아니다. 5장의 bundle migration matrix를 사용한다.
-
-mixed-generation failure
-
-new image processor/old projector, new codec/old embedding, new template/old placeholder map, old feature cache/new model과 optimizer component stale를 각각 섞는다. loader/admission 또는 Golden fixture에서 optimizer commit 전에 실패해야 한다.
+분산 고장 주입(distributed failure)에서는 잘못된 TP/CP 그룹, 매체가 빈 프로세스, 불균형 대조 배치, EP 토큰 0개, PP 메타데이터 순번 착오, 지연된 특징 전송을 하나씩 넣어 단일 GPU 기준값과 대조한다. 또한 체크포인트와 프로세서 번들을 하나의 세대(generation)로 묶고, 새 이미지 프로세서와 옛 프로젝터나 옛 특징 캐시와 새 모델을 일부러 섞는 세대 혼합 고장(mixed-generation failure)을 주입해 옵티마이저 확정 전에 로더가 즉시 거절하는지 확인한다.
 
 topology 변경 checkpoint는 global parameter/optimizer offsets, data sampler와 modality batch queues를 재배치한다. cached media features는 processor generation이 맞으면 portable할 수 있지만 device/compiler derived cache는 rebuild한다. first multimodal update를 reference와 비교한다.
 
@@ -1622,189 +1498,27 @@ Transformers 계열 구현을 해부할 때 processor의 `__call__`, image/audio
 
 source card에는 path/symbol/caller, config guards, input/output shapes, read/write state, fallback와 upstream tests를 기록한다. processor output key가 model `forward` argument와 어떻게 매핑되는지 확인한다. unused key, silently ignored metadata와 default generation은 별 상태다. shape validation이 wrapper, model 또는 kernel 어디서 일어나는지도 기록한다.
 
-function boundary fixture
+함수 경계 픽스처(function boundary fixture)에서는 프로세서 단독 출력, 모델 임베딩 직전, 인코더 출력, 투영된 매체, 병합된 은닉 상태, 로짓·손실 지점에 훅이나 추적을 걸어 둔다. 훅이 컴파일 계산 그래프를 바꿀 수 있으므로 eager 수치 추적과 최적화 커널 디스패치 추적을 분리해 같은 기준 픽스처에서 출력·기울기 일치를 먼저 확인한다. 이어 선택 비전 층, 특징 추출 전략, 프로젝터 종류, 예약표 ID, 손실 정책을 하나씩 바꾸어 예상한 소스 분기가 실제로 실행되는지 보고, 설정값은 받아들였는데 활성 클래스가 소비하지 않는 죽은 옵션(`unused`)은 즉시 실패로 처리한다.
 
-processor-only output, model embedding 직전, encoder output, projected media, merged hidden과 logits/loss에 hooks 또는 trace를 붙인다. hook가 compile graph를 바꿀 수 있으므로 eager numerical trace와 optimized dispatch trace를 분리한다. same Golden fixture에서 output/gradient parity를 먼저 확인한다.
+정렬 커리큘럼도 계획한 표본 가중치와 실제 유효 타깃·목적함수 질량으로 나누어 정산한다. 매체 디코딩 실패나 가변 길이 마스킹이 실제 학습 분포를 바꾸기 때문이다. 커리큘럼 매듭 시험(curriculum knot test)으로 이미지 전용 예열에서 영상 교차 단계로 넘어가기 직전 체크포인트를 만들고, 중단 없는 실행과 재개된 실행의 다음 `SampleID`, 프로세서 한도, 새로 동결이 풀린 인코더의 옵티마이저 모멘트 필요 여부와 스케줄러 학습률을 대조한다. 한 매체 원천이 일시 중단됐을 때 텍스트 전용 대체(fallback)로 처리량 숫자만 유지해 매체 비율 변화를 숨기지 말고, 일시 정지 또는 재정규화 정책과 손실 질량 변화를 명시한다.
 
-config의 selected vision layer, feature strategy, projector type, placeholder ID와 loss policy를 하나씩 바꿔 expected 소스 분기가 실행되는지 본다. field가 accepted됐지만 active class가 소비하지 않으면 `unused`로 실패시킨다. source diff와 runtime branch coverage가 같은 답을 내야 한다.
+대조·생성·복원 손실이 섞인 다중 목적함수에서는 총손실 스칼라 하나 아래에서도 매개변수 그룹(비전·오디오·비디오 인코더, 프로젝터, 언어 디코더, 학습 가능한 대조 온도 파라미터와 클램프·로그 매개화 상태)마다 기울기 기여가 다르므로 각 성분의 분자·분모·가중치를 따로 저장한다. 기울기 라우팅 고장 시험(gradient routing failure)으로 매체 특징이 잘못 분리(`detach`)되어 프로젝터나 언어 한쪽만 학습되거나, 대조학습 `all-gather`에서 원격 오답 분리 정책이 어긋나거나, 얼려 둔 인코더에 기울기가 새어 들어가거나, 손실 가중치가 두 번 곱해지는 오류를 주입해 총손실 숫자가 유한하더라도 기울기 범위 검증기가 즉시 잡아내는지 확인한다. 데이터 병렬 크기가 바뀌면 오답 집합과 손실 척도가 달라지므로 토폴로지 이전 시 1스텝 기준 검산을 다시 수행한다.
 
-alignment curriculum을 난이도·modality·objective 질량으로 정산한다.
+오프라인 특징·토큰 캐시(`use_cached_features`)는 인코더 연산을 아껴 주지만 실시간 데이터 증강·드롭아웃·인코더 미세조정 가능성을 없애므로 모델 상태와 분리해 검증한다. 캐시 열쇠에는 단순 경로와 리사이즈 크기뿐 아니라 매체 체크섬, 디코더·프로세서, 인코더 체크포인트, 선택 층·전략, 자료형·메모리 배치, 코드북을 모두 넣는다. 캐시 고장 시험 모음(cache failure suite)으로 부분 쓰기, 체크섬 불일치, 구형 프로세서와 신형 인코더 조합, 선택 층 불일치, 행 순서 뒤바뀜, 삭제 리비전 누락을 주입해 로더가 텐서 형상만 보지 않고 부모 세대와 좌표 지도, 원본 매체 접근 권한까지 검증하는지 확인하며, 캐시 적중·미적중이 조용히 서로 다른 학습 분포를 만들지 않게 감시한다.
 
-alignment 학습은 caption/pair, instruction/dialogue, grounding, OCR, speech와 video temporal tasks를 단계 또는 mixture로 구성할 수 있다. planned sample weight와 실제 valid-target/objective mass를 구분한다. media decode 실패, variable length와 masks가 realized distribution을 바꾼다.
+매체별 수치 정밀도 사다리와 커널 범위에서는 비전 패치·투영, 오디오 합성곱·어텐션, 비디오 시간 결합, 프로젝터, 언어 결합 구간을 FP32 eager 기준부터 목표 자료형·퓨전·컴파일 단계까지 한 계단씩 대조해 각 구간의 RMS·최댓값·코사인·기울기를 남긴다(CUDA 12/13 이전 시에는 14장의 바이너리·디스패치 픽스처에 동일 프로세서 출력을 넣어 재사용한다). 비유한값(NaN/Inf) 진단에서는 픽셀·오디오 정규화, 인코더 정규화·어텐션, 프로젝터, 결합 로그합지수(LSE), 손실, 역전파 중 최초로 숫자가 깨지는 지점을 찾으며, 전체 마스킹된 매체 행, 에너지가 0인 무음 구간, FP8 사용 시 인코더·프로젝터별 `amax`/스케일 포화를 핵심 경계로 본다. 홀수 크기 동적 이미지나 빈 매체, 비연속 텐서에서 터지는 잘못된 메모리 접근(illegal memory access)은 다음 동기화 지점이 아니라 최초로 깨진 커널을 격리 프로세스의 최소 형상에서 찾아내고, 오류가 난 컨텍스트 상태로 학습을 이어 가지 않는다.
 
-curriculum option은 stage boundary, source/modality weights, maximum resolution/duration, freeze/unfreeze와 loss weights다. 상태는 schedule horizon, sampler queues, trainable graph와 optimizer groups다. 효과는 gradient owner, compute와 forgetting/alignment다. checkpoint에 controller/sampler와 unfreeze generation을 저장한다.
+평가 역시 지각(내용 식별)·근거 파악(시공간 참조)·추론(매체+텍스트 결합)·프로토콜(채팅·도구 형식)의 네 층으로 쪼개고, 텍스트 사전 지식만으로 풀리는 문항을 매체 활용 증거로 쓰지 않는다. 텍스트를 고정하고 매체를 바꾸거나 핵심 영역·프레임을 가리는 반사실 픽스처에서 모델 답이 꿈쩍도 하지 않으면 결합 붕괴를 의심한다. 프로세서-평가 동치성(processor-eval parity)으로 평가 실행기가 학습 때와 똑같은 프로세서 번들·템플릿·예약표·디코딩 규칙을 쓰는지 `EvalRunID`와 `BundleID`로 잠그고, 결측·손상 매체를 0점 처리할지 제외할지 분모 정책과 4장 계보 기반의 벤치마크 오염 여부를 함께 보고한다. 프로덕션 진입 시에는 `latest` 별칭 재해석을 금지하고 기동 드라이런으로 매체별 분모와 순번을 확인한 뒤 난수·데이터 커서를 복원하며, 롤백 예행연습(rollback rehearsal)에서는 새 번들로 첫 업데이트를 만든 뒤 이전 부모 세대로 되돌려 구형 캐시와 호환 커서가 깨끗하게 맞물리는지 확인한다.
 
-curriculum knot test
+긴 다중 턴 문맥에서는 예약표 개수뿐 아니라 퇴거(eviction) 정책과 좌표를 함께 검증한다. 장문맥 픽스처(long-context fixture)로 1턴 이미지 A, 2턴 오디오 B, 3턴 이미지 C를 넣고 마지막 질문이 A와 C를 각각 가리키게 만든 뒤, 문맥 예산 경계 전후에서 꼬리 잘라내기가 프로젝터 특징 중간을 토막 내거나 텍스트 표지판만 남고 매체 특징만 쫓겨나는 유령 참조(ghost reference)가 생기지 않는지, 캐시 페이지 재배열에서도 고정 `MediaOccurrenceID`로 A와 C가 뒤바뀌지 않는지 확인한다.
 
-image-only warmup에서 interleaved video로 넘어가는 직전 checkpoint를 만든다. uninterrupted/resumed next SampleIDs, processor limits, trainable modules, optimizer state와 loss weights를 비교한다. newly unfrozen encoder에 moment가 필요한지, scheduler group lr가 무엇인지 확인한다.
+체크포인트 저장 계층에서도 언어 모델, 각 인코더·코드북, 프로젝터·어댑터, 옵티마이저와 프로세서 명세서의 용량과 소유권을 정산한다. 조각 저장 고장 시험(sharded save failure)으로 파이프라인·텐서·전문가 병렬 조각 중 일부 잘림, 잘못된 스테이지 파일, 낡은 프로세서 명세서, 세대가 섞인 옵티마이저를 주입해 루트 명세서 발행 전에 모두 거절되는지 본다. 동결·해제·어댑터 전환 역시 옵티마이저 사건으로 기록하고, 학습 가능성 고장 시험(trainability failure)으로 동결 인코더의 기울기 누수, 엉뚱한 매체 층에 꽂힌 어댑터, 프로젝터 누락, 새로 풀린 파라미터의 옵티마이저 모멘트 누락, `eval` 모드 드롭아웃 불일치를 한 스텝 델타와 동결 체크섬으로 잡아낸다.
 
-modality source 하나가 unavailable하면 automatic reweight가 objective를 바꾼다. planned/available/drawn/valid/committed mass를 기록하고 pause/renormalize 정책을 적용한다. text-only fallback으로 throughput을 유지해 modality 비율 변화를 숨기지 않는다.
+독립 검토자는 최종 네 가지 왕복 경로(이미지 원본 픽셀→손실, 오디오·비디오 타임스탬프→기울기, `SampleID`→분산 `UpdateID`, 체크포인트 루트→서빙·평가 입력)를 점검한 뒤, 옵션 블라인드 테스트(option blind test)로 잘라내기·오디오 `hop`·비디오 FPS·리샘플러 질의 수·예약표 정책·손실 마스크·동결·메시 옵션 중 하나만 바꾼 자식 설정의 상태 변화와 캐시 무효화 대상을 실행 추적표와 대조하여 22장·29장·30장에 동일 ID로 인계한다.
 
-contrastive·generative·reconstruction gradient 경로를 분리한다.
+Transformers와 MLX 같은 이종 프레임워크를 함께 읽을 때에는 파일 이름이나 PyTorch `state_dict` 키를 그대로 투영하지 않고 실제 적재된 심볼과 Metal 컴파일 경계를 구분하며, 교차 프레임워크 픽스처(cross-framework fixture)로 동일 원본 매체와 변환된 체크포인트에서 프로세서 출력·프로젝터 출력·병합 임베딩·로짓을 단계별로 대조한다(추론 전용 프레임워크의 역전파 칸은 `NOT_RUN`으로 둔다). 패킹된 문서 A의 이미지를 문서 B의 질문이 훔쳐보지 못하도록 금지된 매체 특징에 큰 감시값(sentinel)을 넣는 마스크·패킹 반례와, 투영 특징 `[Nmedia,C]`가 텐서 병렬 조각 `[Nmedia,C/tp]`인지 복제본인지 따지는 분산 수치 픽스처(예: DP 2에서 rank 0은 이미지 특징 6개·라벨 8개, rank 1은 오디오 특징 3개·라벨 2개를 갖게 하여 국소 평균의 평균이 아닌 단일 프로세스 연결 기준값과 대조하고, 매체가 0개인 프로세스의 통신 참여와 PP 순번·CP 오프셋·TP 슬라이스·대조 정답 전역 인덱스 오류를 옵티마이저 확정 전에 차단)도 함께 닫는다.
 
-contrastive objective는 pooled text/media embeddings와 global negatives, temperature를 사용한다. generative objective는 language target tokens, reconstruction은 pixel/audio/code targets를 사용할 수 있다. total loss scalar 아래 parameter별 gradient 기여가 다르다. loss component별 numerator, denominator와 weight를 저장한다.
-
-parameter group은 vision/audio/video encoder, projector, language decoder, temperature와 modality-specific heads로 나눈다. component 하나씩 backward하거나 autograd hook로 selected ParameterID gradient 기여를 비교한다. total gradient가 weighted sum과 맞는지 확인한다. multiple backward의 graph/RNG 효과를 조심한다.
-
-gradient routing failure
-
-media feature를 detach해 projector만 또는 language만 학습되는 오류, contrastive all-gather에서 remote negatives detach 정책 mismatch, frozen encoder에 accidental gradient와 loss weight double application을 주입한다. final total loss가 finite해도 gradient coverage validator가 실패해야 한다.
-
-contrastive temperature가 learnable이면 scalar parameter, clamp/log parameterization과 optimizer group을 checkpoint한다. global batch size 변화가 negative set과 objective scale을 바꾸므로 DP topology migration에서 one-update oracle을 다시 실행한다.
-
-feature/token cache를 model state와 분리해 검증한다.
-
-offline image/audio/video features 또는 codec tokens는 compute를 줄이지만 processor/encoder artifact와 좌표를 고정한다. cache key는 media checksum, decoder/processor, encoder checkpoint, selected layer/strategy, dtype/layout과 codebook을 포함한다. path와 resize 값만으로는 부족하다.
-
-cached feature를 사용하면 encoder augmentation/dropout과 trainability가 사라질 수 있다. encoder fine-tuning recipe와 호환되지 않는다. option `use_cached_features`는 trainable graph, augmentation distribution, data loader byte와 checkpoint requirement를 바꾼다. effect table에 둔다.
-
-cache failure suite
-
-partial write, checksum mismatch, old processor/new encoder, selected layer mismatch, row order swap와 stale deletion revision을 넣는다. loader는 feature shape만 보지 않고 parent generation과 coordinate map을 검증한다. cache miss 재계산이 가능해도 source media rights/access를 확인한다.
-
-fresh online feature와 cache path를 canonical media에서 비교한다. deterministic processor/encoder면 exact 또는 numerical tolerance, stochastic augmentation이면 cache가 어떤 fixed view를 나타내는지 선언한다. cache hit/miss가 objective를 조용히 두 distribution으로 나누지 않게 telemetry를 둔다.
-
-modality별 numerical ladder와 kernel coverage.
-
-vision patch/projection, audio convolution/attention, video temporal, projector와 language fusion을 FP32/eager target dtype/fused/compiled ladder로 비교한다. 각 rung의 feature RMS/max, cosine, loss와 selected gradients를 기록한다. 한 final loss tolerance에 모든 modality error를 묻지 않는다.
-
-variable grid/frame/sequence에서 actual kernel과 fallback, accumulator, workspace를 trace한다. image grid tail, audio frame tail와 video temporal mask가 tile guard를 자극한다. CUDA 12/13 migration은 14장의 binary/dispatch fixture를 재사용한다. same processor output을 두 environment에 제공한다.
-
-non-finite 진단
-
-pixel/audio normalization, encoder norm/attention, projector, fusion LSE, loss와 backward에서 first non-finite를 찾는다. all-masked media row와 zero-energy audio가 대표 boundary다. FP8를 쓰면 encoder/projector별 amax/scale과 saturation을 본다.
-
-illegal memory access는 next synchronization이 아니라 first kernel을 최소 shape에서 찾는다. odd dynamic image, empty modality, ragged offset과 noncontiguous feature를 격리 process에 넣는다. failure 뒤 context state를 신뢰해 계속 학습하지 않는다.
-
-evaluation을 perception·grounding·reasoning·protocol로 분해한다.
-
-perception은 content 식별, grounding은 spatial/temporal reference, reasoning은 media+text composition, protocol은 chat/tool/output format을 평가한다. 한 benchmark score가 어느 층을 측정하는지 명시한다. text-only prior로 풀 수 있는 item을 modality usage 증거로 쓰지 않는다.
-
-counterfactual fixture는 text를 고정하고 media를 바꾸거나 media를 고정하고 질문/target을 바꾼다. relevant region/frame/audio span을 mask/replace해 output sensitivity를 본다. random corruption과 semantic counterfactual을 구분한다. model이 바뀐 media에 무반응이면 alignment/fusion collapse를 의심한다.
-
-processor-eval parity
-
-evaluation runner가 training과 같은 processor bundle, template, placeholders와 decode/stop protocol을 쓰는지 확인한다. resize/crop, video sampling 또는 audio rate가 다르면 architecture 품질과 input 차이를 분리할 수 없다. EvalRunID에 BundleID와 feature summaries를 둔다.
-
-metric aggregation도 valid examples, missing/corrupt media, language/task strata와 denominator를 보고한다. failure samples를 0점/제외하는 정책이 score를 바꾼다. benchmark contamination과 pair duplication을 4장의 provenance로 검사한다.
-
-production admission과 rollback을 multimodal generation으로 닫는다.
-
-admission은 model/checkpoint, processor/tokenizer, modality encoders/codecs, feature cache, supported media shapes/durations, dtype/backend와 mesh를 검증한다. one component alias를 `latest`로 다시 resolve하지 않는다. workers/ranks가 같은 generation에 합의한 뒤 sample을 받는다.
-
-startup dry-run은 text-only와 각 modality-required fixture를 optimizer commit 없이 실행한다. feature/placeholder parity, selected encoder/projector/fusion, loss denominators, trainable gradients와 distributed ordinals를 확인한다. dry-run data/RNG cursor를 복원한다.
-
-rollback rehearsal
-
-new processor/model bundle로 first update와 checkpoint를 만든 뒤 old parent로 rollback한다. old feature/token cache와 compatible data cursor를 선택한다. new vocabulary/codec/projector state를 old model에 붙이지 않는다. exact rollback이 불가능하면 weights-only warm start와 lost optimizer trajectory를 선언한다.
-
-incident는 media decode/geometry, encoder, projector/cardinality, fusion/mask, loss denominator, distributed owner와 generation의 decision tree로 진단한다. 모든 modality를 text-only로 강등해 증상을 없애는 것은 containment이지 root cause가 아니다. 최소 modality fixture를 추가한다.
-
-최종 운영 서명은 sample 하나를 raw media/text에서 committed UpdateID와 checkpoint까지, checkpoint에서 serving/eval processor까지 왕복한다. option 하나의 state/effect와 failure detector를 답할 수 있어야 한다. 이 왕복이 멀티모달 generation의 완결된 운영 계약이다.
-
-interleaved long-context에서 media 좌표와 eviction을 검증한다.
-
-여러 turn과 여러 media가 긴 context에 섞이면 단순 placeholder count 외에 순서, position, truncation과 cache eviction이 중요하다. message segment마다 text/media span, absolute/logical position, attention domain과 target role을 둔다. context window를 넘을 때 어느 turn/media를 제거하는지 policy를 기록한다.
-
-option은 maximum context, image/video token budget, turn truncation, media pooling과 cache eviction이다. 상태는 retained message tree, media feature offsets, position IDs, KV/media cache와 lost spans다. 효과는 answer evidence, compute와 serving-training parity다. tail truncation이 projector feature 중간을 자르지 않게 admission한다.
-
-long-context fixture
-
-turn 1 image A, turn 2 audio B, turn 3 image C를 넣고 마지막 질문이 A/C를 각각 참조하게 만든다. budget을 경계 전후로 바꿔 retained spans와 placeholder-feature parity를 확인한다. text marker만 남고 media feature가 eviction되는 ghost reference를 금지한다.
-
-training packed/interleaved mask와 serving cache path의 allowed keys를 비교한다. CP가 sequence를 shard하면 media spans의 global position과 owner가 맞아야 한다. cache page reorder에서 media A/C가 swap되지 않도록 stable MediaOccurrenceID를 사용한다.
-
-multimodal checkpoint size와 저장 계층을 정산한다.
-
-checkpoint byte를 language model, each encoder/tokenizer/codebook, projector/resampler, adapters, optimizer, runtime scale/router state와 processor manifest로 나눈다. frozen external encoder를 checkpoint에 복제하지 않으면 immutable required artifact와 resolver가 필요하다. registry 이름만 남기지 않는다.
-
-optimizer state는 trainable graph와 일치해야 한다. frozen vision encoder moment가 남거나 newly unfrozen audio encoder moment가 누락되면 schema drift다. ParameterID별 expected moment count와 dtype을 검증한다. tied/shared modality embedding은 alias와 하나의 state owner를 확인한다.
-
-sharded save failure
-
-PP stages에 encoder/projector/language가 분리되고 TP/EP shards가 있을 때 global keys/offset coverage를 만든다. shard 하나 truncate, wrong stage file, stale processor manifest와 mixed optimizer generation을 주입한다. root manifest publish 전에 모두 거절한다.
-
-topology migration은 global parameter offsets뿐 아니라 sampler/bucket queues와 curriculum state를 옮긴다. external feature cache는 processor/encoder generation이 같을 때만 재사용한다. target topology first multimodal update와 checkpoint round trip을 검증한다.
-
-freeze·unfreeze·adapter 전환을 optimizer 사건으로 기록한다.
-
-vision/audio/video encoder freeze는 `requires_grad`뿐 아니라 module train/eval, dropout/norm buffers, activation graph와 optimizer groups를 바꾼다. projector-only, last encoder blocks, adapters와 full unfreeze를 trainable graph diff로 표현한다. target module patterns의 match count/shape를 startup에서 검증한다.
-
-unfreeze schedule knot에서 new parameter moments, lr/weight decay group과 scheduler horizon을 만든다. 기존 optimizer에 parameter를 append할지 rebuild할지 source/API 계약을 확인한다. checkpoint resume가 knot 전/후 state를 구분해야 한다.
-
-trainability failure
-
-frozen encoder에 gradient, adapter가 wrong modality layer에 match, projector 누락, newly unfrozen state가 optimizer에 없음과 eval-mode dropout inconsistency를 각각 주입한다. selected parameter gradient와 one-step delta, frozen checksum을 검사한다.
-
-quantized/frozen base와 trainable adapter는 dtype/master state와 merge/export를 추가한다. merged checkpoint가 original base+adapter logits/feature와 맞는지, processor requirement가 보존되는지 본다. adapter-only artifact는 base ModelGeneration과 BundleID를 선언한다.
-
-독립 검토자의 최종 네 경로.
-
-첫 경로는 image raw pixels에서 crop/grid, encoder feature, projector, placeholder와 assistant loss까지다. 둘째는 audio/video timestamp에서 frame/code, temporal position, fusion과 gradient까지다. 셋째는 SampleID에서 distributed rank/stream, denominator와 committed UpdateID까지다. 넷째는 checkpoint root에서 model·processor·cache와 eval/serving input까지다.
-
-각 edge에는 source function, option/config, TensorID·shape/dtype, mutable state, artifact generation과 test가 있다. payload를 볼 권한이 없으면 authorized checksum/coordinate verifier를 사용한다. 빈 query를 no effect로 해석하지 않는다.
-
-option blind test
-
-reviewer에게 crop, audio hop, video FPS, query count, placeholder policy, loss mask, freeze 또는 mesh option 하나를 바꾼 child config를 준다. 예상 state diff, sequence/compute/gradient/checkpoint effect와 required invalidation을 작성하게 한다. runtime trace와 negative fixture가 답을 확인한다.
-
-model family 설명이나 benchmark score를 답으로 대신하지 않는다. actual loaded processor/model classes와 checkpoint keys를 확인한다. 실행하지 않은 modality/backend/shape/topology는 `NOT_RUN`이며 필요한 artifact와 invariant를 남긴다.
-
-네 경로와 blind test가 맞으면 raw alignment data에서 durable update와 evaluation까지 lineage가 닫힌다. 이 결과를 22장의 생성 모델 비교, 29장의 multi-node failure와 30장의 end-to-end recipe에 동일 IDs로 넘긴다. downstream이 bundle이나 fusion policy를 바꾸면 affected 경로를 다시 실행한다.
-
-Transformers와 MLX 구현 좌표를 같은 질문으로 읽는다.
-
-Transformers 구현에서는 선택 checkpoint의 processor class, multimodal model `forward`, vision/audio tower, projector/merger, placeholder merge helper와 causal loss helper를 fixed revision에서 고정한다. `processing_*`, `modeling_*` 파일 이름만 적지 않고 실제 loaded class와 symbol, caller와 config guard를 기록한다. Auto class mapping과 custom-code authority도 manifest에 둔다.
-
-MLX 계열 구현에서는 Python model construction, processor/tokenizer adapter, vision encoder, projection/merge와 loss/train step의 실제 symbol을 같은 schema로 기록한다. eager array API가 fused Metal kernel로 내려가는 부분은 input layout, dtype와 selected compiled function을 구분한다. PyTorch state_dict 이름을 MLX parameter tree에 그대로 투영하지 않는다.
-
-공통 질문은 같다. media processor output key/shape는 무엇인가, encoder feature rows는 어떻게 선택되는가, projector가 language hidden에 어떻게 맞추는가, placeholder/attention mask는 어디서 합쳐지는가, labels와 loss denominator는 누가 만드는가, cache/checkpoint에는 어떤 state가 남는가다. backend마다 답이 다른 것을 숨기지 않는다.
-
-cross-framework fixture
-
-동일 immutable text/media와 matched checkpoint conversion이 존재할 때 processor IDs/pixels/features, projector output, merged embeddings, logits/loss를 단계별로 비교한다. exact conversion이 없으면 processor-only 또는 isolated module 범위만 비교하고 full parity를 주장하지 않는다. dtype/kernel tolerance를 사전 정의한다.
-
-parameter conversion에는 global logical ID, transpose/layout, norm and bias, tied alias와 quantization metadata를 기록한다. value checksum만 아니라 one-step selected gradient/delta까지 가능한 범위를 검증한다. framework 중 하나가 inference-only이면 backward cell은 `NOT_RUN`이다.
-
-self-attention·cross-attention mask를 packing과 media validity에서 재구성한다.
-
-early-fusion self-attention predicate는 causal text order, packed document/message boundary, media feature visibility와 padding을 합성한다. media tokens가 prompt prefix처럼 모든 later text에 보이는지, media tokens끼리 bidirectional인지 model contract를 따른다. dense predicate를 작은 fixture에서 직접 그린다.
-
-cross-attention은 language query validity와 media key validity, layer/gate pattern을 가진다. padded image patches, audio frames와 dropped video frames가 key domain에서 빠져야 한다. query가 padding/prompt인지 assistant target인지 attention과 loss mask는 독립이다. loss ignored query도 hidden computation에는 참여할 수 있다.
-
-mask/packing 반례
-
-document A image와 document B question을 같은 packed sequence에 두고 B가 A media를 보지 못하는 expected predicate를 만든다. cumulative lengths, media offsets와 kernel varlen metadata를 dense reference와 비교한다. 한 offset을 이동해 cross-document leakage detector가 실패하는지 본다.
-
-cross-attention gate가 0이면 media effect와 encoder/projector gradient가 어떻게 되는지 확인한다. all-invalid media row의 output/LSE policy를 정한다. fused kernel fallback도 같은 logical mask를 만족해야 한다. forbidden media feature에 큰 sentinel을 넣어 leakage를 선명하게 만든다.
-
-distributed shape contract와 loss routing의 최종 수치 시험.
-
-rank별 batch는 text length, image grids, audio/video frames와 media count가 다를 수 있다. process group collective가 fixed numel을 요구하면 padding+mask, split vectors 또는 ragged protocol을 명시한다. metadata와 payload가 같은 SampleID·ordinal을 가져야 한다. rank-local maximum으로 global buffer를 추측하지 않는다.
-
-TP projector/output, CP joint sequence, PP encoder→language transfer와 DP contrastive negatives 각각에 global/local shape 식을 둔다. 예를 들어 projected features global `[Nmedia,C]`가 TP hidden shard `[Nmedia,C/tp]`인지 replicated인지 source에서 확인한다. collective byte와 backward adjoint를 계산한다.
-
-수치 fixture
-
-DP 2에서 rank 0은 image features 6·labels 8, rank 1은 audio features 3·labels 2를 갖게 한다. language loss sum/count, modality loss sum/count와 weights를 independent concatenated oracle로 계산한다. local means를 평균하지 않는다. zero-modality participant도 expected collectives에 참여한다.
-
-PP metadata ordinal, CP media offset, TP hidden slice와 contrastive positive global index를 하나씩 틀린 negative fixture를 둔다. group size와 tensor shape가 같아도 stable SampleID/MediaOccurrenceID와 global reconstruction이 실패해야 한다. optimizer commit 전에 차단한다.
-
-최종 trace는 planned SampleID에서 processor shapes, rank placements, forward masks, component losses, gradient reductions와 checkpoint offsets를 한 timeline에 둔다. 이 shape·loss contract가 single GPU와 distributed 경로에서 맞고 rank failure 뒤 target topology에서 재생되면 21장의 멀티모달 학습 의미가 완전히 닫힌다.
-
-processor·model bundle의 cold release rehearsal.
-
-rehearsal은 parent checkpoint와 immutable processor bundle에서 시작한다. text-only, image, audio, video와 interleaved fixtures를 같은 model generation으로 처리한다. source functions와 actual loaded classes, processor output keys, feature cardinality, fusion masks, loss components와 selected gradients를 기록한다. one modality가 fallback되면 reason과 changed objective mass를 명시한다.
-
-첫 장애는 image dynamic-grid 경계, audio zero-energy, video variable frame rate와 malformed chat/media relation이다. processor admission 또는 modality-specific invariant가 예상 위치에서 실패해야 한다. 둘째는 feature/placeholder one-off, media order swap, packed cross-document mask와 all-invalid cross-attention이다. fusion 이전 또는 dense-mask oracle에서 차단한다.
-
-셋째는 rank별 variable shapes, empty modality participant, wrong group와 delayed PP feature transfer다. collective ordinal, payload byte, event dependency와 global denominator를 확인한다. optimizer가 읽기 전에 모든 component gradients가 정의한 group에서 완료되어야 한다. rank 하나만 update하는 partial commit은 허용하지 않는다.
-
-넷째는 checkpoint 중 process 종료와 mixed processor/encoder/projector generation이다. incomplete root는 보이지 않아야 하고 loader는 stale feature cache와 BundleID mismatch를 거절해야 한다. target topology에서 first update를 dry-run한 뒤 new root round trip을 수행한다. parent는 commit 확인 전 보존한다.
-
-release 결과표
-
-결과표 열은 modality/task, raw shape/duration, processed shape, tokens/features, selected encoder/projector/fusion, loss numerator/denominator, gradient owner, distributed placement, checkpoint keys, eval counterfactual과 support status다. 각 셀에는 RunID와 EvidenceID를 기록한다. `NOT_RUN`과 `해당 없음`을 0 또는 PASS로 표시하지 않는다.
+마지막 콜드 릴리스 예행연습(cold release rehearsal)에서는 부모 체크포인트와 불변 프로세서 번들에서 출발해 네 차례의 장애(① 동적 격자 경계·무음 오디오·가변 프레임레이트·깨진 채팅-매체 관계, ② 특징-예약표 1칸 오차·매체 순서 교환·패킹 문서 간 누수·전체 무효 교차 어텐션, ③ rank별 가변 형상·빈 매체 참여자·잘못된 통신 그룹·지연된 PP 특징 전송과 부분 커밋 차단, ④ 체크포인트 도중 프로세스 종료와 세대 혼합 번들·낡은 캐시 거절)를 모두 통과한 뒤, 릴리스 결과표(release scorecard)에 매체·과제별 원본 및 전처리 형상, 토큰·특징 수, 인코더·프로젝터·결합 구조, 손실 분자·분모, 기울기 소유자, 분산 배치, 체크포인트 키, 반사실 평가와 지원 상태를 `RunID`·`EvidenceID`와 함께 봉인한다. 실행하지 않은 칸(`NOT_RUN`)이나 `해당 없음`을 0이나 `PASS`로 둔갑시키지 않는다.
 
 성능 열은 decode/processor, encoder, projector/fusion, language forward/backward, communication과 checkpoint를 분리한다. cold cache와 warm cache, padding waste와 fallback을 함께 보고한다. 빠른 candidate가 alignment, mask 또는 resume invariant를 깨면 기각한다.
 
@@ -2152,15 +1866,11 @@ BatchNorm running state가 있는 encoder라면 `requires_grad=False`와 eval mo
 
 단계 전환 checkpoint는 old optimizer를 그대로 load한 뒤 새 group을 추가하는 코드 경로를 테스트해야 한다. scheduler가 group 수를 가정하거나 state dict ordering에 의존하면 잘못된 LR이 매핑될 수 있다. qualified parameter IDs로 group을 검증하고 첫 update 전에 expected LR·moment presence를 출력한다.
 
-합성 멀티모달 데이터의 교사 오류를 추적한다.
+합성 멀티모달 데이터에서는 상위 생성 모델의 착각이 그대로 대물림되는 경로를 추적한다. 캡션이나 시각 질문을 대형 기준 모델로 대량 합성하면 데이터 규모는 빠르게 불어나지만, 상위 생성 모델(teacher)의 환각과 말버릇도 고스란히 스며든다. 원본 매체에서 직접 검증 가능한 객체·문자·시간 사건과 상위 모델이 지어낸 문장을 분리하고, OCR·검출기·사람 검수의 일치와 불일치를 모두 기록해 둔다.
 
-caption이나 visual question을 강한 모델로 합성하면 규모를 빠르게 늘릴 수 있지만 teacher의 hallucination과 style이 그대로 들어온다. raw media에서 검증 가능한 객체·문자·시간 사건과 teacher 문장을 분리한다. OCR·detector·사람의 독립 신호가 모두 정답은 아니므로 agreement와 disagreement를 보존한다.
+합성 파이프라인은 상위 생성 모델 리비전, 프롬프트, 샘플링, 이미지 전처리, 거절 정책을 고정한다. 똑같은 상위 모델이라도 잘라내기나 프롬프트가 바뀌면 별도의 데이터셋 세대다. 실패하거나 거절된 표본을 조용히 버리면 다루기 쉬운 이미지만 남아 분포가 기우므로 출처·언어·복잡도별 통과 깔때기(acceptance funnel)를 남긴다. 질문을 만든 뒤 똑같은 상위 모델로 답을 달고 다시 같은 계열 심판 모델로 채점하면 오류가 공명할 수 있으므로 독립 규칙과 타 계열 모델, 사람 표본 감사를 섞는다.
 
-합성 파이프라인은 teacher model, prompt, sampling, image preprocessing과 refusal policy를 고정한다. 같은 teacher라도 crop이나 prompt가 바뀌면 다른 dataset generation이다. 실패·거절 표본을 조용히 버리면 쉬운 이미지로 분포가 기운다. source·language·complexity별 acceptance funnel을 기록한다.
-
-질문 생성 뒤 같은 teacher로 답을 만들고 다시 같은 계열 judge로 검증하면 오류가 상관될 수 있다. 독립 rule, 다른 model family와 사람 spot audit를 섞는다. judge score threshold 주변 표본과 높은 confidence 오답을 우선 조사한다. 자동 합의는 사실성 증명이 아니다.
-
-합성 데이터를 curriculum 후반에 많이 넣으면 모델이 teacher 표현을 과도하게 모방할 수 있다. human·organic caption과 synthetic의 realized target mass, style classifier와 evaluation diversity를 본다. synthetic flag를 provenance에 남겨 삭제·재가중·ablation이 가능하게 한다.
+커리큘럼 후반부에 합성 데이터를 지나치게 많이 부으면 모델이 상위 모델의 표면 말투만 흉내 낼 수 있으므로 자연 캡션과 합성 캡션의 실제 타깃 질량과 평가 다양성을 함께 살핀다.
 
 modality dropout은 견고성을 만들 수도, shortcut을 가르칠 수도 있다.
 
@@ -2242,27 +1952,11 @@ release reviewer는 임의 행 하나를 골라 raw bytes부터 processor tensor
 
 마지막으로 parent text suite와 modality별 counterfactual, resume와 rollback을 실행한다. 성능 개선이 있어도 media identity, privacy deletion, distributed denominator나 parent 복구가 끊기면 승인하지 않는다. 멀티모달 학습의 완성도는 화려한 demo가 아니라 입력의 의미가 update와 배포 뒤에도 보존되는 정도로 판단한다.
 
-한 장짜리 수치 검산표.
+마지막으로 한 장짜리 수치 검산표를 채워 본다. 첫 칸에는 원본 매체의 크기·시간과 체크섬을, 둘째 칸에는 크기 조절·잘라내기·프레임 PTS·STFT/코덱 설정과 프로세서 출력 형상을, 셋째 칸에는 패치·튜브릿·오디오 프레임과 병합·리샘플러 뒤 특징 수 및 예약표 출현 횟수를 실제 텐서와 대조해 적는다. 넷째 칸에는 텍스트 ID·매체 구간·위치·어텐션 조건식을, 다섯째 칸에는 매체별 손실 합·개수·가중치와 선택된 기울기를, 여섯째 칸에는 DP·TP·PP 배치와 통신 바이트를, 마지막 칸에는 체크포인트 키와 반사실 평가 결과를 둔다. 앞 칸의 숫자에서 다음 칸의 숫자를 직접 유도할 수 없다면 아직 숨은 기본값이 남아 있다는 신호다.
 
-검산표 첫 칸에는 raw media의 크기·시간과 checksum을 적는다. 둘째 칸에는 resize, crop, frame PTS, STFT·codec 설정과 processor 출력 shape를 적는다. 셋째 칸에는 patch·tubelet·audio frame, merge·resampler 뒤 feature 수와 placeholder occurrence를 적는다. 숫자는 설명문이 아니라 실제 tensor와 대조한다.
+특히 현장에서 흔히 듣는 여덟 가지 모호한 문장은 그대로 쓰지 않는다. “이미지는 256토큰이 된다”(해상도·프로세서·병합·특수 토큰 생략), “비전 인코더를 얼렸다”(`train` 모드·캐시·커넥터 기울기 생략), “멀티모달 손실을 평균 냈다”(분모·과제 가중치 은폐), “같은 이미지를 썼다”(잘라내기·복호화·프로세서 세대 미보장), “FlashAttention을 써서 빨라졌다”(선택 커널·마스크 지원·폴백 생략), “전역 배치를 키웠다”(대조 오답 풀과 목적함수 변화 생략), “체크포인트가 복구됐다”(프로세서·커리큘럼·캐시·첫 업데이트 미검증), “벤치마크가 올랐다”(입력 정책·오염·반사실 근거 생략) 같은 말들이다. 좋은 설명은 빠진 주어와 상태를 채워 어느 리비전의 어느 함수가 어떤 형상·마스크를 만들고 어떤 손실과 기울기를 바꿨는지 정확히 적으며, 실행하지 않은 조합은 명확히 `NOT_RUN`으로 남긴다.
 
-넷째 칸에는 text IDs, media span, position과 attention predicate를 적는다. 다섯째 칸에는 modality별 loss sum·count·weight, total loss와 selected gradient를 적는다. 여섯째 칸에는 DP·TP·PP placement, collective bytes와 global reconstruction을 적는다. 마지막 칸에는 checkpoint keys와 evaluation counterfactual을 둔다.
-
-각 칸의 값이 앞 칸에서 계산되지 않으면 숨은 default가 있다는 뜻이다. 예를 들어 feature 수를 processor 출력에서 읽기만 하고 raw grid로 예측할 수 없다면 merge 정책을 아직 이해하지 못한 것이다. loss를 재계산할 수 없다면 shift·mask·reduction 중 하나가 빠졌다. checkpoint에서 processor generation을 찾지 못하면 resume 의미가 열려 있다.
-
-독자가 피해야 할 여덟 문장.
-
-“이미지는 256 tokens가 된다”는 해상도·processor·merge와 special token을 생략한다. “vision encoder를 freeze했다”는 train mode, cache와 connector gradient를 설명하지 않는다. “multimodal loss를 평균했다”는 분모와 task weight를 감춘다. “같은 image를 썼다”는 crop·decode·processor generation을 보장하지 않는다.
-
-“FlashAttention을 써서 빨라졌다”는 실제 selected kernel, mask 지원과 fallback을 말하지 않는다. “global batch를 키웠다”는 contrastive negative set과 objective 변화를 생략한다. “checkpoint가 복구됐다”는 processor·curriculum·cache와 first update를 검증하지 않는다. “benchmark가 올랐다”는 input policy, contamination과 counterfactual grounding을 말하지 않는다.
-
-좋은 설명은 이 문장을 금지하는 데 그치지 않고 빠진 주어와 상태를 채운다. 어느 revision의 어느 함수가 어떤 config에서 어느 shape·dtype·mask를 만들고, 그 결과 어떤 loss와 gradient가 변했는지 말한다. 실행하지 않은 조합은 명확히 `NOT_RUN`으로 남긴다.
-
-장을 닫으며.
-
-멀티모달 학습은 여러 종류의 파일을 Transformer에 넣는 기술이 아니다. 서로 다른 물리 좌표와 시간축을 유한한 representation으로 바꾸고, 그 representation이 어떤 질문과 target에 인과적으로 연결되는지 보존하는 작업이다. processor, model과 trainer는 이 의미를 나누어 소유한다.
-
-따라서 오류를 찾는 기본 동작은 늘 같다. raw identity에서 시작해 변환 좌표, feature cardinality, position·mask, loss denominator, gradient owner와 durable checkpoint를 순서대로 확인한다. 평균 score나 tensor shape가 맞는다는 사실은 이 사슬을 대신하지 않는다.
+이 장을 닫으며 핵심을 다시 요약하자. 멀티모달 학습은 여러 종류의 미디어 파일을 트랜스포머에 한꺼번에 밀어 넣는 요령이 아니다. 서로 다른 물리 공간 좌표와 시간 시계를 유한한 수치 표현으로 옮기고, 그 표현이 어떤 질문과 정답 타깃에 인과적으로 연결되는지 끝까지 보존하는 작업이다. 프로세서, 모델, 트레이너가 이 의미를 나누어 맡고 있으므로 오류를 찾을 때도 언제나 원본 신원 → 변환 좌표 → 특징 개수 → 위치·마스크 → 손실 분모 → 기울기 소유자 → 영구 체크포인트 순서로 짚어 내려간다. 평균 점수나 텐서 형상 일치만으로는 이 사슬을 대신할 수 없다.
 
 독자가 이 사슬을 한 표본에서 재생하고, 결함 하나를 심어 최초 divergence를 찾아내며, resume 뒤 동일 update 의미를 증명할 수 있다면 멀티모달 모델은 더 이상 불투명한 조립품이 아니다. 다음 장에서는 같은 엄격함으로 noise와 data 사이의 경로를 학습하는 diffusion·flow 모델을 해부한다.
 

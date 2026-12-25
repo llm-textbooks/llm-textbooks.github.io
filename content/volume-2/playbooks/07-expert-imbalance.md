@@ -1,5 +1,10 @@
 # Playbook 07. expert imbalance
 
+> **이 장의 킥** — 전문가 혼합(MoE) 모델에서 보조 균형 손실(auxiliary loss) 숫자가 낮다고 해서 실제 GPU들의 일감이 고른 것은 아니다. 라우터가 매긴 확률 합, 실제로 뽑힌 토큰 개수, 수용 한도(capacity) 초과로 버려진 토큰, 노드 간 `all-to-all` 전송 바이트, 그리고 커널 실행 시간은 모두 따로 움직이므로 **라우터의 편식인지, 정원 초과 절단인지, 토큰 재배열(permutation) 버그인지, 아니면 특정 네트워크 선로 병목인지**를 다섯 갈래로 쪼개어 진단해야 한다.
+>
+> - **왜 읽는가:** 특정 도메인 토큰만 수용 한도에 걸려 조용히 버려지는데 전체 평균 균형 손실만 보고 정상이라 믿는 착시, 한 전문가 커널이나 NIC 선로가 느린 시스템 병목을 고치겠다며 엉뚱하게 라우터 균형 계수를 키워 모델 전문성만 망가뜨리는 실수를 막아 준다.
+> - **읽기 가이드:** **꼭 읽을 때** — MoE 학습에서 특정 rank의 메모리나 스텝 시간이 튀거나, 토큰 드롭(drop) 증가·특정 전문가 쏠림(collapse)으로 품질과 처리량이 함께 흔들릴 때 · **건너뛰어도 될 때** — 쏠림을 넘어 빈 전문가 때문에 아예 집합 통신 순서가 어긋나 잡이 멈췄다면 [Playbook 06 rank hang](06-rank-hang.md)의 빈 작업 처리 절부터 확인해도 좋다.
+
 ## 실행 순서
 
 ### routing 관측
@@ -45,7 +50,7 @@ main loss에서 router로 흐르는 gradient와 auxiliary·z-loss에서 흐르�
 
 같은 batch·checkpoint에서 router logits이 이전 정상 run과 다르면 router parameter, normalization, precision, data mixture, auxiliary/z-loss 계수를 본다. logits·assignment는 같은데 all-to-all byte·time이 다르면 dispatch layout, padding/alignment, token packing, process group, topology와 network을 본다. communication은 같지만 expert GEMM time이 다르면 token count당 kernel occupancy, grouped-GEMM descriptor, zero-token expert 처리, clock·thermal state를 본다.
 
-단일 host에서는 정상인데 멀티노드에서만 쏠리면 expert placement가 NVLink/NVSwitch 안과 NIC 밖의 다른 경로를 타는지 본다. token 균형 loss를 높여도 케이블·NIC·process-group 구성은 고쳐지지 않는다. 반대로 placement를 바꾴도 router collapse는 남는다.
+단일 서버(host) 안에서는 고른데 멀티노드로 넓혔을 때만 급격히 느려지거나 쏠린다면, 전문가 배치가 빠른 내부 통로(NVLink/NVSwitch)와 느린 외부 네트워크 카드(NIC) 경로를 비대칭으로 타고 있는지 확인한다. 토큰 균형 손실 계수를 아무리 높여도 물리 케이블이나 NIC·프로세스 그룹 구성이 고쳐지지는 않는다. 거꾸로 전문가 배치(placement)만 바꿔도 라우터 자체가 한 전문가로 무너진 붕괴(collapse)는 그대로 남는다.
 
 ### 통신 대기와 expert 계산을 시간축에서 가른다
 

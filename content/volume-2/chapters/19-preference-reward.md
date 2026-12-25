@@ -1,8 +1,13 @@
 # 19장. preference와 reward model
 
-18장의 SFT policy에 chosen·rejected pair와 reference logprob를 결합해 비교 objective를 만든다. 이 장의 reward·pair·judge lineage는 20장의 온라인 rollout update에서 버전별로 소비되고, 24장은 길이·위치·judge bias와 sealed holdout으로 그 효과를 재평가한다.
+> **이 장의 킥** — SFT가 모범 답안을 한 글자씩 따라 쓰게 하는 받아쓰기라면, 선호학습(DPO·보상 모델)은 “A 답안이 B 답안보다 낫다”는 블라인드 비교표 한 장만 보고 왜 나은지를 역추리하는 과정이다. 브래들리-테리(Bradley–Terry) 모델이 알아내는 것은 절대 점수가 아니라 **두 답안의 점수 차이**뿐이므로, 보상 점수가 치솟아도 실제 품질이 아니라 ‘길고 화려한 말투(길이 편향·보상 해킹)’만 배웠을 가능성을 늘 의심해야 한다.
+>
+> - **왜 읽는가:** DPO·KTO·SimPO나 보상 모델(RM) 학습에서 훈련 정확도는 오르는데 실제 답변이 장황해지거나 무너지는 원인을 기준 모델(reference) 캐시, 시퀀스 합산/평균 분모, 판정자(judge) 편향에서 정확히 가려낸다.
+> - **읽기 가이드:** **꼭 읽을 때** — SFT 모델 위에 인간·AI 선호 쌍 데이터로 말투와 안전성, 유용성을 정렬(alignment)하려 할 때 정독한다. · **건너뛰어도 될 때** — 수학·코드처럼 정답 채점기(verifier)로 실시간 생성-채점 루프를 돌리는 작업이 목표라면 19.1절만 훑고 20장(온라인 RL)으로 넘어가도 좋다.
 
-SFT는 어느 token을 정답으로 삼을지 직접 알려 준다. 선호학습은 그렇게 친절하지 않다. “A가 B보다 낫다”는 한 비트에 가까운 비교만 주고, 그 차이가 사실성 때문인지 길이·말투·표시 위치 때문인지는 말해 주지 않는다. 그래서 pair를 만드는 절차, 두 응답의 token 집합, reference policy, 점수 reduction과 분모가 모두 목적함수의 일부가 된다. 이를 데이터 전처리의 부속물로 숨기면 loss는 잘 내려가면서도 원하지 않은 선호를 정확히 학습할 수 있다.
+18장에서 만든 SFT 모델 위에 선택된 답안(`chosen`)·탈락한 답안(`rejected`) 쌍과 기준 모델(reference)의 로그 확률을 결합해 비교 학습 목표를 세운다. 이 장에서 확정한 보상 모델·비교 쌍·심판(judge) 계보는 곧장 20장의 온라인 롤아웃 업데이트에서 버전별로 소비되고, 24장에서는 길이·순서·심판 편향을 통제한 비공개 평가셋(sealed holdout)으로 그 진짜 효과를 다시 검증한다.
+
+SFT는 어느 자리에 어떤 토큰을 써야 정답인지 콕 집어 알려 준다. 반면 선호학습은 그렇게 친절하지 않다. 블라인드 시음회에서 “A 컵이 B 컵보다 맛있다”는 1비트짜리 승패 표만 건네받고, 그 승리가 정확한 사실 덕분인지 아니면 단지 글자 수가 길고 말투가 공손하거나 화면 위쪽에 먼저 배치된 덕분인지는 듣지 못하는 상황과 같다. 그렇기 때문에 비교 쌍을 짝짓는 규칙, 두 답변에서 실제로 점수를 합산할 토큰 구간, 기준 모델(reference policy)의 버전, 그리고 문장 점수를 합계로 낼지 길이 평균으로 낼지 정하는 분모가 모두 목적함수의 핵심 부품이 된다. 이 경계들을 단순한 데이터 전처리쯤으로 여기고 숨겨 버리면, 손실 그래프는 시원하게 내려가는데도 정작 우리가 원치 않던 꼼수 선호를 아주 성실하게 학습하게 된다.
 
 이 장은 알고리즘 이름부터 외우지 않는다. 먼저 한 pair가 다음 상태를 통과하는 경로를 고정한다.
 
@@ -62,11 +67,11 @@ chosen/rejected pair는 정답표가 아니라 관측자와 protocol의 noise를
 
 ### reward 차이만 식별된다
 
-Bradley–Terry 모델은 `P(y_w≻y_l|x)=σ(r(x,y_w)−r(x,y_l))`로 쓴다. 두 reward에 같은 상수를 더해도 확률은 같다. reward model은 절대 행복도를 배우는 것이 아니라 주어진 분포에서 차이를 맞춘다. chosen/rejected 순서가 뒤집힌 row, prompt가 다른 pair, template가 다른 pair는 조용히 학습 신호를 오염시킨다.
+브래들리-테리(Bradley–Terry) 비교 모델은 좋은 답 `y_w`가 나쁜 답 `y_l`을 이길 확률을 `P(y_w≻y_l|x)=σ(r(x,y_w)−r(x,y_l))`로 적는다. 줄다리기 승패가 양쪽 힘의 차이로만 결정되듯, 두 답변의 보상 점수 `r`에 똑같이 100점을 더해도 뺄셈에서 상수가 지워져 승패 확률은 조금도 변하지 않는다. 즉 보상 모델은 세상의 ‘절대 행복 점수’를 배우는 기계가 아니라 주어진 후보 분포 안에서 **상대적인 격차**를 벌리는 기계일 뿐이다. 따라서 `chosen`과 `rejected` 칸이 뒤집힌 행, 질문(`prompt`)이 미세하게 다른 두 답변을 억지로 묶은 쌍, 채팅 템플릿이 서로 다른 쌍이 끼어들면 에러 없이 학습 신호 전체를 조용히 오염시킨다.
 
 ### mask와 length
 
-reward가 마지막 non-pad token hidden state를 읽는지, EOS 위치를 읽는지 코드로 확인한다. EOS 누락과 left/right padding은 선택 위치를 바꾼다. pairwise loss 평균의 분모는 pair 수지만 token-level auxiliary loss가 섞이면 별도 분모가 생긴다.
+보상 모델이 문장 전체를 읽고 마지막 한 칸에서 총점을 매길 때, 빈칸이 아닌 마지막 유효 토큰의 은닉 상태를 읽는지 아니면 문장 종료 기호(`EOS`) 자리를 읽는지 반드시 소스 코드로 확인해야 한다. 길이가 잘려 `EOS`가 사라졌거나 배치 정렬 방향이 오른쪽 패딩에서 왼쪽 패딩으로 바뀌는 순간, 엉뚱한 빈칸 자리에서 점수를 읽어 오기 때문이다. 또한 비교 쌍 손실의 기본 분모는 ‘비교 쌍 개수’이지만 토큰 단위 보조 언어 모델링 손실을 함께 섞어 쓰면 서로 다른 두 분모가 공존하게 된다.
 
 ### DPO·KTO·SimPO 계열의 입력과 reference 계약을 비교한다
 
@@ -74,7 +79,7 @@ method 이름보다 필요한 sample, policy/reference log-prob, margin, beta와
 
 ### DPO의 실제 입력
 
-DPO는 policy와 고정 reference의 sequence log-prob 차이를 쓴다. 대표적인 logit은 `β[(logπθ(y_w|x)−logπref(y_w|x))−(logπθ(y_l|x)−logπref(y_l|x))]`다. sequence log-prob를 합으로 쓸지 길이로 정규화할지, prompt token을 제외하는지에 따라 objective가 달라진다. `reference-free` 선택은 단순 메모리 절감이 아니라 식에서 reference 항을 제거하거나 상수 가정을 둔다.
+**DPO(Direct Preference Optimization)**는 별도의 보상 모델을 따로 띄우지 않고, 지금 학습 중인 모델(`πθ`)과 얼려 둔 출발점 기준 모델(`πref`)이 각 답변에 부여한 로그 확률의 **이중 격차**를 곧장 보상으로 삼는다. 핵심 점수는 `β[(logπθ(y_w|x)−logπref(y_w|x))−(logπθ(y_l|x)−logπref(y_l|x))]`이다. 말로 풀면 간단하다. “출발점의 내 습관(`πref`)과 비교했을 때, 좋은 답변(`y_w`)을 말할 확률은 얼마나 더 키웠고 나쁜 답변(`y_l`)을 말할 확률은 얼마나 더 줄였는가?”를 재는 것이다. 이때 문장 전체의 로그 확률을 토큰들의 단순 합계로 구할지 길이로 나누어 평균 낼지, 그리고 질문(`prompt`) 구간 토큰을 확실히 빼 주었는지에 따라 실제로 푸는 문제가 완전히 달라진다. 메모리를 아끼려고 기준 모델을 빼는 `reference-free` 옵션 역시 단순한 최적화 스위치가 아니라 수식에서 기준점 고삐를 아예 풀어 버리거나 균일 분포로 가정하는 목적함수 변경이다.
 
 TRL류 trainer의 `compute_loss` 경로는 policy/reference forward, per-token log-prob gather, completion mask reduction, chosen/rejected loss를 잇는다. `beta`, label smoothing, loss type, max prompt/completion length, truncation mode는 각각 margin scale, noise model, 식, 실제 token 집합을 바꾼다.
 
@@ -292,7 +297,7 @@ reward head/backbone의 scalar 경로와 DPO 계열의 policy/reference 상대 �
 
 앞의 논의를 실제 판단으로 이어 주는 다음 항목은 ‘배치 축을 먼저 고정한다’이다. 가장 단순한 pairwise 배치는 `input_ids: [B,C,L]`, `attention_mask: [B,C,L]`, 후보 인덱스 `index_0,index_1: [B,P]`, 선택 `choice: [B,P]`를 가진다. 여기서 (C)는 프롬프트당 후보 수, (P)는 비교 수다. 모델은 후보 축을 배치 축에 합쳐 `[B*C,L]`로 forward하고, sequence마다 scalar reward를 반환한다. 이후 reward를 `[B,C]`로 복원하고 후보 인덱스로 두 점수를 뽑는다. 손실 입력 로짓은 `reward_1-reward_0`이다.
 
-이 경로는 고정 revision `30717ddae735365de756ee2085191b491a71788d`의 `sources/training-alpaca-farm/src/alpaca_farm/reward_modeling_trainer.py:26`에서 시작한다. `compute_loss`는 31~40행에서 후보 축을 평탄화하고 reward를 복원하며, 42~47행에서 pair를 선택해 `binary_cross_entropy_with_logits`로 넘긴다. 이 구현에서 reward model 학습은 “chosen 한 번, rejected 한 번”이라는 추상 설명보다 일반적이다. 하나의 prompt에 여러 후보와 여러 비교가 있을 수 있고, 같은 후보 representation을 재사용할 수 있다.
+이 경로는 고정 revision `30717ddae735365de756ee2085191b491a71788d`의 `sources/training-alpaca-farm/src/alpaca_farm/reward_modeling_trainer.py:26`에서 시작한다. `compute_loss`는 31–40행에서 후보 축을 평탄화하고 reward를 복원하며, 42–47행에서 pair를 선택해 `binary_cross_entropy_with_logits`로 넘긴다. 이 구현에서 reward model 학습은 “chosen 한 번, rejected 한 번”이라는 추상 설명보다 일반적이다. 하나의 prompt에 여러 후보와 여러 비교가 있을 수 있고, 같은 후보 representation을 재사용할 수 있다.
 
 코드를 검토할 때 첫 체크리스트는 shape다. padding 방향과 마지막 유효 token 위치가 reward head의 입력과 일치하는가. EOS가 누락된 응답에서 마지막 non-pad hidden state를 고르는가. prompt token까지 reward pooling에 섞는가. multiple EOS가 있을 때 어느 위치를 쓰는가. `attention_mask.sum(-1)-1`은 left padding에서 곧바로 마지막 token 위치가 되지 않는다는 반례도 확인해야 한다. 두 번째는 분모다. `mean`이 유효 pair 수 기준인지, local batch 크기 기준인지, rank별 pair 수가 다를 때 global mean인지 검사한다.
 

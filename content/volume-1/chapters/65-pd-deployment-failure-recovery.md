@@ -1,35 +1,40 @@
 # 65장. 분리 서빙을 실제 서비스로 만드는 법: 배포, 실패, 복구
 
-새벽 두 시, 신규 decode worker 두 대가 배포되었다. Kubernetes는 두 Pod를 `Ready`로 표시했고 router에도 주소가 나타났다. 트래픽을 10% 열자 일부 요청의 TTFT가 수십 초로 늘었다. GPU 사용률은 낮았고, 로그에는 전송 성공과 decode 대기라는 말이 함께 찍혔다. 원인은 HTTP endpoint가 아니라 배포의 의미였다. 새 worker의 model·KV layout generation이 P와 달랐고 목적지 메모리 등록도 끝나지 않았다. control plane은 주소를 발견했지만 data plane은 KV를 안전하게 인수할 준비가 없었다.
+> **이 장의 킥** — 프리필(P)과 디코드(D)가 나뉜 분리 서빙에서 “서버 프로세스가 살아 있다(HTTP 200)”는 신호는 “지금 당장 KV 캐시를 안전하게 넘겨받아도 된다”는 뜻이 아니다. 터널 안 고장 차량을 치우기 전에 고속도로 진입 램프부터 닫아야 하듯, 멈춘 워커 하나를 무작정 강제 종료하면 이미 발급된 메모리 주소표와 예약 슬롯이 새로 뜬 이웃 워커의 메모리까지 연쇄 오염시킨다.
+>
+> - **왜 읽는가:** 쿠버네티스 `Ready` 표시만 믿고 신규 워커에 트래픽을 열었다가 첫 토큰 지연이 수십 초로 치솟거나, 스케일 인·롤백 과정에서 진행 중이던 KV 전송이 유령 잔여물로 남아 건강한 서버 군까지 멈추게 만드는 배포·복구 사고를 근본부터 예방한다.
+> - **읽기 가이드:** **꼭 읽을 때** — P/D 분리 클러스터를 실제 운영 환경에 올리면서 무중단 배포, 오토스케일링, 잔여 작업 비우기(drain), 세대 차단 롤백 절차를 설계할 때 정독한다 · **건너뛰어도 될 때** — 배포 상태 기계와 세대 격리 원칙이 이미 익숙하고 재시작 과정에서 지표가 음수로 튀거나 시계열이 폭증하는 관측 문제를 바로 잡아야 한다면 65.13절 요약만 확인하고 66장으로 넘어가도 좋다.
 
-이 장은 이 실패에서 출발한다. “프로세스가 떴는가?”가 아니라 “어떤 세대의 어떤 역할이, 누구의 자원을 사용해, 어디까지 준비되었으며, 실패하면 무엇을 남기는가?”를 묻는다. 60장의 경제성, 61장의 전송 상태 기계, 62~64장의 connector 선택을 실제 배포와 복구 절차로 묶는다.
+새벽 두 시, 새로운 디코드(D) 워커 두 대가 운영 클러스터에 배포되었다. 쿠버네티스(Kubernetes)는 두 파드(Pod)에 나란히 `Ready`(준비 완료) 불을 켰고, 라우터 목록에도 새 주소가 즉시 올라왔다. 그런데 트래픽의 10%를 이 새 워커들로 돌리자마자 일부 사용자 요청의 첫 토큰 지연 시간(TTFT)이 수십 초로 치솟았다. 정작 GPU 사용률은 바닥을 기고 있었고, 로그 화면에는 “전송 제출 성공”이라는 줄과 “디코드가 KV 데이터를 기다리는 중”이라는 모순된 줄이 나란히 찍혔다. 범인은 네트워크 포트가 아니라 ‘준비 완료’라는 말의 뜻에 있었다. 새로 뜬 워커의 모델·KV 메모리 배치 세대 번호(generation)가 프리필(P) 워커와 어긋나 있었고, 목적지 GPU 메모리 등록조차 아직 다 끝나지 않은 상태였던 것이다. 주소록을 관리하는 제어 평면(control plane)은 새 일꾼의 주소를 찾아냈지만, 실제 데이터를 주고받는 데이터 평면(data plane)은 KV 캐시를 안전하게 넘겨받을 채비가 전혀 되어 있지 않았다.
 
-사건을 수치로 고정해 보자. DG66 decode rollout에서 Kubernetes는 decode-09의 process readiness probe가 HTTP 200을 반환하자 EndpointSlice에 ready endpoint로 게시했고 router는 10% weight를 부여했다. 그러나 model revision만 맞았을 뿐 KV layout metadata는 여전히 generation 65였고, GPU destination registration은 12 ranges 중 9개만 끝난 상태였다.
+이 장은 바로 이 새벽 두 시의 실패에서 출발한다. 식당의 간판 불이 켜졌다고 해서 주방 화구가 예열되고 식재료 검수가 끝난 것이 아니듯, 분리 서빙 운영에서는 “프로세스가 떴는가?”라는 얕은 질문 대신 **“어느 세대의 어떤 역할이, 누구의 자원을 빌려, 정확히 어느 단계까지 준비를 마쳤으며, 도중에 실패하면 어떤 잔여물을 남기는가?”**를 물어야 한다. 60장에서 따져 본 분리 서빙의 경제성, 61장에서 세운 전송 상태 기계, 62–64장에서 다룬 연결기 선택 기준을 이제 실제 운영 현장의 배포·장애 격리·복구 절차로 단단히 묶어 낸다.
 
-| 상대 시각 | Kubernetes/control plane | serving/data plane | 판정 |
+먼저 도입 사건을 초 단위 숫자로 고정해 보자. 배포 세대 `DG66`의 디코드 순차 배포 과정에서 쿠버네티스는 `decode-09` 워커의 프로세스 상태 확인(readiness probe)이 `HTTP 200`을 돌려주자마자 서비스 주소 목록(`EndpointSlice`)에 준비된 접속점으로 게시했고, 라우터는 곧바로 10%의 트래픽 가중치를 실어 주었다. 그러나 이 순간 모델 가중치 버전만 맞았을 뿐 KV 배치 메타데이터는 여전히 이전 세대인 65세대에 머물러 있었고, 목적지 GPU 메모리 등록은 전체 12개 구간 가운데 겨우 9개만 끝난 미완성 상태였다.
+
+| 상대 시각 | 쿠버네티스 / 제어 평면 | 서빙 / 데이터 평면 | 상태 판정 |
 |---:|---|---|---|
-| 0 s | Pod scheduled zB/n7 | GPU/NIC inventory 확인 | 정상 |
-| 4 s | container live | model load 시작 | admission 불가 |
-| 87 s | readiness HTTP 200 | model loaded, registration 9/12 | 잘못된 Ready |
-| 88 s | EndpointSlice ready | metadata generation old 65 | discovery only |
-| 89 s | router weight 10% | no canary terminal | first admission divergence |
-| 91 s | req-910 P compute complete | handle h-91 submit | request accepted |
-| 92 s | connector local submit success | destination range missing | completion 아님 |
-| 99 s | client deadline | D waiting KV | symptom |
+| 0 s | 영역 `zB`의 노드 `n7`에 파드 배치 | GPU 및 네트워크 카드(NIC) 재고 확인 | 정상 출발 |
+| 4 s | 컨테이너 구동 시작 | 모델 가중치 적재 시작 | 요청 진입 불가 |
+| 87 s | 준비 확인 `HTTP 200` 응답 | 모델 적재 완료, 메모리 등록은 `9/12` 진행 중 | 잘못된 `Ready` 승격 |
+| 88 s | `EndpointSlice`에 준비 완료로 게시 | 메타데이터 세대는 옛 65세대 잔류 | 주소 탐색만 가능한 상태 |
+| 89 s | 라우터 가중치 10% 개방 | 사전 검증(카나리아) 통과 기록 없음 | 최초의 잘못된 진입 허용 |
+| 91 s | `req-910` 요청의 P 연산 완료 | 전송 손잡이 `h-91` 제출 | 요청 수락됨 |
+| 92 s | 연결기의 로컬 제출 성공 반환 | 목적지의 등록 구간 누락으로 수신 불가 | 전송 완료 아님 |
+| 99 s | 고객 요청 마감 시간 초과 | D 워커는 여전히 KV 도착만 대기 중 | 외부 장애 증상 발현 |
 
-첫 invalid transition은 87초의 process health를 serving readiness로 승격한 순간이고, first traffic divergence는 89초의 router admission이다. Connector submit success는 local operation 접수이지 destination commit가 아니다. Timeout을 늘리면 registration이 우연히 끝난 요청은 성공할 수 있지만 gate violation은 남는다. 이 장은 이 시간축을 discovery→admission→topology→autoscaling→drain→rollback 순서로 되짚는다.
+이 사고에서 첫 번째 잘못된 상태 전이는 87초에 단순 프로세스 생존 신호를 ‘서빙 준비 완료’로 성급히 격상시킨 순간이고, 실제 트래픽이 처음으로 궤도를 이탈한 분기점은 89초에 라우터가 진입 관문을 열어젖힌 순간이다. 92초에 찍힌 “연결기 제출 성공”은 보내는 쪽 대기열에 전송 신청서가 접수되었다는 뜻일 뿐 목적지 메모리에 데이터가 무사히 안착했다는 확정이 아니다. 시간 초과 한도를 무작정 늘려 놓으면 그사이 우연히 나머지 3개 구간의 등록이 끝난 요청은 요행히 통과할지 몰라도, 준비 안 된 워커에 문을 열어 준 안전 관문 위반은 그대로 남는다. 이 장은 바로 이 어긋난 시간축을 **주소 탐색 → 진입 허가 → 물리 망 배치 → 자동 확장·축소 → 잔여 작업 비우기 → 세대 되돌리기** 순서로 하나씩 바로잡는다.
 
-## 65.1 Ready라는 한 단어를 해체한다
+## 65.1 `Ready`라는 한 단어를 네 단계로 해체한다
 
-### 65.1.1 네 종류의 준비 상태
+### 65.1.1 네 종류의 서로 다른 준비 상태
 
-Liveness는 process와 event loop가 진행된다는 뜻이다. Compatibility는 model revision, tokenizer, chat template, KV dtype·layout, engine과 connector protocol이 짝을 이룬다는 뜻이다. Protocol readiness는 handshake, destination registration, metadata publish와 usable path가 준비됐다는 뜻이다. Serving readiness는 실제 canary가 P compute, KV handoff, D decode, first token, terminal cleanup까지 닫았다는 뜻이다.
+우리가 습관처럼 하나로 뭉뚱그려 부르는 ‘준비 완료’는 사실 네 개의 뚜렷이 다른 계단으로 이루어진다. 첫째, **생존성(liveness)**은 프로세스가 죽지 않고 이벤트 루프가 정상 회전하고 있다는 뜻이다. 둘째, **호환성(compatibility)**은 모델 버전, 토크나이저, 대화 템플릿, KV 데이터 정밀도와 메모리 배치 모양, 추론 엔진과 연결기 프로토콜이 한 치의 오차도 없이 짝을 이룬다는 뜻이다. 셋째, **프로토콜 준비성(protocol readiness)**은 양쪽 워커의 사전 악수(handshake), 목적지 메모리 등록, 메타데이터 게시, 그리고 실제로 데이터를 흘려보낼 물리 경로 확보가 모두 끝났다는 뜻이다. 넷째, **서빙 준비성(serving readiness)**은 시험용 카나리아 요청이 실제로 P 연산 → KV 인수인계 → D 디코드 → 첫 토큰 생성 → 종료 후 자원 뒷정리까지 전 구간을 한 바퀴 깔끔하게 완주했다는 뜻이다.
 
-이 네 사실은 서로를 대신하지 않는다. TCP port가 열렸다고 KV layout이 맞는 것은 아니고, handshake가 성공했다고 목적지 slot이 충분한 것도 아니다. 첫 token이 나왔다고 취소된 request의 handle과 descriptor가 정리됐다는 보장도 없다. 따라서 하나의 `/ready` endpoint를 쓰더라도 내부 판정과 실패 이유는 네 gate로 분리해야 한다.
+이 네 가지 사실은 어느 하나가 다른 하나를 대신해 줄 수 없다. 네트워크 TCP 포트가 열렸다고 해서 KV 메모리 배치가 맞는 것은 아니고, 사전 악수에 성공했다고 해서 당장 데이터를 받아 줄 목적지 빈 슬롯이 넉넉하다는 보장도 없다. 심지어 첫 번째 답변 토큰이 무사히 튀어나왔더라도, 도중에 취소된 요청의 작업 손잡이와 메모리 기술서가 깨끗이 치워졌다는 보장은 되지 않는다. 따라서 외부에 노출하는 확인 주소가 `/ready` 하나뿐이더라도, 그 내부의 판정 논리와 실패 사유 코드는 반드시 이 네 개의 독립된 관문으로 쪼개어 관리해야 한다.
 
-### 65.1.2 DG65는 image tag가 아니다
+### 65.1.2 `DG65`는 단순한 컨테이너 이미지 태그가 아니다
 
-이 장의 고정 사례 `DG65`는 model·tokenizer·template·KV layout digest, engine·CUDA·driver·connector revision, GPU/NIC/NUMA topology, P/D/router membership, protocol feature, capacity와 limit를 묶은 deployment generation이다. 필드 하나가 달라지면 같은 image의 replica가 아니라 새 compatibility 후보다.
+이 장 전체에서 기준 사례로 삼을 `DG65`는 단순히 도커 이미지 이름표 하나를 가리키지 않는다. 모델·토크나이저·템플릿·KV 배치의 요약 해시값(digest), 추론 엔진·CUDA·드라이버·연결기 코드 버전, GPU·네트워크 카드(NIC)·NUMA 메모리 연결 망 구조, P·D·라우터 소속 명단, 프로토콜 필수 기능, 처리 용량과 안전 상한선을 한 꾸러미로 묶은 **배포 세대(deployment generation)**다. 이 명세서에서 항목 하나만 달라져도 그것은 기존 워커의 단순 복제본이 아니라 호환성을 새로 검증해야 하는 새로운 세대 후보다.
 
 ```yaml
 deployment_generation:
@@ -43,78 +48,78 @@ deployment_generation:
   limits: {p_queue: null, handoff_bytes: null, d_work: null, deadline: null}
 ```
 
-**이 장을 읽은 뒤 답할 질문.**
+**이 장을 읽고 나면 막힘없이 답할 수 있어야 할 다섯 가지 질문.**
 
-배포가 실패했을 때 어느 generation과 request incarnation이 영향을 받았는가, 새 admission을 어디서 막는가, P compute·전송·D commit·active decode 가운데 무엇이 남았는가, 누가 residue를 회수하는가, 무엇을 증명해야 rollback 또는 복구가 끝나는가를 답할 수 있어야 한다.
+배포 도중 장애가 터졌을 때 정확히 어느 배포 세대와 어느 요청 실행 번호(incarnation)가 영향권에 들었는가? 새로운 요청의 진입을 어디서 차단할 것인가? 이미 들어온 작업 가운데 P 연산·선로 전송·D 반영 확정·진행 중인 디코드 중 무엇이 선로 위에 남았는가? 남은 찌꺼기 자원(residue)은 누가 책임지고 회수하는가? 마지막으로, 무엇을 증명해야 되돌리기(rollback)나 복구가 완전히 끝났다고 선언할 수 있는가?
 
-DG65 manifest가 왜 필요한지 최초 사건을 더 천천히 재생해 보자. `01:56`에 decode-07 process가 시작되었다. `01:57:18`에 model load가 끝났고 HTTP health가 성공했다. Orchestrator는 endpoint를 registry에 넣었다. 그러나 connector는 아직 GPU memory range를 등록 중이었고 metadata consumer에는 이전 attempt의 descriptor cache가 남아 있었다. `01:57:22`에 router-02가 새 endpoint를 선택했다. P는 prompt compute를 마치고 handoff를 submit했지만 D는 해당 generation의 destination descriptor를 찾지 못했다. Client deadline은 `01:57:30`이었다.
+왜 `DG65` 같은 배포 세대 명세서가 꼭 필요한지, 새벽 사고 현장을 느린 화면으로 다시 돌려 보자. `01:56:00`에 `decode-07` 프로세스가 구동을 시작했다. `01:57:18`에 모델 가중치 적재가 끝나자 기본 HTTP 상태 확인이 성공을 반환했고, 오케스트레이터는 즉시 이 주소를 활성 목록에 올렸다. 하지만 그 시각 연결기는 아직 GPU 메모리 구간들을 한창 등록하는 중이었고, 메타데이터 수신부 캐시에는 직전 실행 시도가 남긴 낡은 기술서가 그대로 남아 있었다. 4초 뒤인 `01:57:22`, `router-02`가 이 덜 익은 접속점을 목적지로 골랐다. P 워커는 프롬프트 연산을 마치고 인수인계 전송을 제출했지만, 정작 D 워커는 현재 세대에 맞는 목적지 기술서를 찾지 못해 멈춰 섰다. 고객의 마감 시한은 `01:57:30`이었다.
 
-이때 운영자가 보는 첫 화면에는 `HTTP 200`, `GPU util 12%`, `transfer submit success`, `request timeout`이 함께 나타난다. 건조한 체크리스트는 네 줄 가운데 빨간 timeout만 따라가게 만든다. 그러나 상태 기계로 보면 문제는 success라는 단어의 범위다. HTTP 200은 liveness transition을, submit success는 handle 생성 transition을 증명할 뿐 destination commit이나 serving completion을 증명하지 않는다. 같은 용어가 다른 owner의 국소 성공을 나타낸다는 사실을 먼저 해체해야 한다.
+이 순간 당직 운영자의 모니터 첫 화면에는 `HTTP 200`, `GPU 사용률 12%`, `전송 제출 성공`, `요청 시간 초과`라는 네 줄이 동시에 뜬다. 맥락 없는 단순 점검표만 보면 눈앞의 빨간 글씨인 `시간 초과`만 쫓아가게 된다. 그러나 상태 기계의 눈으로 들여다보면 진짜 범인은 ‘성공(success)’이라는 단어의 적용 범위 착각이다. `HTTP 200`은 생존성 관문 통과를, `제출 성공`은 작업 손잡이 생성 전이를 증명할 뿐, 목적지 반영 확정이나 서빙 완주를 증명하지 않는다. 똑같은 ‘성공’이라는 단어가 서로 다른 책임 주체의 아주 작은 국소 통과만을 뜻한다는 사실부터 먼저 발라내야 한다.
 
-DG65 ledger의 사건 전 상태는 `router_generation=41`, `decode-07=DISCOVERED`, `registration_progress=7/12`, `metadata_generation=40`, `admission_weight=0`이어야 했다. 실제로는 admission controller가 process health를 읽어 weight를 10으로 바꿨다. 즉 잘못된 전이는 `LivenessOK→AdmissionOpen`이며, 사이에 `Compatible`, `ProtocolReady`, `CanaryReady`가 생략되었다. 근본 원인은 timeout 값이 짧아서가 아니라 readiness dependency graph가 잘못 연결된 것이다.
+정상적인 장부였다면 사건 직전 `DG65` 상태는 `라우터 세대 = 41`, `decode-07 = 주소 발견됨(DISCOVERED)`, `메모리 등록 진행도 = 7/12`, `메타데이터 세대 = 40`, `진입 가중치 = 0`으로 묶여 있어야 했다. 그런데 진입 제어기가 단순 프로세스 생존 신호만 읽고 가중치를 0에서 10으로 올려 버렸다. 즉 `생존 확인(LivenessOK) → 진입 개방(AdmissionOpen)`으로 성큼 건너뛰면서 그사이에 반드시 거쳐야 할 `호환 확인(Compatible)`, `프로토콜 준비(ProtocolReady)`, `카나리아 검증(CanaryReady)` 세 계단을 통째로 빼먹은 것이다. 근본 원인은 타임아웃 설정이 짧아서가 아니라 준비 상태의 선후 의존 관계 그래프가 잘못 배선된 데 있었다.
 
-첫 대응은 decode-07 process를 죽이는 일이 아니다. Router generation 42를 발행해 해당 worker와 pair의 신규 admission을 fence한다. 이때 이미 generation 41로 선택된 request를 ledger에서 찾는다. `req-8421/a1`은 P compute 완료, handle submitted, D commit 미확정이다. `req-8422/a1`은 destination 선택만 되었고 transfer 전이다. 두 요청을 같은 방식으로 취소하지 않는다. 두 번째는 compatible D로 재선택할 수 있지만, 첫 번째는 old handle outcome을 먼저 판정하거나 quarantine해야 한다.
+이런 상황에서 첫 번째 응급조치는 `decode-07` 프로세스를 다짜고짜 강제 종료(kill)하는 일이 아니다. 고속도로 터널 안에 차가 멈췄을 때 터널 불을 끄는 대신 진입 램프 차단기부터 내리듯, 먼저 새로운 라우터 정책 세대인 42세대를 발행해 해당 워커와 짝으로 향하는 **신규 요청 진입에 차단막(fence)**을 친다. 그런 다음 이미 이전 41세대 규칙으로 배정되어 터널 안에 들어와 있는 진행 중 요청들을 장부에서 찾아낸다. 확인해 보니 `req-8421/a1`은 P 연산이 끝나 전송 손잡이가 이미 제출되었으나 D 반영 확정이 미정인 상태고, `req-8422/a1`은 목적지 이름만 배정되었을 뿐 아직 전송을 시작하기 전이다. 이 두 요청을 똑같은 방식으로 취소해서는 안 된다. 아직 출발 전인 두 번째 요청은 호환되는 다른 건강한 D 워커로 안전하게 행선지를 바꿀 수 있지만, 이미 선로에 올라탄 첫 번째 요청은 옛 손잡이의 최종 결말을 먼저 판정하거나 안전 구역으로 **격리 보관(quarantine)**해야 한다.
 
-다음에는 증거를 보존한다. Router decision record에서 worker selection 시 사용한 membership과 policy generation을 저장한다. P에서 source KV allocation과 handle identity를, connector에서 submit와 completion view를, D에서 reserved slot과 commit marker를 수집한다. 각각의 wall-clock timestamp가 정확히 맞는다고 가정하지 않고 process-local sequence와 identity edge를 이용한다. Debug log를 무제한으로 켜는 대신 이 request와 generation에 필요한 bounded event를 추출한다.
+그다음 단계는 현장 증거 보존이다. 라우터의 선택 기록에서 당시 참조한 소속 명단과 정책 세대 번호를 따로 저장한다. P 워커에서는 출발지 KV 메모리 할당과 손잡이 식별자를, 연결기에서는 제출 및 완료 상태를, D 워커에서는 예약된 슬롯과 반영 확정 표식을 거두어 모은다. 서버마다 벽시계 시각이 1밀리초 단위까지 똑같다고 믿지 않고 각 프로세스 내부의 순번과 식별자 연결 고리로 인과 순서를 맞춘다. 디버그 로그를 무제한으로 열어 민감 정보를 쏟아 내는 대신, 해당 요청과 세대 진단에 꼭 필요한 정형 사건 기록만 정확히 뽑아낸다.
 
-원인이 registration 미완료로 확인되면 decode-07을 곧바로 ready로 되돌리지 않는다. 남은 range 등록, metadata publish, consumer-side generation 확인을 끝내고 protocol readiness를 새로 계산한다. 그 다음 긴 prompt와 cancel을 포함한 canary를 전용 pair로 보낸다. Canary가 first token을 만들었다면 handle, slot과 request object가 terminal 뒤 기대 baseline으로 돌아오는지 확인한다. 이 모든 증거가 generation 42 또는 그 이후 policy에 묶여 있어야 stale router view가 우연히 성공한 일을 배제할 수 있다.
+원인이 메모리 구간 미등록(`7/12`)으로 밝혀졌더라도 `decode-07`을 곧바로 트래픽 수신 상태로 되돌려서는 안 된다. 남은 구간의 메모리 등록과 메타데이터 게시, 상대방 워커의 세대 번호 수신 확인을 모두 끝마치고 프로토콜 준비성을 처음부터 다시 계산한다. 이어서 긴 프롬프트와 도중 취소 시나리오까지 포함된 카나리아 시험 요청을 이 전용 짝으로 흘려보낸다. 카나리아가 첫 토큰을 무사히 만들어 냈다면, 종료 직후 작업 손잡이와 예약 슬롯, 요청 객체가 모두 원래의 깨끗한 기준선으로 돌아오는지 확인한다. 이 모든 통과 증거가 새 정책 세대인 42세대 이후에 단단히 묶여 있어야만, 옛 정보를 쥔 라우터가 우연히 요청을 흘려보내 성공한 착시를 완전히 배제할 수 있다.
 
-Failure injection의 expected path도 이 timeline에서 나온다. Registration을 `7/12`에서 멈추면 worker는 `Compatible`에 남고 admission weight는 0이어야 한다. Metadata generation을 한 단계 늦추면 consumer가 stale descriptor를 사용하지 않고 readiness를 닫아야 한다. Router-02만 policy generation 41에 머물게 하면 rollout controller는 population 불일치를 보고 다음 단계 승격을 중지해야 한다. 어느 경우든 real request가 decode-07로 선택되면 명백한 falsifier다.
+인위적으로 고장을 넣어 보는 장애 주입(failure injection) 실험의 합격 기준도 이 시간표에서 그대로 도출된다. 메모리 등록을 일부러 `7/12`에서 멈추어 두면 워커 상태는 `호환 확인(Compatible)` 계단에 머물고 진입 가중치는 끝까지 `0`이어야 한다. 메타데이터 세대를 한 박자 늦추면 수신 측이 낡은 기술서를 거부하고 준비 관문을 닫아야 한다. `router-02` 한 대만 옛 정책 세대인 41세대에 머물게 묶어 두면, 배포 제어기가 라우터 집단의 버전 불일치를 감지하고 다음 단계 트래픽 확대를 즉시 멈추어야 한다. 어느 실험에서든 실제 고객 요청이 단 한 건이라도 덜 준비된 `decode-07`로 흘러 들어간다면 명백한 안전 계약 위반(반증)이다.
 
-복구 종료 때는 최초 화면의 timeout rate가 0으로 내려온 것만 보지 않는다. Router 전부가 새 policy generation을 보았는지, generation 41에서 시작된 request가 terminal 또는 quarantine인지, old descriptor acceptance가 0인지, registration과 reserved slot inventory가 설명되는지, canary가 correctness와 cleanup을 통과했는지 확인한다. Timeout rate는 traffic을 우회하면 즉시 낮아질 수 있지만 residue와 stale capability는 남을 수 있다.
+복구를 마무리하고 상황을 종료할 때도 모니터 첫 화면의 시간 초과 비율이 0%로 내려간 것만 보고 박수를 쳐서는 안 된다. 모든 라우터가 빠짐없이 새 정책 세대를 수신했는지, 41세대에서 출발했던 모든 요청이 정상 종료되었거나 격리 보관되었는지, 낡은 기술서 수락 건수가 0인지, 등록 메모리와 예약 슬롯 재고 장부가 아귀가 맞는지, 그리고 카나리아가 정답 일치와 뒷정리를 모두 통과했는지를 하나씩 대조한다. 트래픽만 다른 길로 우회시켜 놓으면 시간 초과 비율은 당장 0%로 떨어지지만, 뒤편의 메모리 찌꺼기와 낡은 접근 권한은 시한폭탄처럼 그대로 남아 있을 수 있기 때문이다.
 
-이 사건은 “readiness probe를 잘 설정하라”는 교훈보다 넓다. 배포의 각 단계가 어떤 상태를 만들고, 그 상태를 어느 owner가 증명하며, 다음 단계가 어떤 증거를 소비하는지를 명시해야 한다. 단계 하나가 빠졌을 때 자동화가 멈추고 인간이 원인을 찾을 수 있어야 한다. 반대로 모든 상태를 하나의 boolean과 하나의 timeout에 넣으면 빠른 정상 경로는 간단해 보이지만 실패 경로에서 무엇을 되돌려야 하는지 알 수 없다.
+결국 이 도입 사건이 남기는 교훈은 “쿠버네티스 프로브 설정을 꼼꼼히 하자”는 수준을 훌쩍 넘어선다. 배포의 각 단계가 어떤 상태를 만들어 내고, 그 상태를 어느 책임 주체가 증명하며, 다음 단계가 어떤 증거를 확인한 뒤에야 문을 여는지를 설계도 위에 명시해야 한다. 중간 계단 하나가 빠졌을 때 자동화 파이프라인이 스스로 멈춰 서고 사람이 즉시 원인을 짚어낼 수 있어야 한다. 반대로 이 모든 다단계 준비 상태를 참·거짓 한 칸과 타임아웃 숫자 하나에 욱여넣으면, 아무 일 없을 때는 단순해 보여도 일단 사고가 터지면 도대체 무엇을 어디서부터 되돌려야 할지 깜깜무소식이 된다.
 
-DG65는 이 인과를 반복 가능하게 만든다. 동일 image를 다시 배포했다는 말 대신 “model·layout은 같고 connector revision과 topology만 달라진 generation 43”이라고 말할 수 있다. 그러면 compatibility test 범위를 줄이되 바뀐 registration, path routing과 cleanup을 집중 검증할 수 있다. Immutable generation은 변화 자체를 막는 장치가 아니라 변화의 영향 범위를 설명하는 장치다.
+배포 세대 `DG65`는 이러한 인과 추적을 언제든 반복할 수 있게 해 주는 기준점이다. “아까와 똑같은 이미지를 다시 띄웠다”는 모호한 말 대신, “모델과 KV 배치는 그대로이고 연결기 코드 버전과 물리 망 배치만 바뀐 43세대다”라고 정확히 지칭할 수 있게 된다. 그러면 무거운 모델 호환성 시험 범위는 줄이면서도 이번에 바뀐 메모리 등록과 선로 라우팅, 뒷정리 과정에 화력을 집중해 검증할 수 있다. 변경 불가능한(immutable) 세대 번호란 변화를 가로막는 족쇄가 아니라, 변화가 미치는 영향 범위를 투명하게 설명해 주는 지도다.
 
-운영자는 이 ledger로 두 종류의 질문에 답한다. 실시간 질문은 지금 admission을 닫아야 하는가, 어느 failure domain만 격리할 수 있는가, already accepted work를 기다릴지 재계산할지다. 사후 질문은 어떤 gate가 우회되었는가, 어떤 관측이 더 일찍 falsifier를 보여 주었는가, rollout controller와 runbook을 어떻게 바꿀 것인가다. 두 질문에 같은 identity와 generation을 사용해야 incident 당시의 임시 판단이 다음 배포의 검증 규칙으로 이어진다.
+운영자는 이 세대 원장 하나를 펼쳐 놓고 두 종류의 질문에 동시에 답한다. 당장 불을 꺼야 하는 **실시간 질문**은 “지금 즉시 진입 관문을 닫아야 하는가, 고장 난 구역만 부분 격리할 수 있는가, 이미 수락한 작업을 끝까지 기다릴지 다른 곳에서 재계산할지”다. 불을 끈 뒤의 **사후 회고 질문**은 “어느 안전 관문이 우회되었는가, 어떤 관측 지표가 있었더라면 더 일찍 이상을 잡아냈겠는가, 배포 제어기와 대응 매뉴얼을 어떻게 고칠 것인가”다. 두 질문에 똑같은 식별자와 세대 번호를 써야만 장애 현장에서 내린 임기응변이 다음 배포의 단단한 자동 검증 규칙으로 진화한다.
 
-## 65.2 주소 발견에서 안전한 rendezvous까지
+## 65.2 주소 발견에서 안전한 랑데부까지
 
-### 65.2.1 control plane과 data plane
+### 65.2.1 제어 평면과 데이터 평면의 시차
 
 ```mermaid
 flowchart LR
-  C[Client] --> R[Router]
-  R --> P[Prefill]
-  P --> H[Handoff]
-  H --> D[Decode]
+  C["고객(Client)"] --> R["라우터(Router)"]
+  R --> P["프리필(Prefill)"]
+  P --> H["KV 인수인계(Handoff)"]
+  H --> D["디코드(Decode)"]
   D --> R
-  CP[Discovery and membership] -.-> R
+  CP["주소 탐색 및 소속 명단(제어 평면)"] -.-> R
   CP -.-> P
   CP -.-> D
-  O[Metrics logs traces] <-.-> R
+  O["지표 · 로그 · 추적"] <-.-> R
   O <-.-> H
   O <-.-> D
 ```
 
-registry에서 endpoint를 지우는 것은 control-plane 변화다. 이미 P가 받은 destination descriptor, 진행 중 DMA, D가 인수한 slot까지 취소하지 않는다. 이 차이를 놓치면 “worker를 제거했으니 안전하다”는 성급한 결론에 도달한다.
+등록소(registry) 명단에서 특정 워커의 주소를 지우는 일은 **제어 평면**의 변경일 뿐이다. 그 주소를 지웠다고 해서 이미 P 워커가 건네받은 목적지 메모리 기술서나 지금 이 순간 선로를 타고 달리는 직접 메모리 접근(DMA) 전송, 이미 D 워커가 떠안은 예약 슬롯까지 마법처럼 취소되지는 않는다. 제어 평면과 데이터 평면 사이의 이 시차를 놓치면 “명단에서 워커를 뺐으니 이제 안전하다”는 성급하고 위험한 착각에 빠진다.
 
-### 65.2.2 discovery와 rendezvous
+### 65.2.2 단순 주소 발견과 안전한 합류(랑데부)
 
-Discovery는 주소를 찾는다. Rendezvous는 만난 참여자가 role, generation, protocol feature, destination resource를 합의한다. 주소만으로는 worker가 P인지 D인지, drain 중인지, 어느 layout인지, 몇 개의 handoff credit이 남았는지 알 수 없다. 반대로 빠르게 변하는 queue depth까지 registry에 넣으면 registry가 불완전한 scheduler가 된다. membership identity와 실시간 load signal은 수명과 일관성 요구가 다르므로 분리한다.
+**주소 발견(discovery)**은 상대방 건물의 도로명 주소를 알아내는 일이고, **랑데부(rendezvous, 안전한 합류)**는 그 주소에서 만난 두 주체가 서로의 역할과 세대 번호, 프로토콜 지원 기능, 목적지 수신 자원을 대조해 최종 합의하는 일이다. IP 주소와 포트 번호만 보고서는 저 워커가 P인지 D인지, 지금 잔여 작업을 비우며 퇴근 준비 중(draining)인지, 어느 KV 메모리 배치를 쓰는지, 당장 받아 줄 인수인계 여유분(credit)이 몇 개나 남았는지 전혀 알 길이 없다. 그렇다고 해서 1밀리초마다 출렁이는 실시간 대기열 길이까지 중앙 주소 등록소에 다 밀어 넣으면 등록소가 어설프고 느린 스케줄러로 변질된다. 소속 신원을 나타내는 명단 정보와 실시간 부하 신호는 수명과 일관성 요구 수준이 완전히 다르므로 깨끗이 분리해야 한다.
 
-### 65.2.3 owner를 먼저 적는다
+### 65.2.3 상태 변경 권한으로 책임 주체를 먼저 적는다
 
-Router는 외부 request와 내부 incarnation, routing generation, client-visible commit을 소유한다. P는 prompt compute와 생성 KV의 수명을, connector는 descriptor·registration·transfer handle과 completion을, D는 destination slot과 decode state를 소유한다. 로그를 남기는 component가 owner인 것은 아니다. 상태를 바꿀 권한과 terminal 판정 책임으로 owner를 정한다.
+누가 무엇의 주인인지부터 분명히 그어 두자. **라우터**는 외부 고객 요청과 내부 실행 번호(incarnation), 라우팅 정책 세대, 그리고 고객에게 실제로 출력이 나갔음을 확정하는 경계를 소유한다. **P 워커**는 프롬프트 연산과 그 결과로 태어난 출발지 KV 캐시의 수명을 소유하고, **연결기**는 기술서·메모리 등록·전송 손잡이와 완료 판정을 소유하며, **D 워커**는 목적지 메모리 슬롯과 디코드 실행 상태를 소유한다. 로그 한 줄을 화면에 찍는 부품이 곧 그 상태의 주인인 것은 아니다. 실제로 상태를 바꿀 권한과 최종 종료(terminal) 판정 책임을 누가 쥐고 있는가로 책임 주체(owner)를 정한다.
 
-### 65.2.4 topology는 admission 앞의 hard gate다
+### 65.2.4 물리 망 배치는 진입 허가 앞의 강성 관문이다
 
-Decode-09는 zB의 GPU에 배치됐지만 nearest intended NIC label이 stale해 remote NUMA NIC를 사용했다. Registration 9/12가 느려졌고 path latency도 DG65 pair보다 컸다. 이것은 readiness bug의 timing window를 넓혔지만 first cause와 동일하지 않다. Correct topology였어도 9/12에서 admission을 열면 contract 위반이다.
+도입 사건의 `decode-09` 워커는 영역 `zB`의 GPU에 배치되었지만, 노드에 붙은 네트워크 카드(NIC) 이름표가 낡아 가장 가까운 카드 대신 먼 쪽 NUMA 노드에 매달린 원격 NIC 카드를 잡고 말았다. 그 바람에 메모리 등록 `9/12` 진행이 평소보다 훨씬 늘어졌고 전송 선로 지연 시간도 기존 `DG65` 짝보다 길어졌다. 주목할 점은 이 잘못된 물리 배치가 사고가 터질 시간창을 넓혀 준 **증폭 요인**이었을 뿐, **최초 근본 원인**과 같은 것은 아니라는 사실이다. 설령 최적의 NIC에 완벽하게 배치되었더라도 등록이 `9/12`밖에 안 끝난 시점에 진입 관문을 열어 주면 똑같이 안전 계약 위반이다.
 
-Zone-aware router는 zB D를 zB P와 선호했지만 DG66 P가 아직 없어서 DG65 P와 mixed pair를 만들었다. Compatibility matrix가 `P65→D66`을 canary-only로 표시했어야 한다. Topology score가 compatibility gate보다 먼저 적용돼 incompatible candidate가 선택됐다. Selection 순서를 compatibility hard gate→protocol readiness→capacity/path score로 고쳤다.
+당시 영역 친화적(zone-aware) 라우터는 같은 `zB` 영역에 있는 D 워커를 같은 영역 P 워커와 짝지어 주려 했지만, 아직 `zB`에 새 세대인 `DG66` P 워커가 뜨지 않아 기존 `DG65` P 워커와 세대가 섞인 혼합 짝(`P65 → D66`)을 덜컥 만들어 버렸다. 원래 호환성 행렬에서 `P65 → D66` 조합은 `카나리아 전용`으로 묶여 있어야 했다. 물리적 거리 점수(topology score)를 세대 호환성 관문보다 먼저 계산한 탓에 부적격 후보가 뽑힌 것이다. 올바른 선택 순서는 언제나 **호환성 강성 관문 → 프로토콜 준비 완료 → 여유 용량 및 물리 경로 점수** 순이어야 한다.
 
-Incident 반증은 topology와 gate를 한 축씩 바꿨다. Same bad placement에서 admission gate를 완전하게 하면 real traffic은 0이고 canary만 실패했다. Same early Ready에서 optimal NIC placement를 쓰면 실패 빈도는 줄었지만 9/12 race가 남았다. 따라서 placement 수정과 readiness 수정은 별 work item이다. 이 hard gate를 통과한 population만 뒤의 autoscaling capacity에 포함한다.
+원인을 두 축으로 나누어 반증 실험을 해 보면 선명해진다. 똑같이 나쁜 원격 NIC 배치 상태에서도 진입 관문만 엄격하게 닫아 두면 실제 고객 트래픽 피해는 0건이고 카나리아 시험만 안전하게 실패한다. 반대로 최적의 NIC 배치를 해 주더라도 성급한 `Ready` 개방을 그대로 두면 실패 빈도만 줄어들 뿐 `9/12` 경주 조건은 여전히 남는다. 따라서 물리 배치 교정과 준비 관문 교정은 별개의 수리 항목으로 다루어야 하며, 이 강성 관문을 온전히 통과한 워커 집단만을 뒤이어 다룰 오토스케일링의 실제 가용 용량으로 센다.
 
-DG65의 첫 실패를 소유권 표에 올리면 모순처럼 보였던 기록이 풀린다. Router의 `decode selected`는 목적지를 골랐다는 뜻이고, connector의 `submit accepted`는 전송 작업을 접수했다는 뜻이며, D의 `waiting for KV`는 decode 전제조건을 얻지 못했다는 뜻이다. 세 문장은 서로 다른 상태를 말하므로 동시에 참일 수 있다. 이들을 모두 “성공” 또는 “실패” 한 칸에 넣으면 unknown outcome이 사라진 것처럼 보인다.
+`DG65` 도입 사고를 이 책임 주체 표 위에 올려놓으면 서로 모순처럼 보였던 로그 세 줄이 단번에 풀린다. 라우터의 `디코드 선택됨`은 행선지를 정했다는 뜻이고, 연결기의 `제출 수락됨`은 로컬 전송 대기열에 신청서를 넣었다는 뜻이며, D 워커의 `KV 대기 중`은 디코드를 시작할 선결 데이터가 아직 도착하지 않았다는 뜻이다. 세 문장은 저마다 다른 주체의 다른 단계를 말하고 있으므로 한순간에 셋 다 참일 수 있다. 이 셋을 억지로 ‘성공’ 아니면 ‘실패’ 한 칸에 우겨 넣으려 하면 확인되지 않은 중간 상태(unknown outcome)가 감쪽같이 시야에서 사라진다.
 
-따라서 ledger는 외부 request `req-8421`, 내부 attempt `a1`, P work `p-19`, transfer handle `h-77`, D slot `d7/s408`을 분리한다. 각 identity에는 생성 owner, generation, terminal 여부와 마지막 전이 시각이 붙는다. P가 KV 생산을 끝냈지만 handle completion이 없다면 P work는 `HANDOFF_WAIT`, handle은 `SUBMITTED`, D slot은 `RESERVED`다. Registry에서 D를 지운 사실은 어느 상태도 자동으로 terminal로 만들지 않는다.
+그래서 운영 원장은 외부 요청 `req-8421`, 내부 시도 번호 `a1`, P 연산 작업 `p-19`, 전송 손잡이 `h-77`, D 목적지 슬롯 `d7/s408`을 다섯 개의 개별 신원으로 분리해 적는다. 각 식별자 옆에는 생성 주체, 세대 번호, 종료 여부, 마지막 상태 전이 시각이 꼬리표처럼 붙는다. P 워커가 KV 생성을 마쳤는데 손잡이 완료 소식이 없다면 P 작업은 `인수인계 대기(HANDOFF_WAIT)`, 손잡이는 `제출됨(SUBMITTED)`, D 슬롯은 `예약됨(RESERVED)` 상태다. 주소 등록소에서 D 워커 이름을 지웠다고 해서 이 세 상태 가운데 어느 하나도 저절로 종료 상태로 바뀌지 않는다.
 
-운영자는 같은 incarnation의 owner별 상태가 시간순으로 이어지는지, terminal 선언 뒤 다른 owner가 자원을 참조하지 않는지 본다. Router에는 완료인데 D commit 기록이 없거나, slot 해제 뒤 completion이 그 주소를 성공 대상으로 보고하면 계약이 깨진 것이다. 복구는 재시작이 아니라 generation fencing, handle quarantine, slot 재사용 중지 순으로 진행한다. Architecture 그림에도 화살표 위에 넘기는 identity와 양쪽 commit point를 써야 “목록 제거가 전송 취소도 뜻하는가?” 같은 숨은 질문이 드러난다.
+운영자는 동일한 요청 실행 번호 아래에서 각 주체의 상태가 시간 순서대로 매끄럽게 이어지는지, 한 주체가 종료를 선언한 뒤에 다른 주체가 여전히 그 자원을 붙들고 있지는 않은지 감시한다. 라우터 장부에는 응답 완료로 적혔는데 D 반영 확정 기록이 비어 있거나, 이미 빈자리로 해제된 슬롯 주소에 뒤늦은 전송 완료 신호가 성공으로 찍힌다면 시스템 계약이 깨진 것이다. 이때의 복구는 무작정 프로세스를 재시작하는 것이 아니라 **세대 차단막 설치 → 의심 손잡이 격리 보관 → 해당 슬롯 재사용 중지** 순서로 차분히 밟아 나간다. 시스템 아키텍처 도면을 그릴 때도 화살표만 그어 놓지 말고 화살표 위에 건네주는 식별자 이름과 양끝의 확정 지점을 적어 넣어야 “명단 삭제가 곧 전송 취소까지 뜻하는가?” 같은 숨은 허점이 비로소 모습을 드러낸다.
 
-## 65.3 준비 gate가 traffic admission으로 이어지는 경로
+## 65.3 준비 관문이 트래픽 진입 허가로 이어지는 경로
 
-### 65.3.1 단계별 상태 기계
+### 65.3.1 단계별 준비 및 퇴장 상태 기계
 
 ```mermaid
 stateDiagram-v2
@@ -132,77 +137,77 @@ stateDiagram-v2
   ResidueClean --> RolledBack
 ```
 
-뒤 gate는 앞 gate의 실패를 덮지 못한다. canary가 우연히 기존 healthy D로 갔다면 신규 D 검증도 아니다. Router는 canary가 의도한 P/D pair와 connector path를 통과했음을 기록해야 한다.
+이 상태 기계에서는 뒷단계 관문이 앞단계 관문의 실패를 덮어 줄 수 없다. 만약 카나리아 시험 요청을 보냈는데 라우터가 우연히 옆에 있던 건강한 기존 D 워커로 요청을 돌려 성공시켰다면 그것은 신규 D 워커를 검증한 것이 아니다. 라우터는 카나리아 요청이 정확히 의도한 신규 P·D 짝과 연결기 물리 경로를 관통했음을 추적 기록으로 증명해야 한다.
 
-### 65.3.2 compatibility는 이름 비교가 아니다
+### 65.3.2 호환성은 모델 이름 문자열 비교가 아니다
 
-Model repository 이름이 같아도 weight revision, tokenizer, chat template, KV block size, dtype, positional encoding 처리나 layer mapping이 다를 수 있다. Compatibility matrix가 허용하지 않은 조합은 fail closed한다. 잘못된 KV는 crash보다 위험하다. 요청이 성공처럼 보이면서 출력 의미만 틀릴 수 있기 때문이다.
+모델 저장소 이름이 똑같더라도 가중치 세부 리비전, 토크나이저 어휘표, 대화 프롬프트 템플릿, KV 블록 크기, 부동소수점 정밀도, 위치 인코딩 방식, 레이어 분할 매핑이 미세하게 다를 수 있다. 호환성 행렬에서 명시적으로 허용하지 않은 조합은 예외 없이 문 앞에서 차단(fail-closed)한다. 분리 서빙에서 어긋난 KV 캐시는 서버가 뻗어 버리는 충돌(crash)보다 훨씬 더 위험하다. 겉으로는 오류 한 줄 없이 매끄럽게 응답이 나가는 것처럼 보이면서 출력 문장의 뜻만 교묘하게 망가뜨리기 때문이다.
 
-### 65.3.3 canary가 cleanup까지 봐야 하는 이유
+### 65.3.3 카나리아가 종료 후 뒷정리까지 확인해야 하는 이유
 
-Canary는 짧은 prompt뿐 아니라 긴 prompt, 여러 decode step, cancel, client disconnect와 deadline을 포함한다. Token correctness와 first-token 진행을 확인한 뒤 request, slot, descriptor, handle이 기대 상태로 돌아오는지도 본다. 정답만 보면 leak을 놓치고, cleanup만 보면 의미 오류를 놓친다.
+카나리아 시험은 한 줄짜리 짧은 인사말만 던져 보고 끝내서는 안 된다. 수천 토큰짜리 긴 프롬프트, 여러 단계의 연속 디코드, 실행 도중 취소, 고객 연결 끊김, 마감 시간 초과 시나리오를 골고루 포함해야 한다. 출력 토큰이 정답과 일치하고 첫 토큰이 제시간에 나오는지를 확인한 뒤, 요청 객체와 슬롯, 기술서, 작업 손잡이가 모두 시험 전의 깨끗한 초기 상태로 되돌아오는지까지 지켜본다. 정답만 확인하면 메모리 누수를 놓치고, 뒷정리만 확인하면 조용한 오답을 놓친다.
 
-DG65의 첫 canary는 짧은 문장 하나만 생성해 작은 KV와 이미 준비된 path만 사용했다. 그래서 신규 D의 일부 registration 누락을 드러내지 못했다. 긴 prompt를 사용한 두 번째 canary가 여러 KV block과 실제 destination allocation을 강제하자, `ProtocolReady`가 열려 있는데 특정 range가 metadata에 없다는 사실이 나타났다. Canary 입력을 다양화하는 이유는 성능 대표성뿐 아니라 준비 상태의 서로 다른 가지를 실행하기 위해서다.
+실제로 `DG65`의 초기 카나리아는 아주 짧은 문장 하나만 생성하도록 짜여 있어서 작은 KV 조각과 이미 예열된 앞쪽 메모리 구간만 건드리고 통과해 버렸다. 그 바람에 신규 D 워커의 뒤쪽 메모리 구간 등록이 빠진 결함을 잡아내지 못했다. 뒤이어 긴 프롬프트를 넣은 두 번째 카나리아가 여러 개의 KV 블록과 새 목적지 할당을 강제로 일으키자, 비로소 `ProtocolReady` 불이 켜져 있는데도 특정 주소 범위가 메타데이터에서 누락되어 있다는 사실이 수면 위로 드러났다. 카나리아 입력을 다양하게 구성하는 까닭은 평균 성능을 대표하기 위해서만이 아니라 준비 상태의 구석구석 숨은 코드 가지를 실제로 밟아 보기 위해서다.
 
-Gate마다 통과 증거와 반증을 쌍으로 둔다. Liveness의 증거는 event-loop progress이고 counter 정지는 반증이다. Compatibility는 DG65 digest의 완전 일치가 증거이며 누락 필드를 wildcard로 취급하면 실패다. Protocol readiness는 handshake 하나가 아니라 registration 수, descriptor generation, usable path와 credit이 모두 기대값에 도달한 상태다. Serving readiness는 request timeline과 cleanup ledger가 함께 terminal인 상태다.
+네 개의 관문마다 **통과 증거**와 **반증 조건**을 항상 한 쌍으로 묶어 둔다. 생존성 관문의 증거는 이벤트 루프 전진 계수기이고 계수기 멈춤이 반증이다. 호환성 관문의 증거는 `DG65` 요약 해시값의 전 항목 완전 일치이며, 비어 있는 항목을 아무 값이나 허용하는 만능패(wildcard)로 취급하면 즉시 실패다. 프로토콜 준비성 관문은 사전 악수 한 번이 아니라 등록 구간 개수, 기술서 세대, 가용 물리 경로, 수신 여유분이 모두 목표치에 도달한 상태다. 서빙 준비성 관문은 요청 완료 시간표와 뒷정리 원장이 나란히 종료 상태에 도달한 것이다.
 
-`ready_workers=4` 같은 aggregate 대신 `liveness_ok=4`, `compatible=3`, `protocol_ready=2`, `canary_ready=2`, `admission_open=2`를 보면 막힌 gate가 드러난다. 상세 identity는 trace와 event ledger에서 찾고 metric은 단계별 수와 age distribution을 보여 준다. Failure injection에서는 Compatible까지만 통과한 D를 registry에 게시한다. Discovery에는 보이되 real request 후보에서는 제외되어야 한다. 한 건이라도 선택되면 gate 결합이 실패한 것이다. Cleanup을 지연했는데 live handle과 reserved slot이 baseline으로 돌아오기 전에 admission이 열리는지도 확인한다.
+대시보드에도 `준비된 워커 수(ready_workers) = 4`라는 뭉뚱그린 숫자 하나 대신 `생존 확인 = 4`, `호환 확인 = 3`, `프로토콜 준비 = 2`, `카나리아 통과 = 2`, `진입 개방 = 2`처럼 계단별 인원수를 나란히 띄워 둔다. 그래야 어느 관문에서 워커들이 발이 묶여 있는지 한눈에 드러난다. 개별 워커의 상세 신원은 추적 기록과 사건 원장에서 찾고, 지표는 단계별 머릿수와 체류 나이 분포를 보여 주면 된다. 장애 주입 시험에서는 일부러 `호환 확인`까지만 마친 D 워커를 등록소에 올려 본다. 주소 탐색 목록에는 보일지언정 실제 고객 요청의 행선지 후보에서는 철저히 빠져야 하며, 단 한 건이라도 배정되면 관문 연결 실패다. 또한 뒷정리를 일부러 지연시킨 상태에서 활성 손잡이와 예약 슬롯이 기준선으로 돌아오기도 전에 진입 관문이 먼저 열리지 않는지도 점검한다.
 
-## 65.4 실행 순서는 dependency graph다
+## 65.4 구동 순서는 암기 과목이 아니라 의존성 그래프다
 
-### 65.4.1 launch order
+### 65.4.1 안전한 구동 순서
 
-먼저 immutable manifest와 secret을 배치하고 GPU/NIC topology를 검증한다. D가 model과 destination resource를 준비하고 registration과 metadata publish를 끝낸 뒤 P의 handoff를 연다. Router에는 worker를 발견시키되 admission은 닫아 둔다. 마지막으로 end-to-end canary와 cleanup을 확인하고 작은 비중부터 traffic을 연다.
+새로운 세대를 띄울 때는 먼저 변경 불가능한 배포 명세서와 보안 비밀값을 배치하고 실제 GPU·네트워크 카드의 물리 연결 구조를 검증한다. 이어서 소비자인 D 워커가 모델을 올리고 목적지 수신 자원을 확보한 뒤 메모리 등록과 메타데이터 게시를 마치고 나면, 비로소 생산자인 P 워커의 인수인계 송신 통로를 연다. 라우터에는 새 워커들의 존재를 발견하게 해 주되 실제 트래픽 진입 관문은 굳게 닫아 둔다. 마지막으로 종단 간 카나리아 완주와 자원 뒷정리를 확인한 뒤 아주 작은 가중치부터 조심스럽게 트래픽 문을 연다.
 
-D를 먼저 띄우라는 문장을 기계적으로 외울 필요는 없다. Pull 방식에서는 세부 순서가 달라질 수 있다. 불변식은 producer가 새 work를 발행하기 전에 consumer의 수신 자원과 protocol identity가 준비되어야 한다는 것이다.
+물론 “무조건 D 워커부터 먼저 띄워라”라는 문장을 기계적인 주문처럼 외울 필요는 없다. 수신 측이 데이터를 당겨 오는 방식(pull)인지 송신 측이 밀어 넣는 방식(push)인지에 따라 세부 선후 순서는 조금씩 달라질 수 있다. 절대 깨지지 말아야 할 핵심 불변식은 **“생산자가 새로운 작업을 만들어 내보내기 전에, 소비자의 수신 자원과 프로토콜 신원 합의가 먼저 준비되어 있어야 한다”**는 점이다.
 
-### 65.4.2 option은 상태 변경 명령이다
+### 65.4.2 설정 옵션은 단순 숫자가 아니라 상태 전이 명령이다
 
-Heartbeat timeout은 단순 안정화 숫자가 아니라 관측 실패를 membership suspicion으로 승격하는 시간이다. Cleanup timeout은 느린 요청 허용치가 아니라 abandoned work의 회수 시점을 바꾼다. Transfer limit은 bytes와 handle의 동시 점유량을 바꾼다. 따라서 option 문서는 기본값 목록이 아니라 `변경 상태→owner→너무 작을 때→너무 클 때→검증 실험`으로 읽는다.
+설정 파일에 적힌 박동 확인 시간 초과(heartbeat timeout)는 그저 적당히 넣어 두는 안정화 숫자가 아니라, “통신 두절 관측을 소속 명단 의심(suspicion) 상태로 공식 승격시키는 대기 시간”이다. 뒷정리 시간 초과(cleanup timeout) 역시 느린 요청을 참아 주는 아량이 아니라 “주인 잃은 방치 작업을 강제 회수 절차로 넘기는 시점”을 바꾸는 스위치다. 동시 전송 상한선(transfer limit)은 선로 위 바이트와 작업 손잡이의 동시 점유 한도를 정한다. 따라서 설정 문서를 읽을 때는 기본값 숫자 목록으로 읽지 말고 `바뀌는 상태 → 책임 주체 → 너무 작게 잡았을 때의 부작용 → 너무 크게 잡았을 때의 부작용 → 검증 실험` 다섯 칸으로 번역해 읽어야 한다.
 
-### 65.4.3 bootstrap 실패를 위치시킨다
+### 65.4.3 초기 구동 실패의 정확한 위치를 짚는다
 
-`MODEL_OK`, `TOPOLOGY_OK`, `CONNECTOR_INIT_OK`, `REGISTRATION_OK`, `METADATA_PUBLISHED`, `CANARY_OK`를 구분한다. 마지막 오류 한 줄보다 어느 dependency까지 성립했는지가 복구에 유용하다. Model load 성공 뒤 registration이 실패한 process를 무한 재시작하면 원인은 가려지고 registration churn만 커질 수 있다.
+구동 과정을 `모델 적재 완료(MODEL_OK)`, `물리 망 확인 완료(TOPOLOGY_OK)`, `연결기 초기화 완료(CONNECTOR_INIT_OK)`, `메모리 등록 완료(REGISTRATION_OK)`, `메타데이터 게시 완료(METADATA_PUBLISHED)`, `카나리아 통과(CANARY_OK)` 여섯 이정표로 세분화한다. 로그 맨 마지막에 찍힌 오류 한 줄보다 정확히 어느 의존성 이정표까지 성립하고 어디서 멈췄는지가 복구에 훨씬 요긴하다. 예컨대 모델 적재까지는 무사히 끝났는데 메모리 등록 단계에서 막힌 프로세스를 쿠버네티스가 맹목적으로 무한 재시작시키면, 진짜 원인은 가려진 채 무거운 모델 적재와 메모리 등록 출렁임(churn)만 클러스터 전체에 부담을 안긴다.
 
-DG65의 decode-07이 model load 83초, topology 확인 2초, registration 11초를 썼다고 가정하자. 이는 제품 보장값이 아니라 사고 기록을 읽는 예다. Readiness가 process 시작 5초 뒤 열리면 91초 동안 미준비 endpoint가 선택된다. Initial delay를 120초로 늘리면 빠른 worker도 기다리고, 120초 뒤 registration 실패는 여전히 통과한다. 시간 지연이 아니라 실제 단계 완료를 gate로 써야 하는 이유다.
+숫자로 예를 들어 보자. `DG65`의 `decode-07` 워커가 모델을 올리는 데 83초, 물리 망 확인에 2초, 메모리 등록에 11초를 썼다고 가정하자(특정 제품의 보장 속도가 아니라 사고 기록을 읽기 위한 예시 수치다). 만약 준비 확인 프로브가 프로세스 시작 5초 만에 무조건 문을 열어 주면 무려 91초 동안이나 덜 준비된 워커로 요청이 쏟아진다. 그렇다고 초기 대기 시간(`initialDelaySeconds`)을 넉넉히 120초로 늘려 잡으면, 96초 만에 준비를 끝낸 빠른 워커도 24초를 허송세월해야 하고, 120초가 지나도록 메모리 등록에 실패한 고장 워커는 여전히 무사통과해 버린다. 시계 초침을 늦추는 눈가림 대신 실제 단계 완료 여부를 관문으로 써야 하는 이유가 바로 여기에 있다.
 
-vLLM proxy demo의 lifecycle과 P→D 경로는 최소 orchestration을 찾는 source walk다. 그 가치는 production 기능이 완성됐음을 증명하는 데 있지 않다. Process-local instance 상태와 durable membership 사이의 빈틈을 찾게 한다. Instance 제거와 validation이 보이더라도 외부 registry consensus, 이미 발행된 descriptor revoke, zero-loss drain까지 보장한다고 읽으면 안 된다.
+오픈소스 저장소의 데모 코드를 읽을 때도 이 눈을 유지해야 한다. vLLM의 분리 서빙 프록시 데모 코드는 최소한의 흐름 제어가 어떻게 돌아가는지 살펴보는 좋은 코드 산책로이지만, 그 코드가 곧 대규모 운영 환경의 완결판임을 증명하는 것은 아니다. 프로세스 내부 메모리에만 들고 있는 인스턴스 목록과 장애에도 날아가지 않는 영속적 소속 명단 사이의 빈틈을 찾아내며 읽어야 한다. 코드에 인스턴스 삭제와 기본 검증이 보인다고 해서 다중 라우터 간 합의, 이미 발급된 기술서의 즉시 폐기, 손실 없는 무중단 비우기까지 저절로 보장된다고 넘겨짚어서는 안 된다.
 
-SGLang launch recipe 역시 명령을 복사하지 않고 dependency로 다시 그린다. Router 주소 option은 discovery 연결을, role option은 후보군을, heartbeat와 cleanup option은 suspicion과 회수 시간 경계를 바꾼다. 문서와 experimental `WorkerRegistry`, worker mode·breaker state를 나란히 읽으면 “목록에 있음”, “healthy filtering 통과”, “breaker 닫힘”이 별도 판정임을 알 수 있다. Registration을 일부러 실패시킨 뒤에도 canary가 통과하면 dependency edge가 빠진 것이다. Metadata publish만 늦췄는데 P가 handoff를 시작해도 동일한 실패다.
+SGLang의 구동 예제 역시 명령어 줄을 그대로 복사해 붙여 넣는 대신 의존성 그래프로 다시 그려 읽는다. 라우터 주소 옵션은 탐색 연결을, 역할 옵션은 후보군 분리를, 박동 확인과 뒷정리 옵션은 의심 승격과 자원 회수 시간 경계를 바꾼다. 공식 문서와 실험적 라우터의 `WorkerRegistry`, 워커 모드 및 회로 차단기(breaker) 상태 코드를 나란히 대조해 읽으면 “명단에 등록됨”, “건강 필터 통과”, “차단기 닫힘(정상)”이 모두 별개의 판정 단계임을 확인할 수 있다. 일부러 메모리 등록을 실패하게 만든 뒤에도 카나리아가 통과한다면 의존성 연결선이 하나 빠진 것이고, 메타데이터 게시만 늦췄는데 P 워커가 덜컥 인수인계를 시작해도 똑같은 설계 누락이다.
 
-## 65.5 admission은 P, 전송, D의 공동 예산이다
+## 65.5 진입 허가는 프리필·전송·디코드 세 구간의 공동 예산이다
 
-### 65.5.1 가장 좁은 파이프가 전체를 제한한다
+### 65.5.1 가장 좁은 파이프가 전체 처리량을 결정한다
 
-안전한 admission은 P의 남은 prompt token budget, connector의 handoff bytes와 operation credit, D의 predicted remaining output work, destination KV budget 가운데 최솟값에 묶인다. P queue가 짧아도 transfer가 막히면 계산된 KV가 쌓인다. D utilization이 낮아도 completion을 기다리는 중이라면 scale-in 근거가 아니다.
+안전한 요청 진입 허가(admission control)는 P 워커의 남은 프롬프트 토큰 연산 예산, 연결기의 전송 중 바이트와 작업 손잡이 여유분(credit), D 워커의 예상 잔여 출력 작업량과 목적지 KV 메모리 예산 가운데 **가장 작은 최솟값**에 맞춰 묶여야 한다. 상수도관 중간이 좁은데 입구 밸브만 활짝 열면 연결 부위가 터지듯, P 대기열이 한산하다고 해서 전송 선로가 막혀 있는 와중에 새 요청을 계속 받아들이면 다 계산해 놓은 KV 캐시만 갈 곳을 잃고 쌓인다. 반대로 D 워커의 순간 GPU 사용률이 낮아 보이더라도 전송 완료 신호를 애타게 기다리느라 쉬고 있는 중이라면 절대 워커 수를 줄일(scale-in) 근거가 되지 못한다.
 
-### 65.5.2 요청 수보다 남은 일을 본다
+### 65.5.2 단순 대기 요청 개수보다 앞으로 남은 실제 작업량을 본다
 
-Queue 20개가 모두 같은 부하는 아니다. P에서는 remaining input token, D에서는 predicted output token, connector에서는 bytes-in-flight와 path credit을 본다. 예측에는 오차 범위를 두고 실제 종료 분포로 보정한다. 평균만 보면 긴 prompt와 긴 output이 만드는 tail을 숨긴다.
+대기열에 줄 서 있는 요청 20개가 모두 같은 무게일 리 없다. 100토큰짜리 짧은 질문 스무 개와 3만 토큰짜리 장문 요약 스무 개는 차원이 다르다. 따라서 P 구간에서는 처리해야 할 잔여 입력 토큰 수를, D 구간에서는 앞으로 생성할 예상 출력 토큰 수를, 연결기 구간에서는 현재 선로 위를 날아가는 바이트 양과 경로별 여유분을 기준으로 삼는다. 출력 길이 예측치에는 반드시 오차 범위를 두어 실제 종료 길이 분포로 꾸준히 눈금을 보정한다. 전체 평균값만 쳐다보면 긴 입력과 긴 답변이 만나 만들어 내는 거대한 꼬리 지연을 놓치게 된다.
 
-**Credit owner를 하나로 정한다.**
+**여유분(credit) 장부의 결정 권한 주체는 단 하나로 못 박는다.**
 
-P, connector, D가 credit을 각각 추정하면 oversubscription이 생긴다. Authoritative owner와 cached view를 구분하고, credit 소비·반환에 request incarnation과 transfer generation을 붙인다. Timeout만으로 credit을 반환하면 실제 전송이 계속되는 동안 같은 자원이 중복 할당될 수 있다. 성공 인수, terminal 실패, 확인된 취소, 또는 격리된 unknown outcome만 반환 근거가 된다.
+P 워커, 연결기, D 워커 셋이 저마다 제 나름의 어림짐작으로 남은 여유분을 따로 계산하면 순식간에 정원을 초과해 표를 파는 초과 예약(oversubscription) 사고가 터진다. 최종 결정권을 가진 단일 원장 주체(authoritative owner)와 이를 잠시 복사해 보는 참조용 화면(cached view)을 엄격히 구분하고, 여유분을 하나 차감하거나 돌려줄 때마다 요청 실행 번호와 전송 세대 번호를 꼬리표로 붙인다. 단순히 시간 초과가 났다는 이유만으로 여유분을 즉시 빈자리로 되돌려주면, 실제로는 밑단에서 옛 전송이 계속 달리고 있는 동안 똑같은 메모리 칸이 새 요청에 이중 배정되는 참사가 벌어진다. 오직 **정상 인수 완료, 확인된 종료 실패, 완료가 확인된 취소, 또는 안전 격리 구역으로 옮겨진 미확인 작업**만이 여유분 반환의 정당한 근거가 된다.
 
-DG65에서 P에는 prompt 12만 token이 대기하고 compute capacity는 초당 4만 token이라고 하자. Connector에는 18GB handoff가 진행 중이고 안전 상한은 24GB다. D slot은 남았지만 predicted output work가 deadline budget에 근접했다. P utilization만 보면 scale-out하고 싶지만 새 P는 남은 6GB transfer budget을 소진해 `HANDOFF_READY` residue만 늘린다. 이때는 admission을 줄이고 D 또는 path 병목을 확인해야 한다.
+구체적인 숫자로 병목 이동을 계산해 보자. `DG65` 클러스터의 P 구간에 프롬프트 12만 토큰이 줄 서 있고 연산 처리 능력은 초당 4만 토큰(약 3초 분량)이라고 하자. 이때 연결기 선로 위에는 이미 18 GB의 인수인계 데이터가 날아가고 있고 안전 상한선은 24 GB여서 여유가 6 GB밖에 남지 않았다. D 워커에는 빈 슬롯이 조금 남아 있지만 현재 물려 있는 요청들의 예상 출력 작업량만으로도 마감 시간 예산이 턱밑까지 차올랐다. 만약 P 구간의 대기열만 보고 P 워커를 추가로 늘리면(scale-out), 새로 투입된 P 워커들이 남은 6 GB 전송 예산을 순식간에 바닥내고 갈 곳 잃은 `인수인계 준비 완료(HANDOFF_READY)` 재고만 산더미처럼 쌓아 올린다. 이 상황에서 정답은 P 증설이 아니라 입구 진입량을 줄이면서 D 구간이나 전송 경로의 병목을 푸는 것이다.
 
-이 숫자는 recipe가 아니다. KV bytes는 layer 수, head 구성, dtype, token 수와 connector 표현에 따라 달라지므로 workload bucket별 분포를 관찰한다. D의 남은 일도 active sequence 수가 아니라 생성 token, output limit과 종료 확률의 추정치로 본다. 예측 오차는 queue age와 deadline miss로 보정한다.
+물론 이 숫자는 고정된 만능 공식이 아니다. 요청 하나가 만드는 KV 바이트 크기는 모델의 레이어 수, 어텐션 헤드 구조, 데이터 정밀도, 토큰 길이, 연결기 직렬화 방식에 따라 크게 달라지므로 작업 부하 등급별 실제 분포를 관측해 넣어야 한다. D 워커에 남은 일감 역시 단순 활성 시퀀스 개수가 아니라 지금까지 생성한 토큰 수, 최대 출력 한도, 종료 확률 추정치로 계산하며, 예측이 빗나간 만큼은 대기열 체류 나이와 마감 초과 비율을 보고 즉시 보정한다.
 
-Backpressure 검증에서는 connector credit을 단계적으로 줄인다. 기대 결과는 P admission이 먼저 완만해지고 `handoff_ready_age`가 제한 안에 머무는 것이다. P throughput만 유지된 채 대기 KV bytes와 age가 계속 커지면 실패다. Timeout 직후 같은 slot을 새 요청에 배정하고 늦은 completion을 주입하는 실험도 필요하다. Old handle은 quarantine되거나 slot generation mismatch로 거부되어야 한다. 늦은 completion이 새 slot을 성공 처리하면 memory 문제를 넘어 request correctness failure다.
+배압(backpressure)이 제대로 작동하는지 검증하려면 연결기의 전송 여유분을 계단식으로 조금씩 줄여 본다. 올바른 시스템이라면 입구의 P 진입 허가가 먼저 부드럽게 줄어들면서 `인수인계 대기 나이(handoff_ready_age)`가 안전 한도 안에 머물러야 한다. 만약 P 연산 처리량만 평소대로 질주한 채 출발지 메모리에 쌓인 대기 KV 바이트와 나이가 끝없이 치솟는다면 배압 연결 실패다. 또한 시간 초과 직후 똑같은 목적지 슬롯을 새 요청에 배정하고 뒤늦은 옛 완료 신호를 찔러 넣는 실험도 필수다. 옛 손잡이는 격리 보관되거나 슬롯 세대 불일치로 단호히 거절되어야 하며, 만약 뒤늦은 옛 완료 신호가 새 요청의 슬롯을 성공으로 둔갑시킨다면 단순 메모리 누수를 넘어 심각한 정답 오염 사고다.
 
-Admission decision을 실제 timeline으로 남기면 사후 분석의 질이 달라진다. `10:02:11`에 req-8421이 들어왔을 때 router가 본 P queue age, 예상 prompt work, connector available credit, 선택 D의 predicted work와 KV free bytes를 decision record에 저장한다. 다만 매 request 전체 값을 metric label로 만들지는 않는다. Sampling된 decision trace와 bucket metric을 조합한다. 나중에 “왜 이 요청을 받았는가?”에 답할 수 없다면 backpressure는 구현되어 있어도 검증할 수 없다.
+입구에서 내린 진입 허가 결정을 시간표 기록으로 남겨 두면 사후 분석의 깊이가 완전히 달라진다. 예컨대 `10:02:11`에 `req-8421`이 도착했을 때 라우터가 바라본 P 대기열 나이, 예상 프롬프트 연산량, 연결기 가용 여유분, 선택된 D 워커의 예상 잔여 작업량과 빈 KV 바이트 수를 의사결정 기록에 남긴다(물론 이 세부 숫자들을 지표 라벨에 그대로 넣어 시계열을 폭발시키지는 않고, 표본 추출된 의사결정 추적 기록과 구간별 지표로 나누어 담는다). 나중에 장애가 난 뒤 “대체 왜 시스템이 꽉 찬 상태에서 이 무거운 요청을 받아들였는가?”에 숫자로 답할 수 없다면 배압 코드를 짜 놓았더라도 검증할 길이 없다.
 
-한계값 부근에서 admission이 열렸다 닫히는 진동도 관찰한다. Credit 한 개가 반환될 때마다 새 대형 prompt를 받으면 handoff queue는 좀처럼 비워지지 않는다. 작은 hysteresis window 또는 workload-aware reservation을 두어 이미 받은 요청이 빠져나갈 공간을 확보한다. 이 reservation은 무조건 일정 비율을 비우는 방식보다, in-flight P work가 곧 만들 KV bytes를 예측해 잡는 편이 인과적으로 맞다. 예측 오차가 클 때는 보수 계수와 maximum queue age가 안전망이 된다.
+안전 상한선 턱밑에서 진입 문이 열렸다 닫혔다를 초 단위로 반복하는 채터링(진동) 현상도 눈여겨보아야 한다. 여유분 한 칸이 반납될 때마다 기다렸다는 듯이 초대형 장문 프롬프트를 덥석 받아들이면 인수인계 대기열은 영영 숨통이 트이지 않는다. 따라서 작은 완충 구간(hysteresis window)이나 작업 크기별 예약 공간을 두어 이미 받아들인 요청들이 빠져나갈 퇴로를 먼저 확보해 준다. 이때 무조건 전체 용량의 몇 퍼센트를 비워 두는 주먹구구식보다는, 현재 P에서 한창 계산 중인 작업들이 몇 초 뒤 쏟아 낼 예상 KV 바이트 양만큼을 미리 예약해 두는 방식이 인과적으로 훨씬 정확하다. 예측 불확실성이 큰 구간에서는 보수적인 안전 계수와 최대 대기열 나이 상한선이 든든한 안전망이 된다.
 
-취소도 capacity 반환 사건이다. Client가 prompt compute 도중 취소했는지, transfer submit 뒤인지, D commit 뒤인지에 따라 회수 owner가 달라진다. P 단계 취소는 아직 만들어지지 않은 handoff credit을 반환하지만, submit 뒤 취소는 completion을 확인하기 전까지 bytes와 destination slot을 즉시 free로 세면 안 된다. D commit 뒤에는 output stream의 client-visible 상태도 판정해야 한다. 같은 `cancelled_requests_total` 하나로는 이 차이가 보이지 않는다.
+사용자의 도중 취소 역시 중요한 용량 반환 사건이다. 고객이 P 연산 도중에 창을 닫았는지, 전송 제출 직후에 취소했는지, 이미 D 반영 확정이 끝난 뒤 스트리밍 도중에 끊었는지에 따라 자원을 회수할 책임 주체가 전혀 다르다. P 연산 단계의 취소는 아직 태어나지도 않은 인수인계 여유분을 그 자리에서 바로 되돌려줄 수 있지만, 일단 전송이 제출된 뒤의 취소는 밑단 전송 종료가 확인되기 전까지 선로 바이트와 목적지 슬롯을 성급히 빈자리로 세어서는 안 된다. D 반영 확정 이후의 취소는 이미 고객 화면으로 나간 출력 스트림 상태까지 함께 정리해야 한다. `취소된 요청 총계(cancelled_requests_total)`라는 계수기 하나만으로는 이 세 갈래 차이가 전혀 보이지 않는다.
 
-DG65의 admission falsifier는 세 가지다. 첫째, authoritative credit보다 더 많은 outstanding handle이 생긴다. 둘째, admission을 닫았는데 새 P work ID가 계속 발급된다. 셋째, timeout된 old handle의 credit으로 시작한 새 요청과 늦은 old completion이 같은 slot generation을 공유한다. 하나라도 관측되면 threshold 조정보다 identity와 atomic transition을 먼저 고친다. 숫자를 낮추면 발생 빈도는 줄어도 계약 위반은 남는다.
+`DG65` 진입 제어의 명백한 실패 반증 조건은 딱 세 가지다. 첫째, 단일 원장이 허용한 여유분 총량보다 더 많은 미결 작업 손잡이가 생겨나는 경우. 둘째, 진입 관문을 닫았는데도 새로운 P 작업 ID가 계속 발급되는 경우. 셋째, 시간 초과된 옛 손잡이가 반납한 여유분으로 출발한 새 요청과 뒤늦게 도착한 옛 완료 신호가 똑같은 슬롯 세대 번호를 공유하는 경우다. 이 셋 중 하나라도 목격되면 문턱값 숫자를 70에서 60으로 낮추는 땜질 대신 식별자 관리와 원자적(atomic) 상태 전이 코드부터 먼저 고쳐야 한다. 문턱값을 낮추면 사고 빈도만 가끔으로 줄어들 뿐 깨진 계약은 그대로 남는다.
 
-운영 판단에는 SLO와 자원 안정성을 함께 둔다. Admission을 지나치게 닫으면 queue 밖에서 거부율이 늘고, 지나치게 열면 내부 queue age와 memory residue가 는다. 목표는 GPU utilization 최대화가 아니라 accepted request가 deadline 안에 terminal outcome에 도달하도록 제한하는 것이다. 이 관점에서 backpressure는 성능을 포기하는 장치가 아니라 이미 수락한 요청의 약속을 지키는 장치다.
+결국 진입 제어의 운영 철학은 목표 시간 기준(SLO)과 자원 안정성을 한 저울에 올리는 일이다. 문을 너무 빡빡하게 걸어 잠그면 문밖에서 거절당하는 요청이 늘어나고, 문을 너무 활짝 열어젖히면 내부 대기열 나이와 메모리 찌꺼기가 불어나 다 함께 공멸한다. 우리의 목표는 GPU 사용률 계기판을 100%로 꽉 채우는 것이 아니라, **일단 받아들인 요청만큼은 약속한 마감 시간 안에 안전한 종료 상태까지 책임지고 데려다 놓는 것**이다. 이 시선으로 보면 배압은 성능을 포기하는 브레이크가 아니라 이미 수락한 고객과의 약속을 지키는 안전벨트다.
 
-## 65.6 autoscaling은 늘어난 Pod 수가 아니다
+## 65.6 오토스케일링은 단순히 늘어난 파드 개수가 아니다
 
-### 65.6.1 새 replica의 비가용 시간
+### 65.6.1 새 복제본이 전력이 되기까지의 비가용 시간
 
 ```mermaid
 gantt
@@ -218,217 +223,217 @@ gantt
   Admission-capable :milestone, after a5, 0
 ```
 
-마지막 milestone 이전 replica를 capacity로 세면 router가 미준비 endpoint를 선택한다. 반대로 scale-in worker는 admission을 닫은 뒤에도 active decode, transfer, registration memory를 소비한다.
+위 시간표의 맨 마지막 이정표(`Admission-capable`, 진입 수용 가능)에 도달하기 전까지의 새 복제본을 이미 늘어난 처리 용량으로 세어 버리면 라우터가 아직 덜 익은 워커로 요청을 보내 사고를 낸다. 거꾸로 워커 수를 줄이는 축소(scale-in) 과정에서는 입구 진입을 닫은 뒤에도 이미 물려 있는 디코드와 전송, 등록된 메모리가 한동안 자원을 계속 잡아먹는다.
 
-### 65.6.2 어느 축을 늘릴 것인가
+### 65.6.2 프리필과 디코드 중 어느 축을 늘릴 것인가
 
-P remaining work가 쌓이되 handoff와 D에 여유가 있으면 P를 늘린다. Handoff bytes와 path queue가 병목이면 P 추가가 악화시킨다. D remaining work와 queue age가 커지고 KV budget이 충분하면 D를 늘린다. 특정 pair만 혼잡하면 replica 전체보다 routing imbalance나 topology 문제를 먼저 의심한다.
+P 구간의 잔여 입력 작업량이 계속 쌓이는데 인수인계 선로와 D 구간에는 여유가 넉넉하다면 **P 워커**를 늘린다. 반대로 인수인계 전송 바이트와 선로 대기열이 꽉 막혀 있다면 P 워커를 더 늘리는 행위는 오히려 불난 집에 기름을 붓는 격이다. D 구간의 잔여 출력 작업량과 대기 나이가 길어지거나 목적지 KV 메모리 예산이 빠듯해지면 **D 워커**를 늘린다. 만약 전체 워커가 아니라 특정 P–D 짝 하나만 유독 막히고 있다면 워커 대수를 늘리기 전에 라우팅 쏠림이나 물리 망 배치 불량부터 먼저 의심해야 한다.
 
-### 65.6.3 hysteresis의 근거
+### 65.6.3 완충 대기 시간(이력 현상)의 물리적 근거
 
-Cooldown은 관습적인 5분이 아니다. Replica startup p95, queue drain time, 정상적인 가장 긴 decode, burst 지속 시간, registration churn 비용으로 정한다. Burst마다 worker를 만들고 지우며 실제 요청보다 model load와 registration에 더 많은 자원을 쓰는 상태를 scaling 성공이라 부르면 안 된다.
+확장 후 축소를 잠시 보류하는 냉각 시간(cooldown)은 남들이 다 5분으로 쓰니까 따라 적는 관습적인 숫자가 아니다. 신규 복제본 구동 소요 시간의 상위 95백분위수(p95), 밀린 대기열이 빠지는 시간, 정상적인 가장 긴 디코드 응답 시간, 돌발 트래픽 폭주의 지속 시간, 그리고 메모리 등록·해제 출렁임 비용을 합쳐 물리적으로 도출해야 한다. 트래픽이 잠깐 튈 때마다 워커를 부랴부랴 만들었다 지우기를 반복하느라 정작 고객 추론보다 무거운 모델 적재와 메모리 등록에 GPU 시간을 더 많이 허비하고 있다면 그것을 오토스케일링 성공이라 부를 수 없다.
 
-DG65 scale-out에서 Pod count는 6에서 8로 즉시 바뀌지만 admission-capable count는 한동안 6이다. 이 둘을 같은 dashboard 선으로 그리면 controller가 이미 늘어난 capacity를 다시 요구하거나, router가 warming worker를 선택한다. `desired`, `process_live`, `model_loaded`, `protocol_ready`, `admission_capable`, `draining` population을 나눠야 변화의 이유를 읽을 수 있다.
+`DG65` 확장 순간의 지표를 보자. 쿠버네티스 파드 개수는 6대에서 8대로 순식간에 올라가지만, 실제 요청을 받을 수 있는 `진입 가능(admission-capable)` 워커 수는 한참 동안 여전히 6대다. 만약 대시보드에 이 두 숫자를 하나의 선으로 겹쳐 그려 놓으면, 제어기가 이미 8대로 늘어난 줄 알고 추가 확장을 멈추거나 라우터가 아직 예열 중인 2대를 성급히 골라 버린다. 반드시 `목표 대수(desired)`, `프로세스 생존(process_live)`, `모델 적재 완료(model_loaded)`, `프로토콜 준비(protocol_ready)`, `진입 가능(admission_capable)`, `비우는 중(draining)` 여섯 집단으로 나누어 그려야 시스템의 실제 숨통을 읽을 수 있다.
 
-Scale-in은 더 까다롭다. Decode-07의 GPU utilization이 낮아 제거 대상으로 골라졌지만, 긴 output 다섯 건과 P가 이미 준비한 handoff 두 건이 남았다고 하자. Utilization은 현재 실행률만 말하고 future obligation은 말하지 않는다. Router가 D remaining work와 outstanding destination reservation을 보지 않으면 low-utilization worker를 제거하며 오히려 재계산과 tail latency를 늘린다.
+워커를 줄이는 축소(scale-in)는 확장보다 훨씬 더 까다롭다. 예컨대 `decode-07` 워커의 순간 GPU 사용률이 가장 낮게 찍혀 철수 대상으로 지목되었는데, 실은 아주 긴 답변을 생성 중인 요청 다섯 건과 P 워커가 이미 이 워커로 쏘려고 준비를 마친 인수인계 두 건이 매달려 있었다고 하자. 순간 GPU 사용률은 ‘지금 이 찰나의 연산 비율’만 보여 줄 뿐 ‘앞으로 치러야 할 예약된 의무(future obligation)’는 한마디도 알려 주지 않는다. 라우터와 스케일러가 D 워커의 잔여 출력 의무와 미결 목적지 예약 건수를 함께 보지 않고 사용률 낮은 워커부터 쳐내면, 오히려 대규모 재계산과 끔찍한 꼬리 지연 폭발을 자초하게 된다.
 
-검증은 burst를 넣고 controller의 결정 시간축을 재생한다. 기대값은 queue age 상승, scale request, bootstrap 단계, serving-ready, queue drain, cooldown이 순서대로 나타나는 것이다. 새 replica가 ready되기 전에 queue가 줄었다면 부하가 자연히 사라진 것인지 구분한다. Scale-out 직후 다시 scale-in이 발생하면 startup distribution보다 hysteresis가 짧거나 capacity accounting이 process count를 잘못 사용한 것이다. Owner는 autoscaler만이 아니다. Router는 admission-capable population, worker는 readiness stage, connector는 registration 비용을 각각 제공해야 한다.
+오토스케일링 검증은 돌발 폭주 부하를 흘려보낸 뒤 제어기의 결정 시간표를 그대로 되감아 보는 방식으로 진행한다. 정상적인 순서라면 `대기열 나이 상승 → 확장 요청 발령 → 구동 및 등록 단계 진행 → 서빙 준비 완료 → 밀린 대기열 해소 → 냉각 대기`가 차례대로 찍혀야 한다. 만약 새 복제본이 준비를 마치기도 전에 대기열이 저절로 줄어들었다면 증설 효과인지 폭주가 자연 소멸한 것인지를 가려내야 한다. 확장 직후 곧바로 축소가 뒤따라 일어난다면 구동 시간 분포보다 완충 시간이 너무 짧거나 용량 계산식이 단순 프로세스 머릿수를 잘못 참조한 것이다. 이 책임은 오토스케일러 혼자 지는 것이 아니다. 라우터는 진입 가능 집단 수를, 워커는 현재 준비 계단을, 연결기는 등록 비용을 각자 정확히 올려 주어야 맞물려 돌아간다.
 
-Autoscaler 입력의 시간창도 인과를 바꾼다. 10초 GPU utilization은 순간 burst에 빠르게 반응하지만 model load가 90초 걸리는 DG65에서는 replica가 준비될 때 부하가 사라질 수 있다. 반대로 10분 평균만 보면 queue deadline이 먼저 무너진다. 빠른 admission control이 즉시 overload를 제한하고, autoscaling은 더 느린 지속 부하를 처리한다. 서로 다른 제어 루프가 같은 신호로 같은 시간척도에서 움직이면 진동하기 쉽다.
+오토스케일러가 들여다보는 관측 시간창의 길이도 인과를 크게 바꾼다. 10초짜리 초단기 GPU 사용률에 반응하면 순간 폭주에 재빠르게 움직이는 듯 보이지만, 모델 적재에만 90초가 걸리는 `DG65` 환경에서는 새 일꾼이 옷을 갈아입고 현장에 도착했을 때 이미 손님 물결이 다 빠져나간 뒤일 수 있다. 거꾸로 10분짜리 느긋한 평균값만 바라보고 있으면 증설 신호가 떨어지기도 전에 대기열 마감 시간이 먼저 무너진다. 따라서 **초단기 과부하는 입구의 빠른 진입 제어가 즉시 쳐내고, 오토스케일링은 수 분 이상 이어지는 지속 부하의 체급을 맞추는 식**으로 두 제어 루프의 시간 눈금을 분리해야 서로 엉켜 진동하지 않는다.
 
-P와 D의 scale ratio는 평균 input/output 길이 하나로 정하지 않는다. 짧은 질의·긴 답변 bucket은 D를 오래 점유하고, 긴 문서·짧은 답변 bucket은 P와 transfer를 압박한다. 시간대별 workload mix가 달라지면 동일 QPS에서도 필요한 비율이 바뀐다. Runbook에는 bucket별 arrival rate, P service demand, KV bytes, D service demand와 오차 범위를 기록하고 어느 항이 bottleneck인지 설명한다.
+P와 D의 적정 대수 비율 역시 평균 입력·출력 길이 숫자 하나로 고정할 수 없다. “짧은 질문에 긴 소설 답변”이 몰리는 시간대에는 D 워커가 오래 붙들리고, “수십 쪽짜리 문서 요약에 한 줄 답변”이 몰리는 시간대에는 P 워커와 전송 선로가 비명을 지른다. 하루 중 시간대별로 들어오는 질문 배합이 달라지면 초당 요청 수(QPS)가 똑같아도 필요한 P 대 D 황금 비율이 바뀐다. 운영 매뉴얼에는 부하 구간별 도착률과 P 연산 요구량, 생성 KV 바이트, D 연산 요구량과 오차 범위를 기록해 두고 지금 어느 항이 병목의 목덜미를 잡고 있는지 설명할 수 있어야 한다.
 
-Topology도 capacity 식에 들어간다. D replica 한 대가 추가되어도 선택 가능한 NIC path가 기존 병목 링크를 공유한다면 transfer capacity는 늘지 않는다. GPU 수만 보고 scale-out하면 같은 root complex나 NIC queue에 traffic을 집중할 수 있다. 새 worker가 protocol-ready가 된 뒤 pair별 path latency와 outstanding bytes가 균등하게 변하는지 관찰한다. 특정 pair만 악화하면 engine capacity가 아니라 placement나 routing 문제다.
+물리 연결 망 구조도 용량 방정식의 필수 변수다. D 복제본을 한 대 새로 띄웠더라도 그 노드가 쓸 수 있는 네트워크 카드 경로가 기존에 이미 꽉 막힌 병목 스위치 링크를 함께 쓰고 있다면 실제 전송 수용량은 1바이트도 늘어나지 않는다. GPU 개수만 세며 무작정 증설하면 똑같은 PCIe 루트 복합체(root complex)나 NIC 대기열에 트래픽을 더 몰아넣는 역효과를 낼 수 있다. 새 워커가 프로토콜 준비를 마친 직후 짝별 선로 지연과 미결 전송 바이트가 고르게 분산되는지 반드시 확인하며, 특정 짝만 계속 나빠진다면 엔진 대수가 아니라 배치 위치나 라우팅 정책의 문제다.
 
-Scale-in 실험에서는 worker를 `DRAINING`으로 바꾼 시각과 autoscaler가 usable capacity에서 제외한 시각을 구분한다. 너무 일찍 빼면 controller가 대체 replica를 과도하게 만들 수 있지만, 너무 늦게 빼면 router가 실제보다 많은 신규 capacity를 본다. 보통 admission capacity에서는 즉시 제외하고, resource accounting에서는 drain이 끝날 때까지 포함한다. 하나의 `replicas_current`로 두 의미를 표현하지 않는다.
+축소 실험에서는 워커 상태를 `비우는 중(DRAINING)`으로 바꾼 시각과 오토스케일러가 해당 워커를 가용 용량 분모에서 뺀 시각을 명확히 나눈다. 너무 성급히 빼 버리면 스케일러가 용량이 부족해진 줄 알고 대체 파드를 과잉 생성할 수 있고, 너무 늦게 빼면 라우터가 이미 퇴근 중인 유령 용량을 계속 있는 것으로 착각한다. 정석은 **신규 진입 수용량에서는 즉시 제외하되, 물리 자원 점유 장부에서는 잔여 비우기가 완전히 끝날 때까지 계속 포함**하는 것이다. `현재 복제본 수(replicas_current)`라는 변수 하나로 이 두 가지 상반된 뜻을 동시에 표현하려 하지 않는다.
 
-DG65에서 scale decision이 실패했다면 “threshold를 70에서 80으로” 바꾸기 전에 예측과 실제를 비교한다. 예상 startup 60초가 실제 p95 110초였는지, D output work 추정이 긴 응답을 과소평가했는지, connector bytes가 압축 또는 layout 차이로 달랐는지 찾는다. Falsifier는 scale-out 이후 admission-capable capacity가 예상 시각까지 늘지 않거나, 늘었는데도 병목 queue가 줄지 않는 것이다. 첫 경우는 bootstrap 문제, 둘째는 축을 잘못 선택한 문제다.
+만약 `DG65`에서 스케일링 결정이 빗나갔다면 “기준선을 70%에서 80%로 고치자”고 성급히 숫자를 만지기 전에 예측치와 실제 관측치부터 대조한다. 60초로 예상했던 구동 시간이 실제로는 상위 95백분위수 기준 110초가 걸렸는지, D 출력 작업량 예측기가 장문 답변을 너무 가볍게 봤는지, 연결기 전송 바이트가 압축이나 배치 차이로 예상과 달랐는지를 찾아낸다. 확장 명령을 내렸는데도 예상 시각까지 진입 가능 용량이 늘지 않았다면 **초기 구동 파이프라인 문제**이고, 용량은 분명히 늘었는데도 병목 대기열이 꿈쩍도 하지 않는다면 **엉뚱한 역할 축을 늘린 진단 오류**다.
 
-## 65.7 rollout은 generation 전환이다
+## 65.7 롤아웃은 단순 업데이트가 아니라 세대 전환이다
 
-### 65.7.1 old/new 조합을 분리한다
+### 65.7.1 구세대와 신세대의 네 가지 만남을 분리한다
 
-`old-P/old-D`, `new-P/old-D`, `old-P/new-D`, `new-P/new-D`를 구분한다. Protocol이 양방향 호환을 명시하지 않으면 혼합 pair를 traffic에 노출하지 않는다. P와 D를 동시에 교체하면 어느 쪽 변경이 오류를 만들었는지, rollback 때 어떤 descriptor를 받아야 하는지 알기 어렵다.
+순차 배포(rollout)가 진행되는 동안 클러스터 안에는 `구형 P / 구형 D`, `신형 P / 구형 D`, `구형 P / 신형 D`, `신형 P / 신형 D`라는 네 가지 조합이 생겨날 수 있다. 프로토콜 명세가 양방향 교차 호환을 명시적으로 보장하고 검증하지 않았다면 세대가 섞인 혼합 짝을 실전 트래픽에 절대 노출하지 않는다. P와 D를 한꺼번에 동시에 갈아 치우면 오류가 터졌을 때 어느 쪽 변경이 범인인지 가려낼 수 없고, 급히 되돌릴(rollback) 때 어느 세대의 기술서까지 받아 주어야 하는지도 오리무중이 된다.
 
-### 65.7.2 rollout trigger와 rollback trigger
+### 65.7.2 전진 조건과 즉시 후퇴 방아쇠
 
-Canary correctness 불일치, protocol readiness 실패, unknown outcome 증가, queue age와 SLO 악화, handle·slot residue의 단조 증가가 rollback 후보다. 기준과 결정 owner는 배포 전에 정한다. Rollback은 image tag뿐 아니라 router membership, protocol feature, connector generation과 descriptor acceptance를 되돌리는 작업이다.
+카나리아 정답 불일치, 프로토콜 준비 실패, 결과 미확인(`unknown`) 작업 증가, 대기열 나이 및 목표 지연 기준 악화, 그리고 손잡이·슬롯 잔여물의 꾸준한 우상향 증가가 모두 즉시 롤백을 발동할 방아쇠 후보들이다. 구체적인 발동 수치와 최종 결단 책임자는 배포 버튼을 누르기 전에 미리 못 박아 둔다. 롤백이란 단순히 컨테이너 이미지 태그만 옛날 번호로 바꾸는 일이 아니라 라우터 소속 명단, 프로토콜 협상 기능, 연결기 세대 번호, 기술서 수락 규칙을 통째로 이전 세대 질서로 되돌리는 작업이다.
 
-### 65.7.3 fallback도 실제 capacity여야 한다
+### 65.7.3 예비 대피로 역시 실제로 살아 있는 용량이어야 한다
 
-Monolithic lane을 fallback이라 적어 두고 평소 capacity를 모두 빼면 rollback 경로가 아니다. 예상 전환 시간과 처리 가능한 workload bucket을 검증한다. P/D 경제성이 무너졌을 때 active request를 drain하면서 신규 요청을 fallback으로 보낼 수 있어야 한다.
+비상시에는 P/D를 합친 단일 서버(monolithic) 차선으로 대피하겠다고 매뉴얼에 적어만 두고 정작 평소에 그 차선의 GPU 용량을 0으로 다 빼 두었다면 그것은 실제 작동하는 롤백 경로가 아니다. 대피 차선으로 방향을 트는 데 걸리는 시간과 실제로 받아 낼 수 있는 부하 등급을 평소에 검증해 두어야 한다. 분리 서빙의 경제성이나 전송 선로가 무너졌을 때 진행 중인 요청은 안전하게 비워 내면서 신규 유입 요청을 지체 없이 대피 차선으로 흘려보낼 수 있어야 한다.
 
-DG65-new를 5% canary로 열었을 때 단순 성공률은 정상인데 `transfer_unknown_age`가 조금씩 길어졌다고 하자. 평균 latency가 아직 SLO 안이라는 이유로 50%까지 올리면 unknown handle과 reserved slot이 누적돼 한계점에서 급격히 무너질 수 있다. Rollout 판단에는 rate뿐 아니라 residue의 기울기와 가장 오래된 age가 필요하다. 안정된 시스템이라면 생성과 회수가 균형을 이루어 long-lived unknown population이 단조 증가하지 않는다.
+잔여물의 기울기를 보아야 하는 이유를 예를 들어 살펴보자. 새 세대 `DG65-new`를 5% 카나리아 비중으로 열었더니 겉보기 요청 성공률은 99.9%로 평온한데 `미확인 전송 체류 나이(transfer_unknown_age)`가 아주 조금씩 길어지고 있었다고 하자. 평균 지연 시간이 아직 목표 기준 안쪽이라는 이유만으로 안심하고 비중을 50%까지 확 열어젖히면, 뒤편에 차곡차곡 쌓이던 미결 손잡이와 예약 슬롯이 임계점을 넘는 순간 메모리 고갈로 클러스터 전체가 한꺼번에 주저앉는다. 따라서 배포 확대 판정에는 순간 성공률뿐 아니라 **잔여물이 쌓이는 기울기와 가장 오래 묵은 작업의 나이**를 반드시 함께 보아야 한다. 건강한 시스템이라면 자원의 생성 속도와 회수 속도가 균형을 이루어 오래 묵은 미확인 재고가 끝없이 우상향하지 않는다.
 
-Old/new matrix는 네 번의 smoke test가 아니다. 각 조합에서 negotiated protocol feature, descriptor generation acceptance, cancel과 timeout 의미가 같아야 한다. New P가 old D가 모르는 필드를 optional로 보낼 수는 있어도, old D가 이를 무시했을 때 correctness가 유지되는지 확인해야 한다. 알 수 없는 조합을 시험 없이 “backward compatible”이라 부르지 않는다.
+구세대·신세대 교차 검증 행렬은 대충 네 번 돌려 보는 형식적인 연기 확인(smoke test)이 아니다. 허용할 각 조합에서 협상된 프로토콜 기능, 기술서 세대 수락 여부, 도중 취소와 시간 초과 해석 규칙이 양쪽에서 똑같이 맞아떨어져야 한다. 신형 P가 구형 D는 모르는 선택적 부가 필드를 덧붙여 보낼 수는 있어도, 구형 D가 그 필드를 무시하고 읽었을 때 추론 정답 무결성이 온전히 유지되는지 눈으로 확인해야 한다. 시험해 보지도 않은 혼합 조합에 어림짐작으로 “하위 호환됨(backward compatible)”이라는 딱지를 붙이지 않는다.
 
-Rollback rehearsal에서는 new generation admission을 닫고 old lane을 다시 연 뒤, new에서 시작된 요청이 어느 lane에서 terminal되는지 추적한다. 이미 D commit 이후인 요청을 무조건 old에서 재계산하면 중복 stream 위험이 있다. 반대로 commit 전 요청을 new worker와 함께 죽이면 불필요한 실패가 된다. Request state별 정책표가 실제 router decision과 일치하는지가 반증 가능한 조건이다.
+롤백 예행연습에서는 신세대 진입 관문을 닫고 구세대 차선을 다시 활짝 연 뒤, 이미 신세대 안에서 출발했던 요청들이 어느 차선에서 최종 종료에 이르는지 끝까지 추적한다. 이미 신형 D 워커에서 반영 확정이 끝나 토큰이 나가고 있던 요청을 롤백한다며 구형 차선에서 처음부터 다시 계산시키면 똑같은 응답 스트림이 중복 발송될 위험이 있다. 반대로 아직 반영 확정 전인 요청을 신형 워커 강제 종료와 함께 그냥 날려 버리면 살릴 수 있었던 요청을 불필요하게 실패시키는 셈이다. 요청 진행 단계별 처분 정책표와 실제 라우터의 선택 기록이 한 치의 어긋남 없이 일치하는지가 검증의 핵심이다.
 
-Rollout의 routing weight는 배포 진행률이 아니라 위험 노출량이다. 요청 5%라도 긴 prompt만 new P에 몰리면 KV bytes 기준 노출은 훨씬 크다. 반대로 짧은 health canary 수백 건은 실제 workload 한 건보다 적은 상태 공간을 실행할 수 있다. Traffic 비중을 request count, prompt tokens, handoff bytes, decode tokens와 tenant 중요도로 함께 표현해야 한다.
+롤아웃 중에 설정하는 라우팅 가중치 숫자는 ‘배포 완료 진행률’이 아니라 **‘위험 노출량’**으로 읽어야 한다. 요청 건수 기준으로는 겨우 5%만 열었더라도 하필 초장문 프롬프트만 신형 P로 몰리면 실제 KV 바이트 기준 위험 노출량은 수십 퍼센트에 육박한다. 반대로 한 줄짜리 상태 확인 카나리아 수백 건을 흘려보내 봤자 실제 복잡한 고객 요청 단 한 건보다도 좁은 코드 경로만 밟고 끝날 수 있다. 따라서 트래픽 노출 비중은 단순 요청 건수뿐 아니라 프롬프트 토큰 수, 인수인계 바이트 양, 디코드 토큰 수, 고객사 중요도를 나란히 놓고 가늠해야 한다.
 
-DG65-new의 first stage에서는 내부 canary만 허용한다. 두 번째에는 재시도 가능한 낮은 위험 tenant의 짧은 요청을 넣되 긴 prompt bucket도 소량 포함한다. 세 번째에는 정상 workload 분포를 제한된 capacity에서 재현한다. 각 단계 승격은 일정 시간이 아니라 충분한 terminal sample, residue 안정성, worst-age bound와 old baseline 비교로 결정한다. Sample이 적어 오류가 없었던 것을 성공으로 오인하지 않는다.
+`DG65-new`의 안전한 단계별 승격 절차를 그려 보자. 1단계에서는 오직 내부 합성 카나리아만 통과시킨다. 2단계에서는 실패 시 재시도가 안전한 저위험 요청 위주로 짧게 열되 장문 프롬프트 구간도 소량 섞어 넣는다. 3단계에서는 제한된 용량 안에서 실제 운영 부하 분포를 그대로 재현한다. 다음 단계로 올라가는 승격 조건은 “30분 지났으니 다음 단계” 같은 시계 기준이 아니라, **충분한 종료 표본 수 확보, 잔여물 재고의 수평 안정성, 최장 체류 나이 상한선 준수, 그리고 구세대 기준선과의 대조 통과**로 결정한다. 표본이 너무 적어 아직 오류가 터질 기회조차 없었던 고요함을 무결점 성공으로 착각하지 않는다.
 
-Compatibility 검증은 serialization round trip으로 구체화한다. New P가 만든 descriptor와 request metadata를 old D가 읽고, 이해하지 못한 optional field를 무시한 뒤 동일한 KV interpretation을 만드는지 본다. 반대 방향도 실행한다. Parse 성공만으로는 부족하다. Layer 수, block mapping, token position과 dtype가 실제 consumer view에서 일치해야 한다. 작은 tensor fingerprint나 deterministic canary 결과를 이용할 수 있지만 그것이 전체 workload correctness를 증명한다고 과장하지 않는다.
+교차 호환성 검증은 실제 바이트 직렬화 왕복 실험(serialization round-trip)으로 구체화한다. 신형 P가 구워 낸 기술서와 요청 메타데이터를 구형 D가 읽어들여 모르는 선택 필드를 건너뛴 뒤에도 완전히 동일한 KV 메모리 해석 결과를 만들어 내는지 확인하고, 정반대 방향(`구형 P → 신형 D`)도 똑같이 실행해 본다. 구문 해석(parse) 오류가 안 났다는 것만으로는 턱없이 부족하다. 레이어 개수와 블록 매핑, 토큰 위치 번호, 데이터 정밀도가 실제 소비자 눈앞에서 완벽히 일치해야 한다. 작은 텐서 지문(fingerprint) 대조나 결정론적 카나리아 출력 비교가 유용한 도구가 되지만, 그 작은 시험 하나가 모든 운영 부하의 완벽한 정답을 보증한다고 과장하지는 않는다.
 
-Rollout 중 router generation이 여러 replica에 전파되는 시간도 기록한다. 일부 router는 weight 0을 보고 일부는 10%를 보면 같은 request retry가 서로 다른 policy를 탈 수 있다. Routing decision에 policy generation을 넣으면 어떤 router view가 선택했는지 추적할 수 있다. Policy propagation이 완료되기 전에는 다음 rollout stage로 가지 않는다. 가장 늦은 router의 generation age가 bound를 넘으면 control-plane 문제로 중지한다.
+여러 대로 분산된 라우터 복제본들에 새 배포 세대 정책이 전파되는 시차도 꼼꼼히 기록한다. 라우터 열 대 중 다섯 대는 가중치 0%를 보고 나머지 다섯 대는 10%를 보고 있다면, 같은 요청의 재시도가 라우터를 탈 때마다 서로 다른 세대 규칙을 밟게 된다. 라우팅 의사결정 로그마다 당시 적용한 정책 세대 번호를 찍어 두면 어느 라우터의 낡은 시야가 문제를 일으켰는지 단번에 잡아낼 수 있다. 모든 라우터에 정책 전파가 완료되기 전에는 절대 다음 롤아웃 단계로 넘어가지 않으며, 가장 뒤처진 라우터의 정책 나이가 허용 한도를 넘으면 즉시 제어 평면 이상으로 간주하고 배포를 멈춘다.
 
-Rollback 뒤에는 성능 회복뿐 아니라 new residue 감소를 본다. `new_admission=0`인데 new request incarnation이 생기면 fencing 실패다. New handle count가 줄지 않으면 drain 또는 completion owner가 사라졌다. New descriptor acceptance가 0이 아니면 consumer revoke 전파가 실패했다. Old lane SLO가 회복되어도 이 세 조건이 남아 있으면 rollback은 트래픽 우회일 뿐 배포 종료가 아니다.
+롤백을 단행한 뒤에는 서비스 속도가 회복된 것만 보지 말고 **신세대 잔여물이 깨끗이 줄어드는지**를 끝까지 지켜본다. `신세대 진입(new_admission) = 0`으로 잠갔는데도 신세대 요청 실행 번호가 새로 태어난다면 차단막 실패다. 신세대 작업 손잡이 개수가 줄어들지 않고 멈춰 있다면 비우기 절차나 완료 판정 주체가 증발한 것이다. 신세대 기술서 수락 건수가 0으로 떨어지지 않는다면 수신 측의 폐기 전파가 막힌 것이다. 구세대 차선의 지연 시간이 아무리 정상으로 돌아왔더라도 이 세 가지 꼬리가 남아 있다면 그것은 임시 트래픽 우회일 뿐 롤백 완료가 아니다.
 
-## 65.8 drain은 삭제가 아니라 닫힘의 증명이다
+## 65.8 잔여 작업 비우기(drain)는 삭제가 아니라 닫힘의 증명이다
 
-### 65.8.1 새 admission부터 막는다
+### 65.8.1 새로운 진입 관문부터 먼저 닫는다
 
 ```mermaid
 flowchart TD
-  A[DRAINING] --> B[새 외부 admission 차단]
-  B --> C[새 handoff 차단]
-  C --> D[P compute 정리]
-  D --> E[transfer terminal 또는 격리]
-  E --> F[D commit과 active decode 정리]
-  F --> G[residue reconcile]
-  G --> H[descriptor와 registration 회수]
-  H --> I[membership 제거]
+  A["비우기 시작(DRAINING)"] --> B["새 외부 요청 진입 차단"]
+  B --> C["새 KV 인수인계 배정 차단"]
+  C --> D["진행 중인 P 연산 마무리"]
+  D --> E["전송 종료 확인 또는 안전 격리"]
+  E --> F["D 반영 확정 및 진행 중 디코드 마무리"]
+  F --> G["잔여물 원장 대조(reconcile)"]
+  G --> H["기술서 폐기 및 메모리 등록 해제"]
+  H --> I["소속 명단에서 최종 제거"]
 ```
 
-Registry 제거는 첫 단계가 아니라 뒤쪽 단계다. P가 이미 받은 destination descriptor와 진행 중 전송은 endpoint 목록 삭제로 사라지지 않는다.
+위 순서도가 보여 주듯 소속 명단(등록소)에서 워커 이름을 최종 삭제하는 일은 첫 단계가 아니라 **맨 마지막 단계**다. 이미 P 워커 손에 넘어간 목적지 기술서와 한창 선로를 달리고 있는 전송 작업은 전화번호부에서 이름을 지운다고 해서 저절로 멈추지 않기 때문이다.
 
-### 65.8.2 drain ledger를 읽는다
+### 65.8.2 비우기 원장을 한 줄씩 읽는다
 
-Worker별로 `p_compute_active`, `handoff_ready`, `transfer_inflight`, `transfer_unknown`, `d_committed_waiting`, `active_decode`, `registered_ranges`, `live_descriptors`, cache lease를 센다. 모두 무조건 0이어야 하는 것은 아니다. 재사용 registration이나 장기 cache처럼 기대 steady-state가 다르므로 owner별 terminal 조건을 적는다.
+철수 중인 워커마다 `진행 중 P 연산(p_compute_active)`, `인수인계 준비 완료(handoff_ready)`, `전송 진행 중(transfer_inflight)`, `전송 결과 미확인(transfer_unknown)`, `D 확정 후 실행 대기(d_committed_waiting)`, `진행 중 디코드(active_decode)`, `등록된 메모리 구간(registered_ranges)`, `살아 있는 기술서(live_descriptors)`, 그리고 캐시 대여권을 하나씩 센다. 물론 이 모든 항목이 무조건 숫자 0이 되어야만 정상인 것은 아니다. 워커 수명 내내 재사용하는 메모리 등록이나 장기 캐시처럼 평소 유지되는 정상 기준선이 항목마다 다르므로 각 책임 주체별 종료 조건을 명확히 적어 둔다.
 
-### 65.8.3 deadline 뒤 선택
+### 65.8.3 마감 시한이 지났을 때의 세 갈래 선택
 
-정상적인 긴 decode이고 여유가 있으면 기다린다. Client-visible commit이 없고 이전 attempt를 fence할 수 있으면 재계산한다. Outcome을 증명하지 못하면 실패시키거나 quarantine한다. “timeout이면 retry”는 중복 token, 이중 slot 소유와 use-after-deregister를 만들 수 있다.
+철수 마감 시한이 다가올 때는 작업 상태에 따라 처분을 가른다. 정상적으로 길게 이어지는 디코드이고 시간 여유가 남았다면 끝날 때까지 **기다린다(wait)**. 아직 고객 화면에 단 한 글자도 확정되어 나가지 않았고 이전 시도에 확실히 차단막을 칠 수 있다면 다른 건강한 워커에서 **재계산한다(recompute)**. 성공인지 실패인지 결말을 끝내 증명할 수 없다면 명시적으로 **실패 처리하거나 격리 보관한다(fail or quarantine)**. 아무 생각 없이 “시간 초과 나면 무조건 재시도”라는 규칙을 걸면 중복 토큰 발송과 이중 슬롯 점유, 해제된 메모리 뒤늦은 덮어쓰기(use-after-deregister)라는 3중 재앙을 부른다.
 
-Drain을 시작한 decode-07에서 `active_decode=5`가 줄어드는 동안 `transfer_inflight=2`가 그대로라면 단순히 기다릴 일이 아니다. 두 handle의 deadline, transport progress, destination generation을 조회한다. Progress가 있고 deadline 안이면 기다릴 수 있지만, completion owner가 사라졌다면 quarantine으로 보내야 한다. 숫자가 0이 되는 것보다 각 항목이 왜 줄거나 남는지 설명되는 것이 중요하다.
+실제 비우기에 들어간 `decode-07` 워커에서 `진행 중 디코드 = 5`가 4, 3, 2로 순조롭게 줄어드는 동안 `전송 진행 중 = 2`가 미동도 하지 않고 멈춰 있다고 해 보자. 이때 팔짱 끼고 숫자만 바라볼 일이 아니다. 멈춰 있는 두 손잡이의 마감 시한과 실제 바이트 이동 진척도, 목적지 세대 번호를 즉시 조회한다. 바이트가 꾸준히 들어오고 있고 마감 시한 안쪽이라면 조금 더 기다려 줄 수 있지만, 완료를 판정해 줄 주체가 이미 사라졌다면 지체 없이 격리 보관소로 넘겨야 한다. 숫자가 0으로 떨어지는 결과 자체보다 각 숫자가 왜 줄어들거나 왜 남았는지 인과가 설명되는 것이 핵심이다.
 
-Failure injection은 제거 순서를 일부러 뒤집는다. Membership을 먼저 삭제하고 descriptor revoke를 늦춘다. 기대 결과는 routing generation fence가 이미 새 선택을 막고, 기존 handle ledger가 여전히 조회 가능해 안전하게 종료되는 것이다. Ledger 자체가 membership과 함께 사라진다면 runbook은 outcome을 판정할 근거를 잃는다. 또 registration 해제를 active transfer 앞에 실행해 구현이 이를 거부하는지 확인한다. 조용히 성공하면 use-after-deregister 가능성을 별도로 조사해야 한다.
+장애 주입 실험에서는 일부러 이 철수 순서를 거꾸로 뒤집어 본다. 소속 명단부터 먼저 지워 버리고 기술서 폐기를 늦추어 본다. 잘 짜인 시스템이라면 라우팅 세대 차단막이 이미 신규 배정을 막아 주고, 기존 손잡이 원장은 명단 삭제 뒤에도 여전히 살아 있어 안전하게 결말을 판정할 수 있어야 한다. 만약 소속 명단을 지우는 순간 진행 중이던 손잡이 원장까지 함께 증발해 버린다면 운영 매뉴얼은 결말을 판정할 눈을 잃는다. 또한 전송이 한창 살아 있는 도중에 일부러 메모리 등록 해제를 먼저 호출해 구현체가 이를 단호히 거부하는지도 시험한다. 아무 경고 없이 조용히 해제에 성공해 버린다면 해제 후 메모리 오염 위험을 별도로 정밀 조사해야 한다.
 
-Deadline 정책도 workload에 따라 갈린다. 이미 여러 token이 client에 전달된 streaming request는 다른 D에서 처음부터 재계산해 이어 붙일 수 없다. 반면 client commit 전의 prefill은 compatible lane에서 recompute할 수 있다. 따라서 drain report에는 단순 timeout 수가 아니라 `waited`, `recomputed`, `failed`, `quarantined`와 그 결정 근거가 남아야 한다. 모든 old in-flight가 이 네 terminal bucket 중 하나에 들어갈 때 다음 회수 단계로 간다.
+마감 시한 뒤의 처분 역시 요청의 성격에 따라 갈린다. 이미 고객 화면에 수십 글자가 실시간 스트리밍으로 찍힌 요청은 다른 D 워커로 옮겨 처음부터 다시 계산해 자연스럽게 이어 붙일 수 없다. 반면 아직 고객에게 아무것도 나가지 않은 프리필 단계 요청은 호환되는 옆 차선에서 얼마든지 깨끗하게 재계산할 수 있다. 따라서 비우기 완료 보고서에는 뭉뚱그린 타임아웃 건수 대신 `대기 완주(waited)`, `재계산 전환(recomputed)`, `명시적 실패(failed)`, `격리 보관(quarantined)` 네 바구니의 건수와 결정 근거가 남아야 한다. 철수 이전에 들어왔던 모든 진행 중 작업이 이 네 가지 종료 바구니 가운데 하나에 빠짐없이 안착했을 때 비로소 다음 자원 회수 단계로 넘어간다.
 
-Drain ledger는 순간 snapshot보다 transition journal로 남긴다. `active_decode`가 5에서 4로 줄었을 때 어느 request가 client terminal이 되었고 어느 slot과 cache reference가 반환됐는지 연결한다. Aggregate만 줄고 identity가 맞지 않으면 다른 신규 요청이 들어와 숫자가 우연히 유지되거나, count는 0인데 orphan object가 남는 일을 놓친다. 모든 request를 장기 metric으로 남길 필요는 없지만 drain 기간의 bounded ledger는 정확성이 우선이다.
+비우기 원장은 한순간의 사진(snapshot)보다 상태 변화 일지(transition journal)로 남기는 편이 훨씬 정확하다. `진행 중 디코드`가 5에서 4로 한 건 줄어들었을 때 정확히 어느 요청이 고객 응답을 마쳤고 어느 슬롯과 캐시 참조가 반납되었는지를 짝지어 기록한다. 총합 숫자만 줄어들고 개별 신원이 맞물리지 않으면, 한쪽에서 작업 하나가 끝나는 동시에 차단막이 뚫려 새 요청 하나가 흘러 들어와 숫자가 우연히 유지되거나 건수는 0인데 주인 없는 고아 객체(orphan object)가 남는 사고를 놓치게 된다. 평시 모든 요청을 영구 지표로 남길 필요는 없지만, 워커를 비우는 짧은 기간 동안의 제한된 원장만큼은 타협 없는 정확성이 최우선이다.
 
-P worker drain도 D와 다르다. P compute가 끝나지 않은 요청은 compatible P에서 재계산할 수 있지만, 이미 생성한 KV를 handoff-ready로 보유한 요청은 destination과 credit 의무가 있다. P process를 먼저 죽이면 D reserved slot과 metadata만 남을 수 있다. 따라서 P drain은 새 prompt admission 차단, active compute 종료 또는 취소, handoff-ready 해결, source KV release 순으로 닫는다. D drain은 destination reservation 차단, committed waiting과 active decode 종료, slot·registration 회수에 초점을 둔다.
+P 워커를 비우는 절차는 D 워커와 결이 또 다르다. 아직 P 연산이 끝나지 않은 요청은 호환되는 다른 P 워커에서 다시 계산하면 그만이지만, 이미 연산을 마쳐 출발지 메모리에 `인수인계 준비 완료` 상태로 KV 캐시를 안고 있는 요청에는 목적지 예약과 여유분 정산 의무가 매달려 있다. 이때 P 프로세스를 먼저 꺼 버리면 맞은편 D 워커에는 영영 오지 않을 데이터를 기다리는 예약 슬롯과 메타데이터만 덩그러니 남는다. 따라서 **P 워커 비우기는 새 프롬프트 진입 차단 → 진행 중 연산 완료 또는 취소 → 인수인계 대기 물량 해결 → 출발지 KV 메모리 해제** 순으로 닫는다. 반면 **D 워커 비우기는 신규 목적지 예약 차단 → 확정 후 대기 및 활성 디코드 종료 → 슬롯 및 메모리 등록 회수**에 초점을 맞춘다.
 
-Router drain은 더욱 조심스럽다. Stateless proxy처럼 보여도 streaming connection, request incarnation과 commit authority가 process-local할 수 있다. vLLM demo의 proxy lifecycle을 읽을 때 production router가 동일하다고 가정하지 말고 실제 상태 저장 위치를 확인한다. Router restart failure injection에서 client connection이 끊긴 뒤 backend request가 계속되는지, 새 router가 outcome lookup 없이 retry하는지 본다. Backend가 계속되는데 retry도 시작되면 이중 실행을 fence할 durable identity가 필요하다.
+라우터를 비우고 교체하는 일은 한층 더 조심스럽다. 겉보기에는 상태를 안 가지는 가벼운 중계기(stateless proxy)처럼 보여도, 실제로는 실시간 스트리밍 연결과 요청 실행 번호, 고객 출력 확정 권한이 해당 라우터 프로세스 메모리에만 들어 있을 수 있다. 오픈소스 데모의 프록시 코드를 읽을 때도 우리 운영 라우터가 똑같을 것이라 속단하지 말고 실제 상태 저장 위치를 확인해야 한다. 라우터 재시작 장애 주입 실험에서는 고객 연결이 끊긴 뒤에도 뒤편 P·D 워커 작업이 계속 도는지, 새로 뜬 라우터가 이전 결말 조회도 없이 무조건 재시도를 쏘는지 확인한다. 뒤편에서는 옛 작업이 계속 도는데 새 라우터가 재시도까지 출발시키면 이중 실행을 막아 줄 영속적 식별자 원장이 반드시 필요하다.
 
-Deadline이 가까워질 때 운영자는 residue를 없애기 위해 무리하게 cancel하고 싶어진다. 그러나 cleanup 속도가 correctness보다 앞서면 안 된다. Transport가 cancel acknowledgement를 제공하지 않는 경우 handle memory를 즉시 재사용하지 않고 quarantine pool로 옮긴다. Quarantine은 공짜가 아니므로 bytes, count, oldest age에 상한을 두고 넘으면 해당 path admission을 닫는다. 이것이 unknown outcome을 숨기지 않으면서 서비스 전체를 보호하는 방법이다.
+종료 마감 초침이 째깍째깍 다가오면 운영자는 눈앞의 잔여물 숫자를 빨리 0으로 만들고 싶어 무리한 강제 취소를 누르고 싶은 유혹에 빠진다. 하지만 청소 속도가 정답 무결성보다 앞서서는 절대 안 된다. 하부 전송 계층이 확실한 취소 완료 확인(cancel ACK)을 지원하지 않는다면, 의심스러운 손잡이가 가리키던 메모리를 즉시 새 요청에 재사용하지 않고 **격리 보관 풀(quarantine pool)**로 따로 떼어 옮긴다. 물론 격리 보관도 공짜 메모리가 아니므로 바이트 총량과 개수, 최장 보관 나이에 상한선을 걸어 두고 한도를 넘으면 해당 경로의 신규 진입을 닫는다. 이것이 확인되지 않은 결말을 눈가림으로 숨기지 않으면서도 클러스터 전체의 안전을 지키는 정공법이다.
 
-Drain 완료의 falsifier는 제거된 worker를 가리키는 새 routing decision, revoke 뒤 수락된 descriptor, terminal request가 참조하는 live slot, 해제 range를 대상으로 한 늦은 completion이다. 각각 router, metadata consumer, request owner, transport owner의 실패를 가리킨다. “Pod가 없어졌다”는 이 네 반증 가운데 아무것도 검사하지 않는다.
+비우기 완료를 깨뜨리는 네 가지 명백한 반증 신호를 기억하자. 이미 철수한 워커를 가리키는 새로운 라우팅 결정, 폐기 선언 뒤에 수락된 기술서, 종료된 요청이 여전히 붙들고 있는 활성 슬롯, 그리고 등록 해제된 주소 구간으로 뒤늦게 날아든 전송 완료 보고다. 이 네 가지는 각각 라우터, 메타데이터 수신부, 요청 관리 주체, 전송 관리 주체의 계약 위반을 정확히 가리킨다. 단순히 “쿠버네티스에서 파드가 사라졌다”는 사실은 이 네 가지 위험 가운데 단 하나도 검사해 주지 못한다.
 
-## 65.9 부분 실패를 stage와 residue로 진단한다
+## 65.9 부분 실패를 단계와 잔여물로 진단한다
 
-### 65.9.1 실패 행렬
+### 65.9.1 단계별 실패 행렬
 
-Discovery/role mismatch는 pair admission을 막고 stale registry를 교정한다. Model/layout mismatch는 transfer 전에 닫고 예약 slot과 descriptor를 회수한다. Destination not ready는 P handoff credit을 막는다. Partial 또는 unknown transfer는 path breaker를 열고 handle을 terminal 또는 quarantine한다. D crash after commit은 client-visible commit 여부를 먼저 찾는다. Router crash는 request incarnation을 reconcile해 duplicate attempt를 막는다.
+어느 단계에서 고장이 났느냐에 따라 첫 대응이 달라진다. 주소 탐색이나 역할 불일치가 감지되면 즉시 해당 짝의 진입을 닫고 낡은 등록소 명단을 고친다. 모델이나 메모리 배치 불일치는 바이트가 단 1바이트라도 움직이기 전에 막아 세우고 예약된 슬롯과 기술서를 회수한다. 목적지 준비 미완료는 P 워커의 인수인계 여유분 발급을 멈추어 막는다. 전송이 절반만 갔거나 결말을 알 수 없는 상태라면 해당 물리 경로의 회로 차단기(breaker)를 열어 길을 끊고 작업 손잡이를 종료하거나 격리 보관한다. D 워커가 반영 확정 직후 비정상 종료했다면 고객 화면으로 이미 나간 글자가 있는지부터 먼저 조회한다. 라우터가 죽었다 살아났다면 요청 실행 번호를 대조해 중복 시도가 나가지 않게 막는다.
 
-### 65.9.2 heartbeat는 죽음의 증거가 아니다
+### 65.9.2 박동 확인 두절은 곧바로 사망 증명이 아니다
 
-Heartbeat 실패는 network partition이나 event-loop stall일 수도 있다. 그러나 신규 admission을 막을 충분한 suspicion은 된다. Admission fencing과 resource reclamation을 분리한다. Timeout 직후 registration을 해제하면 data plane의 DMA가 아직 진행 중일 수 있다.
+주기적인 박동 확인(heartbeat) 신호가 끊겼다고 해서 그 워커가 반드시 죽었다고 단정할 수는 없다. 일시적인 제어망 단절(network partition)이거나 이벤트 루프가 잠깐 버벅거린 것일 수도 있다. 물론 박동이 끊겼다는 사실만으로도 **신규 요청 진입에 차단막을 칠 충분한 의심 근거**는 된다. 그러나 **신규 진입 차단**과 **기존 메모리 자원 강제 회수**는 철저히 분리해야 한다. 박동 타임아웃이 났다는 이유만으로 그 자리에서 즉시 메모리 등록을 해제해 버리면, 데이터 평면 선로 위에서 아직 멀쩡히 달리고 있던 직접 메모리 접근(DMA) 전송이 주인 잃은 메모리를 들이받는 대형 사고가 터진다.
 
-### 65.9.3 breaker 범위를 failure domain에 맞춘다
+### 65.9.3 회로 차단기의 범위를 실제 고장 반경에 맞춘다
 
-Worker, P-D pair, connector path/NIC, protocol generation, 전체 P/D lane breaker는 범위가 다르다. 한 NIC 오류로 전체 D를 닫으면 가용성을 잃고, worker breaker만 두면 잘못된 generation이 다른 worker로 확산될 수 있다. Breaker key는 관측된 실패 domain과 맞아야 한다.
+회로 차단기(circuit breaker)는 어디에 거느냐에 따라 고장 피해 반경(blast radius)이 천지 차이로 달라진다. 개별 워커 차단기, 특정 P–D 짝 차단기, 연결기 경로 및 네트워크 카드(NIC) 차단기, 프로토콜 세대 차단기, 그리고 P/D 분리 차선 전체 차단기는 보호 범위가 저마다 다르다. 네트워크 카드 한 장이 말썽을 부렸다고 전체 D 워커 군을 다 닫아 버리면 멀쩡한 가용성까지 날려 버리는 과잉 대응이고, 반대로 잘못된 새 프로토콜 세대가 퍼지고 있는데 고장 난 워커 한 대씩만 찔끔찔끔 차단하면 똑같은 오류가 옆 워커로 계속 번진다. 차단기의 열쇠(key)는 관측된 실제 장애 도메인의 크기와 정확히 맞물려야 한다.
 
-DG65 사고에서 heartbeat가 세 번 누락되자 router는 decode-07 breaker를 열었다. 이 조치는 신규 선택을 막는 데는 맞지만 process 사망을 증명하지 않는다. 실제 원인이 control-plane packet loss라면 data-plane transfer와 decode는 계속될 수 있다. 따라서 breaker event 뒤 즉시 GPU memory를 회수하지 않고, worker-local progress와 transport completion, lease generation을 추가로 확인한다.
+`DG65` 사고 당시 박동 신호가 세 번 연속 빠지자 라우터는 `decode-07` 워커 차단기를 열어 신규 배정을 끊었다. 새로운 요청을 막은 이 초동 조치 자체는 옳았지만, 그것이 프로세스 사망 증명은 아니었다. 만약 실제 원인이 제어망 스위치의 패킷 유실이었다면 뒤편 데이터 선로의 KV 전송과 디코드 연산은 아무렇지도 않게 계속 돌아가고 있을 수 있다. 따라서 차단기가 열린 직후 다짜고짜 GPU 메모리를 회수하려 들지 말고, 워커 내부 진행 계수기와 전송 완료 여부, 대여권 세대 번호를 한 번 더 확인해야 한다.
 
-Stage별 incident branch는 관측 순서를 바꾼다. Model/layout mismatch라면 bytes가 움직이기 전에 막혀야 하므로 transfer handle 존재 자체가 반증이다. Partial transfer라면 source와 destination의 bytes·completion view가 다를 수 있으므로 request 재시도보다 handle fencing이 먼저다. D crash after commit이라면 P compute 로그보다 client-visible output ledger가 중요하다. Router crash라면 새 router가 동일 logical request에 두 commit 권한을 발급했는지가 핵심이다.
+장애가 터진 단계에 따라 조사하는 눈의 순서도 달라진다. 모델·배치 불일치 사고라면 애초에 데이터가 출발조차 하지 말았어야 하므로 전송 손잡이가 단 하나라도 만들어졌다면 그 자체가 사전 방어 실패의 증거다. 부분 전송 사고라면 보내는 쪽과 받는 쪽이 알고 있는 전송 바이트와 완료 상태가 서로 다를 수 있으므로 섣부른 요청 재시도보다 손잡이 차단막 설치가 먼저다. 반영 확정 직후 D 워커가 뻗은 사고라면 P 연산 로그를 뒤질 것이 아니라 고객에게 나간 출력 원장을 먼저 펼쳐야 하고, 라우터 충돌 사고라면 새로 뜬 라우터가 하나의 논리적 요청에 두 개의 출력 확정 권한을 중복 발급하지 않았는지가 핵심이다.
 
-Pair breaker도 실험한다. 특정 P-D 경로에만 packet loss를 주입했을 때 해당 pair 또는 path가 제외되고 다른 healthy path는 남아야 한다. 전체 lane이 닫히면 failure domain보다 breaker 범위가 넓다. 반대로 동일한 잘못된 protocol generation의 여러 worker가 차례로 선택되면 범위가 좁다. 기대 상태와 실제 exclusion set의 차이는 routing 정책 오류를 구체적으로 보여 준다.
+특정 짝 차단기도 실전처럼 시험해 본다. 특정 P–D 연결 선로 하나에만 인위적으로 패킷 유실을 일으켰을 때 정확히 그 짝이나 그 물리 경로만 후보에서 빠지고 나머지 건강한 경로들은 평소처럼 살아남아야 한다. 만약 분리 서빙 차선 전체가 통째로 문을 닫는다면 장애 범위보다 차단기 그물이 너무 넓은 것이고, 반대로 똑같이 고장 난 프로토콜 세대의 워커들이 돌아가며 하나씩 선택되어 연쇄 실패를 낸다면 차단기 그물이 너무 좁은 것이다. 기대했던 격리 범위와 실제 제외된 목록의 차이가 라우팅 정책의 허점을 그대로 비추어 준다.
 
-장애 triage의 첫 질문을 “어느 service가 죽었는가?”에서 “마지막으로 확정된 상태 전이는 무엇인가?”로 바꾼다. Req-8421의 P compute 완료가 확정됐고 transfer submit만 보인다면 bytes가 전혀 가지 않았는지 일부 갔는지 알 수 없다. D commit이 확정됐지만 client output 기록이 없다면 decode 결과가 외부로 나갔는지가 미정이다. 같은 timeout도 이 위치에 따라 재계산, outcome lookup, 격리 중 다른 행동을 요구한다.
+장애 분류(triage) 현장에서 던지는 첫 질문도 “어느 서버가 죽었는가?”에서 **“양쪽이 마지막으로 합의해 확정한 상태 전이는 무엇인가?”**로 바꾸어야 한다. `req-8421` 요청에서 P 연산 완료는 확정되었는데 전송 제출 기록만 달랑 보인다면 데이터가 1바이트도 안 갔는지 절반쯤 갔는지 알 수 없다. D 반영 확정은 찍혔는데 고객 출력 기록이 비어 있다면 첫 글자가 밖으로 나갔는지 아닌지가 미정이다. 똑같은 시간 초과 경보라도 이 마지막 확정 위치가 어디냐에 따라 즉시 재계산, 기존 결과 재조회, 안전 격리 가운데 전혀 다른 처방을 내려야 한다.
 
-시간축은 router, P, connector, D clock 차이를 포함한다. 단순 timestamp 정렬만 믿으면 D commit이 transfer completion보다 먼저 보일 수 있다. Trace span parentage, monotonic local sequence, request incarnation과 handle generation을 이용해 partial order를 만든다. Clock skew가 bound를 넘으면 정확한 선후를 주장하지 않고 `concurrent/unknown`으로 남긴다. 허위로 완전한 timeline을 만드는 것보다 불확실성을 표시하는 편이 안전하다.
+시간표를 맞출 때는 라우터, P 워커, 연결기, D 워커 네 시계의 미세한 시차를 감안해야 한다. 각자 찍은 벽시계 타임스탬프만 일렬로 줄 세워 믿으면 D 반영 확정이 전송 완료보다 2ms 먼저 일어난 것처럼 보이는 착시가 생긴다. 추적 스팬의 부모·자식 관계와 프로세스 내부 단조 증가 순번, 요청 실행 번호, 손잡이 세대 번호를 엮어 인과적 부분 순서(partial order)를 세운다. 시계 오차가 허용 범위를 넘어 정확한 선후를 가릴 수 없을 때는 억지로 그럴듯한 소설 시간표를 꾸며 내는 대신 정직하게 `동시 또는 선후 미상(concurrent/unknown)`으로 남겨 두는 편이 훨씬 안전하다.
 
-Discovery mismatch 사고를 보자. Decode worker가 잘못 P role로 등록되면 router는 prompt를 보낼 수 있다. Compatible model이라 초기 RPC는 성공할 수도 있어 단순 health check가 놓친다. 기대되는 방어는 registry record의 role과 worker introspection 결과, DG65 manifest의 intended role을 세 방향으로 비교하는 것이다. 하나라도 다르면 pair admission을 열지 않는다. 수정 뒤에는 stale registry generation이 모든 router view에서 사라졌는지 확인한다.
+역할 등록이 꼬인 탐색 불일치 사고를 살펴보자. 디코드 워커가 설정 실수로 P(프리필) 역할 이름표를 달고 등록소에 올라가면 라우터는 그 워커로 프롬프트 연산 요청을 쏠 수 있다. 공교롭게도 모델 가중치는 똑같아서 초기 통신 연결은 통과해 버릴 수 있으므로 단순 생존 확인 프로브는 이를 잡아내지 못한다. 든든한 방어선은 등록소 명단의 역할, 워커가 스스로 밝힌 내부 자기소개(introspection) 역할, 그리고 `DG65` 배포 명세서에 적힌 원래 의도 역할을 **삼각 대조**하는 것이다. 셋 중 하나라도 어긋나면 짝 진입 관문을 절대 열지 않으며, 오류를 바로잡은 뒤에는 모든 라우터의 시야에서 낡은 등록소 세대가 깨끗이 사라졌는지 확인한다.
 
-Layout mismatch에서는 transfer를 아예 시작하지 않아야 한다. Descriptor publish 전 compatibility gate가 막고, 예약된 destination slot이 있다면 회수한다. `layout_mismatch`와 함께 nonzero transferred bytes가 관측되면 detection이 너무 늦다. 이 반증은 error message가 친절한지보다 중요하다. 잘못된 KV가 consumer에 도달한 뒤 검출하면 memory bandwidth와 slot을 낭비할 뿐 아니라 validation이 불완전한 path에서는 오답으로 이어진다.
+메모리 배치 불일치에서는 전송 작업 자체가 아예 출발하지 않아야 정상이다. 기술서를 외부에 게시하기 전에 호환성 관문이 먼저 가로막고, 혹시 미리 잡아 둔 목적지 슬롯이 있다면 즉시 반납한다. 만약 로그에 `배치 불일치(layout_mismatch)` 오류와 함께 0보다 큰 전송 바이트가 나란히 찍혔다면 탐지 시점이 너무 늦은 것이다. 이 반증 신호는 오류 안내 문구가 얼마나 친절한지보다 백배 더 중요하다. 어긋난 KV 데이터가 소비자 메모리에 도착한 뒤에야 뒤늦게 알아차리면 선로 대역폭과 슬롯을 헛되이 낭비할 뿐 아니라 검증이 헐거운 경로에서는 곧바로 조용한 오답으로 이어진다.
 
-Partial transfer에서는 retry 범위를 구분한다. Transport operation만 idempotent하게 재개할 수 있는지, 전체 KV를 새 slot에 다시 보낼지, prompt부터 재계산할지 connector 계약에 따라 다르다. 목적지 partial bytes를 valid KV로 노출하지 않는 fencing bit 또는 commit marker가 필요하다. Completion이 없는데 D가 decode를 시작하는 failure injection은 즉시 correctness falsifier다. 반대로 transfer 성공 뒤 commit acknowledgement만 잃었다면 무조건 재전송하기보다 D outcome lookup이 우선이다.
+전송이 도중에 끊긴 부분 전송 사고에서는 재시도의 단위를 분명히 가른다. 밑단 전송 작업만 멱등성 있게 이어서 재개할 수 있는지, KV 전체를 새로운 목적지 슬롯에 처음부터 다시 쏘아야 하는지, 아니면 아예 프롬프트 연산부터 다시 돌려야 하는지는 연결기 계약마다 다르다. 무엇보다 목적지에 절반만 들어오다 만 바이트 조각이 유효한 KV 캐시로 노출되지 않도록 막는 차단 비트나 확정 표식이 필수다. 전송 완료 신호도 없는데 D 워커가 덜컥 디코드를 시작하는 장애 주입 실험 결과가 나온다면 즉시 무결성 불합격이다. 거꾸로 실제 데이터 전송은 완벽히 끝났는데 완료 확인 응답(ACK)만 중간에 유실된 경우라면 덮어놓고 대용량 데이터를 재전송하기보다 D 워커 쪽 도착 상태를 먼저 물어보는 편이 현명하다.
 
-D crash after commit 사건은 client stream을 중심으로 본다. First token이 router buffer에만 있었는지, socket에 write되었는지, client가 받았는지는 서로 다를 수 있다. Application protocol이 acknowledgement를 제공하지 않으면 일부 상태는 본질적으로 unknown이다. Runbook은 불가능한 exactly-once를 약속하지 않고, 중복 가능성과 재시도 조건을 API 계약에 드러낸다. 내부적으로는 한 logical request의 commit authority를 한 attempt에만 주어 통제 가능한 중복부터 막는다.
+반영 확정 직후 D 워커가 뻗은 사고는 오직 **고객 출력 스트림**을 중심에 놓고 판단한다. 생성된 첫 토큰이 라우터 내부 버퍼에만 머물렀는지, 운영체제 소켓으로 쓰였는지, 실제 고객 화면에 도착했는지는 서로 다를 수 있다. 상위 통신 프로토콜이 고객 수신 확인 응답을 주고받지 않는 구조라면 일부 경계 상태는 본질적으로 확인 불가(`unknown`)로 남을 수밖에 없다. 좋은 운영 매뉴얼은 물리적으로 불가능한 “100% 정확히 한 번 전달”을 거짓 약속하는 대신, 중복 발생 가능성과 안전한 재시도 조건을 API 이용 계약에 투명하게 밝힌다. 그리고 시스템 내부에서는 하나의 논리적 요청에 대해 오직 단 하나의 시도(attempt)에만 출력 확정 권한을 부여하여 우리가 통제할 수 있는 내부 중복부터 철저히 틀어막는다.
 
-Router crash에서는 durable state의 최소 범위를 결정해야 한다. 모든 token을 consensus storage에 쓸 필요는 없을 수 있지만 logical request, active attempt, selected P/D generation, client-visible commit 경계는 복구에 필요하다. 비용 때문에 이를 저장하지 않는다면 crash 시 어떤 요청을 fail시키고 어떤 요청만 retry할 수 있는지 명시한다. 상태가 없는데 안전한 투명 retry를 주장하는 것은 설계가 아니라 희망이다.
+라우터 프로세스가 비정상 종료되는 사고에 대비해서는 영속 저장소에 남겨야 할 최소 상태 범위를 미리 정해 두어야 한다. 쏟아지는 모든 생성 토큰을 일일이 합의 저장소에 적을 필요까지는 없더라도, 논리적 요청 ID와 현재 활성 시도 번호, 배정된 P·D 세대, 고객 출력 개시 여부는 복구의 핵심 열쇠가 된다. 만약 속도나 비용 때문에 이 최소 상태조차 저장하지 않기로 설계했다면, 라우터 충돌 시 어떤 상태의 요청은 깔끔히 실패로 닫고 어떤 상태만 자동 재시도할 수 있는지 명확히 선을 그어야 한다. 저장된 상태 증거도 없으면서 “감쪽같은 무중단 자동 재시도”를 외치는 것은 엔지니어링 설계가 아니라 막연한 희망 사항일 뿐이다.
 
-Incident commander는 failure domain을 좁힌 뒤 healthy lane을 보존한다. 한 pair가 실패했을 때 전체 P/D를 재시작하면 증거와 가용성을 동시에 잃는다. 먼저 해당 worker·pair·path·generation breaker를 선택하고, 다른 lane의 error와 queue가 독립적으로 안정적인지 본다. 실패가 공유 metadata나 protocol generation으로 확산되면 범위를 넓힌다. 이 단계적 격리는 “작게 시작하고 증거로 확대한다”는 원칙을 따른다.
+현장 장애 지휘관은 언제나 고장 반경을 최소한으로 좁힌 뒤 건강한 나머지 차선을 지키는 데 주력한다. 특정 P–D 짝 하나가 삐끗했다고 클러스터 전체의 P·D 워커를 일제히 재시작해 버리면 귀중한 현장 증거와 멀쩡한 서비스 가용성을 동시에 날려 버린다. 먼저 문제가 된 워커·짝·물리 경로·세대 차단기만 정밀하게 내리고, 이웃 차선의 오류율과 대기열이 흔들림 없이 안정적인지 지켜본다. 만약 공유 메타데이터나 공통 프로토콜 세대를 타고 장애가 옆으로 번지는 증거가 보일 때만 격리 범위를 한 단계씩 넓힌다. **“가장 좁은 격리로 시작해 증거에 따라서만 넓힌다”**는 원칙이 피해 반경을 최소화하는 지름길이다.
 
-### 65.9.4 residue를 닫아야 복구가 끝난다
+### 65.9.4 남겨진 잔여물을 모두 닫아야 비로소 복구가 끝난다
 
-**무엇이 남는가.**
+**장애가 지나간 자리에 무엇이 남는가.**
 
-P의 KV block, D의 예약 slot, 등록 memory range, publish descriptor, transfer handle, cache object·lease, request incarnation과 output buffer가 남을 수 있다. GPU bytes가 일정하다고 안전한 것도 아니다. 같은 용량 안에서 unreachable slot이 늘 수 있으므로 bytes, object count, age와 generation을 함께 본다.
+P 워커에 묶인 출발지 KV 블록, D 워커의 예약 슬롯, 등록된 메모리 구간, 외부에 게시된 기술서, 전송 손잡이, 캐시 객체와 대여권, 요청 실행 번호, 그리고 출력 버퍼가 찌꺼기처럼 남을 수 있다. 전체 GPU 메모리 사용량 그래프가 평평하게 일정하다고 해서 안심할 수도 없다. 똑같은 예약 용량 안에서 아무도 접근할 수 없는 죽은 슬롯 비중만 야금야금 늘어나고 있을 수 있으므로 바이트 총량과 객체 개수, 체류 나이, 세대 번호를 네 박자로 함께 들여다보아야 한다.
 
-**Stale generation fencing.**
+**낡은 세대 차단막(stale generation fencing).**
 
-Rollback 뒤 새 generation descriptor가 구 worker에서 받아들여져서는 안 된다. 먼저 admission을 닫고 generation을 revoke한다. Producer가 발급을 멈췄는지 확인하고, in-flight handle을 terminal 또는 quarantine한 뒤 consumer reference가 없을 때 descriptor와 registration을 해제한다.
+롤백을 마친 뒤에도 아까 신세대에서 발급했던 기술서를 구세대 워커가 덥석 받아들여서는 절대 안 된다. 먼저 신규 진입을 닫고 해당 세대 번호를 공식 폐기(revoke)한다. 생산자가 해당 세대 발급을 완전히 멈췄는지 확인하고, 선로 위를 달리던 손잡이들을 종료 또는 격리 보관으로 정리한 뒤, 이를 가리키는 소비자 참조가 0이 되었을 때 비로소 기술서와 메모리 등록을 최종 해제한다.
 
-**종료 조건.**
+**완전한 복구 종료 조건.**
 
-신규 요청이 안전한 generation으로만 가고, 이전 work가 terminal 또는 격리되며, old descriptor가 거부되고, residue가 bound 안이며, canary correctness·SLO·cleanup이 통과하고, rollback 경로가 남아 있어야 한다. “마지막 오류 뒤 10분”은 보조 신호일 뿐 상태 증명을 대신하지 않는다.
+새로 들어오는 요청이 오직 검증된 안전 세대로만 흐르고, 이전 세대 작업은 남김없이 종료 또는 격리되었으며, 낡은 기술서는 100% 거절되고, 잔여물 재고가 허용 한도 안으로 들어왔으며, 카나리아가 정답·지연 기준·뒷정리를 모두 통과하고, 다음 비상 대피로까지 온전히 확보되어 있어야 한다. “마지막 오류가 찍힌 뒤 10분 동안 조용함”이라는 시간 경과는 참고 신호일 뿐 이 상태 증명을 대신할 수 없다.
 
-Memory graph로 residue를 보면 단순 byte counter보다 원인이 선명하다. `req-8421 → h-77 → descriptor-31 → range-4 → slot-408`의 edge 가운데 request는 terminal인데 handle이 descriptor를 참조한다면 range를 해제할 수 없다. Handle은 terminal인데 descriptor lease가 남았다면 metadata cleanup 문제다. 모든 object에 generation과 owner, last-reference age가 있어야 이 그래프를 재구성할 수 있다.
+잔여물을 단순 바이트 합계 대신 **참조 연결 그래프**로 그려 보면 왜 메모리가 안 풀리는지 원인이 손금 보듯 선명해진다. 예컨대 `req-8421 → 손잡이 h-77 → 기술서 31 → 메모리 구간 4 → 슬롯 408`로 이어진 사슬에서 맨 앞의 요청은 이미 종료되었는데 중간의 `손잡이 h-77`이 여전히 `기술서 31`을 붙들고 있다면 `메모리 구간 4`를 해제할 수 없다. 손잡이까지 종료되었는데 기술서 대여권만 남았다면 메타데이터 뒷정리 버그다. 모든 자원 객체에 세대 번호와 책임 주체, 마지막 참조 나이가 적혀 있어야만 이 사슬을 역추적해 끊어진 고리를 찾아낼 수 있다.
 
-DG65-new rollback에서 old descriptor acceptance counter가 0인지 확인한다. 일부 D가 configuration propagation을 받지 못해 new descriptor를 계속 받아들이면 전체 error rate는 낮아도 fence는 실패한 것이다. 이때 모든 worker 재시작부터 하지 않는다. 어느 membership generation이 revoke를 놓쳤는지 찾고 해당 pair admission을 닫는다. 이미 수락된 handle은 outcome을 판정한 뒤 격리 또는 회수한다.
+`DG65-new` 롤백 현장에서는 옛 기술서 수락 계수기가 정확히 `0`인지 확인한다. 만약 일부 D 워커가 설정 전파를 제때 받지 못해 폐기된 신세대 기술서를 계속 받아 주고 있다면, 당장 전체 오류율이 낮아 보여도 세대 차단막은 뚫린 상태다. 이때도 다짜고짜 모든 워커를 재시작하지 않는다. 어느 소속 명단 세대가 폐기 알림을 놓쳤는지 짚어내어 해당 짝의 진입만 닫고, 이미 수락되어 버린 손잡이는 결말을 확인해 격리하거나 회수한다.
 
-Recovery termination failure injection은 일부러 하나의 stale lease를 남겨 둔 채 “복구 완료” 자동화를 실행한다. 기대 결과는 residue bound 또는 maximum age 조건이 종료를 막는 것이다. 반대로 allocator reserved bytes가 baseline보다 높다는 이유만으로 영원히 막혀도 설계가 잘못됐다. Reusable reserve와 unreachable allocation을 owner graph로 구분해야 한다. 종료 보고서는 각 old-generation population의 수, oldest age, terminal 또는 quarantine 근거를 포함한다.
+복구 종료 자동화 로직 자체도 장애 주입으로 검증한다. 일부러 낡은 대여권 하나를 안 치우고 남겨 둔 채 “복구 완료 판정기”를 돌려 본다. 제대로 된 판정기라면 잔여물 한도 초과나 최장 체류 나이 위반을 감지하고 완료 승인을 거부해야 한다. 반대로 메모리 할당기가 재사용을 위해 정상적으로 쥐고 있는 여유 풀(allocator reserve) 바이트가 초기 구동 직후보다 높다는 이유만으로 영원히 복구 미완료로 판정해도 곤란하다. 정상적인 재사용 예약 풀과 주인 잃고 방치된 누수 할당을 책임 주체 그래프로 똑똑히 가려내야 하며, 종료 보고서에는 각 구세대 집단의 남은 개수와 최장 나이, 종료·격리 근거를 함께 적는다.
 
-Residue inventory에는 기대 수명도 기록한다. Request object는 terminal 직후 사라질 수 있고, transfer handle은 completion 소비 뒤 사라져야 하며, registration은 worker lifetime 동안 재사용될 수 있고, cache object는 eviction policy까지 남을 수 있다. 서로 다른 수명을 모두 즉시 0으로 만들려 하면 정상 cache와 registration을 leak으로 오판한다. 반대로 process lifetime object라는 이유로 old generation reference를 무기한 허용해서도 안 된다.
+잔여물 재고표에는 자원 종류마다 **원래 기대되는 정상 수명**을 나란히 적어 둔다. 일회성 요청 객체는 응답 종료 직후 사라져야 하고, 전송 손잡이는 완료 신호가 소비된 직후 사라져야 하지만, 메모리 등록은 워커가 살아 있는 내내 재사용될 수 있고, 캐시 객체는 밀어내기 정책이 부를 때까지 머무는 것이 정상이다. 이처럼 수명이 제각각인 자원들을 일률적으로 즉시 0으로 만들려 들면 멀쩡한 캐시와 등록 풀까지 누수로 오판하게 된다. 그렇다고 “원래 프로세스 수명 내내 가는 객체”라는 핑계로 폐기된 옛 세대 참조가 무기한 남아 있는 것을 눈감아 주어서도 안 된다.
 
-소유권 graph를 만드는 실용적인 방법은 생성과 참조 변화를 event로 남기는 것이다. `slot_reserved(req, generation)`, `handle_submitted(slot, descriptor)`, `handle_terminal(status)`, `slot_released(reason)`처럼 bounded schema를 사용한다. 모든 pointer 접근을 기록할 필요는 없다. 회수 안전성을 판정하는 중요한 edge만 남긴다. Event가 유실될 수 있다면 periodic inventory snapshot과 대조해 gap을 찾는다.
+책임 주체 참조 그래프를 현장에서 가장 실용적으로 구축하는 방법은 자원의 탄생과 참조 변경 순간마다 가벼운 정형 사건을 남기는 것이다. `슬롯 예약됨(요청, 세대)`, `손잡이 제출됨(슬롯, 기술서)`, `손잡이 종료됨(상태)`, `슬롯 해제됨(사유)`처럼 가짓수가 제한된 스키마로 기록한다. 모든 메모리 포인터 접근을 매번 기록할 필요는 전혀 없으며, 회수 안전성을 가르는 결정적 연결선만 남기면 충분하다. 사건 로그가 간혹 유실될 가능성에 대비해 주기적인 전체 재고 스냅샷과 교차 대조해 빈틈을 메운다.
 
-DG65 rollback 후 GPU allocated bytes가 2GB 높게 남았다고 하자. 이를 곧바로 leak으로 부르지 않는다. Allocator reserve 1.5GB, reusable registration 400MB, owner 없는 slot 100MB로 나누면 마지막 100MB가 실제 residue 후보다. 반대로 bytes가 baseline이어도 descriptor가 해제된 주소를 가리키면 위험하다. Capacity metric과 referential integrity 검사는 서로 대신할 수 없다.
+숫자로 분해해 보자. `DG65` 롤백 직후 GPU 할당 메모리가 평소보다 2 GB 높게 남아 있다고 하자. 이를 보자마자 “2 GB 메모리 누수!”라고 외치지 않는다. 내역을 쪼개어 보니 메모리 할당기 재사용 풀 1.5 GB, 재사용 가능한 정상 등록 구간 400 MB, 그리고 주인 없는 슬롯이 100 MB라면 우리가 진짜로 추적해야 할 잔여물 용의자는 마지막 100 MB뿐이다. 거꾸로 전체 메모리 바이트 합계는 평소 기준선과 똑같은데 살아 있는 기술서 하나가 이미 해제된 주소를 가리키고 있다면 훨씬 치명적인 시한폭탄이다. 용량 총합 지표와 참조 무결성 검사는 서로를 대신할 수 없다.
 
-Generation fencing은 ABA 문제도 막아야 한다. 같은 virtual address나 slot number가 해제 뒤 새 request에 재사용될 수 있다. 주소와 slot ID만 비교하면 늦은 completion이 새 객체를 old 객체로 착각한다. Monotonically increasing incarnation 또는 충분히 강한 unique generation을 descriptor와 completion에 넣고 consumer가 함께 검사한다. `address equal`이 아니라 `address + allocation generation equal`이어야 같은 대상이다.
+세대 차단막은 컴퓨터 공학의 고전적인 **ABA 착시 문제**도 막아 내야 한다. 어떤 가상 메모리 주소나 슬롯 번호 A가 해제된 뒤 다른 구간 B를 거쳤다가 새로 들어온 요청에 똑같은 주소·슬롯 번호 A로 재사용될 수 있다. 이때 시작 주소와 슬롯 번호만 달랑 비교하면, 한참 늦게 도착한 옛 전송 완료 신호가 새 요청의 객체를 자기 옛 주인인 줄 착각하고 덮어쓴다. 따라서 단조 증가하는 실행 번호나 충분히 강력한 고유 세대 번호를 기술서와 완료 신호 양쪽에 심어 두고 소비자가 반드시 함께 대조해야 한다. 단순히 `주소 일치`가 아니라 **`주소 일치 + 할당 세대 번호 일치`**여야만 진짜 같은 대상이다.
 
-Quarantine은 실패를 해결한 척 숨기는 창고가 아니다. 들어간 reason, bytes, owner, oldest age, 재검사 시점과 최종 처분이 있어야 한다. Quarantine이 상한을 넘으면 신규 admission 또는 해당 connector path를 닫는다. 운영자가 강제 삭제를 선택한다면 transport가 더는 접근하지 않는다는 추가 증거와 영향 범위를 기록한다. 증거 없이 memory pressure를 이유로 재사용하면 rare corruption을 만든다.
+격리 보관소(quarantine)는 해결 못한 쓰레기를 안 보이게 쓸어 담아 두는 비밀 창고가 아니다. 격리된 사유와 바이트 크기, 책임 주체, 가장 오래된 항목 나이, 다음 재검사 시각, 최종 처분 계획이 명찰처럼 붙어 있어야 한다. 격리 보관 물량이 안전 상한선을 넘으면 신규 진입이나 해당 연결기 경로를 즉시 닫아 추가 유입을 막는다. 만약 메모리가 너무 급해 운영자가 격리 구역 강제 해제를 결단한다면, 하부 전송 장치가 더는 그 주소에 접근하지 않는다는 물리적 추가 증거와 예상 영향 범위를 반드시 문서로 남긴다. 증거도 없이 메모리 압박에 밀려 격리 슬롯을 재사용으로 풀면 한 달에 한 번 터지는 기괴한 데이터 오염 사고를 자초한다.
 
-Canary cleanup baseline은 정상적인 reserve와 cache를 고려해 정의한다. 동일한 canary를 여러 번 반복했을 때 live request와 handle은 매번 0으로 돌아오고, reusable pool은 일정 범위에 수렴해야 한다. 반복할수록 slot count나 descriptor age가 증가하면 누수 가능성이 있다. 한 번의 전후 snapshot보다 여러 cycle의 기울기가 유용하다. 이 검사는 rollout 전후뿐 아니라 connector option 변경 뒤에도 수행한다.
+카나리아 뒷정리 기준선 역시 정상 예약 풀과 캐시 동작을 감안해 잡는다. 똑같은 카나리아 요청 묶음을 열 번, 스무 번 반복해 흘려보냈을 때 활성 요청과 손잡이 개수는 매 회차 끝마다 어김없이 0으로 돌아오고, 재사용 풀 크기는 일정한 수평 대역 안에 수렴해야 한다. 회차를 거듭할수록 슬롯 개수나 기술서 나이가 계단처럼 조금씩 높아진다면 누수 신호다. 단 한 번의 전후 비교 사진보다 여러 주기에 걸친 기울기가 훨씬 정직한 증거를 주므로, 새 배포 전후는 물론 연결기 세부 옵션을 바꾼 뒤에도 이 반복 기울기 검사를 돌린다.
 
-복구 종료 보고서는 각 조건의 증거 링크를 가진다. Safe admission은 router policy generation과 sample decision으로, old work terminal은 ledger aggregate와 oldest record로, descriptor revoke는 consumer rejection test로, residue bound는 inventory diff로, canary는 correctness와 cleanup 결과로 증명한다. “담당자가 확인함”이라는 문장만으로 종료하지 않는다. 다음 교대자가 같은 자료로 결론을 재현할 수 있어야 한다.
+복구 종료 보고서의 모든 항목 뒤에는 클릭해 확인할 수 있는 증거 위치가 붙는다. 안전한 진입은 라우터 정책 세대와 표본 결정 기록으로, 구세대 작업 종료는 원장 집계와 최장기 기록으로, 기술서 폐기는 소비자 거절 시험 결과로, 잔여물 수렴은 재고 차분 표로, 카나리아는 정답·뒷정리 로그로 증명한다. “담당자 홍길동 확인 완료”라는 한 줄짜리 문장으로 사건을 덮지 않는다. 다음 근무 교대자가 똑같은 증거 자료만 읽고도 완전히 동일한 복구 완료 결론을 재현할 수 있어야 진짜 종료다.
 
-## 65.10 보안도 readiness의 일부다
+## 65.10 보안도 준비 상태의 일부다
 
-### 65.10.1 descriptor를 비밀처럼 다룬다
+### 65.10.1 메모리 기술서를 비밀 열쇠처럼 다룬다
 
-원격 메모리 descriptor나 object key는 구현에 따라 읽기·쓰기 capability가 된다. Log, metric label, trace baggage에 원문을 넣지 않는다. Worker identity와 role을 인증하고 descriptor를 tenant와 generation에 묶으며 stale capability를 revoke한다.
+원격 메모리 기술서(descriptor)나 저장소 객체 키는 하부 전송 구현 방식에 따라 곧바로 남의 서버 메모리를 읽고 쓸 수 있는 **만능 출입증(capability)**이 된다. 따라서 일반 텍스트 로그나 지표 라벨, 추적 부가 정보(baggage)에 기술서 원문을 절대 그대로 찍어서는 안 된다. 통신하는 워커의 신원과 역할을 먼저 상호 인증하고, 모든 기술서를 특정 고객사(tenant)와 배포 세대 번호에 단단히 묶어 두며, 철수하거나 교체된 세대의 낡은 출입증은 즉시 폐기한다.
 
-### 65.10.2 fail open이 correctness를 무너뜨린다
+### 65.10.2 모를 때 열어 두기(fail-open)가 무결성을 무너뜨린다
 
-Metadata server 장애 때 마지막 descriptor를 무기한 쓰면 교체된 worker의 오래된 주소에 접근할 수 있다. Stale 사용은 lease, generation, maximum age로 제한한다. Compatibility를 확인할 수 없을 때도 fail closed한다.
+메타데이터 서버에 일시적 장애가 났을 때 “일단 서비스는 살려야 하니 마지막으로 캐시해 둔 기술서를 무기한 계속 쓰자”는 식으로 문을 열어 두면(fail-open), 이미 다른 용도로 교체된 워커의 엉뚱한 메모리 주소에 데이터를 쏘아 넣는 참사가 난다. 캐시된 정보의 사용은 대여 기한(lease)과 세대 번호, 최대 허용 나이 안으로 엄격히 제한하며, 세대 호환성을 확인할 길이 막혔을 때는 주저 없이 문을 닫아 보호(fail-closed)한다.
 
-**Retry identity.**
+**재시도 식별자의 4단 분리.**
 
-내부 identity는 `tenant/deployment-generation/logical-request/attempt`를 구분한다. Retry 때 logical request는 유지하되 attempt를 바꾸고, router가 client-visible commit 권한을 하나에만 준다. 이전 attempt를 fence하지 않은 채 새 attempt를 열면 두 D가 동시에 token을 만들 수 있다.
+시스템 내부 식별자는 `고객사(tenant) / 배포 세대 / 논리적 요청 / 시도 번호(attempt)` 네 마디를 뚜렷이 구분한다. 재시도가 일어날 때는 논리적 요청 번호는 그대로 유지하되 시도 번호만 하나 올리고, 라우터는 고객 화면에 글자를 내보낼 출력 확정 권한을 오직 단 하나의 시도에만 부여한다. 앞선 시도에 차단막을 치지도 않은 채 새 시도를 성급히 열어 주면 두 대의 D 워커가 동시에 각자 만든 토큰을 한 고객 화면으로 쏟아 내는 일이 벌어진다.
 
-운영 편의를 위해 descriptor 원문을 debug log에 남기면 사고 분석은 쉬워 보인다. 그러나 그 값이 remote memory capability라면 log reader가 data-plane 권한을 얻게 된다. DG65에서는 로그에 descriptor digest와 generation만 남기고 원문은 접근 통제된 짧은 수명의 incident artifact로 분리한다. Metric label에는 worker와 bounded status만 두어 secret 노출과 cardinality 폭증을 함께 피한다.
+당장 장애 원인 찾기가 편하다는 이유로 디버그 로그에 기술서 원문을 평문으로 찍어 두면, 로그 열람 권한만 가진 사람이 실제 데이터 평면 메모리에 접근할 수 있는 출입증을 손에 쥐게 된다. `DG65` 운영 기준에서는 일반 로그에 기술서의 요약 해시값과 세대 번호만 남기고, 민감한 원문은 열람 권한이 엄격히 통제되고 수명이 짧은 별도 장애 조사 저장소로 격리한다. 지표 라벨에도 워커 역할과 제한된 상태 코드만 두어 비밀 유출과 시계열 폭증을 한꺼번에 예방한다.
 
-Network partition 실험에서는 metadata 갱신을 막고 cached descriptor가 언제 거부되는지 본다. 기대 결과는 lease와 maximum age 안에서만 사용되고 generation revoke 뒤에는 즉시 거부되는 것이다. Availability를 위해 무기한 fail open하면 교체된 worker의 재사용 주소로 쓸 수 있다. 반대로 짧은 control-plane hiccup마다 모든 active transfer를 죽이면 availability 경계가 지나치게 좁다. Security policy는 stale 사용의 조건과 owner를 명시해야 한다.
+제어망 단절 실험에서는 메타데이터 갱신 통로를 일부러 막아 놓고 캐시된 기술서가 정확히 언제 거절되는지 초시계로 확인한다. 올바른 동작은 약속된 대여 기한과 최대 나이 안에서만 제한적으로 허용되다가 세대 폐기 명령이 떨어지는 즉시 거절되는 것이다. 가용성을 높인다며 무기한 허용하면 재사용된 남의 메모리 주소를 침범하고, 반대로 0.1초짜리 제어망 딸꾹질마다 진행 중인 모든 데이터 전송을 즉사시키면 서비스가 너무 허약해진다. 보안 정책 문서에 낡은 캐시 허용 한도와 결정 책임 주체를 숫자로 못 박아야 하는 이유다.
 
-Tenant 격리는 request identity에서도 검증한다. 두 tenant가 같은 외부 request ID를 보내고 하나를 retry시켜도 내부 incarnation과 commit 권한이 충돌하지 않아야 한다. 이전 attempt의 늦은 token을 주입했을 때 router는 logical request와 attempt generation을 보고 폐기해야 한다. 잘못 수락되면 단순 중복 과금이 아니라 다른 tenant 또는 다른 대화의 출력이 섞일 수 있으므로 correctness와 security incident로 함께 분류한다.
+다중 고객사(tenant) 격리는 요청 식별자 충돌 시험으로도 검증한다. 서로 다른 두 고객사가 우연히 똑같은 외부 요청 ID 문자열을 보내고 그중 한쪽이 재시도를 일으키더라도, 시스템 내부 실행 번호와 출력 확정 권한은 절대 서로 엉키지 않아야 한다. 일부러 이전 시도가 뒤늦게 뱉어 낸 토큰을 끼워 넣었을 때 라우터가 논리적 요청과 시도 세대를 대조해 즉시 버리는지 확인한다. 만약 잘못 수락되면 단순 중복 과금 수준이 아니라 남의 고객사 대화 내용이 내 화면에 섞여 나오는 치명적인 무결성·보안 대형 사고로 번진다.
 
-Security readiness를 별도 마지막 audit로 미루면 rollout과 충돌한다. Worker identity 인증이 bootstrap 뒤에 붙으면 미인증 endpoint가 잠시 discovery 후보가 될 수 있다. 따라서 identity, role authorization, protocol version negotiation과 descriptor namespace 확인은 `ProtocolReady` 이전 dependency다. Security gate 실패는 성능 저하가 아니라 admission fail-closed로 이어진다.
+보안 점검을 배포 다 끝난 뒤 마지막에 도장 찍는 사후 감사로 미루어 두면 순차 배포와 정면으로 충돌한다. 워커 신원 인증 절차가 초기 구동 맨 뒷단에 느슨하게 붙어 있으면 인증받지 않은 정체불명의 접속점이 잠시나마 탐색 후보 목록에 오를 틈이 생긴다. 따라서 신원 인증과 역할 권한 확인, 프로토콜 버전 협상, 기술서 이름공간 검증은 모두 `프로토콜 준비 완료(ProtocolReady)` 불이 켜지기 **이전에** 먼저 통과해야 할 필수 선결 조건이다. 보안 관문 실패는 속도 저하 경고가 아니라 즉각적인 진입 차단으로 이어져야 한다.
 
-DG65의 P는 자신이 연결한 D가 같은 cluster 이름을 주장한다는 이유만으로 신뢰하지 않는다. 인증된 workload identity와 DG65 membership generation을 확인하고, 허용된 tenant namespace와 connector feature를 협상한다. D도 P가 유효한 producer인지 확인한다. 양방향 검증이 없으면 공격자나 잘못 배치된 process가 destination registration 정보를 얻거나 임의 KV를 주입할 수 있다.
+`DG65`의 P 워커는 연결된 맞은편 D 워커가 “나도 같은 클러스터 소속이야”라고 이름을 주장한다는 이유만으로 덮어놓고 믿지 않는다. 암호학적으로 인증된 워크로드 신원과 `DG65` 소속 명단 세대를 대조하고, 허용된 고객사 이름공간과 연결기 기능을 협상한다. 맞은편 D 워커 역시 데이터를 보내겠다는 P 워커가 정당한 생산자인지 거꾸로 검증한다. 이 양방향 신원 확인이 빠져 있으면 악의적인 침입자나 설정 실수로 엉뚱한 곳에 뜬 프로세스가 목적지 메모리 등록 정보를 빼내거나 조작된 KV 캐시를 몰래 주입할 수 있다.
 
-Metadata와 descriptor의 관측 가능성은 최소 권한을 따른다. 운영 dashboard에는 성공/실패, generation, path와 age가 필요하지만 remote key 원문이나 주소는 대개 필요하지 않다. Incident 때 상세값이 필요하면 감사 가능한 break-glass 경로로 짧게 접근한다. Debug log level을 올리는 것만으로 secret이 평문 저장되지 않도록 serialization 단계에서 redaction한다.
+메타데이터와 기술서의 관측 화면도 최소 권한 원칙을 지킨다. 평시 운영 대시보드에는 성공·실패 건수, 세대 번호, 경로 건강도, 체류 나이만 있으면 충분하지 원격 접근 열쇠 원문이나 실제 메모리 번지수는 필요 없다. 중대 장애 분석을 위해 원문 확인이 꼭 필요할 때만 누가 언제 열람했는지 감사 기록이 남는 비상 열람(break-glass) 절차로 짧게 들여다본다. 실수로 로그 출력 레벨을 `DEBUG`로 한 칸 올렸다고 해서 비밀값이 평문으로 줄줄 새어 나가지 않도록 아예 직렬화 코드 단계에서 자동 가림 처리(redaction)를 심어 둔다.
 
-Tenant 간 capacity 격리도 보안과 가용성의 접점이다. 한 tenant의 긴 prompt가 모든 handoff credit과 destination KV를 점유하면 다른 tenant 요청이 굶는다. Global backpressure 안에 tenant 또는 class별 budget을 두되, 지나치게 잘게 나눠 유휴 capacity를 버리지 않도록 borrow와 reclaim 규칙을 명시한다. Borrowed credit은 우선순위가 높은 workload가 돌아왔을 때 bounded time 안에 반환되어야 한다.
+고객사 간 자원 용량 격리 역시 보안과 가용성이 만나는 지점이다. 한 고객사가 초장문 프롬프트를 무더기로 쏟아 부어 클러스터의 모든 인수인계 여유분과 목적지 KV 메모리를 독차지해 버리면 다른 고객사 요청들이 문 앞에서 굶어 죽는다(starvation). 전체 배압 상한선 안에 고객사나 등급별 기본 예산을 나누어 두되, 칸막이를 너무 잘게 쪼개어 놀고 있는 옆방 용량까지 낭비하지 않도록 **여유 용량 임시 대여(borrow)와 즉시 회수(reclaim) 규칙**을 명시한다. 빌려 쓴 여유분은 원래 주인인 고우선순위 부하가 돌아왔을 때 정해진 짧은 시간 안에 반드시 반납되어야 한다.
 
-Replay 실험에서는 과거 generation의 유효했던 descriptor와 request metadata를 다시 보낸다. Consumer는 expiry만이 아니라 revoked generation과 request incarnation을 확인해 거부해야 한다. Timestamp가 아직 유효하더라도 rollout으로 generation이 닫혔다면 실패다. 반대로 동일 logical request의 합법적 retry는 새 attempt identity와 commit authority를 받아야 한다. Replay 방어가 retry까지 막지 않도록 두 경우를 분리한다.
+재전송(replay) 방어 실험에서는 과거 세대에서 적법하게 쓰였던 옛 기술서와 요청 메타데이터 패킷을 그대로 녹화해 다시 쏘아 본다. 수신 측은 단순 유효기간 타임스탬프뿐 아니라 폐기된 세대 번호와 요청 실행 번호를 함께 대조해 이를 단칼에 거절해야 한다. 시계상 유효기간이 아직 몇 초 남아 있더라도 롤아웃이나 롤백으로 해당 세대가 이미 닫혔다면 거절이 정답이다. 다만 같은 논리적 요청이 정당하게 다시 시도하는 합법적 재시도까지 재전송 공격으로 오인해 막지 않도록 새 시도 번호와 확정 권한 발급 경로는 깨끗이 분리한다.
 
-Network policy도 diagram과 실제 path를 대조한다. Control plane만 허용하려 했는데 worker 간 data port가 모든 namespace에 열려 있거나, router가 불필요하게 memory transfer endpoint에 접근할 수 있다면 owner boundary가 network에 반영되지 않은 것이다. P, D, router, metadata 역할별 최소 연결 matrix를 만들고 거부 테스트를 수행한다. 허용 테스트만으로는 과도한 권한을 찾을 수 없다.
+네트워크 방화벽 정책도 설계 도면과 실제 열린 포트를 직접 대조해 검증한다. 제어 평면 통신만 열어 주려 했는데 워커 간 고속 데이터 포트가 클러스터 모든 이름공간에 활짝 열려 있거나, 라우터가 굳이 알 필요도 없는 메모리 전송 포트에 직접 접속할 수 있다면 설계상의 책임 경계가 실제 네트워크에 반영되지 않은 것이다. P, D, 라우터, 메타데이터 저장소 네 역할 사이에 꼭 필요한 최소 연결 행렬을 그리고, 허용 시험뿐 아니라 **차단되어야 할 경로가 실제로 거부되는지(거부 시험)**를 반드시 실행한다. 통신이 잘된다는 허용 시험만으로는 과도하게 열려 있는 구멍을 영영 찾아낼 수 없다.
 
-Credential rotation은 rollout과 같은 generation 문제다. Old와 new credential이 겹치는 window, active transfer가 사용하는 session, revoke 시점과 rollback 가능성을 정한다. P와 D credential을 동시에 바꿔 handshake를 모두 끊지 않는다. Old session을 언제까지 허용하는지 lease와 drain ledger에 나타낸다. Rotation 완료는 새 연결 성공뿐 아니라 old credential로 신규 rendezvous가 거부되고 old session이 terminal된 상태다.
+암호화 인증서와 비밀값 교체(credential rotation) 역시 본질적으로 똑같은 세대 전환 문제다. 구형 열쇠와 신형 열쇠를 나란히 받아 주는 중첩 허용 시간창, 현재 진행 중인 전송 세션이 물고 있는 열쇠, 구형 열쇠 폐기 시점과 비상시 되돌리기 절차를 미리 정한다. P와 D의 열쇠를 한날한시에 칼같이 바꾸어 진행 중이던 악수를 일제히 끊어 버리는 우를 범하지 않는다. 구형 세션을 언제까지 인정할지 대여 기한과 비우기 원장에 명시하며, 열쇠 교체의 진짜 완료는 새 연결이 잘 맺어지는 순간이 아니라 **구형 열쇠로 시도한 신규 합류가 거부되고 기존 구형 세션이 모두 종료된 순간**이다.
 
-## 65.11 Kubernetes manifest에서 discovery·topology gate를 검증한다
+## 65.11 쿠버네티스 명세서에서 탐색·물리 망 관문을 검증한다
 
-Kubernetes는 process lifecycle, label/selector, EndpointSlice와 traffic readiness를 제공하지만 P/D serving의 KV compatibility와 connector resource까지 자동으로 이해하지 않는다. 반대로 serving controller가 model generation을 알아도 node zone, GPU/NIC locality와 Pod termination lifecycle을 무시하면 실제 traffic path가 의도와 달라진다. 두 제어면을 하나의 generation ledger에서 만나게 해야 한다.
+쿠버네티스는 컨테이너 수명 주기와 라벨 선택자, 접속점 목록(`EndpointSlice`), 기본 트래픽 준비 상태를 훌륭하게 관리해 주지만, 분리 서빙 특유의 KV 배치 호환성이나 연결기 메모리 등록 완료 여부까지 스스로 알아차리지는 못한다. 거꾸로 서빙 전용 제어기가 모델 세대 번호를 속속들이 알고 있더라도 쿠버네티스의 노드 영역(zone), GPU·네트워크 카드 근접성, 파드 종료 유예 주기를 무시하면 실제 트래픽은 설계 의도와 전혀 다른 엉뚱한 물리 선로를 타게 된다. 결국 두 제어 평면이 **하나의 배포 세대 원장** 위에서 맞물려 돌아가게 만들어야 한다.
 
-### 65.11.1 Pod Ready와 serving admission을 분리한다
+### 65.11.1 파드 `Ready` 상태와 서빙 진입 허가를 분리한다
 
-Pod condition `Ready=True`는 kubelet/readiness probe와 Pod lifecycle의 결과다. Service/EndpointSlice controller는 이 condition과 terminating/serving state를 바탕으로 endpoint를 노출할 수 있다. 그러나 probe가 HTTP process health만 검사하면 DG65의 `Compatible`, `ProtocolReady`, `CanaryReady`를 증명하지 못한다.
+쿠버네티스 파드의 `Ready=True` 조건은 kubelet이 실행하는 준비 프로브와 컨테이너 수명 주기가 합쳐진 결과다. 서비스 및 `EndpointSlice` 제어기는 이 조건과 종료 진행 여부를 보고 해당 파드 주소를 네트워크 목록에 올린다. 하지만 그 프로브가 단순 웹 서버 생존 확인(`/health`)만 찔러 본다면 앞서 정의한 `DG65`의 `호환 확인`, `프로토콜 준비`, `카나리아 통과` 세 계단은 전혀 증명하지 못한다.
 
-내부 serving controller는 다음 상태를 별도 보존한다.
+따라서 내부 서빙 제어기는 아래 아홉 계단의 세분화된 진행 상태를 별도로 보존해야 한다.
 
 ```text
 PodScheduled
@@ -442,15 +447,15 @@ PodScheduled
 → AdmissionWeight>0
 ```
 
-Kubernetes readiness probe가 마지막 serving gate를 읽도록 설계할 수 있지만, 그 경우에도 내부 reason과 generation을 잃지 않는다. 하나의 boolean endpoint 뒤에서 어느 prerequisite가 false인지 bounded status로 제공한다. Liveness probe는 긴 model load나 connector registration 실패 때문에 process를 무한 재시작하지 않도록 역할을 분리한다.
+물론 쿠버네티스의 준비 프로브가 맨 마지막 서빙 관문을 읽도록 연결할 수도 있지만, 그렇게 묶더라도 내부의 세부 미통과 사유 코드와 세대 번호를 참·거짓 한 칸 뒤로 잃어버려서는 안 된다. 불리언(boolean) 응답 이면에 정확히 어느 선결 조건이 거짓인지 제한된 상태 코드로 조회할 수 있어야 한다. 또한 생존 확인(liveness probe)은 수십 초 걸리는 대용량 모델 적재나 연결기 등록 지연 때문에 멀쩡히 켜지는 중인 프로세스를 죽여 무한 재시작 구렁텅이에 빠뜨리지 않도록 준비 확인과 역할을 철저히 나눈다.
 
-Endpoint discovery에도 generation이 필요하다. Router가 EndpointSlice watch event를 받아 address를 알았다고 즉시 P/D 후보로 넣지 않는다. Pod UID, role, deployment generation, model/KV/connector digests, node/GPU/NIC topology와 serving gate를 membership record로 만든다. Pod name과 IP는 재사용될 수 있으므로 identity가 아니다.
+접속점 주소 탐색에도 반드시 세대 번호를 붙인다. 라우터가 쿠버네티스 `EndpointSlice` 변경 알림(watch event)을 받아 새 IP 주소를 알게 되었다고 해서 그 즉시 P·D 배정 후보 바구니에 집어넣지 않는다. 파드 고유 식별자(Pod UID), 역할, 배포 세대, 모델·KV·연결기 요약 해시값, 노드·GPU·NIC 물리 망 좌표, 그리고 내부 서빙 관문 상태를 합쳐 정식 소속 명단 레코드로 조립한다. 파드 이름이나 IP 주소는 파드가 죽고 새로 뜰 때 얼마든지 다른 세대에 재사용될 수 있으므로 고유 신원이 될 수 없다.
 
-Watch는 snapshot과 event 사이 race를 가진다. Router-02가 old EndpointSlice resourceVersion으로 decode-07을 ready라고 보고, controller는 이미 drain generation을 publish했을 수 있다. Routing decision에는 membership/resource generation을 기록하고 stale view의 maximum age를 admission guard로 둔다. Registry에서 주소가 사라진 사실은 이미 전달된 KV descriptor와 in-flight handle을 취소하지 않는다.
+변경 감시(watch) 통로에는 초기 스냅샷과 실시간 알림 사이의 시차 경주 조건이 늘 도사리고 있다. `router-02`는 한 박자 늦은 옛 `EndpointSlice` 버전(`resourceVersion`)을 보고 `decode-07`이 아직 준비 상태라고 믿는 반면, 중앙 제어기는 이미 철수 세대를 발령했을 수 있다. 따라서 모든 라우팅 결정에 참조한 소속 명단 및 리소스 버전을 기록하고, 너무 오래된 시야(stale view)는 진입 안전장치가 스스로 거부하도록 최대 허용 나이를 걸어 둔다. 거듭 강조하듯 주소 목록에서 IP가 빠졌다는 사실은 이미 건네준 KV 기술서와 선로 위 작업 손잡이를 취소해 주지 않는다.
 
-### 65.11.2 실제 manifest에서 gate를 분리한다
+### 65.11.2 실제 매니페스트에서 세 가지 프로브 관문을 나눈다
 
-개념적 Kubernetes manifest는 process health와 serving readiness를 다른 endpoint로 둔다. 숫자는 환경에 맞춰 측정하며 예시를 제품 기본값처럼 쓰지 않는다.
+개념을 실제 쿠버네티스 매니페스트(manifest) 설정으로 옮기면 초기 구동 보호, 프로세스 생존 확인, 서빙 준비 확인을 서로 다른 세 개의 주소로 깔끔히 분리한다(아래 시간 숫자는 이해를 돕는 예시일 뿐이므로 실제 클러스터 실측 분포에 맞추어 조정하며 제품 기본값처럼 그대로 복사해 쓰지 않는다).
 
 ```yaml
 readinessProbe:
@@ -469,72 +474,72 @@ lifecycle:
     httpGet: {path: /drain, port: 8080}
 ```
 
-`/startup`은 model/load bootstrap가 진행 중인 process를 liveness kill에서 보호한다. `/serving-ready`는 generation compatibility, registration/metadata와 canary terminal을 소비한다. `/drain`은 new admission을 닫는 trigger이지 active transfer/decode completion 증거가 아니다. Grace period는 최장 정상 drain, cancellation/abort와 cleanup 시간을 근거로 정한다.
+각 경로의 임무는 명확하다. `/startup`은 무거운 모델 가중치 적재와 초기화가 진행 중인 최대 180초($90 \times 2$초) 동안 `/live` 프로브가 성급하게 프로세스를 죽이지 못하도록 방패막이가 되어 준다. `/serving-ready`는 세대 호환성, 메모리 등록과 메타데이터 전파, 카나리아 완주 증거를 모두 확인한 뒤에야 `200`을 연다. 종료 직전 호출되는 `/drain`은 신규 진입 문을 닫으라는 방아쇠일 뿐 그 호출이 끝났다고 해서 진행 중인 전송과 디코드가 다 끝났다는 증명은 아니다. 종료 유예 시간(`terminationGracePeriodSeconds: 180`)은 가장 긴 정상 비우기 시간과 취소·강제 중단, 자원 뒷정리 소요 시간을 합산한 실측 근거로 정한다.
 
-PreStop hook 호출과 EndpointSlice removal 순서/전파 지연을 완벽한 barrier로 가정하지 않는다. Application admission fence를 먼저 닫고 router generation을 갱신한다. Load balancer가 stale endpoint로 보내는 요청은 server가 generation/draining 상태로 reject 또는 safe redirect해야 한다.
+쿠버네티스가 `preStop` 훅을 부르는 시점과 `EndpointSlice` 목록에서 주소가 실제로 빠져 모든 라우터에 전파되는 시점 사이에 완벽한 동기화 장벽이 있다고 믿어서는 안 된다. 애플리케이션 스스로 내부 진입 차단막을 먼저 내리고 라우터 세대를 갱신해야 하며, 미처 소식을 못 들은 로드밸런서가 낡은 주소로 요청을 밀어 넣더라도 워커 서버가 로컬 세대·철수 상태 차단막으로 즉시 거절하거나 안전한 우회 안내를 돌려주어야 한다.
 
-PodDisruptionBudget는 동시 voluntary disruption 수를 제한할 수 있지만 P/D pair compatibility를 자동 보장하지 않는다. D 두 개가 서로 다른 zones에 있어도 같은 generation pair capacity가 하나뿐이면 eviction 하나가 service를 무너뜨릴 수 있다. PDB denominator를 role, generation과 failure domain capacity와 함께 해석한다.
+자발적 중단 한도를 정하는 `PodDisruptionBudget`(PDB) 역시 파드 머릿수만 세어 줄 뿐 P·D 짝의 세대 호환성까지 챙겨 주지 않는다. D 워커 두 대가 서로 다른 가용 영역에 나뉘어 떠 있더라도 현재 세대와 호환되는 유효 짝 용량이 딱 하나뿐이라면 노드 점검으로 파드 하나만 빠져도 서비스 전체가 멈춰 선다. 따라서 PDB의 허용 분모는 반드시 역할과 배포 세대, 장애 도메인별 실제 호환 용량과 나란히 놓고 해석해야 한다.
 
-### 65.11.3 zone에서 GPU/NIC까지 placement 좌표를 만든다
+### 65.11.3 가용 영역에서 GPU·네트워크 카드까지 물리 배치 좌표를 만든다
 
-Topology key를 `zone→node→NUMA→PCIe root→GPU UUID/BDF→NVLink/NVSwitch island→NIC/rail`로 펼친다. Kubernetes zone/node labels와 NVIDIA device plugin이 배정한 GPU resource는 출발점이다. 실제 GPU/NIC affinity와 NVLink topology는 node inventory에서 검증한다. `nvidia.com/gpu: 1`만으로 어떤 GPU가 어떤 NIC에 가까운지 알 수 없다.
+물리 배치 열쇠(topology key)는 `가용 영역(zone) → 물리 노드 → NUMA 메모리 노드 → PCIe 루트 복합체 → GPU 고유 번호(UUID/BDF) → NVLink/NVSwitch 연결 섬(island) → 네트워크 카드 및 레일(NIC/rail)` 순서로 촘촘하게 펼친다. 쿠버네티스의 영역·노드 라벨과 NVIDIA 장치 플러그인이 배정해 준 `nvidia.com/gpu: 1`이라는 자원 표시는 그저 출발점일 뿐이다. 실제로 컨테이너가 받은 몇 번 GPU가 어느 네트워크 카드와 같은 PCIe 스위치 아래에 붙어 있는지, NVLink 다리가 어떻게 이어져 있는지는 노드 내부 장치 재고 조사로 직접 검증해야 한다. `GPU 1장 배정됨`이라는 한 줄만으로는 그 GPU가 옆방 NIC 카드로 가기 위해 느린 CPU 간 연결 통로를 가로질러야 하는지 전혀 알 수 없다.
 
-P와 D placement에는 두 종류의 locality가 있다. P의 tensor-parallel ranks 내부는 NVLink/NVSwitch와 collective topology가 중요하다. P→D KV handoff는 GPU→NIC/rail→network→NIC→GPU path가 중요하다. 같은 node가 항상 최선이라고 쓰지 않고 workload/connector가 요구하는 path와 failure domain을 manifest로 표현한다.
+분리 서빙의 P와 D 배치에는 성격이 다른 **두 종류의 물리적 근접성(locality)**이 동시에 작용한다. 첫째, 한 워커 안의 텐서 병렬(TP) 랭크들끼리는 쉼 없이 올리듀스(All-Reduce) 집합 통신을 주고받으므로 **NVLink·NVSwitch 섬 내부 결속력**이 생명이다. 둘째, P에서 D로 대용량 KV 캐시를 넘기는 인수인계 구간은 **출발 GPU → 출발 NIC/레일 → 네트워크 스위치 → 도착 NIC → 도착 GPU**로 이어지는 직통 고속도로가 핵심이다. “무조건 같은 물리 노드에 몰아넣는 것이 최고”라고 단정하지 말고 작업 부하와 연결기가 요구하는 대역폭 경로와 장애 격리 범위를 명세서에 정확히 적는다.
 
-예시 placement ledger는 다음과 같다.
+물리 배치 원장의 기록 예시는 다음과 같다.
 
-| role | zone/node | GPU island | nearest NIC/NUMA | serving generation | 상태 |
+| 역할 | 영역 / 노드 | GPU 연결 섬 | 가장 가까운 NIC / NUMA | 서빙 세대 | 현재 상태 |
 |---|---|---|---|---|---|
-| P0 | zA/n1 | NVSwitch-I0 | nic0/NUMA0 | DG65 | admitted |
-| P1 | zA/n2 | NVLink-I1 | nic1/NUMA1 | DG65 | admitted |
-| D0 | zA/n3 | NVSwitch-I0 | nic0/NUMA0 | DG65 | admitted |
-| D1 | zB/n7 | NVLink-I0 | nic1/NUMA1 | DG66 | canary only |
+| P0 | `zA/n1` | `NVSwitch-I0` | `nic0/NUMA0` | `DG65` | 진입 허용(`admitted`) |
+| P1 | `zA/n2` | `NVLink-I1` | `nic1/NUMA1` | `DG65` | 진입 허용(`admitted`) |
+| D0 | `zA/n3` | `NVSwitch-I0` | `nic0/NUMA0` | `DG65` | 진입 허용(`admitted`) |
+| D1 | `zB/n7` | `NVLink-I0` | `nic1/NUMA1` | `DG66` | 카나리아 전용(`canary only`) |
 
-Router는 zone distance 하나로 pair를 선택하지 않는다. Compatibility generation, destination credits, path health와 topology cost를 순서대로 적용한다. Incompatible D1이 같은 zone에 있어도 후보가 아니다. Compatible remote-zone D가 local overloaded D보다 deadline을 잘 지킬 수 있으므로 topology는 hard/soft constraints로 구분한다.
+라우터는 단순히 물리적 영역 거리가 가깝다는 이유 하나로 짝을 맺어 주지 않는다. **호환 세대 일치 → 목적지 수신 여유분 → 선로 건강 상태 → 물리 거리 비용** 순서를 엄격히 지킨다. 세대가 다른 `D1`(`DG66`)이 아무리 바로 옆 노드에 떠 있어도 `DG65` 요청의 후보가 될 수 없으며, 반대로 호환되는 다른 영역의 한산한 D 워커가 과부하 걸린 같은 영역 D 워커보다 마감 시간을 훨씬 잘 지킬 수도 있으므로 물리 망 조건은 필수 강성 제약과 선호 연성 점수로 나누어 다룬다.
 
-Kubernetes `nodeAffinity`, topology spread constraints와 pod anti-affinity는 후보 배치를 제어한다. Hard required rule로 특정 label을 강제하면 capacity 부족 때 Pod가 Pending에 머물 수 있다. Preferred rule은 잘못된 GPU/NIC locality에 배치될 수 있다. Scheduler result를 accepted serving topology로 다시 검증하고 실패하면 Pod Ready를 열지 않는다.
+쿠버네티스의 노드 친화도(`nodeAffinity`)와 토폴로지 분산 제약, 파드 반친화도(anti-affinity)는 파드가 앉을 자리 후보를 걸러 준다. 이때 강성 필수 규칙(`required`)으로 특정 라벨만 고집하면 자원이 빠듯할 때 파드가 영영 배치 대기(`Pending`)에 갇힐 수 있고, 반대로 연성 선호 규칙(`preferred`)만 걸어 두면 엉뚱한 원격 NUMA의 느린 NIC 자리에 파드가 내려앉을 수 있다. 따라서 쿠버네티스 스케줄러가 자리를 잡아 준 결과를 서빙 제어기가 실제 관측된 물리 망 좌표로 한 번 더 검수하고, 필수 경로 조건에 어긋나면 파드의 서빙 `Ready` 문을 열지 않는다.
 
-GPU UUID/BDF와 NIC BDF를 Pod 내부에서 관측한 값으로 manifest와 대조한다. Node label이 오래됐거나 device allocation이 예상과 다를 수 있다. NUMA CPU/memory pinning, hugepage/registered memory와 process affinity도 connector initialization 결과에 들어간다. 이 장은 54/57/58의 하드웨어 동작을 반복하지 않고 배포 gate가 그 inventory를 어떻게 소비하는지만 다룬다.
+컨테이너 안에서 직접 읽어들인 GPU UUID 및 PCI 버스 번호(BDF)와 네트워크 카드의 BDF 주소를 배포 명세서의 기대치와 일대일로 대조한다. 노드에 붙은 수동 라벨이 낡았거나 장치 플러그인의 실제 할당이 예상과 어긋날 수 있기 때문이다. NUMA CPU·메모리 고정(pinning), 대용량 페이지(hugepage) 및 사전 등록 메모리, 프로세스 코어 친화도 역시 연결기 초기화 검증 결과에 함께 담는다. 54·57·58장에서 다룬 하드웨어 밑단 원리를 되풀이하는 대신, 여기서는 배포 관문이 그 하드웨어 재고표를 어떻게 읽어 합격·불합격을 판정하는지에 집중한다.
 
-### 65.11.4 autoscaler는 warming과 topology-feasible capacity를 세지 않는다
+### 65.11.4 오토스케일러는 예열 중이거나 물리 배치가 어긋난 용량을 세지 않는다
 
-Desired Pod 8, process live 8이어도 model loaded 7, protocol-ready 6, compatible topology 5, admission-capable 5일 수 있다. Autoscaler가 live count를 capacity로 사용하면 queue가 남는데 scale-out을 멈춘다. 반대로 terminating/draining Pod를 admission capacity로 계속 세면 router가 phantom capacity를 본다.
+목표 파드 수가 8대이고 살아 있는 프로세스도 8대라 하더라도, 그 내역을 뜯어보면 모델 적재 완료 7대, 프로토콜 준비 완료 6대, 물리 망 배치 적합 5대, 최종 진입 수용 가능 5대일 수 있다. 만약 오토스케일러가 단순 생존 파드 수인 `8`을 현재 가용 용량으로 믿어 버리면 대기열이 넘치는데도 추가 증설을 멈추어 버린다. 거꾸로 종료 중이거나 비우는 중인 파드를 가용 용량에 계속 넣어 두면 라우터는 실체 없는 유령 용량을 바라보게 된다.
 
-Scale-up decision은 P/D role별 remaining work와 handoff pressure를 사용하되 새 replica startup delay, topology feasibility와 generation rollout 상태를 함께 본다. Zone zA에 GPU는 남았지만 compatible NIC/rail capacity가 없으면 D Pod 추가가 handoff bottleneck을 해결하지 않는다. Pending/unschedulable reason을 capacity plan에 반영한다.
+확장(scale-up) 결정을 내릴 때는 P·D 역할별 잔여 작업량과 인수인계 선로 압력을 입력으로 삼되, 신규 복제본 구동 지연 시간과 물리 망 배치 가능 여부, 현재 진행 중인 세대 롤아웃 상태를 함께 고려한다. 예컨대 `zA` 영역에 빈 GPU는 남아 있지만 호환되는 고속 NIC 레일 대역폭이 꽉 찼다면 거기에 D 파드를 더 띄워 봤자 인수인계 병목은 조금도 풀리지 않는다. 파드가 배치 불가(`Pending`)로 멈춘 사유 코드도 즉시 용량 계획에 되먹임해야 한다.
 
-Scale-down candidate는 GPU utilization 최솟값만으로 고르지 않는다. Active decode remaining work, reserved destination slots, in-flight handles, graph/cache generation과 topology redundancy를 본다. 특정 NVLink island/zone의 마지막 compatible replica를 제거하면 failure domain resilience가 사라질 수 있다.
+축소(scale-down) 대상을 고를 때도 순간 GPU 사용률 꼴찌 파드를 무작정 찍지 않는다. 현재 물려 있는 디코드의 잔여 출력량, 예약된 목적지 슬롯, 선로 위 손잡이, CUDA 그래프·캐시 세대, 그리고 물리 망 이중화 여유를 함께 따진다. 특정 NVLink 섬이나 가용 영역에 마지막 하나 남은 호환 복제본을 사용률이 낮다며 지워 버리면 한 영역의 장애 회복 탄력성이 통째로 날아갈 수 있다.
 
-Autoscaler와 rollout controller가 동시에 population을 바꾸면 ownership을 정한다. DG66 canary가 warming 중인데 HPA가 DG65를 줄이지 않도록 minimum old compatible capacity와 surge/unavailable budget을 generation별로 둔다. Desired count 하나로 두 controllers의 의도를 합치지 않는다.
+오토스케일러와 롤아웃 배포 제어기가 동시에 파드 대수를 주무르려 할 때는 누가 우선권을 가지는지 서열을 정해 두어야 한다. 새 세대인 `DG66` 카나리아가 한창 예열 중인데 수평 파드 오토스케일러(HPA)가 전체 파드 수가 늘어난 줄 알고 기존 `DG65` 정상 파드를 줄여 버리지 않도록, 구세대 최소 보장 호환 용량과 추가 생성·비가용 예산(`maxSurge`/`maxUnavailable`)을 세대별로 분리해 잠가 둔다. `목표 대수` 숫자 하나로 두 제어기의 서로 다른 의도를 뭉뚱그리지 않는다.
 
-## 65.12 mixed-generation rollout에서 drain·rollback까지 닫는다
+## 65.12 혼합 세대 롤아웃에서 비우기·롤백까지 닫는다
 
-### 65.12.1 mixed-generation rollout을 compatibility graph로 제한한다
+### 65.12.1 혼합 세대 롤아웃을 호환성 그래프로 제한한다
 
-Rolling upgrade는 한 순간에 DG65를 DG66으로 바꾸지 않는다. Router, P, D, connector metadata와 workload가 서로 다른 generation으로 공존한다. 안전한 조합을 compatibility graph로 선언한다. 예를 들어 `R66→P65→D65`와 `R66→P66→D66`은 허용하지만 `P65→D66`은 canary-only일 수 있다. “신버전은 구버전과 호환”이라는 한 boolean보다 pair와 feature 조건을 쓴다.
+무중단 순차 업그레이드(rolling upgrade)는 마법 지팡이처럼 단 1초 만에 클러스터 전체를 `DG65`에서 `DG66`으로 일제히 바꾸어 주지 않는다. 전환 기간 내내 라우터와 P 워커, D 워커, 연결기 메타데이터, 들어오는 요청들이 서로 다른 세대 번호를 달고 한 지붕 아래 공존한다. 따라서 어느 세대끼리 손을 잡아도 안전한지를 **호환성 방향 그래프**로 명확히 선언해야 한다. 예를 들어 새 라우터 `R66` 아래에서 `R66 → P65 → D65`와 `R66 → P66 → D66`은 실전 트래픽을 허용하지만, 세대가 엇갈리는 `P65 → D66` 연결선은 오직 카나리아 전용으로만 묶어 둘 수 있다. “새 버전은 이전 버전과 호환됨”이라는 두루뭉술한 참·거짓 한 줄 대신 정확한 역할 짝과 기능 조건을 적는다.
 
-Rollout population은 다음처럼 분리한다.
+시간 흐름에 따른 롤아웃 집단 분리표를 보자.
 
-| 시각 | router policy | P admitted | D admitted | D canary | 금지 edge |
+| 시각 | 라우터 정책 | 진입 허용 P | 진입 허용 D | 카나리아 D | 명시적 금지 경로 |
 |---:|---|---:|---:|---:|---|
-| t0 | R65 | P65=4 | D65=8 | 없음 | 모든 mixed edge |
-| t1 | R66 | P65=4 | D65=8 | D66=1 | P65→D66 real traffic |
-| t2 | R66 | P65=4,P66=1 canary | D65=8,D66=1 canary | pair canary | mixed unvalidated |
-| t3 | R66 | P66=1 weighted | D66=2 weighted | 확대 | stale metadata G65 |
-| t4 | R66 | P66 target | D66 target | 완료 | DG65 new admission |
+| `t0` | `R65` | `P65 = 4` | `D65 = 8` | 없음 | 모든 세대 혼합 연결선 |
+| `t1` | `R66` | `P65 = 4` | `D65 = 8` | `D66 = 1` | `P65 → D66` 실전 고객 트래픽 |
+| `t2` | `R66` | `P65 = 4`, `P66 = 1`(카나리아) | `D65 = 8`, `D66 = 1`(카나리아) | 전용 짝 카나리아 | 검증 안 된 혼합 연결선 |
+| `t3` | `R66` | `P66 = 1`(가중치 개방) | `D66 = 2`(가중치 개방) | 점진 확대 | 낡은 메타데이터 `G65` 참조 |
+| `t4` | `R66` | `P66` 목표 대수 전환 | `D66` 목표 대수 전환 | 전환 완료 | `DG65`로의 신규 요청 진입 |
 
-Kubernetes Deployment의 desired/updated/available replica 수만으로 이 표를 만들 수 없다. Pod image generation과 serving generation, compatibility gate, protocol metadata propagation과 router policy가 추가된다. `availableReplicas`가 늘었다고 validated P/D edge가 늘었다고 세지 않는다.
+쿠버네티스 기본 `Deployment` 객체가 보여 주는 `desired / updated / available` 복제본 숫자 세 개만으로는 위 표를 절대 그려 낼 수 없다. 컨테이너 이미지 버전 위에 서빙 세대 번호, 호환성 관문, 프로토콜 메타데이터 전파, 라우터 정책 세대가 겹겹이 더해지기 때문이다. 쿠버네티스의 `availableReplicas`(가용 파드 수)가 1 늘었다고 해서 검증된 P·D 호환 연결선이 1 늘어난 것으로 세어서는 안 된다.
 
-Canary는 특정 Pod 한 개가 아니라 pair와 path를 고정한다. Router가 healthy DG65 D로 우회하면 DG66 canary가 성공한 것이 아니다. Request trace에 selected P/D Pod UID, generation, topology path와 connector mode를 남긴다. Long prompt, multiple decode steps, cancellation과 cleanup을 실행한다.
+카나리아 시험은 특정 파드 한 대만 찍는 것이 아니라 **출발 P, 도착 D, 그리고 그사이 물리 선로까지 한 세트로 고정**해 흘려보낸다. 만약 라우터가 알아서 옆에 있던 건강한 `DG65` D 워커로 우회시켜 응답을 받아 왔다면 `DG66` 카나리아는 시험조차 치르지 않은 것이다. 요청 추적 기록에 실제로 선택된 P·D 파드 UID와 세대 번호, 물리 망 경로, 연결기 동작 모드를 모두 남기고 장문 프롬프트와 다단계 디코드, 취소, 뒷정리를 빠짐없이 실행한다.
 
-Rollout controller는 success rate 외에 pair coverage를 본다. Required compatibility edges마다 request count, correctness, handoff completion, cleanup와 SLO를 확인한다. Traffic가 적어 검증되지 않은 edge를 success=0 error로 통과시키지 않는다. Evidence 부족은 unknown이다.
+롤아웃 제어기는 전체 평균 성공률뿐만 아니라 **허용 연결선별 검증 커버리지**를 함께 확인한다. 열어야 할 호환 연결선마다 충분한 요청 표본 수와 정답 일치, 인수인계 완료, 뒷정리, 지연 기준 통과가 채워졌는지 본다. 트래픽이 거의 안 흘러가서 오류 건수가 `0`으로 찍힌 미검증 연결선을 “오류 0건이니 합격”으로 통과시켜서는 절대 안 된다. 증거 부족은 성공이 아니라 `미확인`이다.
 
-DG66 weight를 늘릴 때 old/new router populations도 확인한다. 일부 router가 R65 policy를 cache하면 D66 endpoints를 모르거나 drain된 D65를 계속 선택할 수 있다. Policy generation distribution과 maximum stale age를 rollout gate로 둔다. Router restart만이 아니라 watch/reload acknowledgement를 사용한다.
+`DG66` 가중치를 높여 갈 때는 라우터 집단 자체의 정책 버전 분포도 감시한다. 라우터 중 한 대라도 옛 `R65` 정책을 캐시에 물고 있으면 새로 뜬 `D66`의 존재를 모르거나 이미 비우기에 들어간 `D65`로 계속 요청을 쏘아 보낸다. 모든 라우터의 정책 세대 수신 확인(ACK)과 최장 지연 나이를 롤아웃 승격 관문으로 못 박는다.
 
-### 65.12.2 drain은 control-plane 제거 뒤의 data-plane obligation을 센다
+### 65.12.2 비우기는 제어 평면 제거 뒤에 남은 데이터 평면 의무를 센다
 
-Decode-09를 drain한다고 하자. 첫 transition은 `AdmissionOpen→Draining`이며 new destination selection을 막는다. EndpointSlice ready를 false로 바꾸거나 routing weight를 0으로 만드는 것은 이 전이를 전파하는 방법이다. 이미 P에 전달한 destination descriptors, reserved D slots, submitted transfers와 active decode는 남는다.
+`decode-09` 워커를 철수시키기 위해 비우기(drain)에 들어간다고 하자. 첫 번째 상태 전이는 `진입 개방(AdmissionOpen) → 비우는 중(Draining)`이며 새로운 목적지 배정을 즉시 차단한다. `EndpointSlice`의 준비 상태를 거짓으로 내리거나 라우터 가중치를 0으로 바꾸는 조치는 이 차단 결정을 주변에 알리는 전파 수단이다. 그 순간에도 이미 P 워커들에 건네준 목적지 기술서, 예약된 D 슬롯, 선로에 제출된 전송 손잡이, 한창 글자를 찍어 내고 있는 디코드 작업은 데이터 평면 위에 그대로 살아남아 있다.
 
-Drain ledger는 다음 수치를 가진다.
+비우기 원장은 이 남은 의무들을 다음 아홉 줄의 숫자로 투명하게 보여 준다.
 
 ```text
 new_admission=0
@@ -548,41 +553,41 @@ registered_ranges=12
 published_descriptors=12
 ```
 
-`selected_not_submitted`는 compatible D로 reroute할 수 있다. `transfer_submitted`는 connector outcome을 확인하거나 quarantine해야 한다. `destination_committed`는 D가 slot을 소유하므로 retry가 duplicate decode를 만들지 않게 request incarnation을 판정한다. Active/client streaming은 정상 completion, client cancellation와 deadline policy를 따른다.
+상태별로 처분법이 또렷이 갈린다. 목적지만 골랐을 뿐 아직 전송을 제출하지 않은 2건(`selected_not_submitted`)은 호환되는 다른 건강한 D 워커로 안전하게 행선지를 바꾼다. 이미 선로에 제출된 3건(`transfer_submitted`)은 연결기의 최종 완료 여부를 끝까지 확인하거나 격리 보관해야 한다. 이미 목적지 반영 확정이 끝난 2건(`destination_committed`)은 D 워커가 슬롯 소유권을 쥐고 있으므로 섣부른 재시도가 중복 디코드를 만들지 않게 요청 실행 번호로 교통정리를 한다. 활성 디코드 5건과 고객 스트리밍 4건은 정상 완주나 고객 취소, 마감 시간 정책에 따라 마무리한다.
 
-Kubernetes `preStop`이 호출됐다고 new admission이 즉시 0이 되는지 검증한다. Router watch propagation 전 stale selection이 들어올 수 있다. Server-side draining generation guard가 request를 fail-fast하거나 reroute hint를 제공한다. Hook가 실패하거나 SIGTERM이 먼저 와도 shutdown handler가 같은 state machine을 소유해야 한다.
+쿠버네티스의 `preStop` 훅이 호출되었다고 해서 그 즉시 `new_admission`이 칼같이 0이 되는지도 직접 확인해야 한다. 라우터 감시 알림이 전파되기 전 찰나의 시차 동안 옛 정보를 본 요청이 날아들 수 있으므로, 워커 서버 자체의 로컬 철수 세대 차단막이 이를 즉시 거절하거나 우회 힌트를 돌려주어야 한다. 훅 호출이 실패하거나 종료 신호(`SIGTERM`)가 먼저 날아들더라도 종료 처리기가 똑같은 상태 기계를 책임지고 돌도록 설계한다.
 
-Termination grace deadline이 다가오면 모든 work를 성공으로 표시하지 않는다. Completed, safely reroutable, recompute-required와 unknown/quarantined로 나눈다. Unknown transfer의 destination slot을 즉시 새 request에 재사용하지 않는다. Late completion가 slot generation mismatch로 거절되거나 connector abort terminal을 확인한다.
+종료 유예 마감 시한이 턱밑까지 차올랐을 때 미결 작업들을 대충 성공으로 덮어 버리지 않는다. `정상 완주`, `안전 우회 가능`, `재계산 필요`, `결말 미확인·격리 보관` 네 바구니로 정확히 가른다. 결말을 알 수 없는 전송이 쓰려던 목적지 슬롯은 즉시 새 요청에 내주지 않으며, 뒤늦게 날아드는 완료 신호가 슬롯 세대 불일치로 거절되거나 연결기 강제 중단이 종료되었음을 확인한다.
 
-Drain terminal은 active request 0 하나가 아니다. New admission 0, selected descriptors 0, submitted handle terminal/ quarantine, active decode/client stream terminal, reserved slot/credit/ref baseline, old graph/cache/descriptor acceptance 0과 worker registration cleanup가 필요하다. Long-lived client 때문에 policy가 force-close를 허용한다면 client-visible outcome과 residue를 기록한다.
+따라서 비우기 완료(terminal)는 단순히 `활성 요청 수 = 0` 한 줄이 아니다. 신규 진입 0, 선택 대기 기술서 0, 제출된 손잡이의 종료 또는 격리 완료, 활성 디코드·고객 스트림 종료, 예약 슬롯·여유분·참조 수의 기준선 복귀, 옛 그래프·캐시·기술서 수락 0, 그리고 워커 메모리 등록 해제까지 모두 닫혀야 비로소 완결된다. 아주 길게 연결을 붙잡고 있는 고객 때문에 운영 정책상 강제 연결 종료를 허용하더라도 고객이 본 마지막 상태와 남은 잔여물은 원장에 정직하게 기록한다.
 
-### 65.12.3 partial failure를 failure domain과 generation으로 격리한다
+### 65.12.3 부분 실패를 장애 도메인과 세대 단위로 정밀 격리한다
 
-DG66 D1의 NIC rail 하나가 degraded됐다고 모든 P/D serving을 중단할 필요는 없다. 반대로 Pod liveness가 살아 있다고 그 pair를 계속 사용해서도 안 된다. Failure domain은 Pod, GPU island, node, NIC/rail, zone, connector generation과 compatibility edge 가운데 evidence가 가리키는 최소 안전 범위다.
+`DG66`의 `D1` 워커에 달린 네트워크 카드 레일 하나가 느려졌다고 해서 클러스터 전체의 P/D 분리 서빙을 전면 중단할 필요는 전혀 없다. 거꾸로 파드 생존 프로브가 살아 있다고 해서 고장 난 그 짝으로 계속 데이터를 밀어 넣어서도 안 된다. 격리해야 할 장애 도메인은 파드, GPU 연결 섬, 물리 노드, NIC 레일, 가용 영역, 연결기 세대, 호환성 연결선 가운데 **수집된 증거가 가리키는 최소한의 안전 범위**여야 한다.
 
-Membership state는 `HEALTHY`, `SUSPECT`, `DRAINING`, `FAILED`, `QUARANTINED`, `RETIRED`를 가진다. Heartbeat miss는 suspect evidence이고 immediate death proof가 아니다. Data-plane completion/error, node condition와 GPU/NIC health를 결합한다. 하지만 consumer readiness가 불확실하면 safety를 위해 admission을 닫을 수 있다. Diagnosis certainty와 containment conservatism을 구분한다.
+소속 명단의 건강 상태는 `건강함(HEALTHY)`, `의심(SUSPECT)`, `비우는 중(DRAINING)`, `고장(FAILED)`, `격리 보관(QUARANTINED)`, `퇴역 완료(RETIRED)` 여섯 단계로 세분화한다. 박동 확인 누락은 `의심` 증거일 뿐 즉각적인 사망 확정이 아니므로 데이터 평면의 완료·오류율, 노드 상태, GPU·NIC 하드웨어 건강 신호를 종합해 판정한다. 다만 수신 측 준비 상태가 조금이라도 미심쩍을 때는 안전을 위해 신규 진입 관문부터 보수적으로 먼저 닫을 수 있다. **원인 진단의 확실성**과 **초동 격리의 보수성**을 지혜롭게 구분하는 것이다.
 
-Partial failure 예시에서 zB/n7의 D1 rail1 error가 발생했다. Same node rail0 path는 alive였지만 registration metadata는 rail1 descriptors를 포함했다. Router가 path-level fallback을 지원하더라도 in-flight handles가 어느 rail generation인지 확인한다. New work만 rail0으로 보내고 old rail1 work는 outcome을 판정한다. Descriptor를 그대로 다른 rail consumer에 넘기지 않는다.
+선로 부분 고장 사례를 보자. `zB/n7` 노드에 뜬 `D1` 워커의 1번 네트워크 레일(`rail1`)에서 하드웨어 오류가 났다. 다행히 같은 노드의 0번 레일(`rail0`) 경로는 멀쩡히 살아 있었지만, 이미 외부에 뿌려진 등록 메타데이터에는 `rail1` 기술서들이 섞여 있었다. 라우터가 다중 선로 우회 기능을 지원하더라도 현재 선로 위를 달리는 손잡이들이 어느 레일 세대로 발급되었는지 먼저 가려내야 한다. 새로운 작업만 `rail0` 세대로 보내고 기존 `rail1` 작업은 결말을 판정해 정리하며, `rail1`용으로 발급된 기술서를 그대로 다른 레일 소비자에게 떠넘기지 않는다.
 
-Zone failure에서는 topology spread가 실제 redundancy를 제공했는지 본다. 모든 compatible DG66 P가 zA, 모든 D가 zB라면 zone link failure가 전체 generation을 끊는다. Pod가 zones에 분산됐다는 숫자보다 compatible end-to-end pairs와 independent paths를 계산한다.
+가용 영역(zone) 전체가 끊기는 광역 장애에서는 평소에 걸어 둔 토폴로지 분산 규칙이 진짜 이중화 효과를 냈는지 냉정히 따져 본다. 만약 호환되는 `DG66` P 워커는 전부 `zA` 영역에 몰려 있고 `DG66` D 워커는 전부 `zB` 영역에 몰려 있었다면, 영역 간 통신망이 끊기는 순간 파드들이 두 영역에 반반씩 예쁘게 나뉘어 떠 있다는 숫자가 무색하게 해당 세대 전체가 마비된다. 단순 영역별 파드 머릿수가 아니라 **영역 안에서 스스로 완결되는 호환 종단 간 짝과 독립 물리 경로 개수**로 이중화를 계산해야 한다.
 
-Autoscaler가 failure로 줄어든 admission capacity를 보고 same failed zone에 replicas를 계속 만들지 않게 한다. Scheduler unschedulable/failure-domain signal과 topology constraints를 반영한다. Broad blacklist는 healthy capacity를 버릴 수 있으므로 expiry, health revalidation과 generation을 둔다.
+또한 장애로 진입 가능 용량이 줄어들었을 때 오토스케일러가 빈자리를 메우겠다며 방금 고장 난 그 영역이나 그 불량 노드에 새 파드를 끝없이 찍어 내지 않도록 막는다. 스케줄러의 배치 불가 신호와 장애 도메인 정보를 용량 계획에 반영하되, 너무 넓은 영구 블랙리스트로 멀쩡한 용량까지 버리지 않도록 차단 만료 기한과 건강 재검증 절차를 함께 둔다.
 
-### 65.12.4 DG66 rollback을 new generation transaction으로 닫는다
+### 65.12.4 `DG66` 롤백을 새로운 세대 트랜잭션으로 닫는다
 
-Rollback은 Deployment image를 DG65 tag로 되돌리는 것만이 아니다. R66 policy, P/D memberships, connector metadata, registrations, destination slots, graph/cache와 in-flight request generations가 이미 바뀌었다. “old image available”과 “old serving generation safe”를 분리한다.
+롤백은 쿠버네티스 `Deployment`의 이미지 태그만 `DG65`로 고쳐 적고 끝나는 마법이 아니다. 롤아웃을 진행하는 동안 이미 라우터 정책은 `R66`으로 바뀌었고 P·D 소속 명단, 연결기 메타데이터, 메모리 등록, 목적지 슬롯, 그래프·캐시, 선로 위 요청들의 세대 번호가 모두 흔적을 남겼다. “옛날 컨테이너 이미지가 저장소에 남아 있다”는 사실과 “지금 당장 옛날 서빙 세대로 안전하게 돌아갈 수 있다”는 사실은 전혀 다른 이야기다. 따라서 롤백은 과거로 시간을 되감는 일이 아니라 **`R67-rollback`이라는 새로운 세대 트랜잭션을 앞으로 발행해 안전하게 닫는 과정**으로 다루어야 한다.
 
-첫 단계는 DG66 new admission을 0으로 만든다. Router policy `R67-rollback`을 발행해 validated DG65 pairs만 신규 후보로 둔다. 모든 routers의 acknowledgement/maximum stale age를 확인한다. DG66 in-flight는 drain ledger에 넣고 stage별로 complete/reroute/recompute/quarantine한다.
+**1단계는 `DG66` 신규 진입을 즉시 0으로 잠그는 일이다.** 새로운 라우터 정책 `R67-rollback`을 발행해 오직 검증된 `DG65` 호환 짝만 신규 배정 후보로 남기고, 모든 라우터 복제본의 수신 확인과 최대 지연 나이를 확인한다. 이미 `DG66` 안에 들어와 있던 진행 중 작업들은 비우기 원장에 올려 단계별로 완주·우회·재계산·격리 보관 처리한다.
 
-둘째는 old DG66 capability를 fence한다. Connector metadata generation 66 descriptors를 new DG65 requests가 소비하지 않게 한다. Destination slot과 transfer handle에 generation을 검사하고 late completion은 old owner에게 귀속한다. DG66 graph/cache key도 DG65 workers가 재사용하지 않는다.
+**2단계는 폐기된 `DG66`의 접근 권한에 차단막을 치는 일이다.** 연결기 메타데이터 66세대 기술서를 새로 들어오는 `DG65` 요청들이 절대 집어 들지 못하게 막는다. 목적지 슬롯과 전송 손잡이마다 세대 번호를 대조해 뒤늦은 완료 신호는 옛 주인에게만 귀속시키고, `DG66`이 만들어 둔 CUDA 그래프나 캐시 열쇠도 `DG65` 워커들이 섞어 쓰지 않게 격리한다.
 
-셋째는 topology-compatible DG65 capacity를 재구성한다. Old replicas가 살아 있어도 node/GPU/NIC inventory와 registration을 다시 검증한다. Rollout 중 autoscaler가 old topology를 축소했을 수 있다. Desired Pod count가 아니라 `Compatible→ProtocolReady→CanaryReady→AdmissionOpen` population을 채운다.
+**3단계는 물리 망 검증을 마친 `DG65` 호환 용량을 재건하는 일이다.** 구세대 복제본들이 아직 살아 있더라도 노드·GPU·NIC 장치 재고와 메모리 등록 상태를 다시 점검한다. 롤아웃 도중 오토스케일러가 구세대 파드들을 이미 줄여 놓았을 수도 있으므로, 단순 목표 파드 대수가 아니라 `호환 확인 → 프로토콜 준비 → 카나리아 통과 → 진입 개방`까지 완주한 실전 가용 집단을 목표치까지 채운다.
 
-넷째는 rollback canary다. Fixed DG65 P/D pair와 intended GPU/NIC path를 선택하고 short/long prompts, decode, cancellation와 cleanup을 실행한다. Model/output correctness, KV handoff completion, slot/handle/registration baseline과 routing generation을 확인한다. Canary가 DG66 endpoint로 우회하지 않았음을 trace로 증명한다.
+**4단계는 고정 경로 롤백 카나리아 검증이다.** 확정된 `DG65` P·D 짝과 의도한 GPU·NIC 물리 선로를 콕 집어 짧은 프롬프트와 긴 프롬프트, 디코드, 취소, 뒷정리를 모두 돌려 본다. 출력 정답 일치, KV 인수인계 완료, 슬롯·손잡이·등록 기준선 유지, 라우팅 세대 번호를 확인하고 카나리아가 실수로 `DG66` 잔존 워커로 새지 않았음을 추적 기록으로 증명한다.
 
-다섯째는 traffic ramp다. 1%, 10%, 50%, 100% 같은 숫자는 예시이며 request volume과 confidence/SLO에 맞춘다. 각 단계에서 pair coverage, error, TTFT/ITL, queue/credit, residue와 stale-generation reject를 본다. Timeout rate만 낮아졌다고 다음 단계로 가지 않는다.
+**5단계는 점진적 트래픽 복귀다.** 1%, 10%, 50%, 100%처럼 요청 물량과 목표 기준 신뢰도에 맞춰 계단식으로 문을 넓힌다. 매 계단마다 짝 커버리지와 오류율, 첫 토큰 및 토큰 간 지연(TTFT/ITL), 대기열·여유분, 잔여물, 낡은 세대 거절 건수를 함께 살핀다. 시간 초과 비율 하나만 잦아들었다고 성급히 다음 계단으로 뛰어오르지 않는다.
 
-Rollback terminal은 다음과 같다.
+롤백이 완전히 끝났음을 선언하는 여덟 줄의 종료 기준표는 다음과 같다.
 
 ```text
 routers_at_policy=R67 all
@@ -595,186 +600,186 @@ DG65_canary_correct_and_clean=true
 old_generation_residue=explained_or_zero
 ```
 
-DG66 resources를 즉시 모두 삭제하면 late callback evidence와 cleanup owner를 잃을 수 있다. Quarantine/tombstone을 유지하고 expiry 뒤 reclaim한다. Security credential/descriptor도 revoke terminal을 확인한다. Rollback 완료 후 DG66 incident artifacts를 보존하되 live secret은 노출하지 않는다.
+이때 `DG66` 관련 기록과 객체를 그 자리에서 흔적도 없이 다 지워 버리면 뒤늦게 날아오는 콜백 증거와 뒷정리 책임 주체까지 잃어버릴 수 있으므로, 만료 기한까지는 격리 보관 표식(tombstone)을 유지한 뒤 안전하게 회수한다. 보안 인증서와 기술서 폐기 완료도 확인하며, 사건 분석용 산출물은 남기되 살아 있는 비밀 열쇠는 절대 노출하지 않는다.
 
-최종 보고서는 이렇게 쓴다. “Decode-09는 Kubernetes Ready였지만 registration 9/12, metadata G65, no canary 상태였다. EndpointSlice publish 뒤 R66이 10% admission을 열어 first invalid routing이 발생했다. Stale NIC label은 window를 늘렸지만 readiness gate가 root였다. Serving-ready probe, compatibility-first routing, generation-guarded drain과 R67 rollback을 도입하고 topology-fixed canary와 residue terminal을 통과했다.”
+최종 사건 종결 보고서는 다음처럼 인과가 한눈에 읽히게 적는다. “`decode-09` 워커는 쿠버네티스 `Ready` 불이 켜졌으나 실제 내부는 메모리 등록 `9/12`, 메타데이터 옛 65세대, 카나리아 미실행 상태였다. `EndpointSlice` 게시 직후 `R66` 라우터가 10% 진입을 열어 최초의 잘못된 라우팅이 발생했다. 낡은 NIC 라벨로 인한 원격 배치는 사고 시간창을 넓힌 증폭 요인이었으나 근본 원인은 준비 관문 생략이었다. 서빙 전용 준비 프로브와 호환성 최우선 라우팅, 세대 차단 비우기, `R67` 롤백 절차를 도입해 물리 경로 고정 카나리아와 잔여물 종료 기준을 모두 통과했다.”
 
-**Discovery event를 routing fact로 승격하는 규칙.** EndpointSlice event에는 address, readiness/serving/terminating condition, target Pod와 resource version이 있을 수 있다. Serving controller는 이 event를 그대로 weighted candidate로 만들지 않는다. Pod UID를 DG manifest에서 찾고 role/generation/compatibility와 internal serving gate를 join한다. Join이 incomplete면 discovered-but-ineligible다.
+**주소 탐색 알림을 실제 라우팅 자격으로 승격시키는 규칙.** 쿠버네티스 `EndpointSlice` 알림에는 IP 주소, 준비·서빙·종료 조건, 대상 파드 참조, 리소스 버전이 담겨 온다. 서빙 제어기는 이 알림을 받자마자 곧바로 가중치 후보로 올리지 않는다. 파드 UID로 배포 세대 명세서를 조회해 역할·세대·호환성과 내부 서빙 관문 통과 여부를 조인하며, 조인 정보가 한 칸이라도 비어 있으면 `발견되었으나 배정 부적격(discovered-but-ineligible)` 상태로 묶어 둔다.
 
-Router snapshot은 membership generation과 policy generation을 함께 가진다. Membership은 “누가 존재하는가”, policy는 “어떤 pair/weight가 허용되는가”다. Endpoint가 추가돼도 policy가 canary-only면 real weight 0이다. Policy update가 있어도 membership에서 Pod가 terminating이면 새 selection을 금지한다.
+라우터가 쥐고 있는 스냅샷에는 **소속 명단 세대(누가 존재하는가)**와 **정책 세대(어느 짝과 가중치가 허용되는가)** 두 개의 시계가 함께 돈다. 명단에 새 접속점이 올라왔더라도 정책이 카나리아 전용이면 실전 가중치는 0이고, 정책이 가중치를 허용하더라도 명단에서 해당 파드가 종료 중(`terminating`)으로 바뀌면 즉시 신규 배정을 금지한다.
 
-Router가 여러 replicas로 분산돼 있으면 acknowledged generation distribution을 본다. R66을 10개 router 중 9개만 봤다면 10% old decisions가 남을 수 있다. Mean version이 아니라 minimum/lagging identities와 maximum age를 rollout gate로 사용한다. Ack가 없는 router를 traffic에서 빼거나 rollout을 멈춘다.
+라우터가 열 대의 복제본으로 나뉘어 있다면 열 대 전체의 정책 수신 확인 분포를 본다. 열 대 중 아홉 대만 `R66`을 보고 한 대가 옛 버전을 보고 있다면 전체 트래픽의 10%에서 옛 결정이 계속 새어 나온다. 평균 버전 숫자가 아니라 **가장 뒤처진 라우터의 신원과 최대 지연 나이**를 롤아웃 관문으로 삼아 응답 없는 라우터를 트래픽에서 빼거나 배포를 멈춘다.
 
-Stale discovery request가 draining D에 도착하면 D server가 local generation/admission fence로 거절해야 한다. HTTP 200 health와 request admission response를 구분한다. Retry는 same request incarnation을 duplicate로 만들지 않도록 router idempotency와 D commit state를 확인한다.
+철수 중인 D 워커에 한 박자 늦은 배정 요청이 잘못 도착하더라도 D 워커 스스로 로컬 세대·진입 차단막으로 문 앞에서 거절해야 한다. 단순 생존 확인용 `HTTP 200` 응답과 실제 추론 진입 수락 응답을 엄격히 구분하며, 거절당한 요청을 라우터가 재시도할 때는 똑같은 실행 번호가 이중 실행되지 않도록 라우터 멱등성 원장과 D 반영 확정 상태를 먼저 대조한다.
 
-**Topology placement의 hard invariant.** Pod가 어떤 node에 schedule됐는지와 container에서 실제 visible GPU가 무엇인지 일치해야 한다. GPU UUID/BDF, NVLink/NVSwitch island, closest NIC/NUMA와 connector-selected device를 startup manifest에 기록한다. Label은 expected, runtime inventory는 observed다. 불일치면 topology-ready를 열지 않는다.
+**물리 망 배치의 타협 없는 강성 불변식.** 쿠버네티스가 파드를 어느 노드에 앉혔는지와 실제 컨테이너 안에서 보이는 GPU 장치가 무엇인지는 완벽히 일치해야 한다. 구동 직후 GPU UUID·BDF, NVLink·NVSwitch 섬, 가장 가까운 NIC·NUMA, 연결기가 최종 선택한 장치를 구동 명세서에 찍어 노드의 기대 라벨과 실제 관측치를 대조한다. 둘이 어긋나면 물리 망 준비 관문을 절대 열지 않는다.
 
-Tensor-parallel ranks는 rank→GPU mapping과 peer connectivity를 검증한다. P/D handoff path는 selected NIC/rail과 registered memory device를 검증한다. 같은 node label을 가진 두 replicas가 MIG/device allocation 차이로 다른 capability를 가질 수 있다. Product family 이름만 비교하지 않는다.
+텐서 병렬 랭크들은 `랭크 → 실제 GPU` 대응과 동료 간 고속 연결을 검증하고, P·D 인수인계 경로는 선택된 NIC 레일과 등록 메모리 장치를 검증한다. 똑같은 기종 라벨이 붙은 두 노드라도 GPU 분할(MIG) 설정이나 장치 배정 조합에 따라 실제 전송 역량이 다를 수 있으므로 제품군 이름표만 보고 같다고 넘겨짚지 않는다.
 
-Hard rule은 correctness/required capability를 지킨다. 예를 들어 connector가 GPU-direct path를 요구하지만 selected device/NIC relation이 지원되지 않으면 admission을 금지한다. Soft score는 latency/cost를 최적화한다. Preferred zone나 NUMA가 충족되지 않아도 compatible fallback path가 있다면 낮은 weight로 허용할 수 있다. Hard와 soft를 한 affinity 점수로 합치지 않는다.
+강성 규칙(hard rule)은 정답 무결성과 필수 기술 역량을 지킨다. 예컨대 연결기가 GPU 직통 전송(GPUDirect)을 필수로 요구하는데 배정된 GPU와 NIC 조합이 이를 지원하지 못하면 진입을 원천 금지한다. 반면 연성 점수(soft score)는 지연 시간과 비용을 최적화한다. 선호하던 영역이나 NUMA 자리가 꽉 찼더라도 호환되는 우회 선로가 검증되어 있다면 낮은 가중치로 허용할 수 있다. 이 강성 자격과 연성 선호 점수를 하나의 친화도 숫자로 뒤섞지 않는다.
 
-Topology spread는 replicas count보다 compatible pair/path count를 기준으로 review한다. Zone마다 D가 하나씩 있어도 P와 generation이 호환되지 않거나 동일 physical rail bottleneck을 공유하면 redundancy가 아니다. Failure injection으로 node/rail/zone 하나를 unavailable하게 만들고 remaining admitted pairs와 queue stability를 확인한다.
+토폴로지 분산 성적표 역시 단순 파드 머릿수가 아니라 **실제로 손잡을 수 있는 호환 짝과 독립 물리 선로 개수**로 심사한다. 가용 영역마다 D 워커가 한 대씩 예쁘게 퍼져 있어도 맞은편 P 워커와 세대가 안 맞거나 결국 똑같은 물리 스위치 병목 레일을 공유하고 있다면 아무런 이중화가 아니다. 일부러 노드나 레일, 영역 하나를 끊어 보는 장애 주입 실험으로 남은 진입 허용 짝들과 대기열이 평온을 유지하는지 확인한다.
 
-**Autoscaling control loop의 state transition.** Queue/remaining work가 scale signal을 만들고 controller가 desired replicas를 바꾼다. Kubernetes scheduler가 topology-feasible Pod를 배치한다. Container/model/connector가 bootstrap하고 serving controller가 canary를 통과시킨다. 그 뒤 admission-capable count가 증가한다. HPA desired change를 즉시 serving capacity 증가로 기록하지 않는다.
+**오토스케일링 제어 루프의 정확한 상태 전이.** 대기열과 잔여 작업량이 증설 신호를 울리면 제어기가 목표 복제본 수를 올리고, 쿠버네티스 스케줄러가 물리 망 조건이 맞는 노드에 파드를 앉힌다. 이어서 컨테이너·모델·연결기가 초기 구동을 마치고 서빙 제어기가 카나리아까지 통과시킨 뒤에야 비로소 `진입 가능` 대수가 한 칸 올라간다. HPA가 목표 숫자를 바꾼 순간을 용량이 늘어난 순간으로 장부에 적지 않는다.
 
-Scale-up latency는 schedule pending, image pull, process start, model load, registration, metadata, canary로 분해한다. 특정 zone의 topology constraint 때문에 Pending이 길면 model load tuning으로 해결되지 않는다. Registration이 길면 Pod startup probe는 살려 두되 admission을 닫는다. Canary가 실패하면 live replica 수는 늘어도 usable capacity는 그대로다.
+확장에 걸리는 총시간은 `스케줄링 대기(Pending) + 이미지 내려받기 + 프로세스 시작 + 모델 적재 + 메모리 등록 + 메타데이터 전파 + 카나리아 검증` 일곱 토막으로 분해해 잰다. 특정 영역의 물리 망 제약에 걸려 스케줄링 대기 자체가 길어지고 있다면 모델 적재 속도를 아무리 튜닝해도 소용없다. 메모리 등록이 길어지면 시작 프로브로 프로세스 목숨은 지켜 주되 진입 문은 끝까지 닫아 두고, 카나리아가 실패하면 살아 있는 파드 수는 늘었어도 가용 용량은 제자리로 유지한다.
 
-Scale-down은 반대 순서를 따른다. Admission capacity에서 즉시 제외하고 new selection을 막는다. In-flight obligations를 drain한다. Graph/cache/descriptors와 registrations를 회수한다. Pod/resource capacity는 terminal 뒤 감소한다. Autoscaler metric은 admission capacity와 resource-occupied population을 별 series로 둔다.
+축소는 정확히 역순을 밟는다. 가용 진입 용량에서 즉시 빼고 신규 배정을 차단한 뒤, 진행 중인 의무를 비워 내고 그래프·캐시·기술서·메모리 등록을 회수한 다음 모든 종료가 확인된 뒤에야 파드와 물리 자원을 내린다. 오토스케일러 지표에는 **진입 수용 가능 집단**과 **물리 자원 점유 집단**을 언제나 두 개의 별도 시계열로 그린다.
 
-Partial failure 중 autoscaler가 failed replicas를 보충할 때 same rollout generation과 compatibility budget을 지킨다. DG66이 rollback 중이면 새 DG66 Pods를 계속 만들지 않는다. Rollout controller가 desired generation source of truth이고 autoscaler는 role별 count를 그 generation 안에서 조절하도록 owner precedence를 둔다.
+부분 장애 와중에 오토스케일러가 죽은 워커를 보충하려 할 때도 현재 롤아웃 세대와 호환성 예산을 존중해야 한다. 이미 `DG66`이 결함으로 롤백에 들어갔는데 오토스케일러가 혼자 눈치 없이 새 `DG66` 파드를 계속 찍어 내서는 안 된다. **롤아웃 제어기가 ‘어느 세대를 띄울지’의 단일 진실 공급원(source of truth)을 쥐고, 오토스케일러는 그 허락된 세대 안에서만 역할별 대수를 조절**하도록 권한 서열을 세운다.
 
-**Rollout budget을 serving 의미로 번역한다.** `maxSurge`는 동시에 추가 가능한 Pods지만 model/registration peak GPU/host memory와 NIC connection churn을 만든다. `maxUnavailable`은 Kubernetes available 수가 아니라 compatible admission capacity 손실로 환산한다. P/D 한쪽의 surge가 다른 쪽 queue를 압박하지 않는지 본다.
+**쿠버네티스 롤아웃 예산을 서빙 언어로 번역한다.** `maxSurge`(최대 초과 생성 수)는 동시에 더 띄울 수 있는 파드 수이지만, 서빙 현장에서는 모델 적재와 메모리 등록에 따르는 피크 GPU·호스트 메모리 점유와 NIC 연결 출렁임을 뜻한다. `maxUnavailable`(최대 비가용 허용 수) 역시 단순 쿠버네티스 파드 수가 아니라 **호환 진입 가능 용량의 실제 손실분**으로 환산해야 한다. P와 D 한쪽의 급격한 파드 증설이 맞은편 대기열을 압박하지 않는지도 함께 살핀다.
 
-예를 들어 D target 8, maxUnavailable 1이라도 DG65/DG66 compatibility가 분리돼 validated DG66이 0이면 old D 하나를 내리는 순간 canary path 외 capacity가 7이 된다. Desired request SLO가 8을 요구하면 rollout을 멈춰야 한다. Pod rollout budget만 통과했다고 serving budget이 안전한 것은 아니다.
+숫자로 예를 들어 보자. D 워커 목표 대수가 8대이고 `maxUnavailable`이 1대라고 하자. 만약 `DG65`와 `DG66`의 호환성이 분리되어 있고 아직 검증을 마친 `DG66` D 워커가 0대인 시점에 기존 `DG65` D 워커 한 대를 먼저 내려 버리면, 카나리아 외 실제 고객 요청을 받을 수 있는 용량은 즉시 7대로 줄어든다. 현재 밀려드는 고객 부하의 목표 기준(SLO)을 지키기에 최소 8대가 꼭 필요한 시간대라면 롤아웃 제어기는 구형 파드를 내리기 전에 배포를 멈추어야 한다. 파드 단위 배포 예산 계산을 통과했다고 해서 서빙 용량 예산까지 안전한 것은 아니다.
 
-Mixed population의 cache/graph도 세대별이다. Router가 P65/D65 pair를 선택했는데 shared cache metadata는 DG66이 overwrite했다면 image pair compatibility만으로 부족하다. Model/KV/connector/cache generation을 request snapshot에 포함하고 cross-generation reuse matrix를 명시한다.
+세대가 섞인 과도기에는 공유 캐시와 그래프도 세대별로 칸막이를 친다. 라우터는 분명히 안전한 `P65 / D65` 구형 짝을 골라 주었는데, 두 워커가 함께 바라보는 공용 캐시 메타데이터를 옆에 있던 `DG66` 워커가 새 형식으로 덮어써 버렸다면 파드 이미지 짝 맞춤만으로는 사고를 막지 못한다. 모델·KV·연결기·캐시 네 가지 세대 번호를 요청 스냅샷에 함께 묶고 세대 간 캐시 재사용 허용 행렬을 명문화한다.
 
-**Drain deadline을 수치로 검증한다.** Deadline은 가장 긴 허용 decode, transfer completion/abort, client stream close와 cleanup p99에 margin을 더해 정한다. Arbitrary 30초를 넣지 않는다. 그러나 무한 wait도 허용하지 않는다. Deadline 뒤 outcome policy와 quarantine capacity를 준비한다.
+**비우기 마감 시한을 실측 수치로 검증한다.** 비우기 제한 시간은 허용된 가장 긴 정상 디코드 시간, 전송 완료·중단 처리 시간, 고객 스트림 종료, 그리고 뒷정리 상위 99백분위수(p99) 시간에 안전 여유분을 더해 산출한다. 아무 근거 없이 관습적인 `30초`를 적어 넣지 않으며, 반대로 영원히 끝나지 않는 무한 대기도 허용하지 않는다. 마감 시한이 지났을 때의 처분 규칙과 격리 보관소 용량을 미리 마련해 둔다.
 
-Drain age histogram은 active requests만 세지 않고 submitted transfers, reserved slots, client streams와 cleanup tasks를 포함한다. Count는 줄지만 oldest age가 계속 늘면 stuck residue가 있다. Latest completion가 들어온다고 전체 drain이 healthy한 것은 아니다.
+비우기 체류 나이 분포(히스토그램)는 단순 활성 요청만 세지 않고 제출된 전송 손잡이, 예약 슬롯, 고객 스트림, 뒷정리 작업까지 모두 포괄한다. 전체 남은 개수는 줄어드는데 가장 오래된 항목의 나이(`oldest age`)가 초침과 함께 계속 일직선으로 늘어나고 있다면 어딘가에 빠져나오지 못하는 고착 잔여물이 걸려 있다는 뜻이다. 방금 완료 알림 하나가 새로 들어왔다고 해서 비우기 전체가 순항 중이라고 안심해서는 안 된다.
 
-SIGTERM까지 남은 grace와 application drain deadline을 비교한다. Kubelet이 process를 죽이기 전에 application이 abort/ledger flush를 끝낼 시간이 있어야 한다. PreStop execution time도 grace 안에 포함되는 lifecycle을 고려한다. Exact platform behavior는 deployment version에서 검증한다.
+운영체제의 강제 종료 신호(`SIGTERM` 이후 `SIGKILL`)까지 남은 유예 시간과 애플리케이션 자체의 비우기 마감 시한도 나란히 맞춘다. kubelet이 컨테이너를 강제로 내려치기 전에 애플리케이션이 스스로 중단 처리와 원장 기록 저장을 마칠 시간 여유가 앞서 있어야 하며, `preStop` 훅 실행 시간 자체가 전체 종료 유예 시간(`terminationGracePeriodSeconds`)을 깎아 먹는 쿠버네티스 수명 주기 규칙도 계산에 넣는다. 세부 동작은 실제 배포된 쿠버네티스 버전에서 직접 검증한다.
 
-Force termination은 cleanup success가 아니다. Process death로 device resources가 회수돼도 remote descriptors, router membership, source P handles와 client outcome가 남을 수 있다. Control-plane tombstone과 peer cleanup를 확인한다. New Pod가 same IP/name/slot을 얻어 old completion을 받지 않게 generation을 검사한다.
+프로세스가 강제 종료로 즉사한 것을 두고 뒷정리에 성공했다고 부르지 않는다. 프로세스가 죽어 로컬 GPU 메모리는 운영체제에 회수되었더라도 맞은편 워커가 쥔 원격 기술서와 라우터 소속 명단, 출발지 P 워커의 손잡이, 고객 응답 결말은 허공에 붕 뜬 채 남는다. 제어 평면의 폐기 표식과 상대방 워커들의 뒷정리까지 확인해야 하며, 새로 뜬 파드가 우연히 똑같은 IP나 이름, 슬롯 번호를 물려받아 옛 완료 신호를 뒤집어쓰지 않도록 세대 번호를 끝까지 대조한다.
 
-**Ready-only incident의 반증 matrix.** Probe path만 `/live`에서 `/serving-ready`로 바꾸고 topology를 유지한다. Expected는 registration 9/12에서 Endpoint는 eligible하지 않고 real traffic 0이다. Topology label만 고치고 old probe를 유지하면 registration window는 짧아져도 early admission이 가능하므로 contract test는 실패해야 한다.
+**성급한 `Ready` 사고의 교차 반증 실험 행렬.** 먼저 물리 망 배치는 나쁜 상태 그대로 두고 프로브 경로만 `/live`에서 `/serving-ready`로 바꾸어 본다. 기대 결과는 메모리 등록 `9/12` 단계에서 해당 접속점이 적격 후보에서 배제되어 실전 고객 트래픽 유입이 정확히 `0`이 되는 것이다. 반대로 물리 NIC 라벨만 올바르게 고치고 옛날 `/live` 프로브를 그대로 두면 등록 소요 시간창만 짧아질 뿐 성급한 진입 허용 구멍은 여전히 열려 있으므로 안전 계약 시험은 불합격 처리되어야 한다.
 
-Metadata publish를 한 generation 늦추면 Pod는 model-loaded/connector-initialized지만 protocol-ready가 아니다. Router는 discovered count에는 포함하고 admission count에는 제외한다. Canary가 healthy DG65 D로 fallback하지 않도록 fixed target를 사용한다. Fixed target가 unavailable이면 canary unknown/fail이지 success가 아니다.
+메타데이터 게시만 일부러 한 세대 늦추어 보면 파드는 `모델 적재 완료 / 연결기 초기화 완료`까지는 올라가지만 `프로토콜 준비 완료` 직전에서 멈춰야 한다. 라우터는 이 파드를 `발견된 수`에는 넣되 `진입 가능 수`에서는 빼야 한다. 이때 카나리아가 옆에 있는 건강한 `DG65` D 워커로 슬쩍 우회해 거짓 합격을 내지 않도록 대상 파드를 못 박아(fixed target) 쏘며, 고정 대상이 응답 불능이면 카나리아 결과는 성공이 아니라 `미확인 또는 실패`다.
 
-Router 하나만 old policy로 유지하는 fixture에서는 stale decision가 D local fence에 의해 거절되고 controller가 rollout을 멈춰야 한다. Request가 다른 D로 retry될 때 original P/handle가 duplicate submit되지 않는지 확인한다. Retry latency와 client deadline도 기록하지만 correctness가 우선이다.
+라우터 열 대 중 한 대만 옛 정책에 묶어 두는 실험에서는 그 라우터가 내린 낡은 배정 결정을 도착지 D 워커의 로컬 세대 차단막이 데이터 변경 전에 즉시 거절하고, 배포 제어기가 버전 불일치를 감지해 롤아웃을 멈추어 세워야 한다. 거절당한 요청이 다른 건강한 D 워커로 재시도될 때 원래 P 워커나 손잡이가 중복 제출되지 않는지도 확인하며, 재시도 지연보다 정답 무결성을 언제나 앞세운다.
 
-Drain fixture는 selected-not-submitted, transfer-submitted, destination-committed, active-decode와 client-streaming 각각 하나를 둔다. Admission close 뒤 각 state가 prescribed owner/terminal로 이동하는지 확인한다. All requests completed 한 boolean으로 intermediate leaks를 숨기지 않는다.
+비우기 실험에서는 `선택 후 미제출`, `전송 제출됨`, `목적지 확정됨`, `활성 디코드 중`, `고객 스트리밍 중` 다섯 가지 상태의 요청을 각각 하나씩 만들어 둔 채 진입 문을 닫는다. 다섯 요청이 각자 매뉴얼에 정해진 책임 주체와 종료 바구니로 정확히 이동하는지 추적하며, “전체 요청 완료”라는 뭉뚱그린 불리언 하나로 중간 단계 누수를 가리지 않는다.
 
-Topology fixture는 intended NIC label stale, insufficient GPU island, zone failure와 preferred-rule fallback을 한 축씩 바꾼다. Expected hard rejection과 soft down-weight를 구별한다. Pod Pending, live-but-ineligible와 admitted 상태를 dashboard에서 다른 population으로 본다.
+물리 망 실험에서는 낡은 NIC 라벨, GPU 연결 섬 부족, 영역 단절, 선호 규칙 우회를 한 축씩 바꾸어 보며 강성 거절과 연성 가중치 하향이 설계대로 갈리는지 확인한다. 대시보드에는 `배치 대기(Pending)`, `살아 있으나 부적격(live-but-ineligible)`, `정식 진입 허용(admitted)` 세 집단을 뚜렷이 다른 색깔로 나누어 그린다.
 
-**Rollback residue ledger.** DG66 Pod, router policy, P work, transfer handles, D slots, registrations, descriptors, graphs/caches, credentials와 monitoring epochs를 행으로 둔다. 각 행에는 owner, generation, count/bytes, terminal, quarantine expiry와 evidence가 있다. Pod count 0이어도 remote descriptor count가 남을 수 있다.
+**롤백 잔여물 원장.** 롤백 점검표의 가로 행에는 `DG66` 파드, 라우터 정책, P 연산 작업, 전송 손잡이, D 슬롯, 메모리 등록, 기술서, 그래프·캐시, 보안 인증 정보, 그리고 모니터링 에포크 열 가지를 올린다. 각 행마다 책임 주체, 세대 번호, 남은 개수와 바이트, 종료 여부, 격리 만료 시각, 확인 증거를 채운다. 쿠버네티스 파드 개수가 0이 되었더라도 원격 기술서 개수는 여전히 남아 있을 수 있음을 이 표가 놓치지 않고 잡아낸다.
 
-Late completion를 일부러 주입해 DG66 handle이 DG65 reused slot을 commit하지 못하는지 본다. Slot generation mismatch는 output mutation 전에 fail해야 한다. Old router event가 도착해도 R67 membership을 되돌리지 않는다. Old canary result도 current readiness를 열지 않는다.
+일부러 뒤늦은 완료 신호를 찔러 넣어 폐기된 `DG66` 손잡이가 `DG65`가 재사용 중인 슬롯을 덮어쓰지 못하는지 확인한다. 슬롯 세대 불일치는 출력이 단 한 글자라도 변형되기 전에 즉시 차단되어야 한다. 뒤늦게 도착한 옛 라우터 알림이 `R67` 소속 명단을 과거로 되돌리지 못하게 막고, 옛 카나리아 통과 기록이 현재 준비 관문을 다시 열지 못하게 잠근다.
 
-Credential revoke가 필요한 connector path라면 DG66 secrets/authorization generation을 닫되 DG65 traffic을 깨지 않는지 확인한다. Secret rotation과 Pod restart를 동의어로 쓰지 않는다. Mount/cache propagation과 process reload acknowledgement를 generation ledger에 둔다.
+보안 비밀값 폐기가 필요한 연결기 경로라면 `DG66` 인증 세대를 닫을 때 멀쩡히 흐르는 `DG65` 트래픽이 함께 끊기지 않는지 확인한다. 비밀값 교체와 파드 재시작을 같은 말로 취급하지 않으며, 볼륨 마운트·캐시 전파와 프로세스의 재적재 확인 응답을 모두 세대 원장에 기록한다.
 
-Monitoring도 generation을 가진다. Old Pods의 late metrics가 DG65 current capacity에 합쳐지지 않게 Pod UID/deployment generation을 sample identity로 사용한다. Prometheus stale series와 scrape lag를 고려해 rollout controller가 metrics absence를 즉시 capacity 0 또는 healthy로 해석하지 않는다.
+모니터링 지표 역시 세대 번호를 가진다. 이미 내려간 옛 파드가 마지막으로 뱉어 낸 지연 지표가 현재 `DG65` 가용 용량에 잘못 더해지지 않도록 파드 UID와 배포 세대를 시계열 식별자에 포함한다. 프로메테우스(Prometheus)의 낡은 시계열 잔존 특성과 수집 주기를 감안하여, 롤아웃 제어기가 일시적인 지표 공백을 곧바로 “용량 0”이나 “오류 0건(완벽히 건강함)”으로 오독하지 않게 방어한다.
 
-**최종 승인표.** Discovery에는 EndpointSlice membership과 Pod UID가 있다. Compatibility에는 model/KV/engine/connector digests가 있다. Topology에는 observed GPU/NIC/NUMA/path가 있다. Protocol에는 registrations, metadata and credits가 있다. Canary에는 fixed pair/path, correctness, completion와 cleanup가 있다.
+**최종 배포 승인표의 다섯 기둥.** 탐색 기둥에는 `EndpointSlice` 소속 명단과 파드 UID가 있고, 호환성 기둥에는 모델·KV·엔진·연결기 요약 해시값이 있다. 물리 망 기둥에는 실측된 GPU·NIC·NUMA·선로 좌표가 있고, 프로토콜 기둥에는 메모리 등록과 메타데이터, 여유분이 있다. 마지막 카나리아 기둥에는 고정된 짝·경로와 정답 일치, 완주, 뒷정리 증거가 자리 잡는다.
 
-**사고 당직자가 처음 10분에 읽는 세 개의 시계.** 첫째 시계는 Kubernetes가 기록한 resource version과 condition transition time이다. 어느 Pod가 언제 생성되고 Ready가 되었으며 EndpointSlice에 언제 실렸는지 초 단위로 정렬한다. 둘째 시계는 serving controller의 generation과 registration transition이다. 같은 시점에 model load, connector initialization, peer registration, metadata publish와 canary가 어느 상태였는지 붙인다. 셋째 시계는 request trace다. Router가 어떤 policy generation으로 어느 P/D pair를 골랐고 transfer와 decode가 어디까지 갔는지 잇는다.
+**사고 당직자가 장애 발생 첫 10분 동안 나란히 펼쳐 읽는 세 개의 시계.** 첫 번째 시계는 **쿠버네티스의 리소스 버전과 상태 전이 시각**이다. 어느 파드가 몇 시 몇 분 몇 초에 태어나 `Ready` 불을 켰고 `EndpointSlice`에 언제 실렸는지를 초 단위로 줄 세운다. 두 번째 시계는 **서빙 제어기의 세대와 등록 전이 시각**이다. 똑같은 시각에 모델 적재, 연결기 초기화, 동료 등록, 메타데이터 게시, 카나리아가 어느 계단에 있었는지를 바로 옆에 붙인다. 세 번째 시계는 **개별 요청 추적 기록**이다. 라우터가 몇 번 정책 세대로 어느 P·D 짝을 골랐고 전송과 디코드가 어디까지 갔다가 멈췄는지를 잇는다.
 
-세 시계를 한 timeline에 놓지 않으면 “Ready 직후 오류가 났다”는 상관관계를 원인으로 오인하기 쉽다.
+이 세 개의 시계를 하나의 시간표 위에 나란히 포개어 놓지 않으면, “새 파드가 `Ready` 되자마자 오류가 터졌다”는 단순 시간 선후 관계를 곧바로 근본 원인으로 착각하기 쉽다.
 
-예를 들어 14:03:07에 `Ready=True`, 14:03:08에 EndpointSlice publish, 14:03:09에 R66 router가 weight 0.1을 적용했고 첫 timeout이 14:03:10에 나타났다고 하자. Serving log에서 registration이 9/12였고 metadata generation이 G65라면 가장 작은 충분 원인은 topology 자체가 아니라 premature admission이다. NIC label 교정 뒤 registration이 빨라지는 관측은 두 번째 증거다. 그것은 사고 창을 늘린 증폭 요인을 설명하지만, incomplete registration을 traffic에서 막지 못한 첫 번째 결함을 제거하지 않는다.
+구체적인 시각으로 읽어 보자. `14:03:07`에 파드 `Ready=True`, `14:03:08`에 `EndpointSlice` 게시, `14:03:09`에 `R66` 라우터가 가중치 0.1을 실어 주었고, 바로 1초 뒤인 `14:03:10`에 첫 시간 초과 오류가 터졌다. 이때 두 번째 시계인 서빙 로그를 보니 그 시각 메모리 등록이 `9/12`였고 메타데이터 세대가 옛 `G65`였다면, 사고를 일으킨 가장 작고도 충분한 직접 원인은 물리 망 자체가 아니라 **덜 익은 워커에 문을 열어 준 성급한 진입 허용**이다. 나중에 NIC 라벨을 고쳤더니 등록 시간이 빨라졌다는 관측은 두 번째 보조 증거일 뿐이다. 그것은 위험에 노출된 시간창이 왜 길어졌는지를 설명해 줄 뿐, 미완성 등록 상태를 트래픽으로부터 막지 못한 첫 번째 관문 결함을 없애 주지 않는다.
 
-**명령 출력도 상태 계약에 맞춰 읽는다.** `kubectl get pods`의 READY 열은 container readiness 결과다. 이를 “KV를 받을 수 있다”로 번역하지 않는다. EndpointSlice에서는 해당 Pod UID의 conditions와 resource version을 확인한다. Serving registry에서는 동일 UID와 DG, role, registered peers, metadata digest를 찾는다. Router dump에서는 그 endpoint가 포함된 membership generation, effective weight와 policy acknowledgement를 찾는다. 마지막으로 GPU UUID, PCI BDF, NIC와 NUMA inventory를 runtime manifest와 대조한다. 이름이 비슷한 객체가 아니라 UID와 generation으로 join해야 재생성된 Pod를 과거 기록과 섞지 않는다.
+**터미널 명령어 출력 화면도 상태 계약에 맞추어 번역해 읽는다.** `kubectl get pods` 명령어가 보여 주는 `READY 1/1` 열은 그저 컨테이너 프로브 결과일 뿐이므로 이를 “지금 KV 캐시를 안전하게 받을 수 있다”로 번역하지 않는다. 이어서 `EndpointSlice` 조회에서는 해당 파드 UID의 세부 조건과 리소스 버전을 확인하고, 서빙 등록소에서는 똑같은 UID의 배포 세대와 역할, 등록된 동료 목록, 메타데이터 해시값을 대조한다. 라우터 상태 덤프에서는 그 접속점이 포함된 소속 명단 세대와 실제 가중치, 정책 수신 확인 여부를 찾고, 마지막으로 GPU UUID와 PCI BDF, NIC·NUMA 재고를 실행 명세서와 맞춘다. 이름이 비슷해 보이는 파드 문자열이 아니라 반드시 **고유 UID와 세대 번호**로 꿰어야 방금 죽고 다시 태어난 동명이인 파드를 옛 기록과 섞지 않는다.
 
-한 단계에서 join key가 없다면 그것 자체가 관측성 결함이다. 운영자가 hostname과 timestamp를 눈대중으로 맞추게 두지 않는다. Pod UID, deployment generation, request incarnation, transfer handle과 destination slot generation을 structured log와 metric label에 남긴다. 다만 request ID나 handle을 무제한 label cardinality로 Prometheus에 넣지는 않는다. 집계 metric에는 role/generation/state 같은 제한된 차원을 사용하고, 고카디널리티 식별자는 trace와 searchable log에 둔다.
+만약 이 다섯 단계를 따라가다 어느 한 다리에서 연결 열쇠(join key)가 끊겨 있다면 그 빈틈 자체가 즉시 고쳐야 할 관측성 결함이다. 당직 운영자가 호스트 이름과 타임스탬프를 눈대중으로 어림잡아 맞추게 방치해서는 안 된다. 파드 UID, 배포 세대, 요청 실행 번호, 전송 손잡이, 목적지 슬롯 세대를 정형 로그와 지표 체계에 남기되, 개별 요청 ID나 손잡이 번호처럼 끝없이 늘어나는 값을 프로메테우스 지표 라벨에 그대로 넣어 시계열을 폭발시키지는 않는다. 상시 집계 지표에는 역할·세대·상태 같은 가짓수 제한 차원만 쓰고, 고유 식별자는 추적 시스템과 검색 가능한 정형 로그에 담는다.
 
-**복구 재개는 오류율이 아니라 닫힌 가설로 결정한다.** Probe를 serving-aware gate로 바꾼 뒤 registration 9/12 fixture에서 real weight가 0인지 먼저 확인한다. Stale router fixture에서 local generation fence가 요청을 mutation 전에 거절하는지 확인한다. 잘못된 NIC/NUMA fixture에서는 hard-incompatible Pod가 EndpointSlice에 존재해도 admission population에 들어오지 않는지 확인한다. Drain fixture에서는 request count가 0이 된 뒤에도 handle, slot, descriptor와 registration residue가 terminal에 도달하는지 확인한다.
+**트래픽 재개 결단은 오류율 그래프가 아니라 닫힌 가설 검증으로 내린다.** 프로브를 서빙 인지 관문으로 고친 뒤 먼저 등록 `9/12` 재현 실험에서 실제 배정 가중치가 끝까지 `0`으로 묶이는지 확인한다. 낡은 라우터 실험에서는 로컬 세대 차단막이 데이터 변경 전에 요청을 문 앞에서 거절하는지 확인한다. 잘못된 NIC·NUMA 배치 실험에서는 강성 부적격 파드가 설령 `EndpointSlice`에 올라오더라도 실제 진입 가능 집단에는 절대 끼지 못하는지 확인한다. 비우기 실험에서는 활성 요청 수가 0이 된 뒤에도 손잡이·슬롯·기술서·등록 잔여물이 모두 깨끗한 종료 상태에 도달하는지 확인한다.
 
-그 다음 canary를 1%로 열기 전에 required compatible capacity가 이미 존재하는지 본다. Canary traffic으로 capacity bootstrap을 대신하지 않는다. 단계별 관측 창은 최소한 queue가 한 번 밀리고 해소되는 주기, long decode와 cleanup tail을 볼 만큼 길어야 한다. 각 단계에서 correctness, TTFT/ITL, queue age, credit, stale-generation rejection과 residue가 함께 안정적이어야 한다. 경보가 조용하다는 사실은 metric scrape가 끊긴 경우와 구별한다.
+그다음 카나리아를 1% 비중으로 열기 전에 이미 목표 부하를 감당할 호환 용량이 충분히 떠 있는지부터 살핀다. 시험용 카나리아 트래픽으로 부족한 용량 예열을 때우려 하지 않는다. 각 단계의 관측 대기 시간창은 최소한 대기열이 한 번 차올랐다 빠지는 주기, 가장 긴 정상 디코드, 뒷정리 꼬리 지연을 온전히 지켜볼 만큼 충분히 길어야 한다. 매 계단에서 정답 일치, TTFT/ITL 지연, 대기열 나이, 여유분, 낡은 세대 거절, 잔여물이 나란히 평온해야 하며, 경보가 안 울리고 조용한 상태가 혹시 지표 수집기(scrape) 자체가 끊겨 먹통이 된 침묵은 아닌지 반드시 구별한다.
 
-재개 승인을 두 사람이 읽을 수 있는 한 문장으로 고정한다. “DG65 compatible D 8개와 P 4개가 두 failure domain에 분산돼 있고, 모든 router가 R67을 확인했으며, 20분 관측 창 동안 stale write 0, unexplained residue 0, canary correctness 100%였다.” 반대로 “대시보드가 녹색이다”는 승인 문장이 아니다. 분모, generation, 관측 창과 terminal이 빠졌기 때문이다. 이 문장은 다음 당직자가 같은 판단을 재현할 수 있어야 한다.
+최종 트래픽 재개 승인은 누가 읽어도 오해가 없는 명확한 한 문장으로 못 박는다. **“현재 `DG65` 호환 D 워커 8대와 P 워커 4대가 두 개의 독립 장애 도메인에 고르게 분산되어 있고, 모든 라우터가 `R67` 정책을 수신 확인했으며, 20분 관측 창 동안 낡은 세대 덮어쓰기 0건, 설명되지 않는 잔여물 0건, 카나리아 정답 일치율 100%를 기록했다.”** 반대로 “대시보드 불이 다 초록색입니다”는 승인 문장이 될 수 없다. 전체 분모와 세대 번호, 관측 시간창, 종료 증명이 통째로 빠져 있기 때문이다. 다음 교대 근무자가 똑같은 기록을 보고 똑같은 승인 판단을 재현할 수 있어야 한다.
 
-롤백 뒤에도 재발 방지 항목을 단순한 “readiness 개선”으로 닫지 않는다. Probe producer, serving-state aggregator, EndpointSlice consumer, router admission과 worker local fence의 owner를 각각 지정한다. Contract test는 CI에서 mixed generation과 incomplete registration을 만들고, 배포 전 staging에서는 topology mismatch와 drain deadline을 재현한다. Production에서는 generation별 population과 oldest obligation age를 상시 관측한다. 한 계층의 수정이 다른 계층의 방어를 없애지 않게 독립된 두 개 이상의 fence를 유지한다.
+롤백을 무사히 마친 뒤의 재발 방지 대책 역시 “준비 프로브 개선”이라는 한 줄로 뭉뚱그려 닫지 않는다. 프로브 응답 생성기, 서빙 상태 집계기, `EndpointSlice` 수신부, 라우터 진입 관문, 워커 로컬 세대 차단막 다섯 지점의 담당 주체를 각각 지정한다. 자동화 테스트(CI)에서는 혼합 세대와 미완성 등록 시나리오를 상시 돌리고, 배포 전 스테이징 환경에서는 물리 망 불일치와 비우기 마감 시한을 재현하며, 실제 운영 환경에서는 세대별 워커 집단 수와 가장 오래된 미결 의무 나이를 상시 감시한다. 어느 한 계층의 코드 수정이 다른 계층의 방어막을 무력화하지 않도록 **서로 독립된 두 겹 이상의 세대 차단막**을 유지한다.
 
-마지막으로 incident 종료와 자원 삭제를 분리한다. Client impact가 멈췄더라도 quarantined descriptor와 transfer handle의 expiry가 남아 있으면 복구는 안정화 단계다. Evidence snapshot, owner acknowledgement와 안전한 reclaim이 끝난 뒤에만 terminal로 바꾼다. 이 구분 덕분에 빠른 traffic 복구와 느리지만 정확한 잔여물 청소를 동시에 달성할 수 있다.
+마지막으로 **장애 상황 종료**와 **격리 자원 물리 삭제**의 시점을 분리한다. 고객이 겪던 지연과 오류는 완전히 멈추었더라도 격리 보관소에 가두어 둔 기술서와 전송 손잡이의 만료 시한이 아직 남아 있다면 시스템은 완전 종결이 아니라 ‘안정화 대기’ 단계다. 현장 증거 스냅샷 보존과 책임 주체 확인, 안전한 만료 회수가 모두 끝난 뒤에야 비로소 최종 종료 도장을 찍는다. 이 두 단계를 나누어 두어야만 고객 서비스를 가장 빠르게 살려 내면서도 찌꺼기 청소를 서두르다 2차 사고를 내는 일을 동시에 막을 수 있다.
 
-이 절차의 핵심은 특정 orchestrator를 더 믿는 데 있지 않다. 각 제어면이 증명할 수 있는 사실의 범위를 제한하고, 그 사실들을 request admission 직전에 다시 결합하는 데 있다. Kubernetes는 실행 단위와 endpoint publication을, GPU runtime은 실제 장치 배치를, connector는 등록과 전송 준비를, router는 현재 policy를 증명한다. 어느 하나도 혼자서 end-to-end serving readiness를 선언하지 않는다. 그래서 부분 실패가 와도 “전체가 건강한가”를 묻는 대신 어느 증명이 끊겼고 어느 admission만 닫아야 하는지를 정확히 말할 수 있다.
+이 모든 절차의 핵심은 쿠버네티스나 특정 오케스트레이터를 맹신하는 데 있지 않다. 반대로 **각 제어 평면이 스스로 증명할 수 있는 사실의 한계를 명확히 그어 두고, 요청에 진입 허가를 내주기 직전에 그 조각 증명들을 하나로 다시 조립하는 데** 있다. 쿠버네티스는 컨테이너 실행과 주소 게시를 증명하고, GPU 런타임은 실제 물리 장치 배치를 증명하며, 연결기는 메모리 등록과 선로 준비를 증명하고, 라우터는 현재 유효한 정책 세대를 증명한다. 이 넷 가운데 어느 누구도 혼자서 “종단 간 분리 서빙 준비 완료”를 선언할 자격이 없다. 그렇기 때문에 부분 고장이 덮쳐도 “클러스터 전체가 건강한가?”라며 우왕좌왕하는 대신 정확히 어느 증명이 끊겼고 어느 진입 관문만 닫으면 되는지를 외과 수술처럼 짚어낼 수 있다.
 
-이 경계는 사후 회고의 문장도 바꾼다. “Pod가 죽었다” 대신 “DG66 D의 registration 증명이 끊겨 해당 pair admission을 닫았고, 다른 zone의 DG65 pair는 계속 처리했다”고 쓴다. 원인, 격리 범위와 계속 안전했던 경로가 한 문장에 함께 남으므로 다음 설계 변경의 범위도 과도하게 넓어지지 않는다.
+이 분명한 경계는 사후 회고록의 문장까지 바꾸어 놓는다. “파드가 죽어서 장애가 났다”는 막연한 한 줄 대신, “`DG66` D 워커의 메모리 등록 증명이 끊겨 해당 짝의 진입만 닫았고, 옆 영역의 `DG65` 짝들은 중단 없이 요청을 계속 처리했다”고 적게 된다. 고장 원인과 정밀 격리 범위, 그리고 끝까지 안전하게 지켜 낸 정상 경로가 한 문장 안에 나란히 남으므로 다음 아키텍처 개선 작업의 범위도 불필요하게 부풀지 않는다.
 
-**구현 근거를 manifest까지 내린다.** vLLM의 Kubernetes 문서는 HTTP probe 예시에서 liveness와 readiness를 모두 `/health`에 연결한다. 이는 기본적인 process/server health 출발점이지 이 장에서 정의한 P/D generation 호환성과 connector registration을 자동으로 증명하는 계약은 아니다. 따라서 [vLLM Kubernetes probe 예시](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/docs/deployment/k8s.md#L238-L256)를 그대로 복사했다면, serving-aware controller나 별도 readiness endpoint가 어떤 추가 상태를 합성하는지 배포 저장소에 명시한다.
+**오픈소스 기본 매니페스트의 한계를 코드까지 내려가 확인한다.** vLLM 공식 쿠버네티스 배포 문서의 기본 프로브 예시는 생존 확인(`livenessProbe`)과 준비 확인(`readinessProbe`) 두 가지를 모두 똑같은 `/health` 주소 하나에 연결해 놓았다. 이는 단일 추론 서버가 살아 있는지를 확인하는 가장 기초적인 출발점일 뿐, 이 장에서 우리가 세운 P/D 세대 호환성과 연결기 메모리 등록 완료까지 자동으로 보증해 주는 계약이 아니다. 따라서 [vLLM Kubernetes 프로브 예시](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/docs/deployment/k8s.md#L238-L256)를 출발점으로 삼아 매니페스트를 작성했다면, 서빙 인지 제어기나 별도의 `/serving-ready` 접속점이 어떤 추가 상태들을 합성해 문을 여는지 우리 배포 저장소에 반드시 명시해야 한다.
 
-Helm template의 [probe 렌더링 경계](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/examples/deployment/chart-helm/templates/_helpers.tpl#L78-L94)와 [node affinity 배치 지점](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/examples/deployment/chart-helm/templates/deployment.yaml#L113-L128)도 각각 health wiring과 expected placement일 뿐, runtime GPU/NIC 검증을 대신하지 않는다는 경계를 코드 리뷰에 남긴다.
+마찬가지로 공식 헬름(Helm) 차트 템플릿의 [프로브 렌더링 경계](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/examples/deployment/chart-helm/templates/_helpers.tpl#L85-L101)와 [노드 친화도 배치 지점](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/examples/deployment/chart-helm/templates/deployment.yaml#L111-L126) 역시 각각 기본 상태 배선과 희망 배치 조건일 뿐, 실제 구동된 컨테이너 안의 GPU·NIC 물리 연결 실측 검증을 대신해 주지 않는다는 경계를 코드 리뷰 기록에 또렷이 남겨 둔다.
 
-Admission에는 all-router policy acknowledgement와 nonzero weights가 있다. Autoscaling에는 admission-capable/occupied/warming/draining population이 있다. Drain에는 all stage obligations와 residue terminal이 있다. Rollback에는 old-generation acceptance 0, late-write 0와 restored compatible capacity/SLO가 있다.
+최종 점검표를 한 번 더 여미자. 진입 허가 행에는 전 라우터의 정책 수신 확인과 유효 가중치가 있고, 오토스케일링 행에는 진입 가능·자원 점유·예열 중·비우는 중 네 집단 분리가 있다. 비우기 행에는 단계별 잔여 의무와 잔여물 종료 증명이 있고, 롤백 행에는 구세대 오수락 0, 뒤늦은 덮어쓰기 0, 호환 용량 및 목표 지연 기준 복원이 자리한다.
 
-이 표를 통과하면 Kubernetes Ready는 필요한 관측 중 하나로 돌아간다. 더 이상 서비스 전체의 진실을 혼자 대표하지 않는다. Deployment lifecycle의 진실은 generation, compatibility, topology, protocol completion와 cleanup을 소비한 admission decision에 있다.
+이 점검표를 모두 통과하고 나면 쿠버네티스의 파드 `Ready` 표시는 비로소 제 본래 자리인 ‘여러 필수 관측 신호 가운데 하나’로 돌아간다. 더는 혼자서 분리 서빙 서비스 전체의 준비 완료를 대변하지 않는다. 배포 수명 주기의 최종 진실은 세대 번호와 호환성, 물리 망 배치, 프로토콜 등록 완료, 그리고 깨끗한 뒷정리 증거를 모두 확인한 **진입 허가 결정**에 있다.
 
-## 65.13 DG65 운영 워크북
+## 65.13 `DG65` 실전 운영 워크북
 
-### 65.13.1 배포 전과 사고 중에 확인할 것
+### 65.13.1 배포 전과 장애 한복판에서 확인할 것
 
-요청 `R65`가 router에서 P로 선택되고 prefill을 마쳤지만 transfer handle은 `submitted`에 머문 채 D의 commit이 나타나지 않았다고 하자. 먼저 이 요청의 membership generation, P handoff generation과 destination registration generation을 고정한다. Client-visible token은 아직 없으므로 의심 P-D pair의 신규 admission을 막고, P compute 완료→transfer submit→completion 부재→D commit 부재라는 마지막 양성 evidence를 보존한다. 이 한 경로를 기준으로 배포 전에 막을 조건과 사고 뒤에 분기할 조건을 나눈다.
+실전 시나리오 하나로 워크북을 펼쳐 보자. 요청 `R65`가 라우터를 통해 P 워커로 배정되어 프롬프트 프리필 연산을 무사히 마쳤지만, 전송 손잡이가 `제출됨(submitted)` 상태에 멈춰 선 채 맞은편 D 워커의 반영 확정 소식이 감감무소식이라고 하자. 가장 먼저 할 일은 이 요청이 밟은 소속 명단 세대와 P 인수인계 세대, 목적지 등록 세대 번호 세 가지를 고정해 적는 것이다. 아직 고객 화면으로 나간 토큰은 단 한 글자도 없으므로 즉시 이 의심스러운 P–D 짝으로 향하는 신규 요청 진입에 차단막을 치고, `P 연산 완료 → 전송 제출 → 완료 신호 부재 → D 확정 부재`로 이어지는 마지막 양성 증거 사슬을 보존한다. 바로 이 한 줄기의 경로를 기준선 삼아 배포 전에 미리 잠글 조건과 사고 직후 갈라질 대응 분기를 정리한다.
 
-#### Preflight — 요청이 들어오기 전에 닫을 계약
+#### 사전 점검(Preflight) — 첫 요청이 들어오기 전에 닫아 둘 계약
 
-배포 전에는 digest와 topology가 고정됐는지, discovery와 admission이 분리됐는지, D registration 전에 P handoff가 열리지 않는지, old/new matrix와 rollback trigger가 있는지 확인한다. 사고가 나면 먼저 generation과 request 범위를 고정하고 client-visible commit을 찾는다. 의심 pair의 admission을 fence하고, P compute·transfer·D commit·decode를 분리 집계한다. Unknown outcome은 일반 pool에서 격리하고 stale descriptor를 막은 뒤 canary로 정답과 cleanup을 함께 검증한다.
+배포 버튼을 누르기 전에는 요약 해시값과 물리 망 좌표가 고정되었는지, 주소 탐색과 진입 허가가 분리되었는지, D 메모리 등록 완료 전에 P 인수인계가 먼저 열릴 틈은 없는지, 구세대·신세대 호환 행렬과 즉시 롤백 방아쇠가 준비되었는지를 점검한다. 막상 사고가 터지면 먼저 영향받은 세대와 요청 범위를 고정하고 고객 화면에 이미 나간 출력이 있는지부터 찾는다. 의심 짝의 진입을 차단한 뒤 P 연산·전송·D 확정·디코드를 따로 집계하며, 결말을 알 수 없는 작업은 일반 풀에서 격리하고 낡은 기술서를 막은 다음 카나리아로 정답과 뒷정리를 함께 확인한다.
 
-Preflight manifest를 채우는 일은 빈 칸을 없애는 행정 절차가 아니다. 각 digest가 어느 단계의 비교에 사용되는지까지 적는다. Tokenizer와 chat template digest는 router 또는 API tier에서 만들어진 token sequence가 P가 기대한 것과 같은지 확인하는 데 쓰인다. KV layout digest는 P와 D handshake에서 fail-closed 조건이 된다. GPU UUID-BDF와 NIC/NUMA mapping은 worker가 의도한 fabric path에 놓였는지 설명한다. 값은 있는데 소비하는 gate가 없다면 manifest는 장식이다.
+사전 점검 명세서를 채우는 작업은 서류 빈칸을 메우는 형식적인 행정 절차가 아니다. 적어 넣은 각 해시값이 실제 시스템의 **어느 관문에서 무엇과 대조되는지**까지 짝지어 적어야 한다. 토크나이저와 대화 템플릿 해시값은 라우터나 API 관문이 쪼갠 토큰 열이 P 워커가 기대하는 어휘 규칙과 똑같은지 대조하는 데 쓰인다. KV 배치 해시값은 P와 D가 첫 악수를 나눌 때 어긋나면 즉시 연결을 끊는 차단 조건이 된다. GPU UUID·BDF와 NIC·NUMA 대응표는 워커가 설계 의도대로 고속 패브릭 선로 위에 앉았는지 증명한다. 명세서에 값만 예쁘게 적혀 있고 정작 이를 읽어 거절하는 실행 관문이 없다면 그 명세서는 벽에 걸린 장식품에 불과하다.
 
-Startup dependency graph는 자동화 job 순서와 일치해야 한다. D가 `REGISTRATION_OK`를 선언하기 전에 metadata publish job이 실행될 수 없는지, metadata publish 뒤 consumer가 실제로 조회할 때까지 propagation gate가 있는지 확인한다. CI에서 manifest schema만 검사하고 runtime bootstrap은 별도 script가 암묵적으로 수행하면 두 세계가 어긋난다. 각 node의 성공 event와 실패 terminal reason을 deployment controller가 읽을 수 있어야 한다.
+초기 구동 의존성 그래프는 배포 자동화 스크립트의 실제 실행 순서와 한 치도 어긋나지 않아야 한다. D 워커가 `메모리 등록 완료(REGISTRATION_OK)`를 선언하기도 전에 메타데이터 게시 작업이 먼저 돌아갈 구멍은 없는지, 메타데이터 게시 직후 상대방 워커가 실제로 그 새 세대를 읽어들일 때까지 기다리는 전파 관문이 있는지 확인한다. 빌드 파이프라인(CI)에서는 YAML 문법만 검사하고 정작 실제 서버 구동은 셸 스크립트가 주먹구구로 순서 없이 띄운다면 설계와 현실은 따로 논다. 각 이정표의 통과 사건과 실패 종료 사유 코드를 배포 제어기가 직접 읽어 판단할 수 있어야 한다.
 
-DG65 workbook의 첫 표는 readiness population이다. 시간축마다 discovered, live, compatible, protocol-ready, canary-ready, admission-open 수와 가장 오래 머문 worker를 기록한다. 정상 rollout은 population이 오른쪽으로 이동한다. `compatible`에 오래 머물면 registration 또는 negotiation을 조사하고, `protocol-ready`에서 멈추면 canary path나 cleanup을 조사한다. 모든 수가 같아졌다는 것뿐 아니라 worker별 generation이 목표와 일치하는지 확인한다.
+`DG65` 운영 워크북의 **첫 번째 표는 준비 단계별 워커 인구표**다. 시간 눈금마다 `주소 발견`, `생존`, `호환 확인`, `프로토콜 준비`, `카나리아 통과`, `진입 개방` 여섯 칸의 워커 대수와 각 칸에 가장 오래 머물러 있는 워커 이름을 적는다. 건강한 롤아웃에서는 워커 인구가 왼쪽 칸에서 오른쪽 칸으로 물 흐르듯 이동한다. 만약 `호환 확인` 칸에 오래 발이 묶여 있다면 메모리 등록이나 기능 협상을 파고들고, `프로토콜 준비` 칸에서 멈춰 있다면 카나리아 고정 경로와 뒷정리를 조사한다. 여섯 칸의 숫자가 목표 대수와 같아졌다는 사실뿐 아니라 모든 워커의 세대 번호가 목표 세대와 일치하는지까지 확인한다.
 
-두 번째 표는 capacity ledger다. P remaining tokens와 oldest queue age, handoff ready/inflight bytes, path credit과 oldest handle age, D predicted work와 oldest decode age, KV free/registered/reserved bytes를 같은 시각에 놓는다. 서로 다른 scrape 시각의 값을 억지로 한 순간 상태처럼 비교하지 않는다. 관측 window와 timestamp 차이를 표시한다. P queue가 증가한 직후 handoff queue가 증가하고 D queue가 뒤따르는지, 아니면 특정 단계만 독립적으로 증가하는지 causal hypothesis를 세운다.
+**두 번째 표는 공동 용량 원장**이다. P 구간의 잔여 입력 토큰과 최장 대기 나이, 인수인계 준비 완료 및 전송 중 바이트, 선로 여유분과 최장 손잡이 나이, D 구간의 예상 잔여 출력량과 최장 디코드 나이, 그리고 빈 KV 메모리·등록 메모리·예약 메모리 바이트를 **동일한 관측 시각 기준**으로 나란히 놓는다. 수집 시각이 수십 초씩 어긋난 숫자들을 억지로 한순간의 사진처럼 나란히 비교하지 않고 관측 시간창과 시차를 명시한다. P 대기열이 차오른 직후 인수인계 대기열이 불어나고 D 대기열이 뒤따라 밀리는지, 아니면 특정 구간 하나만 나 홀로 치솟는지를 보며 인과 가설을 세운다.
 
-세 번째 표는 rollout compatibility다. 각 old/new P-D 조합에 handshake 결과, negotiated feature, descriptor parse, deterministic canary, cancel, timeout, cleanup 결과를 기록한다. `not tested`와 `failed`를 구분한다. 시험하지 않은 조합은 traffic에 허용하지 않는다. 지원하지 않을 조합이라면 명시적으로 reject되는지를 시험한다. 조용히 연결된 뒤 뒤늦게 실패하는 것보다 초기 handshake에서 명확히 거부되는 편이 안전하다.
+**세 번째 표는 롤아웃 호환성 시험표**다. 구세대와 신세대의 가능한 각 P–D 조합마다 악수 결과, 협상된 기능, 기술서 구문 해석, 결정론적 카나리아 정답, 취소, 시간 초과, 뒷정리 결과를 빈칸 없이 채운다. 이때 **`아직 시험 안 함(not tested)` 상태와 `시험 실패(failed)` 상태를 엄격히 구분**하며, 시험하지 않은 조합은 실전 트래픽에 절대 내보내지 않는다. 지원하지 않기로 정한 혼합 조합이라면 실제로 연결을 시도했을 때 의도대로 단호히 거절되는지를 시험한다. 어설프게 연결된 뒤 한참 뒤에 터지는 것보다 첫 악수에서 명확한 사유로 거절되는 편이 백배 안전하다.
 
-네 번째 표는 drain ledger다. Worker를 drain할 때 시작 시각, admission fence generation, P compute, handoff ready, transfer inflight/unknown, D committed waiting, active decode, descriptor, registration, cache lease와 oldest age를 남긴다. 각 population 옆에는 owner와 terminal 정책을 적는다. Deadline에 도달하면 자동으로 모두 cancel하는 대신 상태별 `wait/recompute/fail/quarantine` 분기를 실행한다. 분기 결과의 합이 시작 population과 맞는지 reconcile한다.
+**네 번째 표는 비우기 원장**이다. 워커 철수를 시작할 때 출발 시각과 진입 차단 세대 번호, P 연산, 인수인계 대기, 전송 진행·미확인, D 확정 대기, 활성 디코드, 기술서, 메모리 등록, 캐시 대여권 개수와 최장 나이를 적는다. 각 집단 옆에는 책임 주체와 종료 처분 규칙을 함께 적으며, 마감 시한이 찼을 때 덮어놓고 일괄 취소하는 대신 상태별 `대기 / 재계산 / 명시적 실패 / 격리 보관` 네 갈래 분기를 실행한다. 네 갈래 처분 건수의 합계가 처음 비우기를 시작할 때의 총건수와 정확히 맞아떨어지는지 검산한다.
 
-사고 훈련 1은 role mismatch다. Decode-07을 의도적으로 P role record로 게시한다. 기대 결과는 discovery count에는 포함되지만 compatibility 또는 introspection 비교에서 차단되는 것이다. 실제 prompt RPC가 한 건이라도 전송되면 falsifier다. 복구는 record 수정만으로 끝나지 않는다. 모든 router가 새 membership generation을 봤고 잘못된 후보를 선택한 decision이 더는 없음을 확인한다.
+평소에 몸으로 익혀 두어야 할 **열 가지 실전 사고 주입 훈련**을 차례대로 짚어 보자. **훈련 1은 역할 오등록**이다. `decode-07` 워커를 일부러 P 역할 이름표로 등록소에 게시해 본다. 기대 결과는 주소 발견 숫자에는 잡히더라도 호환성·자기소개 대조 관문에서 막혀 실제 프롬프트 연산 호출이 단 한 건도 날아가지 않는 것이다(한 건이라도 전송되면 불합격). 복구 역시 등록소 레코드 수정만으로 끝내지 않고 모든 라우터가 새 소속 명단 세대를 보았으며 잘못된 배정 결정이 더는 나오지 않음을 확인한다.
 
-훈련 2는 KV layout mismatch다. Model 이름과 weight revision은 같게 두고 layout digest만 다르게 한다. 기대 결과는 destination slot 예약 또는 transfer submit 전에 거부되는 것이다. Nonzero transfer bytes, D의 partial KV view, 또는 canary decode 시작은 falsifier다. 남은 slot과 descriptor가 회수되었는지 확인하고, 오류가 client에는 retry 가능한 배포 오류로 표현되는지 본다.
+**훈련 2는 KV 메모리 배치 불일치**다. 모델 이름과 가중치 리비전은 똑같이 맞추고 오직 KV 배치 요약 해시값만 다르게 바꾼다. 기대 결과는 목적지 슬롯 예약이나 전송 제출 이전에 즉시 거부되는 것이다. 이동한 바이트가 0보다 크거나 D 워커에 부분 KV가 보이거나 카나리아 디코드가 출발하면 즉시 불합격이다. 미리 잡혔던 슬롯과 기술서가 깨끗이 회수되었는지, 고객 쪽에는 재시도 가능한 안전한 배포 오류로 안내되는지 확인한다.
 
-훈련 3은 registration 지연이다. HTTP liveness와 model load는 성공시키고 destination registration을 늦춘다. Worker는 discovered와 compatible에 머물 수 있지만 protocol-ready와 admission-open에는 들어가면 안 된다. Router가 endpoint 수만 보고 선택하면 실패다. 지연을 해제한 뒤 metadata propagation과 canary를 거쳐 자연스럽게 승격되는지도 본다. 불필요한 process restart가 필요하다면 bootstrap 재개 설계를 검토한다.
+**훈련 3은 메모리 등록 지연**이다. HTTP 생존 확인과 모델 적재는 통과시키되 목적지 메모리 등록만 일부러 늦추어 둔다. 이 워커는 `발견`과 `호환 확인` 칸까지는 들어올 수 있어도 `프로토콜 준비`와 `진입 개방` 칸에는 절대 발을 들여놓지 못해야 한다. 라우터가 단순 접속점 개수만 보고 이 워커를 고르면 실패다. 이후 지연을 풀어 주었을 때 메타데이터 전파와 카나리아를 거쳐 불필요한 프로세스 재시작 없이 자연스럽게 정식 전력으로 승격되는지도 지켜본다.
 
-훈련 4는 partial transfer와 late completion이다. Handoff 중 path를 끊어 timeout을 만들고, slot을 재사용하려는 압력을 준 뒤 늦은 completion을 주입한다. 기대 결과는 handle이 unknown 또는 terminal failure로 분류되고 slot은 quarantine되거나 allocation generation 검사로 보호되는 것이다. 새 request가 old completion을 성공으로 받아 decode하면 즉시 correctness failure다. 회수 뒤 live handle과 reserved slot이 baseline으로 수렴하는지 반복 실행한다.
+**훈련 4는 부분 전송과 뒤늦은 완료 신호**다. 인수인계 도중 선로를 끊어 시간 초과를 일으키고 슬롯 재사용 압박을 가한 뒤, 아까 끊겼던 전송의 뒤늦은 완료 신호를 밀어 넣는다. 기대 결과는 옛 손잡이가 미확인 또는 종료 실패로 분류되고 해당 슬롯은 격리 보관되거나 할당 세대 번호 검사로 철통같이 보호되는 것이다. 새 요청이 옛 완료 신호를 자기 것인 양 받아 디코드를 돌리면 즉각 무결성 실패다. 회수 뒤 활성 손잡이와 예약 슬롯이 기준선으로 수렴하는지 여러 번 반복해 확인한다.
 
-훈련 5는 D crash after commit이다. KV 인수 직후, 첫 token 생성 뒤, router write 뒤의 세 지점에서 각각 중지한다. 세 경우의 retry 정책이 같다면 commit 경계가 충분히 모델링되지 않은 것이다. Client-visible commit 전에는 fenced recompute가 가능할 수 있지만, stream 일부 전달 뒤에는 transparent restart가 다른 출력을 섞을 수 있다. Outcome lookup과 API 오류 의미를 함께 검증한다.
+**훈련 5는 반영 확정 직후 D 워커 비정상 종료**다. KV 인수 직후, 첫 토큰 생성 직후, 라우터 소켓 쓰기 직후라는 세 지점에서 각각 프로세스를 멈추어 세운다. 만약 세 지점의 재시도 처방이 똑같다면 고객 출력 확정 경계가 허술하게 설계된 것이다. 고객에게 글자가 나가기 전에는 차단막을 친 재계산이 가능하지만, 이미 스트림 일부가 전달된 뒤에는 몰래 처음부터 재시작하면 앞뒤가 안 맞는 두 답변이 섞여 나가게 된다. 기존 결과 조회 절차와 API 오류 규약을 함께 검증한다.
 
-훈련 6은 router restart다. 여러 streaming request가 있을 때 router를 교체한다. Backend 작업이 계속되는지, 새 router가 동일 logical request를 새 attempt로 시작하는지, 어느 attempt가 commit authority를 갖는지 추적한다. 두 attempt의 token이 client에 보이거나 orphan backend가 deadline 뒤에도 남으면 falsifier다. Durable state를 최소화한 설계라면 안전하게 복구할 수 없는 상태를 명시적으로 fail시키는지도 본다.
+**훈련 6은 스트리밍 중 라우터 재시작**이다. 여러 개의 실시간 스트리밍 응답이 한창 흐르는 와중에 라우터 인스턴스를 교체한다. 뒤편 워커 작업이 계속 도는지, 새로 뜬 라우터가 같은 논리적 요청에 새 시도 번호를 발급하는지, 어느 시도가 출력 확정 권한을 쥐는지 끝까지 쫓는다. 두 시도가 만든 토큰이 한 고객 화면에 섞여 보이거나 주인 잃은 뒤편 연산이 마감 시한 뒤에도 계속 돌면 불합격이다. 영속 상태를 최소화한 가벼운 라우터 설계라면 안전하게 이어 줄 수 없는 요청을 어설프게 재시도하는 대신 깔끔하게 명시적 실패로 닫는지도 확인한다.
 
-훈련 7은 scale-in race다. P가 decode-07을 대상으로 이미 두 handoff를 준비한 순간 D를 축소 대상으로 만든다. 기대 결과는 admission fence 뒤 outstanding destination obligation이 drain ledger에 남고 membership 제거를 막는 것이다. D가 사라진 뒤 P가 stale descriptor로 submit하거나, P request가 아무 terminal bucket에도 들어가지 않으면 실패다. Controller와 router가 서로 다른 worker state를 보는 시간창도 측정한다.
+**훈련 7은 축소(scale-in) 경주 조건**이다. P 워커가 막 `decode-07`을 목적지로 찍어 인수인계 두 건을 준비한 찰나에 오토스케일러가 `decode-07`을 축소 철수 대상으로 지정하게 만든다. 기대 결과는 진입 차단 직후 이미 약속된 목적지 의무 두 건이 비우기 원장에 잡혀 소속 명단 최종 삭제를 끝까지 붙잡아 주는 것이다. D 워커가 먼저 증발해 버린 뒤 P 워커가 낡은 기술서로 전송을 쏘거나 해당 요청이 네 가지 종료 바구니 어디에도 안 들어가고 미아가 되면 실패다. 제어기와 라우터가 서로 다른 워커 상태를 바라보는 시차 창도 함께 잰다.
 
-훈련 8은 stale descriptor replay다. Rollback 완료 뒤 new generation descriptor를 old D와 교체된 주소에 보낸다. Consumer는 generation 또는 lease로 거부해야 한다. 단순 connection error가 아니라 명시적 stale rejection을 관찰할 수 있으면 진단이 쉽다. 수락되거나 다른 request memory에 쓰이면 severity가 높은 correctness·security 사고다.
+**훈련 8은 낡은 기술서 재전송 공격**이다. 롤백이 완전히 끝난 뒤 아까 폐기된 신세대 기술서를 구형 D 워커와 새로 교체된 주소로 다시 쏘아 보낸다. 수신 측은 세대 번호나 대여 기한 만료를 근거로 단칼에 거절해야 한다. 막연한 네트워크 연결 오류 대신 `낡은 세대 거절(stale rejection)` 사유 코드가 명확히 찍혀야 진단이 빠르며, 만약 수락되거나 남의 요청 메모리에 쓰인다면 최고 심각도의 무결성·보안 사고다.
 
-훈련 9는 heartbeat 지연이다. Worker data plane은 진행시키되 control plane heartbeat만 늦춘다. Router는 신규 admission을 fence해야 하지만 active registration을 즉시 해제해서는 안 된다. Heartbeat가 회복되었을 때 자동 복귀가 canary 없이 이루어지는지도 본다. 긴 stall 동안 process 내부 상태가 변했을 수 있으므로 compatibility와 protocol readiness를 재확인하는 정책이 필요하다.
+**훈련 9는 제어망 박동 지연**이다. 워커의 데이터 평면 전송과 연산은 멀쩡히 돌게 두면서 제어 평면의 박동 신호만 일부러 늦추어 본다. 라우터는 즉시 신규 진입 차단막을 내리되 현재 살아 있는 메모리 등록을 성급히 해제해서는 안 된다. 잠시 뒤 박동이 돌아왔을 때 카나리아 재검증도 없이 곧장 트래픽 문이 활짝 열리는지도 점검한다. 긴 통신 두절 동안 프로세스 내부 상태가 어긋났을 수 있으므로 호환성과 프로토콜 준비성을 다시 확인한 뒤 복귀시키는 정책이 안전하다.
 
-훈련 10은 경제성 rollback이다. Transfer path capacity를 제한해 P/D lane의 queue age와 cost가 monolithic baseline보다 나빠지게 한다. 기대 결과는 threshold에 따라 신규 P/D admission이 점진적으로 줄고, active request는 drain되며, 검증된 fallback capacity가 신규 요청을 받는 것이다. 모든 P/D process를 즉시 죽이거나 fallback이 warming 상태라 요청을 받지 못하면 runbook이 실제 rollback 경로를 갖지 못한 것이다.
+**훈련 10은 분리 서빙 경제성 붕괴 시 대피 롤백**이다. 전송 선로 대역폭을 인위적으로 죄어 P/D 분리 차선의 대기 나이와 비용 효율이 단일 서버(monolithic) 기준선보다 나빠지게 만든다. 기대 결과는 정해진 문턱값에 따라 신규 P/D 진입이 부드럽게 줄어들고 기존 작업은 안전하게 비워지면서, 평소 예열해 둔 예비 대피 차선이 지체 없이 신규 요청을 받아 내는 것이다. 모든 P/D 워커를 한꺼번에 죽여 버리거나 대피 차선이 그제야 모델을 올리느라 요청을 못 받으면 매뉴얼 속 롤백 경로는 종이호랑이였던 셈이다.
 
-각 훈련의 기록은 fault 이름보다 expected transition과 falsifier가 중심이다. 예를 들어 `destination not ready`는 `Compatible→ProtocolReady` 전이가 멈추고 admission이 0이어야 한다. Falsifier는 실제 request selection이다. Residue는 registration, metadata, reserved slot이며 owner는 D와 connector다. Recovery termination은 새 generation canary, old descriptor rejection, residue bound로 증명한다. 이 형식이면 같은 fault를 connector 구현이 바뀐 뒤에도 다시 적용할 수 있다.
+열 가지 훈련 기록의 주인공은 고장 이름이 아니라 **기대 상태 전이와 반증 조건**이다. 예컨대 `목적지 미준비` 훈련은 `호환 확인 → 프로토콜 준비` 전이가 멈추고 진입 가중치가 0이어야 하며, 실제 요청이 단 한 건이라도 배정되면 반증이다. 남는 잔여물은 등록·메타데이터·예약 슬롯이고 책임 주체는 D 워커와 연결기이며, 복구 종료는 새 세대 카나리아와 옛 기술서 거절, 잔여물 수렴으로 증명한다. 이 뼈대로 적어 두면 내일 하부 연결기 라이브러리가 다른 제품으로 바뀌어도 열 가지 훈련을 그대로 다시 실행할 수 있다.
 
-#### Incident — 마지막 양성 evidence에서 terminal까지
+#### 실전 장애 대응(Incident) — 마지막 양성 증거에서 완전 종료까지
 
-Incident branch는 증거 보존과 서비스 보호를 함께 한다. 먼저 영향 generation과 request 범위를 고정하고 해당 failure domain의 admission을 fence한다. 그 뒤 healthy lane capacity를 확인해 전체 재시작을 피한다. 로그 수집을 위해 debug mode를 무작정 켜 descriptor나 tenant 데이터를 노출하지 않는다. 필요한 identity와 event ledger를 snapshot하고 clock offset과 configuration generation도 함께 저장한다.
+실제 장애가 터졌을 때의 대응은 **현장 증거 보존**과 **고객 서비스 보호** 두 바퀴로 동시에 굴러간다. 가장 먼저 영향받은 세대와 요청 범위를 고정하고 해당 장애 도메인의 신규 진입부터 차단막으로 막는다. 이어서 건강한 옆 차선의 여유 용량을 확인해 무분별한 전체 클러스터 재시작을 피한다. 로그를 모으겠다며 다급한 마음에 무제한 디버그 모드를 켜서 기술서 원문이나 고객 데이터를 유출하지 않도록 주의하고, 꼭 필요한 식별자와 사건 원장 스냅샷을 시계 오차 정보 및 설정 세대 번호와 함께 떠 둔다.
 
-복구 결정 회의에서는 세 질문을 순서대로 묻는다. 첫째, client-visible commit을 확정할 수 있는가. 둘째, old attempt와 resource access를 fence할 수 있는가. 셋째, compatible destination과 capacity가 있는가. 세 답이 모두 긍정이면 retry 또는 recompute를 고려한다. 하나라도 불확실하면 격리 또는 명시적 실패가 더 안전할 수 있다. GPU가 놀고 있다는 이유는 correctness 조건을 대신하지 않는다.
+복구 방향을 결정하는 비상 회의에서는 딱 세 가지 질문을 순서대로 던진다. **첫째, 고객 화면에 출력이 나갔는지 여부를 확실히 판정할 수 있는가? 둘째, 이전 시도와 메모리 접근에 완벽히 차단막을 칠 수 있는가? 셋째, 옮겨 갈 호환 목적지와 여유 용량이 준비되어 있는가?** 세 질문에 모두 ‘예’라고 답할 수 있을 때만 자동 재시도나 재계산을 택한다. 하나라도 불확실하다면 안전 격리나 정직한 명시적 실패 반환이 훨씬 안전한 길이다. “옆에 놀고 있는 GPU가 아깝다”는 이유가 무결성 전제 조건을 뛰어넘을 수는 없다.
 
-마지막 termination report는 신규 admission sample, 모든 old in-flight의 terminal bucket, old descriptor rejection test, registration·slot·handle inventory diff, canary correctness와 SLO, fallback availability를 모은다. 보고서의 각 결론에는 query나 artifact 위치가 붙는다. 복구 완료 선언 뒤에도 quarantine이 있다면 owner, 상한, 최종 처분 시각을 남긴다. 그래야 “서비스는 돌아왔지만 다음 rollout 때 같은 residue가 폭발하는” 일을 막는다.
+최종 장애 종료 보고서에는 신규 진입 표본 기록, 구세대 진행 중 작업 전수의 종료 바구니 배정 내역, 낡은 기술서 거절 시험 결과, 등록·슬롯·손잡이 재고 차분 표, 카나리아 정답 및 지연 기준 통과, 예비 대피로 가용성 확인을 한데 모은다. 모든 결론 문장 뒤에는 이를 뒷받침하는 쿼리 식이나 증거 파일 경로가 따라붙는다. 서비스 복구 선언 뒤에도 격리 보관소에 남은 항목이 있다면 책임 주체와 용량 상한, 최종 폐기 예정 시각을 명시해 두어야 “오늘 불은 껐는데 다음 주 배포 때 묵은 잔여물이 한꺼번에 터지는” 연쇄 사고를 막을 수 있다.
 
-Runbook 자체도 failure injection 대상이다. 주 담당자가 없는 교대 시간에 다른 운영자가 artifact만 보고 같은 결론에 도달할 수 있는지 tabletop exercise를 한다. `transfer timeout`이라는 경보만 주지 않고 DG65 manifest, request timeline, readiness population과 drain ledger를 제공한다. 참가자가 즉시 전체 cluster 재시작을 택한다면 failure-domain 판별 근거가 부족하거나 runbook의 분기 순서가 불명확한 것이다. 반대로 증거를 끝없이 요구하며 admission fence를 늦춘다면 서비스 보호를 위한 초기 조치가 약한 것이다.
+운영 매뉴얼(runbook) 문서 자체도 실전 검증 대상이다. 시스템을 직접 짠 주 담당자가 없는 새벽 교대 시간대를 가정해, 다른 당직자가 오직 매뉴얼과 원장 산출물만 읽고도 똑같은 격리 결론에 도달하는지 도상 훈련(tabletop exercise)을 돌린다. 단순히 `전송 시간 초과 경보 발생!` 한 줄만 던져 주지 말고 `DG65` 명세서와 요청 시간표, 준비 인구표, 비우기 원장을 실제처럼 쥐여 준다. 만약 참가자가 보자마자 “클러스터 전체 재시작”을 외친다면 장애 도메인을 좁혀 볼 판단 근거가 부족하거나 매뉴얼의 분기 순서가 흐릿한 탓이고, 반대로 완벽한 증거를 다 찾을 때까지 진입 차단막조차 안 내리고 머뭇거린다면 서비스를 지키는 초동 방어 지침이 약한 탓이다.
 
-자동화가 수행할 일과 인간 승인이 필요한 일도 나눈다. Generation mismatch, revoked descriptor 수락, authoritative credit 초과처럼 correctness 불변식이 깨지면 해당 pair admission은 자동으로 닫을 수 있다. Client-visible commit이 불명확한 streaming request의 재시도, quarantine 강제 회수, 전체 monolithic rollback은 영향과 증거를 보고 사람이 결정할 수 있다. 자동화는 결정을 숨기지 않고 사용한 generation, threshold, observation과 생성한 residue를 event로 남긴다.
+기계가 자동으로 즉시 집행할 영역과 사람의 눈으로 확인하고 승인할 영역도 미리 가른다. 세대 번호 불일치, 폐기된 기술서 수락 시도, 단일 원장 여유분 초과처럼 타협 없는 무결성 불변식이 깨졌을 때는 자동화가 즉시 해당 짝의 진입 문을 닫도록 맡긴다. 반면 고객 출력 여부가 아리송한 스트리밍 요청의 재시도, 격리 보관 구역의 강제 메모리 해제, 단일 서버 차선으로의 전면 후퇴처럼 파장이 큰 결단은 영향 범위와 증거를 보고 사람이 승인하게 한다. 자동화 로직이 움직였을 때도 결정을 물밑에 숨기지 않고 당시 참조한 세대 번호와 문턱값, 관측치, 새로 생긴 잔여물을 정형 사건으로 투명하게 남긴다.
 
-배포 후 회고에서는 경보를 더 많이 만드는 데 집중하지 않는다. 최초 이상과 admission fence 사이의 시간, unknown outcome을 terminal 또는 quarantine으로 분류하는 시간, residue가 bound로 돌아오는 시간, rollback lane이 실제 traffic을 받기까지의 시간을 측정한다. 시간이 길었던 단계에 owner와 필요한 evidence가 있었는지 살핀다. Metric이 없어서 늦었는지, 있었지만 의미가 모호했는지, 권한이 없어 조치가 늦었는지는 해결책이 다르다.
+배포와 장애가 지나간 뒤의 회고 회의에서는 경보 개수를 열 개, 스무 개 더 늘리는 데 에너지를 쏟지 않는다. 대신 **최초 이상 징후부터 진입 차단막이 내려오기까지 걸린 시간, 미확인 작업을 종료·격리로 분류하는 데 걸린 시간, 잔여물이 정상 기준선으로 수렴하는 데 걸린 시간, 대피 차선이 실제 트래픽을 받아 내기까지 걸린 시간** 네 구간을 초시계로 잰다. 유독 시간이 길게 늘어진 구간에 책임 주체와 필수 증거가 제대로 갖춰져 있었는지 따져 본다. 지표 자체가 없어서 늦었는지, 지표는 있었는데 뜻이 모호해 해석하느라 늦었는지, 아니면 결정 권한이 불분명해 허락받느라 늦었는지에 따라 처방전이 완전히 달라지기 때문이다.
 
-DG65 artifact는 다음 배포에서 그대로 복사하지 않는다. Workload mix, topology, engine 또는 connector revision이 달라지면 capacity와 compatibility 가정도 다시 검토한다. 다만 state names, identity 관계, falsifier와 terminal proof의 형식은 재사용할 수 있다. 이 구분 덕분에 runbook은 특정 명령어 모음에서 벗어나 구현이 바뀌어도 질문할 수 있는 운영 계약이 된다.
+오늘 잘 쓴 `DG65` 명세서 숫자를 다음 달 배포에 복사해 그대로 쓰지는 않는다. 질문 길이 배합이나 물리 망 구조, 추론 엔진·연결기 버전이 바뀌면 용량 계산과 호환성 전제도 처음부터 다시 따져야 한다. 그러나 이 장에서 세운 **준비 상태 이름, 식별자 연결 구조, 반증 조건, 종료 증명의 틀**은 어떤 환경에서도 그대로 재사용할 수 있다. 이 구분 덕분에 운영 매뉴얼은 버전이 바뀌면 무용지물이 되는 일회용 명령어 메모장에서 벗어나, 하부 기술이 바뀌어도 똑같이 핵심을 찌르는 **영속적 운영 계약**으로 자리 잡는다.
 
-마지막으로 성공한 failure injection도 cleanup한다. Test용 stale descriptor, 차단된 path, 임시 breaker, 낮춘 credit과 debug sampling이 production configuration에 남지 않았는지 DG65 digest와 비교한다. 시험 요청과 quarantine object가 terminal인지 확인한다. 장애를 잘 주입하고도 실험 residue 때문에 다음 canary가 실패한다면 검증 체계가 스스로 새로운 failure source가 된 것이다.
+잊지 말아야 할 마지막 수칙은 **성공적으로 끝난 장애 주입 훈련의 뒷정리**다. 시험 삼아 밀어 넣었던 낡은 기술서, 일부러 막아 둔 선로, 임시 회로 차단기, 낮추어 놓은 여유분 한도, 정밀 디버그 표본 설정이 실전 운영 설정에 하나라도 덜 치워진 채 남아 있지 않은지 `DG65` 해시값과 대조한다. 시험 요청과 격리 객체들도 모두 깨끗이 종료되었는지 확인한다. 고장 훈련을 아무리 훌륭하게 치렀더라도 훈련이 남긴 실험 찌꺼기 때문에 내일 아침 정식 카나리아가 실패한다면 검증 체계 스스로가 새로운 장애 원인이 된 셈이다.
 
-마지막 승인자는 “모든 검사가 초록색인가?”보다 각 검사가 어느 위험을 닫는지 묻는다. Compatibility 검사는 오답 가능성을, protocol canary는 진행 불능을, drain ledger는 orphan resource를, stale replay는 generation 혼입을, fallback rehearsal은 복구 불능을 반증한다. 검사 하나가 여러 위험을 막는다고 막연히 믿지 않는다. 반대로 같은 boolean을 여러 이름으로 반복해 검사 수도 부풀리지 않는다. DG65 종료표에는 위험, falsifier, 관측 위치, owner, 조치와 terminal proof가 한 행으로 연결되어야 한다. 이 연결을 설명할 수 없는 검사는 삭제하거나 목적에 맞게 다시 설계한다. 그래야 긴 runbook이 판단을 방해하는 카탈로그가 아니라 사고 중 다음 질문을 안내하는 지도 역할을 한다.
+최종 배포 승인권자는 “모든 점검 칸에 초록불이 켜졌는가?”라고 묻는 대신 **“각 검사가 구체적으로 어떤 위험의 문을 닫아 걸었는가?”**를 묻는다. 호환성 검사는 조용한 오답 위험을 닫고, 프로토콜 카나리아는 전송 멈춤 위험을 닫으며, 비우기 원장은 주인 잃은 고아 자원을 닫고, 낡은 기술서 재생 시험은 세대 혼입을 닫으며, 대피로 예행연습은 복구 불능 위험을 닫는다. 작은 검사 하나가 여러 위험을 두루 막아 줄 것이라 막연히 기대하지 않으며, 거꾸로 똑같은 생존 확인 하나를 이름만 바꾸어 다섯 줄로 늘려 놓은 허수 점검표도 경계한다. `DG65` 최종 종료표에는 `위험 항목 → 반증 조건 → 관측 위치 → 책임 주체 → 초동 조치 → 종료 증명` 여섯 칸이 한 줄의 사슬로 팽팽히 이어져 있어야 하며, 이 연결 고리를 설명하지 못하는 검사는 과감히 지우거나 목적에 맞게 다시 짠다. 그래야 두꺼운 운영 매뉴얼이 위기의 순간 판단을 흐리는 백과사전이 아니라, 어두운 장애 한복판에서 당직자가 던져야 할 바로 다음 질문을 비추어 주는 나침반이 된다.
 
-### 65.13.2 source note
+### 65.13.2 출처 메모
 
-vLLM 쪽 고정 좌표와 판정 범위는 다음과 같다.
+vLLM 쪽 고정 소스 좌표와 해석 경계는 다음과 같다.
 
-- 이 장의 구현 근거는 vLLM v0.27.1 commit `6e448d0ea9bf3d88d898b65449ca6dc2aec170ac`와 SGLang v0.5.18 commit `71de97b264b04dcd514cf904003028aefe9775c8`에 고정했다.
-- vLLM의 [분리 prefill 문서](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/docs/features/disagg_prefill.md#L80-L116), [proxy lifecycle](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/examples/disaggregated/disaggregated_serving/disagg_proxy_demo.py#L45-L135), [P→D request path](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/examples/disaggregated/disaggregated_serving/disagg_proxy_demo.py#L250-L321), [instance 제거와 validation](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/examples/disaggregated/disaggregated_serving/disagg_proxy_demo.py#L328-L375)을 읽었다.
-- Demo를 production discovery, durable retry, security나 zero-loss drain 보장으로 확대하지 않았다.
+- 이 장의 코드와 문서 근거는 vLLM v0.36.0 커밋 `770a0d5eab903ce8c34f7fd24334cb190dabae94`와 SGLang v1.0.1 커밋 `48602b700b00aab999a28a1925c8012bec4c604a`에 고정해 대조했다.
+- vLLM의 [분리 프리필 문서](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/docs/features/disagg_prefill.md#L158-L194), [프록시 수명 주기](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/examples/disaggregated/disaggregated_serving/disagg_proxy_demo.py#L44-L134), [P→D 요청 경로](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/examples/disaggregated/disaggregated_serving/disagg_proxy_demo.py#L249-L320), 그리고 [인스턴스 제거와 검증](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/examples/disaggregated/disaggregated_serving/disagg_proxy_demo.py#L327-L374) 코드를 직접 확인했다.
+- 예제 데모 코드의 동작을 대규모 운영 환경의 주소 탐색이나 영속적 재시도, 보안 인증, 무손실 비우기 보장으로 과장해 확대 해석하지 않았다.
 
-SGLang 좌표는 별도로 고정한다.
+SGLang 쪽 고정 소스 좌표는 별도로 구분해 못 박아 둔다.
 
-- SGLang은 [router 경계](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/docs/docs/advanced_features/pd_disaggregation.mdx#L23-L31), [P/D launch recipe](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/docs/docs/advanced_features/pd_disaggregation.mdx#L49-L138), [cleanup·heartbeat option](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/docs/docs/advanced_features/pd_disaggregation.mdx#L138-L231), [WorkerRegistry](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/experimental/sgl-router/src/workers/registry.rs#L36-L211), [worker mode와 breaker](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/experimental/sgl-router/src/workers/worker.rs#L90-L168)를 근거로 삼았다.
-- Experimental 경로는 안정 API로 승격하지 않았고 문서의 성능 수치를 현재 cluster 보장으로 사용하지 않았다.
-- 이 장에는 runtime benchmark 결과를 주장하지 않는다.
+- SGLang은 [라우터 경계](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/docs/docs/advanced_features/pd_disaggregation.mdx#L81-L87), [P/D 구동 절차](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/docs/docs/advanced_features/pd_disaggregation.mdx#L210-L295), [뒷정리·박동 확인 옵션](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/docs/docs/advanced_features/pd_disaggregation.mdx#L295-L398), 실험적 라우터의 [`WorkerRegistry`](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/sgl-router/src/workers/registry.rs#L36-L245), 그리고 [워커 모드와 차단기](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/sgl-router/src/workers/worker.rs#L239-L353) 구현을 근거로 삼았다.
+- 실험적(`experimental`) 디렉터리 아래의 코드는 영구 안정화된 공식 API로 격상시키지 않았고 문서에 적힌 예시 성능 숫자를 모든 클러스터의 보증치로 사용하지 않았다.
+- 이 장에서는 별도의 실측 벤치마크 수치를 주장하지 않는다.
 
 ### 65.13.3 최종 회고
 
-분리 서빙에서 가장 위험한 문장은 “서버는 살아 있다”다. 어느 generation의 어느 role인지, 어떤 protocol과 destination memory가 준비됐는지, 신규 요청을 받을 수 있는지와 기존 요청을 끝낼 수 있는지가 빠져 있기 때문이다.
+분리 서빙 운영 현장에서 가장 위험한 보고는 **“서버는 살아 있습니다”**라는 한마디다. 그 서버가 정확히 어느 배포 세대의 무슨 역할을 맡고 있는지, 어떤 프로토콜과 목적지 메모리가 등록을 마쳤는지, 지금 새 손님을 맞아도 안전한지와 이미 안에 들어온 손님의 주문을 끝까지 책임질 수 있는지가 통째로 빠져 있기 때문이다.
 
-좋은 배포는 liveness, compatibility, protocol readiness, serving readiness를 분리한다. Capacity는 P GPU utilization 하나가 아니라 prompt work, handoff bytes, D remaining work와 KV budget을 함께 본다. Rollout은 image 교체가 아니라 generation 전환이며, drain은 registry 삭제가 아니라 모든 in-flight work와 residue를 terminal 상태로 보내는 과정이다.
+단단한 배포 체계는 생존성, 호환성, 프로토콜 준비성, 서빙 준비성이라는 네 개의 관문을 절대 하나로 뭉개지 않는다. 서비스 수용 용량은 P 워커의 순간 GPU 사용률 숫자 하나가 아니라 프롬프트 잔여 연산량, 인수인계 전송 바이트, D 워커의 잔여 출력 의무와 목적지 KV 메모리 예산이 함께 맞물려 정해진다. 순차 배포는 단순한 이미지 파일 교체가 아니라 세대 번호의 질서 있는 전환이며, 워커 비우기는 명단에서 이름을 지우는 행위가 아니라 선로 위의 모든 진행 중 작업과 잔여물을 안전한 종료 바구니에 하나씩 안착시키는 닫힘의 증명이다.
 
-복구의 마지막 질문도 오류율이 아니다. 새 요청이 안전한 generation으로만 가는가, 이전 work는 terminal 또는 격리되었는가, stale descriptor는 거부되는가, residue는 bound 안인가, canary가 정답·진행·cleanup을 증명하는가를 묻는다. 이 질문에 모두 답할 때 복구가 끝난다.
+장애 복구를 마무리할 때 던지는 마지막 질문 역시 “오류율이 내려갔는가?”가 아니다. 새 요청이 오직 안전한 세대로만 흐르는가, 이전 작업은 남김없이 종료되거나 격리되었는가, 낡은 메모리 기술서는 문 앞에서 거절되는가, 잔여물 재고는 허용 한도 안에 수렴했는가, 그리고 카나리아가 정답·진행·뒷정리를 모두 증명했는가를 묻는다. 이 다섯 질문에 모두 증거로 답할 수 있을 때 비로소 복구가 끝난다.
 
-좋은 운영 체계는 장애가 없다고 약속하지 않는다. 대신 장애가 어느 stage에서 생겼고 누가 상태를 소유하며 무엇이 남았는지, 어떤 증거로 다음 상태로 넘어갈지를 설명한다. 그 설명 가능성이 안전한 rollout과 제한된 실패 반경, 예측 가능한 rollback의 기반이다.
+성숙한 운영 체계는 “우리 클러스터에는 절대 장애가 나지 않는다”고 큰소리치지 않는다. 대신 장애가 어느 계단에서 시작되었고 누가 그 상태의 주인이며 자리에 무엇이 남았는지, 어떤 증거를 확인해야 다음 계단으로 넘어갈 수 있는지를 또렷한 우리말과 숫자로 설명해 낸다. 바로 그 투명한 설명 가능성이야말로 무중단 배포와 좁은 피해 반경, 언제든 믿고 돌아갈 수 있는 롤백을 떠받치는 진짜 주춧돌이다.
 
-그 설명을 지속적으로 검증하려면 숫자의 타입과 identity부터 맞아야 한다. 66장은 이 장의 generation, role, queue와 terminal event를 counter·gauge·histogram 및 bounded label 계약으로 옮겨, 재시작과 불완전한 producer coverage를 실제 상태 변화로 오인하지 않게 한다.
+그런데 이 모든 상태와 세대를 흔들림 없이 감시하려면 무엇보다 계기판에 찍히는 **숫자의 자료형과 신원 규칙**부터 흔들리지 않아야 한다. 바로 이어지는 66장에서는 이 장의 세대 번호와 역할, 대기열, 종료 사건들을 누적 계수기(counter)·현재 눈금(gauge)·구간별 분포표(histogram)와 제한된 라벨 계약으로 정확히 옮겨 담아, 워커 재시작이나 일부 수집 누락이 마치 실제 트래픽 장애가 난 것처럼 계기판을 속이는 착시를 뿌리부터 바로잡는다.

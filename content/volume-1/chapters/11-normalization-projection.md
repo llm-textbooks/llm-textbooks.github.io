@@ -1,12 +1,21 @@
 # 11장. normalization과 projection이 하는 일
 
-10장에서 residual row 하나를 따라왔다. 이제 decoder layer는 이 row를 그대로 Q·K·V나 MLP에 넣지 않는다. norm이 크기 기준을 다시 잡고 linear projection이 다른 좌표계로 보낸다. 수식은 짧지만 epsilon, accumulation dtype, weight orientation, fused residual alias, packed output order, TP collective 중 하나가 어긋나면 shape가 정상인 채 모든 뒤 layer가 틀릴 수 있다.
+> **이 장의 킥** — 정규화(normalization)는 숫자를 `-1`과 `1` 사이로 억지로 가두는 클리핑이 아니라 **토큰 벡터마다 들쭉날쭉해진 ‘볼륨 눈금’을 일정한 기준으로 다시 맞추는 조율기**이며, 선형 투영(projection)은 `Q·K·V`나 `gate·up` 여러 행렬 곱을 하나의 넓은 컨테이너로 묶어(packing) 한 번에 계산하는 조립 공정이다.
+>
+> - **왜 읽는가:** 텐서 모양(shape)은 완벽히 맞고 에러 한 줄 안 뜨는데 첫 레이어부터 `NaN`이 터지거나 다중 GPU(`TP`)에서만 답변 품질이 조용히 무너질 때, 그 원인의 상당수는 `epsilon`·`FP32` 누적 정밀도·`1+weight` 스케일 규약·패킹 순서(`Q/K/V`, `gate/up`)·`all-reduce` 전 바이어스 중복 덧셈에 숨어 있기 때문이다.
+> - **읽기 가이드:** **꼭 읽을 때** — 양자화 모델이나 다중 GPU(`TP`) 배포에서 첫 레이어 출력이 기준 구현(reference)과 갈라지거나 `fused add-norm`의 버퍼 수명(alias)을 검증해야 할 때 · **건너뛰어도 될 때** — 정규화와 `Column/Row-Parallel Linear`의 패킹 계약을 이미 꿰고 있고 어텐션 헤드 분할이 급하다면 12장으로 바로 넘어가도 좋다.
 
-이 장의 질문은 **같은 residual input이 어느 수치 규약으로 정규화되고, 어느 weight와 shard를 지나 어떤 packed tensor가 되는지 어떻게 증명하는가**다. attention score와 head 의미는 12장 이후, MLP activation과 gating 의미는 15장에 맡긴다. 여기서는 그 계산에 들어갈 projection을 정확히 만든다.
+10장에서 모델 한가운데를 관통하는 메인 컨베이어 벨트(`residual stream`) 위에서 토큰 벡터 한 줄(row)이 어떻게 흐르는지 따라왔다. 그런데 디코더 레이어는 이 벡터를 곧장 어텐션(`Q·K·V`)이나 `MLP` 작업대에 집어넣지 않는다. 레이어를 거듭하며 덧셈이 쌓이면 벡터 숫자들의 전체 크기(볼륨)가 너무 커지거나 작아져 뒤쪽 계산이 불안정해지기 때문이다. 그래서 먼저 **정규화(normalization)**가 벡터의 크기 눈금을 일정하게 다시 맞추고, 이어서 **선형 투영(linear projection)**이 행렬 곱셈을 통해 이 벡터를 다음 작업에 알맞은 새로운 좌표계로 변환해 보낸다.
+
+수식 자체는 한두 줄로 짧다. 하지만 아주 작은 안전 상수(`epsilon`), 덧셈을 누적하는 자료형(`accumulation dtype`), 가중치 행렬의 저장 방향(`weight orientation`), 덧셈과 정규화를 한 번에 처리할 때의 메모리 덮어쓰기(`fused residual alias`), 여러 행렬을 하나로 묶은 순서(`packed output order`), 다중 GPU 합산 통신(`TP collective`) 중 단 하나만 어긋나도 **텐서 크기(shape)는 멀쩡한 채 뒤쪽 모든 레이어의 계산 결과가 조용히 틀어질 수 있다.**
+
+이 장의 핵심 질문은 **“똑같은 잔차(residual) 입력이 어떤 수치 규칙으로 정규화되고, 어떤 가중치 조각(shard)을 지나 어떤 묶음 텐서(packed tensor)가 되는지 코드와 손계산으로 어떻게 증명할 것인가”**다. 어텐션 점수와 헤드의 의미는 12장 이후에, `MLP` 활성화 함수와 게이팅의 의미는 15장에 맡긴다. 여기서는 그 계산들에 들어갈 재료인 투영(projection) 출력을 한 치의 오차 없이 만드는 법을 파헤친다.
 
 ## 11.1 LayerNorm과 RMSNorm은 무엇을 같게 만들고 무엇을 남기는가
 
-LayerNorm은 hidden row `x`의 평균 `μ`와 variance를 feature axis에서 계산한다. `y=(x-μ)/sqrt(var+eps)×γ+β`다. RMSNorm은 평균을 빼지 않고 `y=x/sqrt(mean(x²)+eps)×γ`에 가깝다. RMSNorm은 전체 offset을 제거하지 않는다. 둘을 “값을 -1과 1 사이로 만든다”라고 설명하면 틀리다. 범위 제한 함수가 아니라 row 통계로 scale을 정하는 함수다.
+정규화를 처음 접할 때 가장 흔히 하는 오해가 “모든 숫자를 `-1`과 `1` 사이로 압축한다”는 생각이다. 실제로 정규화는 값을 특정 구간으로 잘라 내는 범위 제한 함수가 아니라, **오디오 믹서에서 각 트랙의 평균 음량(RMS)을 일정한 기준선으로 맞추듯 토큰 벡터 한 줄(row)의 통계량으로 전체 배율(scale)을 조절하는 함수**다.
+
+대표적인 두 방식을 나란히 놓고 차이를 보자. `LayerNorm`은 토큰 벡터 `x`의 원소 평균 `μ`와 분산(`variance`)을 특징 축(feature axis)에서 구해 평균을 먼저 빼 준다. 수식으로는 `y=(x-μ)/sqrt(var+eps)×γ+β`다. 반면 요즘 대형 언어 모델이 즐겨 쓰는 `RMSNorm`(Root Mean Square Normalization)은 평균을 빼는 중심 맞추기(centering) 과정을 생략하고 제곱 평균의 제곱근(RMS)으로만 나누어 `y=x/sqrt(mean(x²)+eps)×γ`를 계산한다. 즉, `RMSNorm`은 벡터 전체에 더해진 기본 치우침(offset)을 지우지 않고 원래 방향과 부호 비율을 유지한 채 크기만 조절한다.
 
 여기서 row라는 말부터 고정하자. 서비스가 여러 요청의 토큰을 납작한 token 축으로 합쳤다면 norm이 보는 한 row는 요청 하나가 아니라 토큰 하나의 hidden vector다. 입력이 `[T,H]`일 때 통계 축은 `H`이고, `T`개의 row는 서로 다른 분모를 가진다. 첫 토큰의 큰 값이 둘째 토큰의 scale을 직접 바꾸지 않는다. 반대로 hidden 축과 token 축을 뒤집은 구현은 shape가 우연히 맞더라도 전혀 다른 연산이다. 장애 조사에서는 “어느 축을 줄였는가”를 수식 옆에 반드시 쓴다.
 
@@ -36,7 +45,7 @@ Gemma3의 `1+weight` scale 규약은 [Transformers v5.15.1 `modeling_gemma3.py:1
 
 ## 11.2 FP32 accumulation과 fused add-norm은 lifetime 계약이다
 
-bf16 residual의 제곱합을 bf16로 누적하면 rounding과 overflow 여유가 fp32보다 나쁘다. reference가 fp32 accumulation을 쓰는 이유다. 그러나 output을 언제 activation dtype으로 cast하고 γ를 어느 dtype에서 곱하는지에 따라 마지막 bit가 달라질 수 있다. “FP32 norm”이라는 말만으로 충분하지 않다.
+왜 입력과 출력은 16비트(`BF16` 또는 `FP16`)인데 정규화 내부에서는 굳이 32비트(`FP32`)로 숫자를 더해 합산(`accumulation`)할까? 비유하자면 수억 원이 찍힌 통장 잔고에 10원짜리 동전을 계속 더할 때 자릿수가 좁은 계산기를 쓰면 10원짜리가 반올림되어 아예 증발해 버리는 현상과 같다. `BF16`은 표현할 수 있는 숫자의 크기 범위(지수부)는 넓지만 유효 자릿수(가수부)가 짧다. 그래서 `BF16` 벡터의 제곱합을 `BF16` 그대로 수천 개 누적하면 반올림 오차와 오버플로 여유가 `FP32`보다 훨씬 나쁘다. 기준 구현(reference)이 내부 합산만큼은 `FP32` 승격을 고집하는 이유가 바로 여기에 있다. 다만 정규화된 결과를 어느 시점에 다시 원래 활성화 자료형(`BF16`)으로 내리고 학습된 가중치 `γ`를 어느 자료형에서 곱하느냐에 따라 마지막 비트가 달라질 수 있으므로, 단순히 “FP32 norm을 쓴다”는 한마디만으로는 수치 계약을 다 설명할 수 없다.
 
 bf16은 지수 범위는 넓지만 유효 자릿수가 짧다. 큰 값과 작은 값의 제곱을 같은 accumulator에 더할 때 작은 기여가 사라질 수 있다. 예를 들어 제곱값이 `[1, 1/256, 1/256, ...]`처럼 구성되면 낮은 정밀도 누적 순서에 따라 작은 항 일부가 round away될 수 있다. parallel reduction은 합산 트리도 바꾼다. fp32로 승격하는 목적은 수학식을 바꾸려는 것이 아니라 제곱과 reduction의 오차를 줄이려는 것이다.
 
@@ -44,7 +53,7 @@ bf16은 지수 범위는 넓지만 유효 자릿수가 짧다. 큰 값과 작은
 
 overflow만 보지 말고 underflow와 비정상 입력도 분리한다. 입력에 하나라도 NaN이 있으면 제곱합과 출력 전체 row가 NaN으로 퍼지는 것이 자연스럽다. `+inf`와 `-inf`가 들어오면 `inf × 0` 형태가 생겨 NaN이 될 수 있다. 반면 모든 값이 유한한데 norm 직후 처음 NaN이 나타났다면 이전 residual의 max absolute, accumulation dtype, epsilon 전달, kernel launch shape를 확인한다. norm은 흔히 NaN을 발견하는 첫 장소이지 반드시 만든 장소는 아니다.
 
-pre-norm layer에서 residual add와 norm은 연속한다. fused add-norm은 `residual = residual + branch`, `normalized = norm(residual)`을 한 kernel에서 수행해 memory traffic을 줄일 수 있다. 이때 반환 tuple이 `(normalized,residual)`인지, input buffer를 in-place로 갱신하는지, residual alias가 다음 branch까지 살아 있는지 확인해야 한다.
+pre-norm 구조의 레이어에서는 메인 컨베이어 벨트에 이전 작업 결과를 더하는 일(`residual add`)과 다음 작업대에 들어가기 전 눈금을 맞추는 일(`norm`)이 늘 나란히 붙어 다닌다. 만약 두 작업을 따로 실행하면 GPU는 거대한 메모리(`HBM`)에서 두 벡터를 읽어 더한 결과를 다시 `HBM`에 적어 두었다가, 곧바로 그 값을 다시 `HBM`에서 읽어 정규화를 수행해야 한다. 창고에서 물건을 꺼내 도장만 찍어 창고에 넣었다가 1초 뒤에 다시 꺼내 포장하는 셈이다. **결합 연산(`fused add-norm`)**은 한 창구(단일 커널) 안에서 `residual = residual + branch` 덧셈과 `normalized = norm(residual)` 정규화를 연달아 처리해 이 불필요한 메모리 왕복을 덜어 낸다. 다만 이때 함수가 돌려주는 튜플이 `(normalized, residual)` 순서인지, 원본 입력 버퍼를 제자리에서 덮어쓰는지(`in-place`), 갱신된 잔차 버퍼(`residual alias`)가 다음 갈래(branch)까지 안전하게 살아남는지를 반드시 확인해야 한다.
 
 두 tensor의 의미를 시간순으로 그려 보자. layer 입구 residual을 `r0`, attention branch 출력을 `a`, 합을 `r1=r0+a`, MLP에 들어갈 normalized tensor를 `n1=norm(r1)`이라고 하자. unfused reference는 `r1`과 `n1`을 별도 allocation에 둘 수 있다. fused 구현은 `r0` buffer를 `r1`으로 덮고 별도 `n1`을 돌려줄 수도 있고, caller가 제공한 output buffer와 residual buffer를 함께 쓸 수도 있다. 어느 선택도 수학만 보면 같다. 그러나 `r0`를 나중에 로그하거나 다른 branch가 참조한다면 lifetime은 같지 않다.
 
@@ -61,7 +70,7 @@ alias 표는 포인터 동일성만 기록하지 않는다. 논리 이름, stora
 
 fused op의 이득은 대개 arithmetic 감소가 아니라 memory traffic과 launch 감소에서 나온다. unfused 경로는 residual 두 개를 읽고 합을 쓰고, 그 합을 다시 읽어 norm 통계를 만들고, norm 결과를 쓴다. fusion은 합 값을 register에 둔 채 제곱합에 기여시키고 최종 residual과 normalized output을 쓸 수 있다. 하지만 reduction 때문에 모든 값을 한 번에 영원히 register에 보관할 수 있는 것은 아니다. 구체적인 kernel이 몇 번 읽고 쓰는지는 구현을 봐야 한다. “fused”라는 이름만으로 byte 수를 단정하지 않는다.
 
-vLLM RMSNorm custom op의 native와 fused residual 경계는 [vLLM v0.27.1 `layernorm.py:37-130`](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/model_executor/layers/layernorm.py#L37-L130), Gemma scale 차이는 [같은 파일 `:132-170`](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/model_executor/layers/layernorm.py#L132-L170)에서 읽는다. source가 fused path를 제공한다는 사실과 현재 backend가 선택했다는 사실은 다르다.
+vLLM RMSNorm custom op의 native와 fused residual 경계는 [vLLM v0.36.0 `layernorm.py:36-137`](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/model_executor/layers/layernorm.py#L36-L137), Gemma scale 차이는 [같은 파일 `:142-181`](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/model_executor/layers/layernorm.py#L142-L181)에서 읽는다. source가 fused path를 제공한다는 사실과 현재 backend가 선택했다는 사실은 다르다.
 
 이 파일에서는 `forward_native`와 custom op 경로의 인자 및 반환을 비교한다. residual이 `None`인 경우와 제공된 경우가 서로 다른 계약을 가질 수 있다. caller도 함께 읽어야 한다. 모델 layer가 첫 norm에서 `(hidden_states, residual)`을 받고, 다음 norm에 둘을 다시 넘기는지 확인한다. API 정의만 보고 tuple 순서를 추측하면 normalized tensor를 residual로 보존하는 치명적인 오독이 생긴다.
 
@@ -78,7 +87,7 @@ fused와 unfused의 정확성 비교도 최종 logits 하나만 보면 부족하
 
 ## 11.3 linear projection은 weight orientation과 packed order의 계약이다
 
-input `X`가 `[T,H_in]`, mathematical weight `W`가 `[H_in,H_out]`이면 `Y=XW`는 `[T,H_out]`이다. PyTorch `nn.Linear`는 weight를 `[H_out,H_in]`으로 저장하고 `X W^T+b`를 계산한다. checkpoint shape만 보고 transpose를 추가하면 이미 맞는 orientation을 뒤집을 수 있다.
+정규화로 눈금을 맞춘 토큰 벡터는 이제 선형 투영(`linear projection`), 즉 행렬 곱셈을 만난다. 입력 `X`가 `[T,H_in]`이고 수학 교과서에 쓰는 가중치 행렬 `W`가 `[H_in,H_out]`이라면 출력 `Y=XW`는 `[T,H_out]`이 된다. 그런데 여기서 첫 번째 함정이 등장한다. PyTorch의 `nn.Linear`는 메모리 효율과 관례 때문에 가중치를 뒤집힌 모양인 `[H_out,H_in]`으로 저장해 두고 실제로는 `X W^T+b`를 계산한다. 따라서 체크포인트 파일에 적힌 텐서 크기(shape)만 얼핏 보고 전치(`transpose`) 연산을 한 번 더 끼워 넣으면, 이미 올바르게 놓인 가중치 방향을 거꾸로 뒤집는 대형 사고가 난다. 특히 `[4096, 4096]`처럼 가로세로 길이가 똑같은 정사각형 행렬은 가로와 세로가 뒤집혀도 에러 하나 없이 곱셈이 끝까지 돌아가기 때문에 더욱 위험하다.
 
 orientation은 표기 취향이 아니라 loader와 kernel 사이의 ABI다. PyTorch 문서식 저장 배열에서 `weight[o,i]`는 input feature `i`가 output feature `o`에 기여하는 계수다. 반면 ggml tensor의 차원 표시와 multiplication helper는 다른 순서를 노출할 수 있다. 파일에 저장된 shape, graph가 해석한 logical axes, kernel operand layout을 별도로 기록해야 한다. 같은 `[4096,4096]` 정사각형 weight는 transpose 오류가 shape 검사로 절대 드러나지 않는다.
 
@@ -100,7 +109,7 @@ packed_weight bytes
 
 group-wise scale shape를 예로 들자. stored logical weight가 `[6,4]`이고 input-axis group size가 2라면 output row마다 두 scale을 둘 수 있어 scale shape가 `[6,2]`가 된다. output-axis grouping이나 block quantization이면 shape는 달라진다. scale 하나를 output row 전체에 broadcast한다고 가정하면 dequantized 값은 shape가 맞아도 틀릴 수 있다. quantization 장이 format을 자세히 다루지만, 이 장에서는 projection 경계에서 effective row와 broadcast axis를 반드시 확인한다.
 
-QKV projection은 Q, K, V matrices를 한 output axis에 pack할 수 있다. gate와 up도 하나로 pack할 수 있다. loader가 checkpoint의 `q_proj`, `k_proj`, `v_proj`를 어느 slice 순서에 넣었는지와 forward split 순서가 같아야 한다. shape가 같아도 Q와 K가 교환되면 silent failure다.
+서빙 엔진은 속도를 높이기 위해 같은 입력을 받는 작은 행렬 곱셈 여러 개를 하나의 커다란 컨테이너에 합쳐서(`packing`) 한 번에 출발시킨다. 예컨대 어텐션의 `Q`, `K`, `V` 세 행렬을 출력 축 방향으로 이어 붙여 한 번에 곱할 수 있고, `MLP`의 `gate`와 `up` 두 행렬도 하나로 묶을 수 있다. 문제는 **화물을 실은 순서와 도착지에서 내리는 순서가 완벽히 일치해야 한다**는 점이다. 가중치 로더(loader)가 체크포인트의 `q_proj`, `k_proj`, `v_proj`를 컨테이너의 어느 칸(slice)에 실었는지와, 실제 추론(`forward`)에서 결과를 잘라 내는(`split`) 순서가 똑같아야 한다. 만약 `K`와 `V`의 폭이 같아서 두 칸이 뒤바뀌어도 컨테이너 전체 크기(shape)는 딱 맞아떨어지기 때문에, 시스템은 아무 경고 없이 조용히 엉뚱한 답을 내놓는 침묵의 장애(`silent failure`)에 빠진다.
 
 GQA 모델에서는 Q·K·V 폭이 같지 않을 수 있다. `n_q=8`, `n_kv=2`, `d=64`라면 Q width는 512, K와 V width는 각각 128이다. packed output의 총 폭은 768이고 offsets는 `[0,512)`, `[512,640)`, `[640,768)`이다. 이를 단순히 세 등분하면 각 slice가 256이 되어 shape가 후속 reshape에서 깨지거나, 더 위험하게 별도 padding 때문에 shape가 맞은 채 의미만 섞일 수 있다. offsets는 head count와 head dimension에서 유도해야 한다.
 
@@ -108,11 +117,11 @@ TP가 더해지면 global order와 rank-local order가 모두 필요하다. TP=2
 
 gate-up도 두 등분한다고 무조건 안전하지 않다. architecture가 intermediate width 두 개를 같은 크기로 쓰는지 config에서 확인한다. loader는 `gate_proj`를 packed slot 0, `up_proj`를 slot 1에 넣고 forward는 같은 순서로 split해야 한다. 둘을 바꾸면 SwiGLU의 `silu(gate) * up`이 `silu(up) * gate`가 된다. 곱셈은 교환법칙이 있어 보이지만 SiLU가 한쪽에만 적용되므로 결과는 같지 않다.
 
-vLLM merged column/QKV linear construction과 loading 경계는 [vLLM v0.27.1 `linear.py:661-760`](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/model_executor/layers/linear.py#L661-L760), [같은 파일 `:1022-1115`](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/model_executor/layers/linear.py#L1022-L1115)에서 읽는다.
+vLLM merged column/QKV linear construction과 loading 경계는 [vLLM v0.36.0 `linear.py:754-867`](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/model_executor/layers/linear.py#L754-L867), [같은 파일 `:1093-1181`](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/model_executor/layers/linear.py#L1093-L1181)에서 읽는다.
 
 첫 범위에서는 output partition size 목록과 parameter allocation을 본다. 둘째 범위에서는 QKV의 head 수, replication, shard offset을 본다. weight loader가 checkpoint tensor를 받은 뒤 `shard_id`를 어떤 숫자나 문자열로 해석하는지도 추적한다. model file의 stacked parameter mapping은 이름을 바꾸고 shard identifier를 넘기며, linear class는 실제 destination slice를 고른다. 이 두 단계를 한쪽만 읽으면 pack order를 증명하지 못한다.
 
-SGLang에도 이름이 비슷한 linear class가 있다고 해서 vLLM과 구현이 같다고 가정하지 않는다. [SGLang v0.5.18 `linear.py:590-760`](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/layers/linear.py#L590-L760)에서 merged output partition과 loader를 확인하고, [같은 파일 `:1030-1185`](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/layers/linear.py#L1030-L1185)에서 QKV-specific partition을 확인한다.
+SGLang에도 이름이 비슷한 linear class가 있다고 해서 vLLM과 구현이 같다고 가정하지 않는다. [SGLang v1.0.1 `linear.py:733-895`](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/layers/linear.py#L733-L895)에서 merged output partition과 loader를 확인하고, [같은 파일 `:1173-1332`](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/layers/linear.py#L1173-L1332)에서 QKV-specific partition을 확인한다.
 
 정확한 class 범위가 revision에서 달라질 수 있으므로 링크의 symbol과 실제 선언을 함께 기록한다.
 
@@ -120,7 +129,10 @@ Transformers reference는 packed serving module의 oracle이라기보다 separat
 
 ## 11.4 tensor parallel은 output과 input 축을 서로 다르게 나눈다
 
-column-parallel linear는 output feature axis를 rank별로 나눈다. 각 rank가 full input과 weight column shard로 local output slice를 만든다. 다음 연산이 그 shard를 소비할 수 있으면 즉시 gather하지 않는다. row-parallel linear는 input feature와 weight input axis를 나누고 local partial output을 만든 뒤 all-reduce로 합칠 수 있다.
+모델이 너무 커서 GPU 여러 장이 한 레이어의 행렬 곱셈을 나눠 맡는 **텐서 병렬화(`Tensor Parallelism`, `TP`)**는 가중치 행렬을 세로로 쪼갤지 가로로 쪼갤지에 따라 통신 시점이 완전히 달라진다. 비유하자면 여러 조리사가 **서로 다른 메뉴(`output` 항목)를 각자 완성하는 방식**과, **한 냄비에 들어갈 재료(`input` 항목)를 절반씩 손질한 뒤 마지막에 한 냄비로 합치는 방식**의 차이다.
+
+- **`column-parallel linear` (출력 축 분할):** 만들어 내야 할 출력 특징(`output feature`) 축을 GPU(`rank`)별로 나눈다. 각 GPU는 전체 입력 `X`를 똑같이 받아 자기 몫의 가중치 열 조각(`column shard`)과 곱해 전체 출력 중 자기 담당 구간(`local output slice`)을 완성한다. 바로 다음 연산(예: 헤드별 어텐션이나 원소별 활성화 함수)이 자기 담당 구간만으로도 독립 계산을 이어 갈 수 있다면 굳이 지금 당장 다른 GPU의 결과를 모아 올(`gather`) 필요가 없다.
+- **`row-parallel linear` (입력 축 분할):** 입력 특징(`input feature`)과 가중치의 입력 축을 GPU별로 나눈다. 각 GPU는 절반짜리 재료만 가지고 전체 출력 폭과 모양은 같지만 아직 미완성인 **부분합(`local partial output`)**을 만든 뒤, 마지막에 모든 GPU의 부분합을 전부 더하는 집합 통신(`all-reduce sum`)을 거쳐야 비로소 온전한 결과를 얻는다.
 
 이름은 수학적 weight `W[H_in,H_out]`의 column과 row에서 왔다고 생각하면 쉽다. 다만 저장 weight가 `[H_out,H_in]`이면 배열의 눈에 보이는 축은 반대로 느껴질 수 있다. column-parallel은 logical output 축을 나누고, row-parallel은 logical input 축을 나눈다고 쓰는 편이 덜 혼란스럽다.
 
@@ -128,7 +140,7 @@ column-parallel linear는 output feature axis를 rank별로 나눈다. 각 rank�
 
 완전한 숫자 예제를 만들자. input `x=[1,2,3,4]`이고 logical output 두 개를 만드는 stored weight가 `w0=[1,1,1,1]`, `w1=[1,10,100,1000]`이라 하자. full output은 `[10,4321]`이다. row-parallel TP=2에서 rank 0은 input `[1,2]`와 각 weight 앞 절반으로 partial `[3,21]`을 만든다. rank 1은 `[3,4]`와 뒤 절반으로 `[7,4300]`을 만든다. elementwise sum all-reduce 뒤 `[10,4321]`을 얻는다. rank 1의 input shard가 잘못 `[1,2]`를 받으면 collective는 정상 완료되지만 `[6,2031]`이라는 틀린 결과가 나온다.
 
-column-parallel 예제에서는 stored output rows 여섯 개를 rank 0이 0~2, rank 1이 3~5로 갖는다. 각 rank는 full `x`를 본다. attention의 QKV처럼 다음 연산도 head shard별로 수행된다면 local output을 gather하지 않고 유지할 수 있다. 반대로 모든 output feature를 요구하는 소비자에게 넘어갈 때 gather가 필요하다. `gather_output` 옵션은 단순 성능 토글이 아니라 반환 tensor의 의미와 shape를 바꾸는 상태다.
+column-parallel 예제에서는 stored output rows 여섯 개를 rank 0이 0–2, rank 1이 3–5로 갖는다. 각 rank는 full `x`를 본다. attention의 QKV처럼 다음 연산도 head shard별로 수행된다면 local output을 gather하지 않고 유지할 수 있다. 반대로 모든 output feature를 요구하는 소비자에게 넘어갈 때 gather가 필요하다. `gather_output` 옵션은 단순 성능 토글이 아니라 반환 tensor의 의미와 shape를 바꾸는 상태다.
 
 row-parallel의 `input_is_parallel`도 마찬가지다. true라면 caller가 이미 input feature를 나누었다는 뜻이다. false라면 linear가 local rank slice를 취해야 한다. caller와 callee가 모두 split하면 폭이 한 번 더 줄고, 둘 다 split하지 않으면 각 rank가 잘못된 full input과 local weight를 곱하려 한다. 옵션 이름과 실제 tensor shape를 함께 확인한다.
 
@@ -136,9 +148,9 @@ collective 경계를 residual add와 연결해 보자. attention output projecti
 
 MLP에서도 column-parallel gate-up 뒤 activation과 elementwise product를 rank-local로 수행하고, row-parallel down projection이 partial을 합치는 구성이 자연스럽다. 이렇게 하면 intermediate activation 전체를 gather하지 않는다. TP가 빠르게 만드는 이유를 “GPU를 여러 개 쓴다”로 설명하면 부족하다. 어느 넓은 intermediate tensor를 분산 상태로 유지하고, 어느 좁은 model-width 경계에서 collective하는지가 핵심이다.
 
-vLLM column과 row classes는 [vLLM v0.27.1 `linear.py:419-620`](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/model_executor/layers/linear.py#L419-L620), [같은 파일 `:1613-1735`](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/model_executor/layers/linear.py#L1613-L1735)에 있다.
+vLLM column과 row classes는 [vLLM v0.36.0 `linear.py:447-654`](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/model_executor/layers/linear.py#L447-L654), [같은 파일 `:1722-1855`](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/model_executor/layers/linear.py#L1722-L1855)에 있다.
 
-SGLang 대응 class는 [SGLang v0.5.18 `linear.py:302-507`](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/layers/linear.py#L302-L507), [같은 파일 `:1407-1510`](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/layers/linear.py#L1407-L1510)에서 비교한다.
+SGLang 대응 class는 [SGLang v1.0.1 `linear.py:394-648`](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/layers/linear.py#L394-L648), [같은 파일 `:1548-1653`](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/layers/linear.py#L1548-L1653)에서 비교한다.
 
 소스를 읽는 순서는 constructor→parameter allocation→weight loader→forward→collective helper다. constructor만 보면 shard shape는 알 수 있지만 runtime input이 이미 partitioned인지 알 수 없다. forward만 보면 collective 여부는 보이지만 checkpoint의 어느 slice가 local parameter에 들어왔는지 모른다. 최소 다섯 경계를 이어야 global 수식과 local 실행을 대응시킬 수 있다.
 
@@ -150,7 +162,7 @@ collective 자체가 성공했다는 로그는 correctness 증거가 아니다. 
 
 이제 공통 수식을 실제 architecture에 꽂아 보자. 목적은 모델 이름을 외우는 것이 아니다. 처음 보는 구현에서도 `config→module construction→forward call→weight loading→backend op`의 다섯 칸을 채우는 습관을 만드는 것이다. Qwen과 Gemma를 나란히 두면 같은 RMSNorm이라는 이름 아래에도 scale 규약과 layer composition이 다를 수 있음을 분명히 볼 수 있다.
 
-Qwen3.5 vLLM layer는 Gemma-style RMSNorm을 input/post-attention에 배치한다. [vLLM v0.27.1 `qwen3_5.py:170-190`](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/model_executor/models/qwen3_5.py#L170-L190)을 보면 config epsilon이 module로 들어간다. QKV와 gate-up checkpoint mapping은 [같은 파일 `:288-307`](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/model_executor/models/qwen3_5.py#L288-L307)에 있다.
+Qwen3.5 vLLM layer는 Gemma-style RMSNorm을 input/post-attention에 배치한다. [vLLM v0.36.0 `qwen3_5.py:173-193`](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/model_executor/models/qwen3_5.py#L173-L193)을 보면 config epsilon이 module로 들어간다. QKV와 gate-up checkpoint mapping은 [같은 파일 `:302-335`](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/model_executor/models/qwen3_5.py#L302-L335)에 있다.
 
 여기서 “Qwen3.5가 Gemma-style norm을 쓴다”는 문장은 source의 실제 class 선택과 weight 규약을 확인한 뒤에만 쓴다. 이름에 Gemma가 들어 있다고 architecture 전체가 Gemma라는 뜻은 아니다. custom norm class가 `1+weight`를 적용하는지, constructor flag가 이를 바꾸는지, checkpoint loader가 weight를 미리 shift하는지 세 장소를 연결한다. shift는 정확히 한 번이어야 한다.
 
@@ -178,7 +190,7 @@ Qwen과 Gemma 비교표는 feature 목록이 아니라 질문 목록이어야 �
 
 이 표의 장점은 새 모델에도 그대로 쓸 수 있다는 점이다. 이름이 달라도 norm 수치 규약, projection logical axes, pack order, shard rule, collective boundary는 반드시 존재한다.
 
-SGLang Qwen3.5 norm과 QKV construction은 [SGLang v0.5.18 `qwen3_5.py:984-1010`](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/models/qwen3_5.py#L984-L1010), [같은 파일 `:1045-1105`](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/models/qwen3_5.py#L1045-L1105)에서 actual fused/fallback 분기를 따라간다.
+SGLang Qwen3.5 norm과 QKV construction은 [SGLang v1.0.1 `qwen3_5.py:1411-1440`](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/models/qwen3_5.py#L1411-L1440), [같은 파일 `:1475-1536`](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/models/qwen3_5.py#L1475-L1536)에서 actual fused/fallback 분기를 따라간다.
 
 SGLang source walk도 같은 다섯 칸을 쓴다. model constructor가 어떤 norm/linear class를 고르는지, layer forward가 residual을 어떻게 넘기는지, load_weights가 packed parameter를 어떻게 찾는지, linear class가 TP/quant method를 어떻게 위임하는지, backend op가 어떤 dtype·stride 조건을 요구하는지 잇는다. vLLM과 같은 class 이름이 보여도 반환 tuple이나 loader hook까지 같다는 뜻은 아니다.
 
@@ -247,7 +259,7 @@ quant_metadata_partition matches payload partition
 
 zero/tiny/large row fixture에서 reference fp32 RMS와 epsilon을 손계산한다. native와 fused 경로의 norm 직후를 비교한다. norm부터 NaN이면 epsilon/cast/reduction이고 projection 뒤부터면 weight·quant scale·GEMM을 본다.
 
-장애 장면 하나를 따라가 보자. 단일 GPU fp16은 정상인데 bf16 TP=4에서 세 번째 layer부터 logits가 NaN이 된다. “bf16이 불안정하다”는 결론부터 내리면 너무 넓다. 먼저 layer 0~3 residual max, finite ratio, norm mean square, inverse RMS를 수집할 설계를 만든다. layer 2 residual 입력까지 유한하고 norm inverse RMS부터 NaN이면 norm 경계다. norm output은 유한하고 QKV projection 뒤 처음 NaN이면 weight shard·scale·GEMM 경계다.
+장애 장면 하나를 따라가 보자. 단일 GPU fp16은 정상인데 bf16 TP=4에서 세 번째 layer부터 logits가 NaN이 된다. “bf16이 불안정하다”는 결론부터 내리면 너무 넓다. 먼저 layer 0–3 residual max, finite ratio, norm mean square, inverse RMS를 수집할 설계를 만든다. layer 2 residual 입력까지 유한하고 norm inverse RMS부터 NaN이면 norm 경계다. norm output은 유한하고 QKV projection 뒤 처음 NaN이면 weight shard·scale·GEMM 경계다.
 
 경쟁 가설을 적는다. 가설 A는 residual에 이미 inf가 있었지만 이전 probe가 max만 보고 놓쳤다는 것이다. 가설 B는 TP local hidden slice만 norm해 global hidden row와 다른 분모를 만들었다는 것이다. 가설 C는 quant scale shard가 잘못 broadcast되어 projection에서 overflow했다는 것이다. 각 가설은 다른 관찰로 반증된다. A는 full finite mask와 first non-finite index, B는 rank별 norm reduction axis와 input replication, C는 affine 후 norm은 정상이고 projection output부터 깨지는 것으로 나눈다.
 
@@ -476,7 +488,7 @@ column-parallel QKV bias는 각 output slice가 한 rank에 소유되므로 loca
 
 Q/K/V가 packed base의 strided view라면 attention과 cache write가 모두 끝날 때까지 base storage가 살아 있어야 한다. Q consumer가 끝났다고 base를 재사용하면 비동기 K/V cache write가 stale/overwritten 값을 읽을 수 있다. Python view object 생존만으로 custom CUDA consumer completion을 보장한다고 가정하지 않는다.
 
-cache write가 K/V를 별 persistent buffer에 copy한 뒤 attention이 그 cache를 읽는지, current-token K/V view를 직접 읽는지 backend별로 다를 수 있다. source에서 launcher input pointer와 event dependency를 확인한다. 12~14장으로 넘길 lifetime handoff에 base generation과 K/V consumer를 포함한다.
+cache write가 K/V를 별 persistent buffer에 copy한 뒤 attention이 그 cache를 읽는지, current-token K/V view를 직접 읽는지 backend별로 다를 수 있다. source에서 launcher input pointer와 event dependency를 확인한다. 12–14장으로 넘길 lifetime handoff에 base generation과 K/V consumer를 포함한다.
 
 ### 11.12.4 모니터링과 디버그 artifact를 분리한다
 
@@ -538,7 +550,7 @@ reader-facing 설명에서는 kernel 이름보다 먼저 작은 숫자 예를 �
 
 반대로 source note에만 있는 중요한 조건은 본문으로 올린다. fused eligibility의 contiguity, KV의 unequal width, bias 적용 위치, accumulator dtype처럼 결론을 바꾸는 조건은 링크 목록에 묻히면 안 된다. 부차적인 file inventory는 늘리지 않는다.
 
-장 종료 시 unknown 항목을 세어 0으로 꾸미지 않는다. selected runtime symbol, 실제 numerical envelope처럼 실행 증거가 필요한 칸은 후속 검증으로 표시하고 expected predicate를 남긴다. 정적 확정과 관측 예정이 분리되어야 독자가 뇌피셜과 source fact를 구별한다.
+장 종료 시 unknown 항목을 세어 0으로 꾸미지 않는다. selected runtime symbol, 실제 numerical envelope처럼 실행 증거가 필요한 칸은 후속 검증으로 표시하고 expected predicate를 남긴다. 정적 확정과 관측 예정이 분리되어야 독자가 근거 없는 추측과 source fact를 구별한다.
 
 이제 norm output과 packed QKV가 정확히 어떤 의미와 layout을 갖는지 닫혔다. 다음 장에서는 이 slice를 query head와 KV head로 나누고, TP rank별 local head, KV replication과 collective가 attention 의미를 보존하는지 계산한다.
 
@@ -553,7 +565,7 @@ reader-facing 설명에서는 kernel 이름보다 먼저 작은 숫자 예를 �
 
 ### 11.13.2 stack별 구현 좌표
 
-이 장의 구현 관찰점은 Transformers v5.15.1 commit `550d7b3834670483a4df436541272c055dc364bf`, vLLM v0.27.1 commit `6e448d0ea9bf3d88d898b65449ca6dc2aec170ac`, SGLang v0.5.18 commit `71de97b264b04dcd514cf904003028aefe9775c8`, llama.cpp v0.2.0 commit `bb4caa7540188872173c44d161602d9271386413`에 고정했다. 아래 좌표와 손계산은 이 source를 정적으로 읽어 연결한 것이며 모델이나 서버를 실행한 성능 관측은 아니다.
+이 장의 구현 관찰점은 Transformers v5.15.1 commit `550d7b3834670483a4df436541272c055dc364bf`, vLLM v0.36.0 commit `770a0d5eab903ce8c34f7fd24334cb190dabae94`, SGLang v1.0.1 commit `48602b700b00aab999a28a1925c8012bec4c604a`, llama.cpp v0.2.0 commit `bb4caa7540188872173c44d161602d9271386413`에 고정했다. 아래 좌표와 손계산은 이 source를 정적으로 읽어 연결한 것이며 모델이나 서버를 실행한 성능 관측은 아니다.
 
 Transformers reference에서 norm 수식과 projection module을 읽고, vLLM/SGLang에서 fused op와 TP linear, packed loader mapping을 잇는다. llama.cpp에서는 graph의 norm과 matrix multiplication node, tensor layout을 같은 의미 좌표로 찾는다. 함수 이름보다 residual→normalized→projected tensor 전이를 맞춘다.
 
@@ -571,12 +583,12 @@ Transformers reference에서 norm 수식과 projection module을 읽고, vLLM/SG
 
 #### vLLM primitive·loader 경계
 
-- vLLM primitive 경로는 [`RMSNorm`](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/model_executor/layers/layernorm.py#L37-L130), [`GemmaRMSNorm`](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/model_executor/layers/layernorm.py#L132-L170), [`ColumnParallelLinear`](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/model_executor/layers/linear.py#L419-L620), [`MergedColumnParallelLinear`](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/model_executor/layers/linear.py#L661-L760), [`QKVParallelLinear`](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/model_executor/layers/linear.py#L1022-L1115), [`RowParallelLinear`](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/model_executor/layers/linear.py#L1613-L1735) 순으로 읽는다.
+- vLLM primitive 경로는 [`RMSNorm`](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/model_executor/layers/layernorm.py#L36-L137), [`GemmaRMSNorm`](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/model_executor/layers/layernorm.py#L142-L181), [`ColumnParallelLinear`](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/model_executor/layers/linear.py#L447-L654), [`MergedColumnParallelLinear`](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/model_executor/layers/linear.py#L754-L867), [`QKVParallelLinear`](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/model_executor/layers/linear.py#L1093-L1181), [`RowParallelLinear`](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/model_executor/layers/linear.py#L1722-L1855) 순으로 읽는다.
 - model class의 construction과 stacked mapping을 이 primitive에 연결해야 한다.
 
 #### SGLang primitive·model 경계
 
-- SGLang primitive 경로는 [`ColumnParallelLinear`](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/layers/linear.py#L302-L507), [merged linear 범위](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/layers/linear.py#L590-L760), [QKV 범위](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/layers/linear.py#L1030-L1185), [`RowParallelLinear`](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/layers/linear.py#L1407-L1510)와 [Qwen3.5 model construction](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/models/qwen3_5.py#L984-L1105)을 잇는다.
+- SGLang primitive 경로는 [`ColumnParallelLinear`](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/layers/linear.py#L394-L648), [merged linear 범위](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/layers/linear.py#L733-L895), [QKV 범위](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/layers/linear.py#L1173-L1332), [`RowParallelLinear`](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/layers/linear.py#L1548-L1653)와 [Qwen3.5 model construction](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/models/qwen3_5.py#L1411-L1536)을 잇는다.
 - 링크 범위가 넓으므로 실제 symbol 선언을 source note에 함께 적는다.
 
 llama.cpp graph normalization과 multiplication 경계는 [llama.cpp v0.2.0 `llama-graph.cpp:1480-1560`](https://github.com/ggml-org/llama.cpp/blob/bb4caa7540188872173c44d161602d9271386413/src/llama-graph.cpp#L1480-L1560), transformer graph의 norm/projection 호출은 [같은 파일 `:2290-2400`](https://github.com/ggml-org/llama.cpp/blob/bb4caa7540188872173c44d161602d9271386413/src/llama-graph.cpp#L2290-L2400)에서 architecture-specific builder와 함께 확인한다.
@@ -588,7 +600,7 @@ llama.cpp graph normalization과 multiplication 경계는 [llama.cpp v0.2.0 `lla
 
 ## 11.14 불변식에서 장애 판정과 다음 장 인계까지 이어지는 실전 워크북
 
-앞 절의 고정 소스 좌표를 실제 조사 절차로 바꾼다. 이 절은 명령 목록이 아니라 세 갈래 독자 경로다. 처음 구현을 읽는 독자는 11.14.1에서 의미 장부를 만들고, 장애를 조사하는 독자는 11.14.2~11.14.4에서 최초 불일치를 좁히며, 변경을 검토하는 독자는 11.14.6~11.14.8에서 승인 조건을 만든다.
+앞 절의 고정 소스 좌표를 실제 조사 절차로 바꾼다. 이 절은 명령 목록이 아니라 세 갈래 독자 경로다. 처음 구현을 읽는 독자는 11.14.1에서 의미 장부를 만들고, 장애를 조사하는 독자는 11.14.2–11.14.4에서 최초 불일치를 좁히며, 변경을 검토하는 독자는 11.14.6–11.14.8에서 승인 조건을 만든다.
 
 ### 11.14.1 읽기 워크북: 30분 static differential
 
@@ -606,7 +618,7 @@ llama.cpp graph normalization과 multiplication 경계는 [llama.cpp v0.2.0 `lla
 
 ### 11.14.2 장애 워크북: 증상에서 owner까지
 
-증상이 첫 layer부터 전체 품질 저하라면 norm convention과 packed order를 우선한다. 특정 TP 크기에서만 틀리면 shard/replication/collective를 우선한다. quantized artifact에서만 틀리면 payload-scale partition과 effective weight를 우선한다. 긴 입력에서만 틀리면 이 장의 projection보다 12~14장의 head·attention·position·cache 경계를 우선하되, QKV slice가 길이에 따라 달라지지 않는지 먼저 확인한다.
+증상이 첫 layer부터 전체 품질 저하라면 norm convention과 packed order를 우선한다. 특정 TP 크기에서만 틀리면 shard/replication/collective를 우선한다. quantized artifact에서만 틀리면 payload-scale partition과 effective weight를 우선한다. 긴 입력에서만 틀리면 이 장의 projection보다 12–14장의 head·attention·position·cache 경계를 우선하되, QKV slice가 길이에 따라 달라지지 않는지 먼저 확인한다.
 
 관측 순서는 residual input→norm affine 전→norm affine 후→packed projection→unpacked slices→collective 전 partial→collective 후 output이다. 각 단계에서 shape, stride, dtype, finite ratio, 작은 value slice, storage identity를 기록한다. 개인정보가 있는 실제 activation 전체를 남기지 말고 synthetic fixture 또는 승인된 hash/statistic을 사용한다.
 

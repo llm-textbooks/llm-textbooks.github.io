@@ -1,10 +1,15 @@
 # 23장. Transformers classic generate의 단일 호출 수명
 
-`model.generate()` 한 줄을 실행하면 model은 prompt를 받고 다음 tokens를 반복 생성해 tensor나 structured output을 반환한다. 이 한 줄 안에는 GenerationConfig 병합, input 준비, generation mode 선택, 첫 forward, cache 갱신, logits processor, stopping criteria와 output 조립이 있다. 겉보기에는 server request와 닮았지만 classic generate는 caller가 한 invocation의 loop와 state를 직접 소유한다.
+> **이 장의 킥** — `model.generate()` 한 줄은 서빙 엔진의 축소판이 아니라, 호출한 쪽(`caller`)이 출발부터 종점까지 좌석(`batch row`)과 캐시를 통째로 대절해 직접 운전하는 **전세 버스**다 — 중간에 먼저 도착한 승객(`early EOS`)이 생겨도 빈자리에 새 손님을 태우지 못하고 모든 승객이 끝날 때까지 빈 좌석(`pad`)을 실은 채 함께 달린다.
+>
+> - **왜 읽는가:** `max_length`와 `max_new_tokens` 우선순위 충돌, `do_sample=False`에서 조용히 무시되는 `temperature`, 두 번째 토큰부터 답이 틀어지는 `cache_position` 한 칸 밀림(`off-by-one`), 디버깅용 `output_scores=True` 하나가 1 GiB 넘는 VRAM을 삼켜 OOM을 내는 이유, 그리고 `generate()`를 스레드로 감싼 간이 웹 서버가 취소·메모리 회수에 취약한 근본 원인을 꿰뚫기 위해 읽는다.
+> - **읽기 가이드:** **꼭 읽을 때** — Hugging Face `Transformers`의 `generate()` 동작을 커스터마이징하거나, 로컬 실험 코드와 서빙 엔진(`vLLM`·`SGLang`)의 출력·메모리 차이를 정밀 대조할 때 · **건너뛰어도 될 때** — 고전 단일 호출 루프를 이미 숙지했고 동적 연속 배칭 매니저 내부가 궁금하다면 24장이나 26장으로 바로 넘어가도 좋다.
 
-이 장은 Transformers `v5.15.1`, commit `550d7b3834670483a4df436541272c055dc364bf`의 단일 text-generation 호출 하나를 함수·state 단위로 따라간다. HTTP route, global admission, continuous batch scheduler와 paged request allocator를 자동으로 제공한다고 가정하지 않는다. streamer와 `synced_gpus`, cancellation의 한계도 이 ownership 위에서 설명한다.
+파이썬에서 `model.generate()` 한 줄을 실행하면 모델은 프롬프트를 받아 다음 토큰을 한 걸음씩 반복 생성한 뒤 완성된 텐서나 구조화된 결과 객체를 돌려준다. 겉으로는 단 한 줄이지만 그 속에는 설정 병합(`GenerationConfig`), 입력·마스크 준비, 생성 모드 선택, 첫 순전파(`prefill`), KV 캐시 갱신, 점수 변환기(`logits processor`), 종료 판정(`stopping criteria`), 출력 조립이라는 긴 파이프라인이 들어 있다. 얼핏 보면 서빙 엔진이 요청 하나를 처리하는 모습과 비슷해 보이지만 결정적인 차이가 있다. 대중교통처럼 승객이 수시로 타고 내리는 서빙 스케줄러와 달리, 고전 `generate()`는 **호출한 함수 한 번(`invocation`)이 전세 버스처럼 루프와 텐서 배치를 처음부터 끝까지 독점 소유**한다.
 
-source만 읽고 model이나 CUDA를 실행하지 않는다. 실제 latency와 selected device kernel은 관찰 field로 남긴다. 먼저 greedy-like 대표 호출을 완주하고 beam·assisted 같은 mode catalogue는 필요한 분기에서만 언급한다.
+이 장은 Transformers `v5.15.1`, commit `550d7b3834670483a4df436541272c055dc364bf`의 단일 텍스트 생성 호출 하나를 함수와 상태 단위로 따라간다. 이 호출이 HTTP 라우팅, 전역 입장 제어(`admission`), 연속 배치 스케줄러(`continuous batch scheduler`), 페이지 단위 캐시 할당기(`paged allocator`)를 저절로 제공한다고 가정하지 않는다. 스트리머(`streamer`), 다중 GPU 동기화(`synced_gpus`), 중도 취소(`cancellation`)의 구조적 한계도 모두 이 '호출자 직접 소유(`caller-owned`)' 구조 위에서 명쾌하게 설명된다.
+
+모델이나 CUDA를 실행하지 않고 고정 소스만으로 계약과 분기를 확인한다. 실제 지연 시간과 선택된 디바이스 커널은 관측 필드로 남겨 두며, 먼저 가장 기본이 되는 단일 시퀀스(`greedy`/`sample`) 대표 호출을 끝까지 완주한 뒤 빔 서치(`beam`)나 보조 생성(`assisted`) 같은 변형 모드는 필요한 분기에서만 짚는다.
 
 ## 23.1 generate 입구에서 effective config가 만들어진다
 
@@ -88,7 +93,7 @@ cache off라면 second forward input은 `[11,12,13,21]` shape `[1,4]`이고 cach
 
 attention mask도 `[1,3]`에서 `[1,4]`로 늘어나야 한다. cache position은 current token absolute position 3을 나타낸다. mask만 늘고 position이 0으로 reset되면 second step부터 logits가 다를 수 있다. first step parity가 이 incident의 특징이다.
 
-Static cache capacity가 8이면 physical K/V sequence axis는 8일 수 있지만 logical committed length는 3→4다. unused slots 4~7은 mask가 막아야 한다. Dynamic cache는 physical length가 3→4로 늘 수 있다. cache length 하나의 word로 둘을 합치지 않는다.
+Static cache capacity가 8이면 물리적인 주차 공간(`physical K/V sequence axis`)은 처음부터 8칸이 잡혀 있지만, 실제로 차가 들어차 확정된 논리 길이(`logical committed length`)는 3→4칸이다. 아직 비어 있는 4–7번 칸은 어텐션이 엉뚱한 값을 읽지 못하도록 마스크가 반드시 가려 주어야 한다. 반면 Dynamic cache는 차가 한 대 들어올 때마다 주차장 물리 길이 자체가 3→4칸으로 늘어난다. 흔히 부르는 "캐시 길이(`cache length`)"라는 말 한마디로 물리 용량과 논리 길이를 뭉뚱그리지 않는다.
 
 sliding cache라면 physical retained length가 window에서 멈춰도 cumulative position은 계속 증가한다. model input slice와 RoPE/cache position은 absolute progress를 보존한다. classic cache object가 getter로 physical/logical values를 나누는지 읽는다.
 
@@ -386,7 +391,7 @@ raw second-step Q/K/V를 보기 전에 model inputs parity를 고정한다. cach
 
 cache class conversion도 가설이다. model은 legacy tuple을 반환하고 update helper는 Cache class를 기대하거나 반대일 수 있다. layer order, sequence dimension과 reorder가 보존되는지 본다. custom model implementation의 declared cache support를 확인한다.
 
-static cache에서는 capacity 전체를 mask가 막아야 한다. mask target length가 logical 4가 아니라 capacity라면 unused slots를 additive mask로 제거한다. eager and fused attention adapter가 같은 cache offset을 쓰는지 15~16장 경계로 넘긴다.
+static cache에서는 capacity 전체를 mask가 막아야 한다. mask target length가 logical 4가 아니라 capacity라면 unused slots를 additive mask로 제거한다. eager and fused attention adapter가 같은 cache offset을 쓰는지 15–16장 경계로 넘긴다.
 
 first divergence는 cache object update, prepared input IDs, cache position, attention mask, second raw logits 순서다. raw logits만 보고 model kernel issue라고 쓰지 않는다. cache off control이 의미를 고정한다.
 
@@ -696,7 +701,7 @@ finished row가 cache와 attention mask를 계속 늘리는지, model compute에
 
 ## 23.13 output_scores·hidden_states·attentions가 만드는 숨은 retention을 계산한다
 
-`return_dict_in_generate=true`와 `output_scores=true`를 켜면 loop가 step별 score tensor를 tuple에 쌓을 수 있다. vocabulary V=152,064, batch B=8, FP32 score라면 한 step은 `8×152064×4=4,865,?` byte, 약 4.64 MiB다. 정확히는 4,866,048 byte다. 256 new tokens를 모두 보존하면 약 1.16 GiB다. KV cache와 model weight 외에 이 retention이 OOM을 만들 수 있다.
+디버깅을 위해 `return_dict_in_generate=true`와 `output_scores=true`를 켜는 것은, 한 걸음 내디딜 때마다 15만 개 어휘 후보 전체의 채점표를 버리지 않고 캐비닛(`tuple`)에 끝까지 차곡차곡 모아 두는 것과 같다. 어휘 크기 `V=152,064`, 배치 `B=8`, `FP32` 점수 텐서라면 단 한 스텝의 채점표만 해도 `8×152064×4=4,866,048` byte(약 4.64 MiB)다. 새 토큰 256개를 생성하는 동안 이를 전부 쥐고 있으면 약 1.16 GiB가 고스란히 쌓인다. 모델 가중치와 KV 캐시만 계산에 넣었다가 이 숨은 보관(`retention`) 메모리 때문에 예기치 못한 OOM을 맞게 된다.
 
 score가 processed인지 raw인지, generation mode에 따라 어떤 tensor가 저장되는지 source contract를 확인한다. top-N logprobs만 필요한데 full vocabulary score tuple을 요청하면 consumer 요구보다 훨씬 큰 정보를 보존한다. 디버깅 편의 옵션을 production default로 켜지 않는다.
 
@@ -750,9 +755,9 @@ latency는 config/input preparation, prefill, decode iterations, processor/sampl
 
 ### 30분 회귀 워크북
 
-0~5분에는 source/model revision과 effective config를 고정한다. 5~10분에는 cache off/on으로 first two logits와 model input slice, position을 비교한다. 10~15분에는 identity processors와 하나의 non-identity processor로 list order를 확인한다. 15~20분에는 max new tokens와 EOS criteria의 append/terminal 순서를 본다.
+0–5분에는 source/model revision과 effective config를 고정한다. 5–10분에는 cache off/on으로 first two logits와 model input slice, position을 비교한다. 10–15분에는 identity processors와 하나의 non-identity processor로 list order를 확인한다. 15–20분에는 max new tokens와 EOS criteria의 append/terminal 순서를 본다.
 
-20~25분에는 output scores를 켜 step당 byte slope가 계산과 맞는지 작은 fixture에서 본다. 25~30분에는 exception을 주입해 streamer terminal과 reference release를 본다. 실제 model 실행 권한이 없다면 동일 필드를 수집할 probe와 기대값만 준비하고 실행했다고 쓰지 않는다.
+20–25분에는 output scores를 켜 step당 byte slope가 계산과 맞는지 작은 fixture에서 본다. 25–30분에는 exception을 주입해 streamer terminal과 reference release를 본다. 실제 model 실행 권한이 없다면 동일 필드를 수집할 probe와 기대값만 준비하고 실행했다고 쓰지 않는다.
 
 ### 다음 장으로 넘기는 정확한 경계
 
@@ -840,7 +845,7 @@ observability terminal은 full 민감 tensor를 상시 저장하지 않아도 ef
 
 **독자가 직접 작성하는 one-step transition record**
 
-마지막 연습에서는 prompt 길이 7, batch 1, max new tokens 3인 호출을 고른다. prefill 전 record에는 full IDs 7, model slice 7, mask 7, cache length 0, cache position 0~6을 적는다. prefill 뒤 selected token 42, cache length 7, full IDs append 뒤 8을 적는다. 첫 decode 전에는 model slice 1, mask 8, cache before 7, 새 position 7이어야 한다.
+마지막 연습에서는 prompt 길이 7, batch 1, max new tokens 3인 호출을 고른다. prefill 전 record에는 full IDs 7, model slice 7, mask 7, cache length 0, cache position 0–6을 적는다. prefill 뒤 selected token 42, cache length 7, full IDs append 뒤 8을 적는다. 첫 decode 전에는 model slice 1, mask 8, cache before 7, 새 position 7이어야 한다.
 
 forward 뒤 cache length 8, selected token 9, full IDs 9가 된다. criterion은 append된 길이와 EOS를 읽는다. 아직 max new tokens 2개만 생성했으므로 계속한다. 다음 step에서 세 번째 token을 append하면 derived total cap 10이 되어 max-length criterion이 끝낸다. streamer에는 세 token과 terminal이 순서대로 가고 returned sequences shape는 `[1,10]`이다.
 

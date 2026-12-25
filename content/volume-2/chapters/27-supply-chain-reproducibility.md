@@ -1,6 +1,11 @@
 # 27장 공급망과 재현성: 같은 이름의 다른 모델을 막는다
 
-27장은 파일을 예쁘게 포장하는 장이 아니라 23–26장의 증거를 하나의 원자적 promotion으로 묶는 장이다. GR-001 후보는 편집 계보, 평가 원자료, red-team feedback, 관측 schema 가운데 하나라도 다른 parent를 가리키면 출시되지 않는다.
+> **이 장의 킥** — `latest`나 `checkpoint-final` 같은 파일 이름은 언제든 다른 상자에 떼어 붙일 수 있는 포스트잇일 뿐 모델의 신분증이 아니다. 소스 코드·데이터·컨테이너·로더·실제 적재된 CUDA 바이너리까지 모든 고리를 바이트 지문(digest)과 권한 정책으로 잠글 때 비로소 '같은 이름의 다른 모델'이 서비스에 스며드는 공급망 사고가 사라진다.
+>
+> - **왜 읽는가:** 코드는 그대로인데 패키지나 컨테이너가 바뀌어 결과가 달라지고, `pickle`이나 `trust_remote_code`로 모델을 열다가 임의 코드 실행 위험에 노출되거나, 가중치와 어긋난 토크나이저를 짝지어 배포해 모델 동작이 조용히 망가지는 문제를 해결한다.
+> - **읽기 가이드:** **꼭 읽을 때** — 학습된 체크포인트를 병합·양자화해 배포 관문(promotion gate)에 올리거나, 데이터 삭제·키 침해 시 파생 모델까지 추적·철회하는 재현성 체계를 세워야 할 때 정독한다 · **건너뛰어도 될 때** — 공급망 서명·SBOM·로더 격리 계약을 이미 갖추었고 당장 단일 GPU 위에서 순전파부터 체크포인트 복원까지 수치 기준선을 손으로 맞추는 실습이 급하다면 28장으로 바로 넘어가도 좋다.
+
+27장은 완성된 모델 파일을 예쁘게 포장해 내보내는 장이 아니라, 23–26장에서 차곡차곡 모은 검증 증거들을 단 하나의 빈틈도 없는 원자적 승격(atomic promotion) 거래로 묶어 내는 장이다. 기준 실행인 `GR-001` 후보는 편집 계보(lineage), 평가 원자료, 레드팀 피드백, 관측 스키마 가운데 단 하나라도 서로 다른 부모 산출물(parent)을 가리키고 있다면 절대 출시 관문을 통과할 수 없다.
 
 ## 27.0 GR-001 출시 트랜잭션: 증거 묶음에서 실제 digest까지
 
@@ -28,7 +33,7 @@ flowchart LR
 |observability|`schema-026 / alerts sha256:…`|필수 metric·label budget·runbook|canary 관측 불가면 promotion 중단|
 |runtime|image·CUDA·driver·loaded model digest|admission과 replica heartbeat 비교|desired≠actual이면 traffic 격리|
 
-출시 판정을 논리곱으로 쓰면 기준이 선명해진다.
+출시 허용 여부를 여섯 개의 자물쇠가 직렬로 연결된 논리곱($\land$) 수식으로 적어 보면 기준이 한눈에 선명해진다. 여섯 자물쇠 가운데 다섯 개가 열려도 나머지 하나가 잠겨 있으면 출고 금고 문은 결코 열리지 않는다.
 
 $$
 Allow = I_{identity}\land I_{lineage}\land I_{behavior}\land
@@ -54,21 +59,21 @@ $$
 
 아래의 provenance·loader·서명·SBOM·권리·삭제 증보는 이 release 트랜잭션의 각 verifier를 상세화한다. 동일한 identity나 gate를 새 이름으로 중복 정의하지 않는다.
 
-재현성은 seed 하나를 적는 것으로 끝나지 않는다. 데이터셋과 코드가 같아 보여도 wheel, CUDA 라이브러리, 컨테이너가 달라지면 다른 커널과 변환 경로가 선택된다. 같은 `checkpoint-final`이라는 이름 아래 shard가 교체될 수도 있다. 공격자는 바로 이 틈, 즉 사람이 같은 것이라고 믿지만 기계가 동일성을 증명하지 못하는 연결을 노린다.
+재현성(reproducibility)은 코드 한구석에 난수 시드(`seed`) 숫자 하나를 적어 둔다고 완성되지 않는다. 데이터셋과 파이썬 코드가 겉보기에 똑같아도 설치된 패키지(`wheel`), CUDA 라이브러리, 컨테이너 이미지가 조금만 달라지면 실행 시점에 전혀 다른 GPU 커널과 수치 변환 경로가 선택된다. 심지어 `checkpoint-final`이라는 똑같은 폴더 이름 아래 누군가 분할 파일(shard) 하나를 슬쩍 바꿔치기할 수도 있다. 공급망 공격자는 바로 이 허점, 즉 사람의 눈에는 같은 이름으로 보이지만 기계가 내용물의 동일성을 수학적으로 증명하지 못하는 느슨한 연결 고리를 파고든다.
 
-따라서 이 장의 질문은 “파일을 어디에서 받았는가”가 아니다. **어떤 원본과 정책에서 출발한 바이트가, 어느 빌더와 실행 환경을 거쳐, 어떤 학습 상태와 변환을 품은 산출물이 되었으며, 지금 이 배포에서 왜 사용해도 되는가**이다. 답은 설명문 하나가 아니라 검산 가능한 상태 사슬이어야 한다.
+따라서 이 장이 던지는 핵심 질문은 단순히 “파일을 어느 서버에서 내려받았는가”가 아니다. **어떤 원본 데이터와 정책에서 출발한 바이트들이, 어느 빌더와 실행 환경을 거쳐, 어떤 학습 상태와 변환을 품은 산출물이 되었으며, 지금 이 배포 환경에서 왜 안심하고 실행해도 되는가**이다. 마치 식품 안전 이력제에서 식당 메뉴판의 '오늘의 특선'이라는 이름만 믿지 않고 원산지 농장·가공 공장·냉장 트럭·조리실 기록이 끊김 없는 바코드 사슬로 맞물려 있는지 확인하는 것과 같다. 그 답은 그럴듯한 설명문 한 장이 아니라 누구나 처음부터 끝까지 다시 검산할 수 있는 상태 사슬이어야 한다.
 
 `source revision → build environment/CUDA dependency → dataset·model·tokenizer·effective config → training run → checkpoint → adapter·merge·quantized export → manifest·SBOM·signature → registry promotion → deployment actual state → rollback·revocation`
 
-이 사슬에서 노드의 정체성은 이름이 아니라 content digest이고, 간선의 정체성은 “대략 여기서 만들었다”가 아니라 입력 digest, 변환 코드, effective config, builder identity와 출력 digest다. 한 고리가 비면 뒤의 서명과 평가가 아무리 좋아도 계보 전체는 닫히지 않는다. 이 장은 먼저 이 사슬을 읽는 법을 세우고, 뒤에서 로더·SLSA·in-toto·Sigstore·SBOM·CUDA·체크포인트·캐시·철회를 차례로 그 위에 올린다.
+이 사슬에서 각 마디(노드)의 진짜 신분증은 사람이 붙인 파일 이름이 아니라 내용물에서 뽑아낸 해시 지문(content digest)이다. 그리고 마디와 마디를 잇는 화살표(간선)의 정체성 역시 “대략 이 코드로 만들었다”는 구두 설명이 아니라 입력 다이제스트, 변환 코드, 실제로 적용된 설정(effective config), 빌더 신원과 출력 다이제스트의 엄밀한 묶음이다. 중간 고리 하나라도 비어 있으면 맨 마지막에 아무리 화려한 전자서명과 벤치마크 성적표를 붙여 놓아도 계보 전체의 신뢰는 성립하지 않는다. 이 장은 먼저 이 공급망 사슬을 읽는 눈을 세운 뒤, 그 위에 로더 보안·SLSA·in-toto·Sigstore·SBOM·CUDA·체크포인트·캐시·철회(revocation) 체계를 차례로 쌓아 올린다.
 
 ### 독자가 먼저 붙잡아야 할 세 가지 분리
 
-첫째, **identity와 authorization은 다르다.** SHA-256이 같다는 사실은 바이트가 같다는 뜻이지, 그 바이트를 production에서 써도 된다는 뜻이 아니다. 서명이 유효하다는 사실도 signer가 이 repository와 release channel에 권한이 있다는 뜻은 아니다. `content digest → signature authenticity → signer authorization → current policy·revocation`을 별 gate로 검사한다.
+첫째, **신원 확인(identity)과 사용 허가(authorization)는 전혀 다르다.** SHA-256 해시가 일치한다는 사실은 '내려받은 파일의 바이트가 원래 바이트와 똑같다'는 뜻일 뿐, '그 바이트를 실제 서비스에 올려도 된다'는 뜻이 아니다. 위조되지 않은 진짜 여권을 가졌다고 해서 보안 구역 출입 권한까지 자동으로 생기는 것이 아닌 이치와 같다. 전자서명이 수학적으로 유효하다는 사실 역시 서명자가 이 저장소와 배포 채널을 승인할 권한을 가졌다는 뜻은 아니다. 따라서 `content digest → signature authenticity → signer authorization → current policy·revocation`을 각각 독립된 검문소(gate)로 검사해야 한다.
 
-둘째, **artifact 완전성과 학습 재개 완전성은 다르다.** 모델 weight만 온전하면 추론은 가능할 수 있다. 그러나 같은 다음 update를 만들려면 optimizer의 moment와 parameter-group mapping, scheduler와 scaler, 각 RNG namespace, sampler·data cursor, gradient accumulation phase, world-size와 sharding metadata가 필요하다. 이것이 빠진 checkpoint를 로드해 학습이 시작됐다고 해서 “resume에 성공했다”고 말하면 안 된다. 그것은 같은 run의 연속이 아니라 일부 상태를 새로 만든 fork다.
+둘째, **추론용 산출물 완전성과 학습 재개(resume) 완전성은 다르다.** 모델 가중치(weight) 파일만 온전하면 당장 질문을 넣고 답변을 뽑는 추론은 돌아갈 수 있다. 그러나 멈췄던 학습을 이어서 똑같은 다음 업데이트를 만들어 내려면 옵티마이저의 모멘트(moment)와 파라미터 그룹 매핑, 학습률 스케줄러와 그래디언트 스케일러, 계층별 난수 생성기(RNG) 상태, 데이터 샘플러의 책갈피(cursor), 그래디언트 누적 단계, 분산 학습 규모(world size)와 샤딩 메타데이터가 모두 한 치의 오차 없이 맞물려야 한다. 이 부품들이 빠진 체크포인트를 읽어 들여 학습 루프가 에러 없이 돌아가기 시작했다고 해서 “재개(resume)에 성공했다”고 부르면 안 된다. 그것은 원래 학습의 연속이 아니라, 잃어버린 상태를 초기값으로 대충 메워 전혀 다른 궤적으로 갈라져 나온 새 가지(fork)일 뿐이다.
 
-셋째, **bitwise identity와 semantic parity는 다르다.** archive timestamp만 달라도 파일 digest는 달라질 수 있고, 반대로 파일 digest가 같아도 잘못된 tokenizer나 chat template와 결합하면 모델 함수는 달라진다. 그래서 바이트, 수치, 의미와 행동을 각각 검증한다. 낮은 등급의 통과는 높은 등급을 대신하지 않으며, 높은 바이트 동일성도 라이선스·데이터 동의·현재 사용 허가를 대신하지 않는다.
+셋째, **바이트 동일성(bitwise identity)과 의미적 동등성(semantic parity)은 다르다.** 압축 파일의 생성 시각(timestamp)만 1초 달라져도 파일 전체의 해시 다이제스트는 완전히 달라질 수 있고, 반대로 가중치 파일의 다이제스트가 100% 똑같아도 엉뚱한 토크나이저나 챗 템플릿과 짝지어 적재하면 모델은 전혀 다른 함수로 동작한다. 그래서 우리는 바이트 일치, 수치 허용 오차, 모델의 의미와 행동을 각기 다른 층위에서 검증한다. 낮은 단계의 통과가 높은 단계의 검증을 대신할 수 없으며, 설령 바이트가 완벽히 일치하더라도 라이선스·데이터 수집 동의·현재 시점의 사용 허가를 대신해 주지는 못한다.
 
 ### 공급망 상태 사슬을 한 번에 읽는 표
 
@@ -110,31 +115,31 @@ CheckpointGeneration {
 
 ## 27.1 provenance DAG에서 산출물의 부모와 소비자를 잇는다
 
-공급망은 파일 목록이 아니라 변경의 인과관계다. source, data, environment, training invocation, checkpoint와 release가 어떤 digest와 승인으로 이어지는지 DAG로 고정한다.
+공급망은 단순한 파일 목록이 아니라 변경의 인과관계를 추적하는 가계도다. 소스 코드, 데이터, 실행 환경, 학습 명령, 체크포인트와 최종 배포판이 어떤 해시 다이제스트와 승인 절차를 거쳐 이어지는지 방향성 비순환 그래프(DAG)로 단단히 고정한다.
 
 ### 이름 대신 digest
 
-`main`, `latest`, `model-final`은 identity가 아니라 사람이 읽는 가변 별칭이다. Git commit, dataset revision, container digest, wheel hash, checkpoint shard hash와 index hash를 manifest에 둔다. `RunID`는 이 입력 digest 집합과 canonical effective-config checksum을 가리킨다. 요청한 별칭과 실제 resolve된 digest를 모두 남겨야 나중에 “무엇을 요구했고 무엇을 받았는가”를 비교할 수 있다.
+`main`, `latest`, `model-final` 같은 문자열은 고유 신분증이 아니라, 언제든 떼어 내어 다른 상자에 다시 붙일 수 있는 포스트잇 이름표(가변 별칭, mutable alias)에 불과하다. 반면 SHA-256 같은 콘텐츠 다이제스트(content digest)는 내용물이 단 1바이트만 바뀌어도 완전히 달라지는 내용물 자체의 지문이다. 따라서 명세서(manifest)에는 Git 커밋 해시, 데이터셋 리비전, 컨테이너 이미지 다이제스트, 파이썬 wheel 해시, 체크포인트 분할 파일(shard) 해시와 인덱스 해시를 모두 지문 형태로 박아 넣는다. `RunID`는 바로 이 입력 지문 집합과 정규화된 실제 설정(canonical effective-config) 체크섬을 가리킨다. 이때 사용자가 처음 요청한 별칭(`latest` 등)과 실제로 해석된 고정 다이제스트를 나란히 기록해 두어야, 나중에 사고가 났을 때 “무엇을 달라고 요청했고 실제로는 무엇을 건네받았는가”를 정확히 대조할 수 있다.
 
 ### build와 runtime을 분리한다
 
-CUDA toolkit으로 compile한 버전, wheel이 포함한 실행 환경 library, host driver, GPU architecture는 별도 축이다. import 성공은 커널이 기대 architecture로 compile됐다는 증거가 아니다. extension build log와 loaded shared object 목록을 보존한다. `LD_LIBRARY_PATH`, host mount, JIT cache와 자동 backend 선택 때문에 선언한 dependency와 실제 소비한 dependency가 달라질 수 있으므로 build-time inventory와 runtime inventory를 대조한다.
+확장 모듈을 컴파일할 때 쓴 CUDA 툴킷 버전, 파이썬 wheel 패키지가 품고 있는 실행 라이브러리, 실제 서버(host)에 깔린 GPU 드라이버, 그리고 물리 GPU 아키텍처는 서로 독립적으로 움직이는 네 개의 축이다. 파이썬에서 `import`가 에러 없이 성공했다고 해서 내부 커널이 지금 꽂혀 있는 GPU 아키텍처에 맞게 컴파일됐다는 보장은 없다. 따라서 확장 모듈 빌드 로그와 실행 시점에 실제로 메모리에 올라온 공유 라이브러리(`.so`) 목록을 함께 보존해야 한다. `LD_LIBRARY_PATH` 순서, 호스트 디렉터리 마운트, JIT 캐시와 백엔드 자동 선택 때문에 '선언한 의존성'과 '실제로 소비한 의존성'이 어긋날 수 있으므로 빌드 시점의 부품 장부와 런타임 시점의 적재 장부를 반드시 대조한다.
 
 ### derivation statement
 
-artifact마다 subject digest, builder identity, 소스/material digest, command/config, output digest를 연결한다. 동일 source라도 compiler flag와 CUDA arch list가 다르면 다른 artifact다. training checkpoint는 dataset, tokenizer, code, container, canonical config와 parent checkpoint를 materials로 가진다. adapter는 base model을, merge는 base와 adapter를, quantized export는 source weight와 calibration data·quantizer·runtime contract를 각각 parent로 가져야 한다.
+산출물마다 결과물 지문(subject digest), 빌더 신원, 원본 재료(material) 지문, 실행 명령과 설정, 출력 다이제스트를 하나의 파생 진술서(derivation statement)로 묶는다. 똑같은 소스 코드에서 출발했더라도 컴파일러 플래그나 대상 CUDA 아키텍처 목록이 달라지면 전혀 다른 산출물이다. 학습 체크포인트는 데이터셋·토크나이저·코드·컨테이너·정규화 설정·부모 체크포인트를 재료로 삼고, 어댑터는 베이스 모델을, 병합(merge) 모델은 베이스와 어댑터를, 양자화 배포판은 원본 가중치와 보정(calibration) 데이터·양자화기·런타임 계약을 각각 직계 부모로 명시해야 한다.
 
 **재빌드 결정 트리**
 
-output hash가 다르면 먼저 nondeterministic metadata, timestamp, absolute build path와 archive order를 분리한다. tensor bytes가 다르면 compiler, kernel, RNG와 reduction order를 본다. tensor는 같은데 package hash만 다르면 packaging metadata를 본다. 이때 canonicalized digest를 실제 배포 digest인 것처럼 바꾸지 않는다. 실제 byte identity와 차이의 의미를 나란히 보고하고 reproducible build를 주장할 범위를 명시한다.
+다시 빌드한 결과물의 해시가 이전과 다르면, 먼저 파일 생성 시각(timestamp), 절대 빌드 경로, 압축 파일 내부 정렬 순서 같은 비결정적 포장 메타데이터 차이부터 걷어 내어 확인한다. 실제 텐서 바이트 자체가 달라졌다면 컴파일러, 커널 선택, 난수(RNG)와 분산 합산 순서(reduction order)를 살피고, 텐서 바이트는 똑같은데 패키지 전체 해시만 다르면 패키징 메타데이터 설정을 손본다. 이때 비교를 위해 정규화한 해시를 실제 배포 파일의 해시인 것처럼 슬쩍 바꿔 적어서는 안 된다. 실제 바이트 지문과 차이의 원인을 나란히 보고하고, 어디까지 재현 가능한 빌드(reproducible build)를 보장하는지 범위를 정직하게 밝힌다.
 
 ## 27.2 artifact 형식과 loader의 실행 권한을 분리한다
 
-형식의 안전성은 확장자가 아니라 parser가 실행할 수 있는 동작, tensor metadata와 외부 코드 의존성의 경계에서 결정된다.
+파일 형식의 안전성은 `.bin`이나 `.safetensors` 같은 확장자 글자에서 나오는 것이 아니라, 파일을 읽는 파서(parser)에게 어디까지 동작을 허용할 것인지, 텐서 메타데이터와 외부 코드 의존성의 경계를 어떻게 그을 것인지에서 결정된다.
 
 ### safetensors와 pickle
 
-safetensors는 tensor metadata와 bytes에 집중해 임의 Python object 실행면을 줄인다. pickle checkpoint는 load 자체가 코드 실행일 수 있다. 신뢰하지 않는 artifact를 production credential이 있는 process에서 열지 않는다. optimizer state가 pickle만 지원되면 격리된 변환 단계와 allowlist를 둔다.
+`pickle` 기반 체크포인트와 `safetensors`의 차이는 택배 상자의 구조에 비유하면 명쾌해진다. `pickle`은 상자를 여는 순간 상자 안에 들어 있던 '조립 로봇(임의의 파이썬 호출 가능 객체)'이 깨어나 파일을 읽는 프로세스의 권한으로 명령을 실행할 수 있는 구조다. 즉 출처가 불분명한 `pickle` 파일을 `torch.load`로 여는 행위 자체가 곧 외부 코드를 내 컴퓨터에서 실행하는 행위다. 반면 `safetensors`는 움직이는 부품 없이 상자 맨 앞에 '어느 칸부터 어느 칸까지 어떤 모양과 자료형의 숫자 블록이 놓여 있는지'를 적은 평면 배치도(JSON 헤더)만 두고, 그 뒤에 순수 숫자 바이트만 빈틈없이 채워 넣은 투명 수납함이다. 상자를 열어도 임의의 파이썬 객체를 조립하거나 실행할 여지가 원천적으로 줄어든다. 따라서 신뢰할 수 없는 산출물은 절대 운영 자격 증명(production credential)이나 내부 네트워크 권한이 살아 있는 프로세스에서 직접 열지 않는다. 만약 레거시 옵티마이저 상태처럼 부득이하게 `pickle` 형식만 지원되는 파일을 읽어야 한다면, 네트워크와 비밀 키가 완전히 차단된 일회용 격리 변환기(sandbox converter)와 엄격한 허용 목록(allowlist)을 거치게 한다.
 
 ### remote code와 tokenizer
 
@@ -240,11 +245,9 @@ tokenizer의 custom normalizer나 decoder도 입력 bytes를 바꾸는 실행 �
 
 **SBOM이 말하는 것과 말하지 않는 것.**
 
-SBOM은 package 이름·version·license·dependency를 열거해 알려진 취약점 조회와 영향 분석을 돕는다. 그러나 동적으로 load된 shared object, JIT로 만든 kernel, vendored source, host driver가 빠질 수 있다. Python lockfile만으로 CUDA 실행 환경의 SBOM이 완성되지 않는다.
+소프트웨어 자재 명세서(SBOM, Software Bill of Materials)는 식품 포장지 뒷면의 원재료 성분표처럼, 컨테이너나 패키지에 들어간 라이브러리 이름·버전·라이선스·의존 관계를 빠짐없이 나열해 알려진 보안 취약점(CVE) 조회와 사후 영향 분석을 돕는다. 하지만 포장지 성분표만 보고 조리실 도마에서 묻어 나온 교차 오염까지 알 수 없듯, 파이썬 `lockfile` 기반의 정적 SBOM만으로는 실행 도중 동적으로 불려 온 호스트 공유 라이브러리(`.so`), 현장에서 즉석 컴파일(JIT)된 CUDA/Triton 커널, 패키지 내부에 통째로 복사해 넣은(vendored) 외부 코드, 호스트 GPU 드라이버까지 다 잡아내지 못한다.
 
-container layer, OS package, Python wheel, wheel 내부 native library, NCCL/CUDA runtime, compiler와 firmware/driver를 계층별 inventory로 남긴다. 실행 시 `/proc` mapping이나 loader trace로 실제 load된 library digest를 수집해 선언 SBOM과 비교한다. build dependency와 runtime dependency를 구분한다.
-
-취약점 scanner가 clean이라고 artifact가 안전한 것은 아니다. 데이터 poisoning, 모델 backdoor, 잘못된 license와 계정 탈취 서명은 package CVE 목록에 나타나지 않는다. SBOM은 provenance·서명·행동 평가와 결합되는 색인이지 승인 점수 하나가 아니다.
+따라서 컨테이너 레이어, OS 패키지, 파이썬 wheel, wheel 내부 네이티브 라이브러리, NCCL/CUDA 런타임, 컴파일러와 펌웨어·드라이버를 계층별 부품 대장으로 남기고, 실제 실행 시점에 프로세스 메모리 매핑(`/proc` 등)이나 로더 추적으로 '실제로 적재된 라이브러리 지문'을 수집해 선언된 SBOM과 대조해야 한다. 또한 취약점 스캐너가 '발견된 CVE 0건(clean)'이라고 판정했다고 해서 산출물이 안전하다는 뜻은 아니다. 학습 데이터 오염(poisoning), 모델 백도어, 라이선스 위반, 탈취된 정상 계정으로 찍은 악성 서명은 패키지 취약점 데이터베이스에 절대 나타나지 않기 때문이다. SBOM은 계보 증명(provenance)·서명·행동 평가와 함께 맞물려 돌아가는 부품 색인이지, 단독으로 출시를 허가하는 만능 합격증이 아니다.
 
 **서명과 trust root.**
 
@@ -418,9 +421,9 @@ shape·dtype 계약은 다음 층이다. [`Metadata::validate`](https://github.c
 
 ### `weights_only`는 pickle을 safetensors로 바꾸지 않는다
 
-PyTorch revision `3691693263d2b66a68867e39b7449876844e06cf`의 [`torch.load`](https://github.com/pytorch/pytorch/blob/3691693263d2b66a68867e39b7449876844e06cf/torch/serialization.py#L1320-L1418)는 `weights_only`일 때 허용된 tensor·primitive·등록 global로 unpickler의 능력을 제한한다. 같은 파일의 [`add_safe_globals`](https://github.com/pytorch/pytorch/blob/3691693263d2b66a68867e39b7449876844e06cf/torch/serialization.py#L284-L317)는 사용자가 허용 대상을 확장할 수 있음을 보여 준다.
+PyTorch 고정 리비전 `3691693263d2b66a68867e39b7449876844e06cf`의 [`torch.load`](https://github.com/pytorch/pytorch/blob/3691693263d2b66a68867e39b7449876844e06cf/torch/serialization.py#L1320-L1418)는 `weights_only=True`일 때 허용된 텐서·기본 자료형(primitive)·사전 등록된 전역 심볼만으로 역직렬화기(unpickler)의 동작 권한을 묶어 둔다. 같은 파일의 [`add_safe_globals`](https://github.com/pytorch/pytorch/blob/3691693263d2b66a68867e39b7449876844e06cf/torch/serialization.py#L284-L317)는 사용자가 이 허용 목록을 넓힐 수 있음을 보여 준다.
 
-`weights_only=True`는 모든 checkpoint를 무조건 안전하게 만드는 암호학적 검증이 아니며, allowlist 변경도 실행 정책의 일부다.
+즉 `weights_only=True`는 `pickle` 상자를 `safetensors` 같은 순수 데이터 수납함으로 둔갑시키는 마법도 아니고 모든 체크포인트를 무조건 안전하게 보증하는 암호학적 검증도 아니다. 단지 상자 속 조립 로봇이 집어 들 수 있는 공구 목록(allowlist)을 좁혀 놓은 안전장치일 뿐이며, 이 허용 목록을 한 줄 늘리는 행위 자체가 곧 보안 실행 정책을 바꾸는 일이다.
 
 optimizer checkpoint를 복원할 때 custom tensor subclass나 scheduler 객체 때문에 allowlist를 추가하고 싶은 유혹이 생긴다. 이때 오류 메시지에 나온 global을 자동 등록해서는 안 된다. 먼저 격리된 환경에서 파일 digest를 고정하고, 필요한 상태를 primitive와 tensor schema로 변환할 수 있는지 본다. 불가피하게 global을 허용하면 정확한 module·symbol·source digest, 호출 가능한 constructor의 side effect, 허용 종료 시점을 manifest에 기록한다.
 
@@ -946,7 +949,7 @@ FSDP나 tensor parallel checkpoint는 world size와 partition rule에 따라 물
 
 full-state export는 모든 shard를 모으는 과정에서 dtype cast, device move와 memory pressure를 만들 수 있다. 변환 code revision, option, output schema와 source checkpoint generation을 기록한다. source와 output의 tensor별 checksum을 canonical order로 비교한다. floating serialization 차이가 있으면 허용 규칙을 명시한다.
 
-LoRA adapter merge는 \(W' = W + sBA\)라는 계산을 수행하므로 base weight digest, adapter tensors, scale와 dtype·accumulation precision이 결과 identity에 들어간다. merge 후 adapter metadata를 버리기 전에 parent edge를 보존한다. 여러 adapter의 순차 merge는 일반적으로 순서가 결과와 동작 의미에 영향을 줄 수 있으므로 ordered recipe를 기록한다.
+LoRA adapter merge는 $W' = W + sBA$라는 행렬 덧셈 변환을 실제로 수행하므로 베이스 가중치 다이제스트, 어댑터 텐서, 스케일 배율($s$)과 자료형·누적 연산 정밀도가 모두 결과 산출물의 정체성에 들어간다. 병합이 끝난 뒤 어댑터 메타데이터를 버리기 전에 반드시 부모 계보 간선(parent edge)을 보존해야 한다. 여러 어댑터를 차례로 병합할 때는 반올림 오차와 모듈 충돌 때문에 병합 순서가 결과 바이트와 동작 의미를 바꿀 수 있으므로 정확한 순서 레시피를 기록한다.
 
 quantization export는 calibration data, algorithm, group size, scale/zero-point dtype, kernel target과 outlier policy를 가진 파생 artifact다. 원 fp weight의 signature가 quantized output을 자동 인증하지 않는다. output bundle에 새 provenance·SBOM·evaluation을 붙인다. loader가 실제 선택한 quantized kernel과 fallback도 runtime inventory에 기록한다.
 
@@ -1430,7 +1433,7 @@ custom CUDA·Triton extension은 소스 리비전, compiler flags, target archit
 
 dataset manifest에는 source objects, retrieval time, license·policy state, schema와 partition을 넣는다. 이후 decode, normalization, language·quality filtering, dedup, split, tokenizer/template와 packing transform을 순서가 있는 edge로 기록한다. 최종 shard hash만 있으면 같은 결과를 보존할 수는 있어도 어떤 source와 정책으로 만들었는지 설명하거나 삭제 영향을 계산하기 어렵다.
 
-각 transform은 code revision, config, input·output count, rejection disposition과 deterministic 여부를 가진다. nondeterministic sampling·model filter는 seed뿐 아니라 모델 산출물와 batching·runtime 조건을 남긴다. distributed map에서 worker 수와 completion order가 output ordering이나 shard boundary를 바꾸는지 검사한다. bitwise ordering과 sample-set equality를 다른 재현 등급으로 구분한다.
+각 transform은 code revision, config, input·output count, rejection disposition과 deterministic 여부를 가진다. nondeterministic sampling·model filter는 seed뿐 아니라 모델 산출물과 batching·runtime 조건을 남긴다. distributed map에서 worker 수와 completion order가 output ordering이나 shard boundary를 바꾸는지 검사한다. bitwise ordering과 sample-set equality를 다른 재현 등급으로 구분한다.
 
 snapshot verifier는 row IDs uniqueness, family split disjointness, declared counts·bytes와 shard digest를 확인한다. packed sample에서도 parent row IDs와 token span을 보존한다. training ledger가 manifest에 없는 sample을 소비하거나 허용된 cutoff 밖 source를 읽으면 run을 차단한다.
 
@@ -1732,7 +1735,7 @@ fixture는 wrong subject, valid unauthorized identity, expired certificate, miss
 
 LoRA artifact는 base ModelID, target module, rank, alpha, dropout, adapter tensor와 config를 필요로 한다. adapter bytes만으로 model function이 완성되지 않는다. base digest가 다른데 name이 같다는 이유로 load하지 않는다. tokenizer/template와 architecture schema도 parent다.
 
-merge는 \(W'=W+sΔW\)를 materialize하는 transformation이다. merge tool commit, dtype, scale, order와 output digest를 기록한다. multiple adapter merge는 non-commutative dtype rounding과 module collision을 고려한다. unmerged runtime과 merged golden logits를 비교한다. repeated merge를 fixture로 막는다.
+merge는 $W'=W+s\Delta W$를 실제 밀집 가중치로 구체화(materialize)하는 변환이다. 병합 도구의 커밋 해시, 자료형(dtype), 스케일 배율, 병합 순서와 출력 다이제스트를 빠짐없이 기록한다. 여러 어댑터를 연달아 합칠 때는 부동소수점 반올림의 비가환성(순서에 따라 끝자리가 달라지는 성질)과 대상 모듈 충돌을 고려하고, 병합 전 어댑터 실행 경로와 병합 후 골든 로짓(golden logits)을 대조한다. 같은 어댑터가 실수로 두 번 더해지는(repeated merge) 사고도 회귀 시험 장치(fixture)로 차단한다.
 
 quantization은 source weight, method, calibration dataset, observer/range, group size, axis, scale·zero-point dtype, kernel layout와 toolchain을 가진다. 같은 4-bit 이름이라도 bytes와 runtime contract가 다르다. calibration data license·privacy와 lineage도 필요하다.
 
@@ -1880,7 +1883,7 @@ security·operations는 revocation snapshot, key/trust root, exception·expiry, 
 
 14·15·16장은 CUDA kernel, distributed topology와 cluster environment를 다룬다. build SBOM과 runtime inventory가 실제 loaded code를 닫고 support matrix가 미실행 hardware를 표시한다. 17장에는 durable checkpoint generation과 next-update certificate가 있다.
 
-23장은 editing/unlearning·deletion claim과 descendants를 다루고, 24·25장은 EvaluationCertificate와 red-team case를 다룬다. evaluation도 source/data/judge/sandbox supply chain을 가진다. 출시 산출물가 test firewall을 소비했는지 lineage로 확인한다.
+23장은 editing/unlearning·deletion claim과 descendants를 다루고, 24·25장은 EvaluationCertificate와 red-team case를 다룬다. evaluation도 source/data/judge/sandbox supply chain을 가진다. 출시 산출물이 test firewall을 소비했는지 lineage로 확인한다.
 
 26장은 actual loaded digest, metric/rule/incident와 revocation fleet 상태를 관측한다. 28·29장은 single-GPU golden과 multi-node failure injection으로 clean-room·rollback을 실행한다. 30장은 certificate와 policy decision을 출시 관문로 소비한다.
 
@@ -2141,7 +2144,7 @@ release 후에도 질문은 끝나지 않는다. runtime actual identity, revoca
 최종 운영 지표에는 미검증 parent, stale signature·policy, unknown runtime component, expired exception, revocation fleet lag, deletion pending과 cold-reproduction failure가 포함된다. 단순 artifact 수보다 위험한 열린 edge의 age와 channel을 본다. 경보는 exact BundleID, owner, 안전한 격리·rollback과 재승인 acceptance를 제공해야 한다. 이 지표까지 artifact graph와 연결될 때 감사 결과가 실제 운영 행동으로 이어진다.
 ## 27.15 GR-001/Supply fork — material에서 실행 identity와 revocation까지
 
-Ray·MLflow, 서명, 데이터 권리·삭제와 parser admission 증보는 하나의 supply trace로 합친다. 선언 dependency와 실제 실행 component, artifact authenticity와 model semantics, 삭제 요청과 descendant verification을 서로 대신 쓰지 않는다.
+지금까지 다룬 Ray·MLflow 실행 환경, 전자서명, 데이터 권리·삭제 추적, 그리고 파서 반입(admission) 규칙은 따로 흩어진 절차가 아니라 하나의 공급망 추적선(supply trace)으로 합쳐진다. 문서에 '선언한 의존성'과 메모리에 올라온 '실제 실행 부품', 서명이 맞다는 '산출물 진위(authenticity)'와 올바른 토크나이저가 결합됐다는 '모델 의미(semantics)', 원본 파일 '삭제 요청'과 파생 모델 전체의 '후손 철회 검증'은 결코 서로가 서로를 대신할 수 없다.
 
 ```mermaid
 flowchart LR
@@ -2153,6 +2156,6 @@ flowchart LR
  R --> X[revoke/delete/clean rebuild]
 ```
 
-검증 순서는 digest→signature/authorization→format→tensor/model schema→remote-code policy→golden next-step→runtime-loaded inventory다. signature가 맞아도 malformed tensor나 철회된 signer면 거부하고, safetensors parsing 성공이 올바른 model·tokenizer bundle을 보장한다고 확대하지 않는다. Ray worker와 MLflow store도 code/config revision·failure semantics를 가진 실행 material이다.
+출시 전 검증 순서는 언제나 `digest → signature/authorization → format → tensor/model schema → remote-code policy → golden next-step → runtime-loaded inventory`를 따른다. 전자서명이 수학적으로 완벽해도 텐서 오프셋이 깨져 있거나 철회된 서명자라면 즉시 거부하고, `safetensors` 파싱에 성공했다는 사실을 올바른 모델·토크나이저 묶음이 증명됐다는 뜻으로 부풀려 해석하지 않는다. 분산 실행을 맡는 Ray 작업자와 실험을 기록하는 MLflow 저장소 역시 코드·설정 리비전과 고장 처리 규칙을 가진 엄연한 공급망 재료(material)다.
 
-rights event는 SourceFamilyID, license/consent purpose·jurisdiction·expiry와 affected descendants를 가진다. 삭제 완료는 원문 제거가 아니라 dataset→run→checkpoint→adapter→merge/quant/export→deployment graph의 양방향 closure, quarantine과 clean rebuild 또는 명시적 exception으로 증명한다. tampered signature, valid JSON/invalid offsets, stale cache, hidden host library와 revoked data descendant를 주입한다. 28장에는 immutable fixture bundle과 resolved runtime을, 30장에는 subject/evidence-index digest와 revocation 상태를 넘긴다.
+데이터 권리 변동 사건(rights event)은 `SourceFamilyID`, 라이선스·동의 목적·관할권·만료일과 영향받는 후손 산출물 목록을 함께 가진다. 삭제 완료란 원본 텍스트 파일 하나를 디스크에서 지웠다는 뜻이 아니라, `dataset → run → checkpoint → adapter → merge/quant/export → deployment`로 이어지는 계보 그래프의 양방향 탐색(closure), 오염 산출물 격리(quarantine), 그리고 깨끗한 재빌드(clean rebuild) 또는 책임자와 만료일이 명시된 예외 승인으로 증명된다. 변조된 서명, 유효한 JSON이지만 어긋난 텐서 오프셋, 낡은 로컬 캐시, 숨어 들어온 호스트 공유 라이브러리, 철회된 데이터의 후손 모델을 각각 실패 주입으로 시험한 뒤, 28장에는 변하지 않는 고정 픽스처 묶음과 확정된 실행 환경을 넘기고 30장에는 배포 대상·증거 색인 다이제스트와 철회 상태를 인계한다.

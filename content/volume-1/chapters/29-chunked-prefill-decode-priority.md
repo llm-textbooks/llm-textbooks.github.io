@@ -1,22 +1,27 @@
 # 29장. Chunked prefill과 decode 우선순위
 
-긴 prompt P가 들어오는 순간 D1과 D2가 decode 중이라고 하자. 한 iteration의 query-token budget은 8이고 P는 아직 20 tokens를 계산해야 한다. 누가 먼저 여덟 자리를 가져가는지, chunk 뒤 무엇을 commit하는지, 남은 suffix가 어디에 보존되는지가 TTFT와 ITL을 바꾼다.
+> **이 장의 킥** — 긴 프롬프트를 쪼개 넣는 일은 텍스트 파일을 자르는 작업이 아니라, 이미 대화 중인 디코드 스트림과 새 프롬프트가 한정된 토큰 좌석을 나눠 타며 '계산한 앞부분'과 '남은 뒷부분'의 책갈피를 한 치의 오차도 없이 동시에 확정(commit)하는 약속이다.
+>
+> - **왜 읽는가:** `enable_chunked_prefill`을 켰는데도 긴 질문이 시작조차 못 하거나, 실시간 스트리밍 답변이 뚝뚝 끊기고, 프롬프트 로그확률 개수가 조각 수만큼 부풀어 오르는 현장 사고의 진짜 원인을 짚어 낸다.
+> - **읽기 가이드:** **꼭 읽을 때** — 첫 글자 응답 시간(TTFT)과 글자 간격(ITL) 사이의 줄다리기를 숫자로 계산하거나 조각 경계의 상태 유실·중복 집계를 디버깅할 때 · **건너뛰어도 될 때** — 조각 크기와 확정 경계를 이미 알고 있고 장기 굶주림이나 메모리 부족 때 누구를 되감는지부터 급하다면 30장으로 바로 넘어가도 좋다.
 
-Chunked prefill은 tokenizer가 prompt를 파일처럼 분할하는 기능이 아니다. scheduler가 한 request의 computed prefix와 uncomputed suffix를 여러 model iterations에 걸쳐 진전시키는 실행 정책이다. 27장의 budget 정의와 30장의 장기 fairness를 반복하지 않고 priority, chunk boundary와 commit correctness에 집중한다.
+긴 프롬프트 `P`가 막 도착한 순간, 이미 두 요청 `D1`과 `D2`가 한 토큰씩 실시간 답변을 이어 쓰고(decode) 있다고 상상해 보자. 이를 **한 번에 여덟 자리만 태우고 출발하는 셔틀버스**(한 iteration의 query-token 예산 8)에 비유하면 이해가 쉽다. 이미 대화 중인 `D1`과 `D2`는 버스마다 한 자리씩만 타면 화면에 다음 글자가 매끄럽게 찍히지만, 새로 도착한 `P`는 아직 스무 개의 짐(20 tokens)을 모두 실어 날라야 비로소 첫 글자를 낼 수 있다. 이때 여덟 자리를 누구에게 먼저 내줄지, 한 번 실어 나른 조각(chunk)을 장부에 어떻게 확정(commit)할지, 아직 못 실은 뒷부분(suffix)을 어디에 안전하게 보관할지가 첫 글자 응답 시간(TTFT)과 글자 사이 간격(ITL)을 통째로 바꾼다.
+
+Chunked prefill은 토크나이저가 입력 텍스트를 여러 파일로 잘라 놓는 단순 분할 기능이 아니다. 스케줄러가 한 요청의 **이미 계산을 마친 앞부분(computed prefix)**과 **아직 계산하지 못한 뒷부분(uncomputed suffix)**을 기억하면서, 여러 번의 모델 실행(iteration)에 걸쳐 조금씩 진전시키는 실행 정책이다. 이 장에서는 27장의 예산 정의나 30장의 장기 공정성 논의를 반복하지 않고, **당장 이번 버스의 우선순위(priority), 조각 경계(chunk boundary), 그리고 상태 확정(commit)의 정확성**에 집중한다.
 
 ## 29.1 같은 여덟 자리를 누가 먼저 쓰는가
 
-decode-first에서 step 0은 D1=1, D2=1, P=6이다. P의 computed prefix는 6, suffix는 14다. step 1 뒤 prefix 12, step 2 뒤 prefix 18, step 3의 P=2로 prompt가 끝난다. D1/D2는 네 steps 모두 진전하지만 P는 네 chunk completion 뒤 first output 후보를 얻는다.
+먼저 기존 대화를 보호하는 **decode-first(디코드 우선)** 정책을 보자. 첫 출발(step 0)에서 여덟 자리 중 `D1=1`, `D2=1`이 먼저 한 자리씩 차지하고, 남은 여섯 자리를 `P=6`이 쓴다. 그러면 `P`의 완료된 앞부분(computed prefix)은 6이 되고, 남은 뒷부분(suffix)은 14가 된다. 같은 방식으로 step 1 뒤에 prefix는 12, step 2 뒤에 prefix는 18이 되고, step 3에서 마지막 남은 `P=2`까지 처리하면 프롬프트 읽기가 끝난다. `D1`과 `D2`는 네 번의 출발 내내 멈추지 않고 한 글자씩 전진하는 대신, `P`는 네 번의 조각 계산이 모두 끝난 뒤에야 첫 출력 토큰 후보를 얻는다.
 
-prefill-first는 P를 8, 8, 4로 처리한다. strict prefill-only라면 D1/D2는 세 iterations 동안 grant 0이다. P TTFT 후보는 한 step 빨라지지만 D streams의 ITL은 정상 한 step에서 네 step 가까이 벌어진다. 같은 계산량 20이어도 priority가 사용자별 latency를 교환한다.
+반대로 새 프롬프트를 먼저 밀어 넣는 **prefill-first(프리필 우선)** 정책은 `P`를 `8, 8, 4` 세 번에 걸쳐 실어 나른다. 만약 프리필만 단독으로 태우는 엄격한(strict prefill-only) 방식이라면 `D1`과 `D2`는 세 번의 출발 동안 배정량(grant)이 0이 되어 화면이 잠시 멈춘다. `P`의 첫 응답 후보 시점(TTFT)은 한 단계 빨라지지만, `D1`과 `D2`를 보고 있던 사용자의 글자 간격(ITL)은 평소 1단계에서 4단계 가까이로 훌쩍 벌어진다. 전체 계산량 20은 똑같아도 **누구에게 먼저 자리를 내주느냐가 사용자별 체감 대기 시간을 맞바꾸는 것**이다.
 
-이 산술에는 중요한 숨은 질문이 있다. P의 마지막 prompt chunk 4가 step 2에서 끝났을 때 그 step의 remaining balance 4를 누구에게 줄 수 있는가다. mixed execution이 가능하면 D1과 D2에 하나씩 주고 두 자리는 비워 둘 수 있다. scheduler가 prefill batch를 확정한 뒤 decode candidates를 다시 보지 않거나 backend가 두 phase를 섞지 못하면 네 자리 모두 비어도 D는 다음 iteration까지 기다린다. `prefill-first`라는 이름 하나로는 어느 결과인지 알 수 없다.
+이 간단한 덧셈 뒤에는 놓치기 쉬운 질문이 하나 숨어 있다. `P`의 마지막 조각 4개가 step 2에서 처리될 때, 여덟 자리 중 **남은 네 자리(remaining balance 4)를 누구에게 줄 수 있는가** 하는 점이다. 한 배치 안에 프리필과 디코드를 함께 섞어 실행하는 혼합 실행(mixed execution)이 가능하다면, 남은 네 자리 중 두 자리를 `D1`과 `D2`에 하나씩 주고 두 자리만 비워 둘 수 있다. 그러나 스케줄러가 프리필 배치를 확정한 뒤 디코드 후보를 다시 돌아보지 않거나, 백엔드 커널이 두 단계를 한 번에 섞지 못한다면 네 자리가 텅 비어 있어도 `D1`과 `D2`는 다음 출발까지 기다려야 한다. 따라서 `prefill-first`라는 이름표 하나만 보고는 실제 지연 시간을 단정할 수 없다.
 
 ### 논리 step을 wall time으로 바꾸기
 
-이제 각 path에 시간을 부여하자. prefill-only eight-row iteration은 12ms, mixed two-decode-plus-six-prefill iteration은 14ms, decode-only two-row iteration은 4ms라고 가정한다. 이 숫자는 측정값이 아니라 계산 방법을 드러내기 위한 fixture다. strict prefill-first에서 P의 세 chunks는 36ms에 끝난다. D1/D2는 0ms 직전에 이전 token을 받았다고 하면 다음 token을 적어도 40ms 부근에 받으므로 ITL은 약 40ms다.
+이제 논리적인 단계 수에 실제 시계 시간(wall time)을 입혀 보자. 프리필만 8칸 채운 실행이 12ms, 디코드 2칸과 프리필 6칸을 섞은 혼합 실행이 14ms, 디코드만 2칸 실행하는 경로가 4ms 걸린다고 가정하자(이 숫자는 특정 장비의 벤치마크가 아니라 계산 원리를 보여 주기 위한 연습용 수치다). 엄격한 prefill-first에서는 `P`의 세 조각이 `12ms × 3 = 36ms`에 끝난다. 그 직후 네 번째 단계(4ms)에서야 `D1`과 `D2`가 실행되므로, 0ms 직전에 이전 글자를 받았던 `D1`·`D2` 사용자는 약 40ms 근처에서야 다음 글자를 받아 ITL이 약 40ms로 치솟는다.
 
-decode-first에서는 세 번의 full mixed step이 각각 14ms다. P가 마지막 2 tokens만 남은 네 번째 mixed step은 physical implementation에 따라 여전히 graph capacity 8을 쓰거나 smaller path로 8ms에 끝날 수 있다. 전자를 쓰면 prompt completion은 56ms, 후자를 쓰면 50ms다. D1/D2 output은 14, 28, 42, 50 또는 56ms에 이어진다. P TTFT를 14~20ms 양보해 streaming cadence를 지킨 셈이다.
+반면 decode-first에서는 꽉 찬 혼합 실행 세 번이 각각 14ms씩 걸린다. `P`가 마지막 2토큰만 남긴 네 번째 혼합 단계(`D1=1, D2=1, P=2`, 총 4칸)는 물리적 구현에 따라 고정된 크기 8짜리 CUDA Graph 틀을 그대로 써서 14ms가 걸릴 수도 있고, 더 작은 경로를 타서 8ms 만에 끝날 수도 있다. 앞의 경우라면 `P`의 프롬프트 완료 시점은 56ms, 뒤의 경우라면 50ms다. 그 대신 `D1`과 `D2`의 출력은 `14, 28, 42, 50ms`(또는 `56ms`)마다 끊김 없이 이어진다. 즉 `P`의 첫 응답 시간을 14–20ms 양보한 대가로 기존 스트리밍 대화의 매끄러운 박자(cadence)를 지켜 낸 셈이다.
 
 P의 첫 output 시점은 prompt completion과 같다고 단정하지 않는다. 마지막 prompt position hidden state에서 logits를 만들고 같은 iteration output processor가 sample할 수 있다면 completion 직후 first token 후보가 생긴다. runner가 prompt completion을 scheduler에 돌려준 뒤 next iteration에 decode token을 별도로 넣어야 한다면 decode-only 또는 mixed step 하나가 더 붙는다. source에서 logits selection index와 sampling commit 경계를 찾아 계산식에 반영한다.
 
@@ -26,7 +31,7 @@ wall-time fixture는 priority와 kernel path를 분리한다. prefill-first가 �
 
 D1이 step 1에서 EOS를 내고 D2만 남는다고 하자. decode-first의 다음 balance는 7이므로 P grants는 `6,7,7`이 될 수 있다. P는 세 steps에 끝나 prefill-first와 논리 step 수가 같아지고 D2도 계속 진전한다. active decode count가 줄어드는 membership transition이 effective chunk를 자동으로 키운 것이다.
 
-반대로 D3~D6까지 여섯 decode streams가 더 있으면 eight decode tokens만으로 budget이 찬다. strict decode-first는 P grant 0을 반복할 수 있다. 이 장에서는 그 장기 starvation을 해결하지 않지만, P가 `chunked enabled`인데도 시작하지 못하는 이유를 설명할 수 있어야 한다. option이 no-op이 아니라 priority 앞선 consumers가 balance를 모두 쓴 것이다. 30장의 fairness는 이 관측에서 출발한다.
+반대로 `D3`–`D6`까지 여섯 개의 디코드 스트림이 더 들어와 총 여덟 명이 대화 중이라면, 디코드 토큰 여덟 개만으로 버스의 여덟 자리가 꽉 찬다. 엄격한 decode-first 정책에서는 `P`가 매번 배정량 0(grant 0)을 받아 한 발짝도 나아가지 못할 수 있다. 이 장에서는 그 장기 굶주림(starvation)을 당장 해결하지는 않지만, `chunked prefill` 옵션을 분명히 켰는데도 `P`가 시작조차 못 하는 이유를 정확히 짚어낼 수 있어야 한다. 옵션이 고장 난(no-op) 것이 아니라, 우선순위가 앞선 소비자들이 매번 잔여 예산을 남김없이 다 써 버린 결과다. 30장의 공정성 설계는 바로 이 관측에서 출발한다.
 
 decode requests가 매 step 모두 query token 하나만 요구한다는 가정도 speculative decoding이나 multi-token scheduling에서는 달라질 수 있다. D1 grant가 여러 tokens라면 P에 남는 balance가 더 작다. 이 장의 fixture는 one-token decode로 고정해 priority를 분리하고, 실제 source에서는 request별 `num_new_tokens` 단위를 확인한다.
 
@@ -38,13 +43,13 @@ P arrival가 D의 직전 output 직후인지 직전인지도 ITL 계산에 영�
 
 ## 29.2 chunk boundary는 계산 경계이자 commit 경계다
 
-첫 chunk [0,6)이 성공하면 scheduler progress, cache logical length와 KV write가 모두 6을 가리켜야 한다. scheduler만 전진하면 존재하지 않는 prefix를 읽고, KV만 전진하면 같은 chunk를 다시 계산한다. plan epoch, interval, expected prefix와 commit generation을 묶는다.
+두꺼운 책을 여러 번에 나누어 읽을 때를 떠올려 보자. 6쪽까지 읽었다면 머릿속 기억(GPU의 실제 KV 쓰기), 독서 기록장(캐시의 논리 길이), 그리고 책 사이에 꽂아 둔 책갈피(스케줄러의 진행 위치)가 모두 똑같이 6쪽을 가리켜야 한다. 첫 조각 `[0,6)` 계산이 성공했을 때도 마찬가지다. 책갈피(scheduler progress)만 혼자 앞으로 가면 아직 적히지도 않은 빈 캐시 공간을 읽게 되고, 반대로 실제 KV 메모리만 적히고 책갈피가 제자리에 머물면 다음번에 똑같은 앞부분을 중복 계산하게 된다. 그래서 계획 세대(plan epoch), 구간(interval), 기대하는 앞부분 길이(expected prefix), 확정 세대(commit generation)를 하나의 묶음으로 관리한다.
 
-남은 suffix는 새 request가 아니다. sampling state, prompt logprob accumulator, multimodal feature, adapter와 cache ownership이 같은 request lifetime에 남는다. 중간 chunk logits도 전체 prompt 끝의 next-token logits로 commit해서는 안 된다.
+아직 읽지 못한 뒷부분(suffix)은 별개의 새 요청이 아니다. 샘플링 상태, 프롬프트 로그확률(logprob) 누적기, 멀티모달 이미지 특징값, LoRA 어댑터, 캐시 소유권이 모두 원래 요청 하나의 수명 안에 그대로 이어져야 한다. 특히 아직 프롬프트 중간 조각을 읽는 도중에 나온 출력값(logits)을 마치 프롬프트 전체를 다 읽고 나온 첫 답변 토큰처럼 확정해서 밖으로 내보내서는 절대 안 된다.
 
 ### commit ordering을 한 epoch씩 펼치기
 
-epoch 10 시작 전에 P의 committed prefix는 6이라고 하자. scheduler는 plan C10에 expected prefix 6, grant `[6,12)`, cache write slots와 request generation 3을 넣는다. allocator가 필요한 block을 reserve하고 runner가 input rows를 만든다. plan이 device에 submit된 뒤 host가 P offset을 12로 먼저 바꾸면 안 된다. device failure나 cancellation이 생길 경우 12라는 숫자가 실제 cache보다 앞선다.
+비동기 택배 작업에서 물건이 창고에 실제로 도착하기 전에 장부부터 '입고 완료'로 적으면 사고가 나는 것처럼, 상태 확정 순서도 한 단계씩 엄격히 밟아야 한다. epoch 10이 시작되기 전 `P`의 확정된 앞부분(committed prefix)이 6이라고 하자. 스케줄러는 실행 계획 `C10`에 기대 앞부분 6, 이번 배정 구간 `[6,12)`, 캐시에 기록할 슬롯 위치, 그리고 요청 세대 번호(generation 3)를 담는다. 메모리 할당자(allocator)가 필요한 블록을 예약하고 실행기(runner)가 입력 행들을 꾸린다. 이때 계획서를 GPU에 제출하자마자 CPU 쪽에서 성급하게 `P`의 진행 위치를 12로 미리 올려 두면 안 된다. 실행 도중 장치 오류나 요청 취소가 발생하면, 실제 캐시에는 데이터가 없는데 장부 숫자만 12로 앞서 나가는 불일치가 생기기 때문이다.
 
 device completion event가 signal되면 runner output은 C10 epoch를 동반한다. cache owner는 writes가 visible하다는 전제 아래 logical length를 12로 commit하고 scheduler progress도 12로 옮긴다. prompt logprob가 요청됐다면 accountable score interval을 accumulator에 exactly once 반영한다. 마지막으로 remaining suffix view를 `[12,20)`으로 갱신하고 P를 next candidate owner에게 넘긴다.
 
@@ -62,9 +67,9 @@ sliding-window cache는 logical prefix length 12와 physically retained position
 
 ### prompt logprob의 shifted domain
 
-prompt tokens `p0…p19`의 conditional scores는 보통 `p_i`를 예측한 이전 position logits와 맞물린다. `p0` score는 BOS나 이전 context 정의에 따라 없을 수 있다. 따라서 expected count가 언제나 prompt length 20이라고 단정하지 않고 API contract의 score domain을 먼저 정한다. 중요한 invariant는 그 domain의 각 logical position을 정확히 한 번 commit하는 것이다.
+파노라마 사진을 여러 장 이어 찍을 때 카메라 각도를 맞추려고 이전 사진의 끝자락을 살짝 겹쳐 찍더라도, 완성된 앨범에 풀로 붙일 때는 새로 찍힌 구간만 오려 붙여야 똑같은 풍경이 두 번 나오지 않는다. 프롬프트 토큰 `p0…p19`의 조건부 확률 점수(prompt logprob)를 조각별로 모을 때도 똑같은 원리가 작동한다. 보통 각 토큰 `p_i`의 점수는 바로 앞 칸의 출력(logits)이 `p_i`를 얼마나 잘 예측했는지로 계산되므로 한 칸 어긋난(shifted) 범위를 가진다. 맨 첫 토큰 `p0`의 점수는 시작 기호(BOS)나 이전 문맥 정의에 따라 애초에 존재하지 않을 수도 있다. 따라서 점수 개수가 무조건 프롬프트 길이 20과 같다고 단정하지 말고 API 계약이 정한 점수 구간을 먼저 확인해야 하며, 그 구간의 **모든 논리 위치를 빈틈도 중복도 없이 정확히 한 번씩만 장부에 기록하는 것**이 핵심 불변식이다.
 
-첫 chunk physical inputs가 `[p0…p7]`이고 score domain이 `p1…p7`이면 accountable interval은 `[1,8)`다. continuation이 cache API 때문에 `p7`을 boundary context로 다시 포함해 physical inputs `[p7…p15]`가 되더라도 새 accountable scores는 `p8…p15`, 즉 `[8,16)`이어야 한다. physical input start 7을 그대로 accumulator start로 쓰면 p7 score를 중복한다.
+예를 들어 첫 조각의 물리적 입력이 `[p0…p7]`이고 점수를 매길 구간이 `p1…p7`이라면 이번 조각이 책임질 확정 구간(accountable interval)은 `[1,8)`이다. 이어지는 두 번째 조각이 캐시 인터페이스 특성상 경계 문맥을 맞추려고 직전 마지막 토큰 `p7`을 한 번 더 끼워 넣어 물리적 입력을 `[p7…p15]`로 넘겼더라도, 새로 장부에 더할 점수는 `p8…p15`, 즉 `[8,16)`이어야 한다. 물리적 입력의 시작 번호인 7을 그대로 누적기 시작점으로 써 버리면 `p7`의 점수가 두 번 더해진다.
 
 마지막 chunk `[p15…p19]`도 같은 원리로 accountable `[16,20)`이다. 세 intervals `[1,8),[8,16),[16,20)`은 score domain `[1,20)`을 빈틈 없이 덮는다. count뿐 아니라 position IDs를 검사해야 동일 count의 gap/overlap 교환도 잡는다.
 
@@ -88,9 +93,9 @@ terminal finalizer는 prompt complete와 request cancelled를 구분한다. prom
 
 ## 29.3 effective chunk는 여러 조건의 교집합이다
 
-requested size 8도 remaining tokens, step balance, threshold, KV capacity, block boundary, multimodal span, graph eligibility와 workspace가 다시 줄인다. requested value→validated effective state→scheduler consumer→state mutation→latency/correctness effect를 이어 읽는다.
+설정 파일에 `chunk_size=8`이라고 적는 일은 "최대 8칸까지 실어도 좋다"는 희망 상한선을 적는 것과 같다. 실제로 이번 버스에 실리는 크기(effective chunk)는 아직 남은 토큰 수, 이번 단계의 잔여 좌석, 긴 프롬프트 임계값, 남은 KV 메모리 공간, 블록 경계, 쪼갤 수 없는 멀티모달 이미지 구간, CUDA Graph 적용 조건, 임시 작업 공간(workspace)이라는 여러 검문소를 모두 통과한 뒤 가장 좁은 조건에 맞춰 다시 줄어든다. 따라서 설정을 읽을 때는 `사용자 요청값 → 검증을 거친 유효 설정 → 스케줄러의 실제 소비 지점 → 상태 갱신 → 지연 시간과 정확성 결과`를 한 줄로 이어서 읽어야 한다.
 
-block size 4에서 committed prefix 6, next grant 6이면 마지막 block 두 slots와 새 block 하나를 쓴다. cached prefix를 다시 reserve하면 이중 계산이고 partially filled block ownership을 놓치면 collision이다.
+예컨대 한 블록에 4칸씩 담는 캐시(block size 4)에서 이미 확정된 앞부분이 6칸이고 다음 배정량이 6칸이라면, 두 번째 블록에 남아 있던 빈자리 두 칸을 마저 채우고 새 블록 하나(4칸)를 추가로 할당받는다. 이미 캐시에 들어 있는 앞부분을 다시 예약하면 이중 계산이 되고, 절반만 찬 블록의 소유권을 놓치면 다른 요청과 데이터가 뒤섞이는 충돌(collision)이 일어난다.
 
 ### requested option이 latency까지 도달하는 다섯 관문
 
@@ -110,9 +115,9 @@ block size 4에서 committed prefix 6, next grant 6이면 마지막 block 두 sl
 
 ### chunk size를 줄였는데 memory가 늘 수 있는 이유
 
-P=20을 8,8,4로 처리할 때 live prefix blocks는 각 completion 뒤 8,16,20에 해당한다. 4씩 다섯 chunks로 나누면 final persistent KV는 같지만 intermediate scheduling과 workspace가 더 자주 생긴다. double buffering이 next plan metadata를 미리 준비하면 두 chunk의 temporary buffers가 겹칠 수 있다. peak가 단순 chunk size에 비례하지 않는다.
+얼핏 생각하면 한 번에 실어 나르는 조각 크기를 줄일수록 메모리도 적게 쓸 것 같지만, 현장에서는 정반대 현상이 벌어지기도 한다. `P=20`을 `8, 8, 4`로 처리할 때 캐시에 남는 영구 KV 블록은 각 단계 완료 뒤 `8, 16, 20`에 해당한다. 이를 4칸씩 다섯 조각으로 더 잘게 쪼개도 최종적으로 남는 KV 크기는 똑같이 20이지만, 중간 스케줄링과 임시 작업대(workspace) 생성은 더 자주 일어난다. 특히 다음 단계 메타데이터를 미리 준비하는 이중 버퍼링(double buffering)이 켜져 있으면 앞뒤 두 조각의 임시 버퍼가 동시에 메모리에 겹쳐 올라오면서 순간 최대 사용량(peak memory)이 오히려 단순 조각 크기와 무관하게 불어날 수 있다.
 
-작은 chunks가 graph captured shape를 벗어나 eager fallback하면 allocator temporary lifetime이 달라질 수 있다. graph replay용 persistent buffers는 이미 reserved돼 있고 eager workspace가 추가로 생기면 memory가 오히려 증가한다. metric은 KV persistent blocks, graph pools와 per-iteration workspace를 나눠야 한다.
+더 흔한 원인은 미리 녹화해 둔 고속 실행 틀인 CUDA Graph에서 벗어나는 경우다. 조각 크기가 너무 작아져 캡처해 둔 그래프 크기와 맞지 않아 일반 실행(eager fallback)으로 빠지면 메모리 할당자의 임시 버퍼 수명이 달라진다. 이미 그래프 재생용 고정 버퍼 풀(graph pool)이 메모리를 차지한 상태에서 일반 실행용 임시 작업 공간이 추가로 잡히면 총 메모리 사용량은 오히려 늘어난다. 그래서 메모리 지표를 볼 때는 영구 KV 블록, 그래프 고정 풀, 매 단계 임시 작업 공간을 반드시 나누어 보아야 한다.
 
 반대로 큰 chunk는 context gather나 logits temporary를 키우지만 launch 횟수를 줄인다. prompt logprobs가 필요하면 각 row logits를 보존하는 범위가 일반 last-row-only prefill보다 클 수 있다. 동일 chunk option도 logprob request mix에 따라 memory curve가 달라진다.
 
@@ -136,33 +141,33 @@ three-stack 비교에서 이 단계들을 담당하는 object가 다르다. vLLM
 
 ## 29.4 vLLM의 option에서 실제 grant까지
 
-고정 source는 vLLM v0.27.1 commit 6e448d0ea9bf3d88d898b65449ca6dc2aec170ac이다. config validation, arg effective state, scheduler running/waiting grant, input accounting과 MLA workspace를 순서대로 추적한다.
+고정 source는 vLLM v0.36.0 commit 770a0d5eab903ce8c34f7fd24334cb190dabae94이다. config validation, arg effective state, scheduler running/waiting grant, input accounting과 MLA workspace를 순서대로 추적한다.
 
-[`vllm/config/scheduler.py:70-281`](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/config/scheduler.py#L70-L281)에서 `enable_chunked_prefill`과 `long_prefill_token_threshold`의 선언, default와 validation을 읽는다. threshold가 model length보다 클 수 없는 것은 scheduler가 의미 없는 domain 밖 상한을 갖지 않게 하기 위해서다. user가 8을 입력했다는 사실과 validator 뒤 effective value가 8이라는 사실은 다르다.
+[`vllm/config/scheduler.py:271-503`](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/config/scheduler.py#L271-L503)에서 `enable_chunked_prefill`과 `long_prefill_token_threshold`의 선언, default와 validation을 읽는다. threshold가 model length보다 클 수 없는 것은 scheduler가 의미 없는 domain 밖 상한을 갖지 않게 하기 위해서다. user가 8을 입력했다는 사실과 validator 뒤 effective value가 8이라는 사실은 다르다.
 
-[`vllm/engine/arg_utils.py:2598-2664`](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/engine/arg_utils.py#L2598-L2664)는 model capability와 default selection, incompatible condition에서 요청값을 확정하거나 비활성화하는 경계다. 운영 record에는 CLI value와 finalized scheduler config를 둘 다 남긴다. validation error, warning 뒤 fallback과 silent effective state를 구별한다.
+[`vllm/engine/arg_utils.py:3155-3217`](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/engine/arg_utils.py#L3155-L3217)는 model capability와 default selection, incompatible condition에서 요청값을 확정하거나 비활성화하는 경계다. 운영 record에는 CLI value와 finalized scheduler config를 둘 다 남긴다. validation error, warning 뒤 fallback과 silent effective state를 구별한다.
 
-실제 consumer는 [`vllm/v1/core/sched/scheduler.py:404-637`](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/v1/core/sched/scheduler.py#L404-L637)이다. candidate `num_new_tokens`가 long-prefill threshold로 잘리고 current step balance로 다시 잘린다. running requests 순회가 D1/D2와 partially computed P의 priority를 물질화한다. config 8이 있어도 D rows 두 개가 먼저 grant되면 P effective interval은 six tokens다.
+실제 consumer는 [`vllm/v1/core/sched/scheduler.py:711-1096`](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/v1/core/sched/scheduler.py#L711-L1096)이다. candidate `num_new_tokens`가 long-prefill threshold로 잘리고 current step balance로 다시 잘린다. running requests 순회가 D1/D2와 partially computed P의 priority를 물질화한다. config 8이 있어도 D rows 두 개가 먼저 grant되면 P effective interval은 six tokens다.
 
-waiting admission은 [`scheduler.py:687-913`](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/v1/core/sched/scheduler.py#L687-L913)에서 본다. chunking이 off이고 remaining prompt가 balance보다 크면 whole prefill이 들어오지 못한다. on이면 current balance만큼 잘라 admission할 수 있다. long prompt가 queue head에서 전체 batch를 막는지, partial progress를 시작하는지가 여기서 갈린다.
+waiting admission은 [`scheduler.py:1285-1533`](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/v1/core/sched/scheduler.py#L1285-L1533)에서 본다. chunking이 off이고 remaining prompt가 balance보다 크면 whole prefill이 들어오지 못한다. on이면 current balance만큼 잘라 admission할 수 있다. long prompt가 queue head에서 전체 batch를 막는지, partial progress를 시작하는지가 여기서 갈린다.
 
-runner accounting은 [`vllm/v1/worker/gpu/input_batch.py:445-456`](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/v1/worker/gpu/input_batch.py#L445-L456)에서 확인한다. 아직 prefill 중인 row의 sampled/rejected token count를 decode output commit처럼 취급하지 않는 경계다. scheduler가 six query tokens를 grant한 것과 user-visible output six 개가 생긴 것은 전혀 다른 사건이다.
+runner accounting은 [`vllm/v1/worker/gpu/input_batch.py:552-563`](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/v1/worker/gpu/input_batch.py#L552-L563)에서 확인한다. 아직 prefill 중인 row의 sampled/rejected token count를 decode output commit처럼 취급하지 않는 경계다. scheduler가 six query tokens를 grant한 것과 user-visible output six 개가 생긴 것은 전혀 다른 사건이다.
 
-MLA path는 [`mla_attention.py:1600-1831`](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/model_executor/layers/attention/mla_attention.py#L1600-L1831)의 context gather workspace와 최대 context chunk를 연결한다. scheduler threshold를 줄여도 peak memory가 그대로면 query chunk 외 context workspace가 지배하는지 확인한다. option→grant 변화는 보였지만 physical allocation이 안 바뀌었다면 source walk를 backend까지 더 내려가야 한다.
+MLA path는 [`mla_attention.py:2297-2580`](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/model_executor/layers/attention/mla_attention.py#L2297-L2580)의 context gather workspace와 최대 context chunk를 연결한다. scheduler threshold를 줄여도 peak memory가 그대로면 query chunk 외 context workspace가 지배하는지 확인한다. option→grant 변화는 보였지만 physical allocation이 안 바뀌었다면 source walk를 backend까지 더 내려가야 한다.
 
 ## 29.5 SGLang과 Transformers의 parked chunk
 
 SGLang은 effective chunk size와 mixed 가능 상태, PrefillAdder, parked chunk owner와 prompt logprob result를 잇는다. Transformers는 FIFO/PrefillFirst ordering, remaining prefill tokens와 cache read/write boundary를 잇는다.
 
-SGLang 고정 source는 v0.5.18 commit 71de97b264b04dcd514cf904003028aefe9775c8이다. [`scheduler.py:1160-1181`](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/managers/scheduler.py#L1160-L1181)에서 effective `chunked_prefill_size`와 mixed-chunk 가능 여부가 초기화된다. requested size만 metric에 남기면 mixed disabled나 dynamic adjustment를 놓친다.
+SGLang 고정 source는 v1.0.1 commit 48602b700b00aab999a28a1925c8012bec4c604a이다. [`scheduler.py:1592-1618`](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/managers/scheduler.py#L1592-L1618)에서 effective `chunked_prefill_size`와 mixed-chunk 가능 여부가 초기화된다. requested size만 metric에 남기면 mixed disabled나 dynamic adjustment를 놓친다.
 
-[`scheduler.py:3241-3278`](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/managers/scheduler.py#L3241-L3278)은 batch마다 static/dynamic chunk size를 선택하고 `PrefillAdder`를 만든 뒤 이전 iteration의 `chunked_req`를 다시 넣는다. parked P가 ordinary waiting tail로 가는지 별도 owner로 먼저 복원되는지가 실제 priority다.
+[`scheduler.py:5426-5463`](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/managers/scheduler.py#L5426-L5463)은 batch마다 static/dynamic chunk size를 선택하고 `PrefillAdder`를 만든 뒤 이전 iteration의 `chunked_req`를 다시 넣는다. parked P가 ordinary waiting tail로 가는지 별도 owner로 먼저 복원되는지가 실제 priority다.
 
-[`schedule_policy.py:504-760`](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/managers/schedule_policy.py#L504-L760)의 `PrefillAdder`는 total-token capacity, running reserve와 current budget을 함께 소비한다. [`schedule_policy.py:997-1120`](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/managers/schedule_policy.py#L997-L1120)에서 request 일부를 materialize하고 remainder를 반환한다.
+[`prefill_admission.py:225-448`](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/managers/scheduler_components/prefill_admission.py#L225-L448)의 `PrefillAdder`는 total-token capacity, running reserve와 current budget을 함께 소비한다. [`prefill_admission.py:860-995`](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/managers/scheduler_components/prefill_admission.py#L860-L995)에서 request 일부를 materialize하고 remainder를 반환한다.
 
 반환 object가 scheduler persistent owner로 이어지지 않으면 P suffix는 cache만 남기고 사라진다.
 
-prompt logprob는 [`batch_result_processor.py:317-363`](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/managers/scheduler_components/batch_result_processor.py#L317-L363), completion time은 [`batch_result_processor.py:560-620`](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/managers/scheduler_components/batch_result_processor.py#L560-L620)을 잇는다.
+prompt logprob는 [`batch_result_processor.py:637-684`](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/managers/scheduler_components/batch_result_processor.py#L637-L684), completion time은 [`batch_result_processor.py:949-1009`](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/managers/scheduler_components/batch_result_processor.py#L949-L1009)을 잇는다.
 
 KV length만 맞아도 score interval이 겹치거나 prompt complete timestamp가 첫 chunk에 찍힐 수 있다.
 
@@ -504,11 +509,11 @@ option card에는 requested value, default provenance, normalized effective valu
 
 ## 29.10 긴 prompt와 active decode의 수치 timeline
 
-한 iteration token budget을 256이라 하자. active decode D1~D32는 각각 next token 하나가 필요해 decode reserve32 tokens다. 새 prompt P는 2048 tokens이며 prefix hit가 0이다. chunk cap256이고 decode-first 정책이면 epoch마다 D에 32, P에 224를 줄 수 있다. P intervals는 `[0,224)`, `[224,448)`처럼 진행하고 마지막은 남은 32다. 총 10 epochs가 필요하다.
+한 iteration의 토큰 예산을 256이라 하자. 현재 대화 중인 `D1`–`D32` 서른두 개 요청은 각각 다음 토큰 하나씩이 필요하므로 디코드 예약분이 32토큰이다. 새로 들어온 긴 프롬프트 `P`는 2,048토큰이며 캐시 적중(prefix hit)은 0이다. 조각 상한이 256이고 decode-first 정책이라면 매 단계마다 `D`에 32토큰을 먼저 내주고 남은 224토큰을 `P`에 줄 수 있다. 그러면 `P`의 구간은 `[0,224)`, `[224,448)`처럼 아홉 번 전진한 뒤 열 번째 단계에서 마지막 남은 32토큰을 처리하며 총 10번의 epoch 만에 끝난다.
 
-각 epoch wall time을 단순 모형 `L=L0+a·decode_rows+b·prefill_tokens`로 둔다. launch/metadata `L0=0.4ms`, decode row coefficient `a=0.03ms`, prefill coefficient `b=0.006ms`라면 mixed epoch는 `0.4+0.96+1.344=2.704ms`다. D의 이상적 ITL은 약 2.704ms이고 P의 prefill completion은 마지막 작은 chunk를 고려해 약 25ms 규모다. 이 식은 attention 길이와 kernels를 단순화한 비교 자다.
+각 epoch의 소요 시간을 간단한 선형 모형 `L=L0+a·decode_rows+b·prefill_tokens`로 어림해 보자. 커널 실행과 메타데이터 기본 비용 `L0=0.4ms`, 디코드 행당 계수 `a=0.03ms`, 프리필 토큰당 계수 `b=0.006ms`라면 혼합 epoch 한 번은 `0.4+0.96+1.344=2.704ms`가 걸린다. 이때 `D` 사용자들이 체감하는 이상적인 글자 간격(ITL)은 약 2.704ms이고, `P`의 프리필 완료 시간은 마지막 작은 조각까지 합쳐 약 25ms 안팎이 된다(물론 어텐션 길이에 따른 비선형 비용을 단순화한 비교용 자다).
 
-prefill-first로 P에 256을 모두 주고 D grant를 0으로 만들면 P는 8 epochs다. epoch 시간은 `0.4+1.536=1.936ms`, completion은 약 15.5ms다. P TTFT는 약 9.5ms 좋아지지만 D1~D32는 8 epochs 동안 output이 없어 최대 gap이 약 15.5ms 생긴다. 평균 throughput만 보면 prefill-first가 좋아 보여도 streaming ITL SLO가 5ms라면 실패다.
+만약 prefill-first로 바꿔서 예산 256을 온통 `P`에만 몰아주고 `D` 배정량을 0으로 만들면 `P`는 8번의 epoch 만에 끝난다. 한 epoch 시간은 `0.4+1.536=1.936ms`이고 프롬프트 완료는 약 15.5ms다. `P`의 TTFT는 약 9.5ms 빨라지지만, 그동안 `D1`–`D32` 서른두 명은 8번의 epoch 내내 글자가 멈춰 약 15.5ms의 공백을 겪는다. 전체 평균 처리량 숫자만 보면 prefill-first가 우세해 보여도, 실시간 스트리밍 서비스의 ITL 목표치(SLO)가 5ms라면 명백한 목표 위반이다.
 
 반대로 decode reserve를 너무 크게 잡아 P에 매 epoch32만 주면 D ITL은 짧아질 수 있지만 P는 64 epochs가 필요하다. epoch가 `0.4+0.96+0.192=1.552ms`라면 P completion은 약 99ms다. 새 decode arrivals가 reserve를 계속 채우면 P progress가 32보다 작아지거나 0이 되어 starvation으로 이어진다. cap을 작게 한 것이 아니라 effective residual grant가 작아진 것이다.
 

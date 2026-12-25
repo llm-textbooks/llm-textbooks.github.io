@@ -1,12 +1,17 @@
 # 7장. embedding·position·normalization
 
-이 장의 residual 좌표·position·normalization 계약은 8장의 attention score 기하와 9장의 MLP·MoE update 경로를 공통으로 제약한다. 14장은 normalization과 RoPE가 저정밀·fused kernel에서 어떤 accumulation·recompute 규칙을 유지해야 하는지 다시 검산한다.
+> **이 장의 킥** — 임베딩은 사물함 번호로 초기 좌표를 꺼내는 일이고, 회전 위치 인코딩(RoPE)은 벡터 길이를 바꾸지 않고 시계 바늘 각도 차이로 단어 간 상대 거리를 새기는 일이며, 정규화(RMSNorm)는 잔차 고속도로의 본선은 살려 둔 채 분기 신호의 볼륨만 맞추는 다이얼이다.
+>
+> - **왜 읽는가:** 입출력 가중치 공유(weight tying)가 깨져 학습 한 스텝 만에 모델이 갈라지거나, 문맥 길이 확장(`rope_theta`·스케일링)과 정규화 `epsilon` 차이로 인해 체크포인트 모양은 맞는데 출력이 무너지는 사고를 막아 준다.
+> - **읽기 가이드:** **꼭 읽을 때** — 트랜스포머 첫 관문의 텐서 기하학, 장문 문맥 확장(context extension), 또는 `RMSNorm`/`QK norm`의 수치 안정성이 궁금할 때 정독한다. · **건너뛰어도 될 때** — 기본 위치·정규화 구조를 이미 잘 알고 어텐션 변종(GQA·MLA·FlashAttention) 비교가 급하다면 8장으로 바로 넘어가도 된다.
 
-이 장을 읽는 가장 안전한 방법은 `embedding`, `RoPE`, `RMSNorm`을 서로 떨어진 세 개의 부품으로 외우지 않는 것이다. token 하나가 실제 계산 그래프를 지나는 순서는 다음과 같다.
+이 장에서 다루는 잔차(residual) 좌표·위치 인코딩·정규화 계약은 곧바로 8장의 어텐션 점수 기하와 9장의 MLP·MoE 업데이트 경로를 떠받치는 바닥 공사가 된다. 이어 14장에서는 이 정규화와 회전 위치 인코딩(RoPE)이 자릿수가 작은 저정밀·합쳐진(fused) 커널에서 어떤 합산·재계산 규칙을 지켜야 숫자가 무너지지 않는지 다시 검산한다.
+
+이 장을 가장 쉽게 읽는 비결은 `embedding`, `RoPE`, `RMSNorm`을 따로 떨어진 세 가지 암기 과목으로 보지 않는 것이다. 토큰 번호표 하나가 실제 계산 고속도로에 진입해 끝까지 달리는 순서는 한 줄로 이어진다.
 
 `input_ids[B,T] → embed_tokens.weight[V,C]의 행 gather → hidden_states[B,T,C] → position_ids/cache_position으로 만든 cos·sin → q,k[B,H,T,D] 회전 → residual stream[B,T,C] → RMSNorm/LayerNorm → attention·MLP branch → residual add → lm_head 투영[B,T,V] → loss → 같은 embedding 행으로 scatter-add`
 
-이 사슬에서 모양이 같은 tensor도 역할은 다르다. `input_ids`는 수가 아니라 주소이고, embedding 출력은 residual stream의 최초 좌표이며, position은 그 좌표에 ‘단어의 의미’를 더하는 표찰이 아니라 attention 내적이 순서를 구분하도록 바꾸는 변환이다. normalization은 정보를 새로 넣지 않고 다음 branch가 읽을 수 있는 수치 단위를 만든다. weight tying이 켜졌다면 마지막 출력 투영이 처음의 표를 다시 읽으므로, 이 사슬은 직선이 아니라 parameter storage에서 닫히는 고리다.
+이 흐름에서는 모양(`[B,T,C]`)이 똑같아 보이는 텐서라도 맡은 배역이 전혀 다르다. `input_ids`는 크기를 비교하는 숫자가 아니라 사물함 번호(주소)이고, 임베딩에서 꺼낸 출력은 모델 내부의 본선 고속도로인 **잔차 스트림(residual stream)**에 처음 올라타는 출발 좌표다. 위치 표현(RoPE)은 단어 의미에 ‘첫째·둘째’ 꼬리표를 덧셈으로 섞는 대신, 어텐션이 두 단어를 비교할 때 몇 칸 떨어져 있는지 알아채도록 벡터를 시계 바늘처럼 돌려주는 변환이다. 정규화(normalization)는 새로운 지식을 보태는 층이 아니라, 다음 분기 회로가 안정적으로 읽을 수 있도록 신호의 볼륨(수치 단위)을 일정하게 맞춰 주는 다이얼이다. 만약 입력 임베딩과 출력 헤드가 가중치를 공유(weight tying)하고 있다면 맨 마지막 점수판 투영이 맨 처음 사물함 표를 다시 참조하므로, 이 경로는 일직선이 아니라 같은 저장소에서 시작과 끝이 맞물리는 순환 고리가 된다.
 
 ### 먼저 고정할 네 종류의 동일성
 
@@ -130,7 +135,7 @@ absolute position, RoPE와 ALiBi가 q·k 또는 score에 어떤 좌표를 추가
 
 ### learned position과 RoPE
 
-nanoGPT는 learned position table `[T,C]`를 token embedding에 더한다. RoPE는 Q와 K의 2차원 성분쌍을 위치별 각도로 회전하여 내적에 상대 위치 차이를 새긴다. context를 늘릴 때 base frequency나 position scaling을 바꾸면 cache와 checkpoint가 같은 함수를 나타내는지 다시 확인해야 한다.
+초기 GPT 계열인 nanoGPT는 위치마다 고정된 좌표 카드 `[T,C]`를 통째로 외워 두었다가(learned position table) 토큰 임베딩에 그대로 더한다. 반면 요즘 대부분의 모델이 쓰는 **RoPE(회전 위치 인코딩)**는 시계 바늘 원리를 이용한다. 쿼리(`Q`)와 키(`K`) 벡터의 숫자들을 두 개씩 짝지어 2차원 평면 위의 바늘로 본 뒤, 토큰이 놓인 위치 `p`에 비례하는 각도만큼 바늘을 빙글 돌려놓는다. 두 시계 바늘을 각각 `p`시와 `t`시만큼 돌렸을 때 두 바늘이 이루는 사잇각(내적)은 절대 시각이 아니라 오직 **두 위치의 간격 `t-p`**만으로 결정된다! 덕분에 벡터의 원래 길이는 조금도 왜곡하지 않으면서 어텐션 점수에 ‘몇 칸 앞뒤에 있는 단어인가’라는 상대 거리를 자연스럽게 새겨 넣을 수 있다. 다만 문맥 창문(context length)을 늘리려고 기본 주파수(`rope_theta`)나 눈금 비율(position scaling)을 바꾸면 시계 바늘의 회전 속도가 달라지므로, 기존 캐시와 체크포인트가 여전히 같은 함수를 계산하는지 반드시 다시 확인해야 한다.
 
 learned absolute position은 `wpe(pos)[T,C]`를 token activation에 broadcast한다. table보다 긴 position은 표현할 수 없다. crop은 config, table, manual causal buffer를 함께 바꾼다. packed segment가 position을 reset할지도 6장 policy다.
 
@@ -176,7 +181,7 @@ LayerNorm과 RMSNorm을 평균·분산 식뿐 아니라 residual stream의 단�
 
 ### LayerNorm·RMSNorm·QK norm
 
-LayerNorm은 평균과 분산을, RMSNorm은 제곱평균을 쓴다. pre-norm block은 attention/MLP에 들어가기 전에 residual stream을 정규화하여 깊은 network의 gradient 경로를 안정시킨다. QK norm은 attention score가 특정 head에서 과도하게 커지는 것을 제한하지만 별도의 scale과 epsilon 상태를 만든다.
+오디오 믹서에서 여러 악기 소리가 층마다 겹쳐질 때 볼륨이 너무 작아지거나 찢어지지 않도록 입력 레벨을 맞춰 주는 장치가 정규화(normalization)다. **LayerNorm**은 한 토큰 벡터 안에서 평균을 빼 중심을 0으로 맞춘 뒤 표준편차로 나누고, **RMSNorm**은 평균 빼기를 생략하고 제곱평균제곱근(RMS)으로만 나누어 벡터의 전체 크기(볼륨)만 깔끔하게 일정 수준으로 맞춘다. 현대 트랜스포머가 즐겨 쓰는 **사전 정규화(pre-norm)** 구조 `H'=H+F(Norm(H))`는 본선 고속도로(`H`)는 손대지 않고 그대로 직진시키면서, 옆길 작업실(어텐션·MLP)로 들어가는 복사본에만 볼륨 조절기를 거는 방식이다. 덕분에 층이 수십 개로 깊어져도 역전파 때 기울기가 막힘없이 본선 고속도로를 타고 맨 앞 층까지 내려갈 수 있다. 여기에 최근 모델들이 덧붙이는 **QK norm**은 어텐션 점수를 내기 직전 쿼리와 키의 크기를 헤드별로 한 번 더 다독여 특정 헤드 점수가 폭주하는 현상을 막아 주지만, 그만큼 체크포인트에 별도의 스케일 파라미터와 `epsilon` 계약을 새로 추가한다.
 
 LayerNorm은 `μ=Σx/C`, `σ²=Σ(x-μ)²/C`, `y=γ(x-μ)/√(σ²+ε)+β`다. RMSNorm은 `rms=√(Σx²/C+ε)`, `y=γx/rms`다. constant vector에서 두 함수가 다르다.
 

@@ -1,12 +1,17 @@
 # 7장. 채팅 템플릿이 실제 프롬프트를 바꾸는 순간
 
-채팅 API에 `system`, `user`, `assistant`라는 역할을 담아 보냈다고 해서 모델이 그 JSON 객체를 읽는 것은 아니다. 모델이 받는 것은 정수 토큰의 한 줄짜리 배열이다. 역할 이름, 메시지 경계, 도구 명세, 이미지 자리, “이제 assistant가 대답할 차례”라는 신호는 모두 그 배열 안의 토큰으로 번역되어야 한다. 이 번역을 맡는 것이 채팅 템플릿이다.
+> **이 장의 킥** — 채팅 템플릿은 대화를 보기 좋게 꾸미는 문자열 서식기가 아니라, 구조화된 역할·도구 스키마·추론 블록·멀티모달 자리표시자를 모델이 학습한 제어 토큰 기계어로 번역하는 ‘작은 컴파일러’다.
+>
+> - **왜 읽는가:** 모델과 샘플링 온도가 똑같은데도 게이트웨이나 서버만 바꾸면 답변 품질이 흔들리고 도구 호출이 깨지거나 프롬프트 토큰 비용이 몰래 폭증하는 원인을 GPU를 열기 전에 컴파일 추적(compile trace)만으로 잡아내게 해 준다.
+> - **읽기 가이드:** **꼭 읽을 때** — OpenAI 호환 채팅 API, 도구 호출(tool calling), 추론(`thinking`) 모드, 멀티모달 프롬프트의 서버 간 답변 불일치나 캐시 오염을 다룰 때 · **건너뛰어도 될 때** — 이미 렌더링된 토큰 배열이 확보된 상태에서 특수 토큰(BOS·EOS·PAD)과 배치 패딩·잘라 내기 문제를 해결해야 한다면 8장으로 넘어가도 좋다.
 
-이 장의 중심 질문은 단순하다. **같은 messages 배열이 왜 서버와 템플릿에 따라 다른 모델 입력이 되는가?** 답을 얻기 위해 채팅 템플릿을 문자열 꾸미기 도구가 아니라 작은 컴파일러로 본다. 입력 언어는 role과 content를 가진 구조화 메시지이고, 출력 언어는 모델이 학습한 제어 토큰 프로토콜이다. 도구 호출과 reasoning, 멀티모달 content는 이 컴파일러의 확장 문법이며, generation prompt와 assistant mask는 입력 구간과 생성 구간의 경계를 표시한다.
+채팅 API에 `system`, `user`, `assistant`라는 역할을 예쁘게 나누어 JSON으로 보냈다고 해서 모델이 그 JSON 구조를 직접 읽는 것은 아니다. 모델이 실제로 건네받는 입력은 오직 정수 토큰 번호들이 한 줄로 길게 늘어선 배열뿐이다. 연극 대본에서 `[무대 지시]`, `[질문자]`, `[답변자]` 같은 이름표를 글자로 적어 넣어야 배우가 누구 대사인지 알 수 있듯, 역할 이름, 메시지 경계선, 사용할 도구(tool) 설명서, 이미지가 들어갈 자리, 그리고 “자, 이제 assistant가 대답을 시작할 차례다”라는 신호까지 모두 그 한 줄짜리 토큰 배열 안에 번역되어 들어가야 한다. 이 번역을 맡는 장치가 바로 **채팅 템플릿(chat template)**이다.
+
+이 장의 중심 질문은 단순하다. **똑같은 `messages` 배열을 보냈는데도 왜 서버와 템플릿 설정에 따라 전혀 다른 모델 입력이 만들어지는가?** 이 질문에 답하려면 채팅 템플릿을 단순한 문자열 꾸미기 도구가 아니라 작은 **컴파일러(번역기)**로 바라보아야 한다. 입력 언어는 역할(`role`)과 내용(`content`)을 갖춘 구조화 메시지이고, 출력 언어는 모델이 학습 과정에서 익힌 제어 토큰 약속(프로토콜)이다. 도구 호출(tool calling)과 추론 과정(reasoning), 멀티모달 입력은 이 컴파일러의 확장 문법이며, 답변 시작 표식(`generation prompt`)과 어시스턴트 구간 마스크(`assistant mask`)는 어디까지가 질문이고 어디서부터가 생성 구간인지를 가르는 경계선이다.
 
 컴파일러라는 비유는 유용하지만 완전하지 않다. 일반 컴파일러에는 비교적 명시적인 언어 명세와 타입 시스템이 있다. 채팅 템플릿의 실제 명세는 모델 학습 데이터의 직렬화 관습, tokenizer의 special token 설정, Jinja 코드, API 서버의 전처리 정책에 흩어져 있다. 문법적으로 렌더링에 성공해도 모델이 학습한 형식과 다를 수 있다. 반대로 두 문자열이 눈으로 비슷해도 줄바꿈 하나나 special token 한 개가 다른 토큰열을 만들 수 있다. 따라서 이 장에서 “컴파일이 성공했다”는 말은 Jinja가 예외 없이 문자열을 만들었다는 뜻에 그치지 않는다. 구조화 입력의 의미가 모델 입력 토큰과 서버 회계까지 일관되게 보존되었다는 뜻으로 사용한다.
 
-이 장은 실행 결과를 주장하지 않는다. 소스는 Transformers 5.15.1 commit `550d7b3`, vLLM 0.27.1 commit `6e448d0`, SGLang 0.5.18 commit `71de97b`, llama.cpp commit `bb4caa7`에 고정한다. 코드를 읽어 상태와 분기를 복원하지만 모델이나 서버를 실행하지 않는다. 독자는 장을 마친 뒤 렌더링 전 messages, 렌더링 문자열, token IDs, generation 경계, cache·usage identity를 서로 다른 산출물로 기록하고, 최초 불일치가 어느 경계에서 생겼는지 설명할 수 있어야 한다.
+이 장은 실행 결과를 주장하지 않는다. 소스는 Transformers 5.15.1 commit `550d7b3`, vLLM 0.36.0 commit `770a0d5`, SGLang 1.0.1 commit `48602b7`, llama.cpp commit `bb4caa7`에 고정한다. 코드를 읽어 상태와 분기를 복원하지만 모델이나 서버를 실행하지 않는다. 독자는 장을 마친 뒤 렌더링 전 messages, 렌더링 문자열, token IDs, generation 경계, cache·usage identity를 서로 다른 산출물로 기록하고, 최초 불일치가 어느 경계에서 생겼는지 설명할 수 있어야 한다.
 
 ## 7.1 같은 질문인데 한 서버에서만 답이 달라지는 이유
 
@@ -165,8 +170,8 @@ vLLM과 SGLang 같은 서버는 request별 chat-template kwargs를 전달한다.
 
 역할별 고정 좌표와 판정 범위는 다음과 같다.
 
-- SGLang 고정 소스의 OpenAI protocol은 request의 [`chat_template_kwargs`](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/entrypoints/openai/protocol.py#L811-L844)를 모델링하고, serving 경로는 default와 request 값을 합쳐 rendering에 사용한다.
-- [`OpenAIServingChat`의 template kwargs 처리](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/entrypoints/openai/serving_chat.py#L1048-L1060)를 보면 default가 request에 채워지는 경계를 찾을 수 있다.
+- SGLang 고정 소스의 OpenAI protocol은 request의 [`chat_template_kwargs`](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/entrypoints/openai/protocol.py#L1097-L1137)를 모델링하고, serving 경로는 default와 request 값을 합쳐 rendering에 사용한다.
+- [`OpenAIServingChat`의 template kwargs 처리](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/entrypoints/openai/serving_chat.py#L2476-L2497)를 보면 default가 request에 채워지는 경계를 찾을 수 있다.
 - 같은 JSON messages라도 이 dict가 다르면 같은 prompt가 아니다.
 
 reasoning을 cache와 billing에 연결할 때는 raw request, rendered prompt, generated model token, visible token을 따로 센다. 과거 reasoning이 prompt에 다시 들어가면 input token과 cache key에 포함된다. 현재 turn reasoning을 숨기더라도 model은 token을 생성했고 KV도 늘었다. visible output만 세면 compute와 billing 정책의 차이를 설명할 수 없다.
@@ -218,7 +223,7 @@ role 순서도 단순 loop 이상의 문법이다. system 메시지를 첫 위�
 
 이 표는 모든 구현이 위 순서를 공유한다는 주장이 아니다. 각 서버의 고정 source에서 존재하지 않는 행은 `not supported`로 닫고, 순서가 다르면 실제 resolver 순서로 행을 바꾼다. 핵심은 요청자가 지정한 이름과 최종 template bytes 사이에 선택 기록을 남기는 것이다.
 
-vLLM의 고정 소스에서는 template validation과 loading이 분리되어 있다. [`validate_chat_template`](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/entrypoints/chat_utils.py#L1315-L1343)는 값의 타입과 path/builtin 가능성을 검사하고, [`_load_chat_template`](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/entrypoints/chat_utils.py#L1346-L1394)는 literal, file, builtin name을 실제 template 문자열로 해석한다. 검증 함수 이름만 보고 request별 template가 안전하다고 단정해서는 안 된다.
+vLLM의 고정 소스에서는 template validation과 loading이 분리되어 있다. [`validate_chat_template`](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/renderers/chat_utils/chat_template.py#L20-L57)는 값의 타입과 path/builtin 가능성을 검사하고, [`_load_chat_template`](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/renderers/chat_utils/chat_template.py#L60-L105)는 literal, file, builtin name을 실제 template 문자열로 해석한다. 검증 함수 이름만 보고 request별 template가 안전하다고 단정해서는 안 된다.
 
 `trust_request_chat_template` 같은 정책과 어떤 호출자가 어떤 값을 넘기는지를 함께 읽어야 한다.
 
@@ -400,11 +405,11 @@ Transformers source walk에서 얻는 교훈은 편의 API와 관측 API를 구�
 
 ### vLLM: chat parsing과 renderer, engine ingress를 분리해 읽는다
 
-vLLM의 OpenAI chat endpoint는 HTTP handler 안에서 즉시 tokenizer를 부르고 끝나지 않는다. serving class가 model/engine 상태를 검사하고 online renderer에 chat rendering을 위임한 뒤, 반환된 engine input을 scheduler 쪽으로 넘긴다. [`OpenAIServingChat.render_chat_request`](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/entrypoints/openai/chat_completion/serving.py#L192-L219)는 이 delegation 경계를 보여 준다.
+vLLM의 OpenAI chat endpoint는 HTTP handler 안에서 즉시 tokenizer를 부르고 끝나지 않는다. serving class가 model/engine 상태를 검사하고 online renderer에 chat rendering을 위임한 뒤, 반환된 engine input을 scheduler 쪽으로 넘긴다. [`OpenAIServingChat.render_chat_request`](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/entrypoints/openai/chat_completion/serving.py#L251-L277)는 이 delegation 경계를 보여 준다.
 
-이어지는 [`_create_chat_completion`](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/entrypoints/openai/chat_completion/serving.py#L240-L330)은 effective template kwargs, parser와 rendering 결과를 engine 요청 수명에 연결한다.
+이어지는 [`_create_chat_completion`](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/entrypoints/openai/chat_completion/serving.py#L310-L399)은 effective template kwargs, parser와 rendering 결과를 engine 요청 수명에 연결한다.
 
-messages normalization은 별도 유틸리티에서 찾는다. [`parse_chat_messages`](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/entrypoints/chat_utils.py#L1954-L1992)와 [비동기 media 경로](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/entrypoints/chat_utils.py#L1993-L2035)는 structured content가 conversation과 multimodal data로 나뉘는 좌표다. 이 단계를 지나면 원래 request object만 비교해서는 content normalization의 결과를 알 수 없다.
+messages normalization은 별도 유틸리티에서 찾는다. [`parse_chat_messages`](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/renderers/chat_utils/chat_message.py#L783-L821)와 [비동기 media 경로](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/renderers/chat_utils/chat_message.py#L818-L860)는 structured content가 conversation과 multimodal data로 나뉘는 좌표다. 이 단계를 지나면 원래 request object만 비교해서는 content normalization의 결과를 알 수 없다.
 
 vLLM에서 특히 조심할 것은 content format과 template trust다. 문자열 content를 기대하는 template와 OpenAI-style content list를 기대하는 template가 다르며 auto detection이 개입할 수 있다. auto가 언제나 model author의 의도를 맞힌다는 보장은 없다. startup에 선택된 content format과 경고, request별 override 허용 여부를 artifact manifest에 포함해야 한다.
 
@@ -414,15 +419,15 @@ template loading도 source/path/builtin/literal을 구별한다. 앞서 본 `val
 
 ### SGLang: OpenAI serving이 render와 encode를 의도적으로 나눈다
 
-SGLang 고정 source에는 prompt compiler의 경계를 설명하기 좋은 주석이 있다. [`serving_chat.py`의 render/encode 구간](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/entrypoints/openai/serving_chat.py#L1300-L1355)은 `apply_chat_template(tokenize=True)`를 한 번에 쓰지 않고 먼저 `tokenize=False`로 렌더링한 뒤 tokenizer `encode`를 호출한다. 주석은 template가 role/special token을 이미 포함하므로 tokenizer가 BOS 같은 special token을 다시 추가하지 않게 해야 하는 경계를 설명한다.
+SGLang 고정 source에는 prompt compiler의 경계를 설명하기 좋은 주석이 있다. [`serving_chat.py`의 render/encode 구간](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/entrypoints/openai/serving_chat.py#L2741-L2796)은 `apply_chat_template(tokenize=True)`를 한 번에 쓰지 않고 먼저 `tokenize=False`로 렌더링한 뒤 tokenizer `encode`를 호출한다. 주석은 template가 role/special token을 이미 포함하므로 tokenizer가 BOS 같은 special token을 다시 추가하지 않게 해야 하는 경계를 설명한다.
 
 이 분리는 관측성에도 이점이 있다. rendered prompt와 prompt IDs 사이를 직접 비교할 수 있다. 하지만 분리했다고 자동으로 안전한 것은 아니다. `_tokenizer_auto_adds_specials`에 따른 `add_special_tokens=False` 선택이 tokenizer backend별 의미와 맞아야 한다. template가 BOS를 포함하지 않는 model에 무조건 false를 전달하면 필요한 token을 잃을 수 있고, 포함하는데 true를 쓰면 중복될 수 있다.
 
 또 하나의 흥미로운 분기는 tools 형식 fallback이다. 첫 rendering이 실패하면 OpenAI wrapper 안의 function을 평탄화해 다시 시도하는 구간이 이어진다. 이것은 호환성을 높이지만 같은 request가 어느 attempt에서 성공했는지에 따라 compiler input이 달라진다. fallback counter나 trace field가 없으면 template가 native OpenAI tool wrapper를 지원한 것처럼 오해할 수 있다. 성공 여부뿐 아니라 selected tool representation을 기록해야 하는 이유다.
 
-reasoning kwargs도 rendering 직전에 합쳐진다. [`serving_chat.py`의 assistant prefill·reasoning kwargs 처리](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/entrypoints/openai/serving_chat.py#L1280-L1325)는 마지막 assistant message 처리, request reasoning effort와 template kwargs가 같은 compile pass에 들어가는 위치를 보여 준다. protocol model의 default 주입과 serving의 merge가 모두 있으므로 effective kwargs를 최종 지점에서 관찰해야 한다.
+reasoning kwargs도 rendering 직전에 합쳐진다. [`serving_chat.py`의 assistant prefill·reasoning kwargs 처리](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/entrypoints/openai/serving_chat.py#L2701-L2758)는 마지막 assistant message 처리, request reasoning effort와 template kwargs가 같은 compile pass에 들어가는 위치를 보여 준다. protocol model의 default 주입과 serving의 merge가 모두 있으므로 effective kwargs를 최종 지점에서 관찰해야 한다.
 
-SGLang에는 Hugging Face tokenizer가 아닌 backend도 있다. [`TikTokenTokenizer.apply_chat_template`](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/tokenizer/tiktoken_tokenizer.py#L106-L157)은 자체 Jinja template와 rendering 후 encode를 제공한다. “SGLang은 항상 Transformers의 template semantics를 그대로 쓴다”는 설명이 틀린 이유다. served model과 tokenizer backend까지 source path를 고정해야 한다.
+SGLang에는 Hugging Face tokenizer가 아닌 backend도 있다. [`TikTokenTokenizer.apply_chat_template`](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/tokenizer/tiktoken_tokenizer.py#L92-L144)은 자체 Jinja template와 rendering 후 encode를 제공한다. “SGLang은 항상 Transformers의 template semantics를 그대로 쓴다”는 설명이 틀린 이유다. served model과 tokenizer backend까지 source path를 고정해야 한다.
 
 ### llama.cpp: GGUF template artifact와 Jinja·legacy 두 실행 경로
 
@@ -542,7 +547,7 @@ multimodal expansion도 ledger에 따로 적는다. rendered text 단계에서 i
 
 cache에서도 같은 주의가 필요하다. token prefix가 같다는 것은 해당 prefix KV를 공유할 correctness 조건의 일부지만 tenant isolation, model/adapter revision, position/cache layout 같은 조건이 더 있다. token이 다르다는 것은 exact prefix share가 불가능하다는 강한 신호지만 semantic cache처럼 다른 계층은 별도 계약을 가질 수 있다. 이 장은 exact model-input compiler의 경계를 다루며 의미 기반 cache의 안전성을 대신 증명하지 않는다.
 
-마지막으로 source path가 같다는 사실도 실행 path의 증거가 아니다. server config와 tokenizer backend, Jinja/legacy flag, request content type에 따라 다른 branch가 선택된다. source note의 permalink는 가능한 계약을 보여 준다. 실제 request가 어느 branch를 탔는지는 selected artifact와 trace, rendered output으로 확인해야 한다. 이 구분을 지켜야 source reading이 뇌피셜을 줄이는 도구가 된다.
+마지막으로 소스 코드 경로가 같다는 사실도 실제 실행 경로의 증거가 아니다. 서버 설정과 토크나이저 백엔드, Jinja/구형(legacy) 스위치, 요청 본문 타입에 따라 서로 다른 분기가 선택된다. 소스 노트의 고정 링크는 가능한 계약을 보여 줄 뿐이며, 실제 요청이 어느 분기를 탔는지는 선택된 아티팩트와 추적 기록, 렌더링 결과로 확인해야 한다. 이 구분을 지켜야 소스 읽기가 근거 없는 추측을 줄이는 단단한 도구가 된다.
 
 ## 7.9 tool·multimodal 요청에서 template cache identity를 검증하는 종합 incident
 
@@ -741,12 +746,12 @@ rollback은 cache 전체 삭제로 끝내지 않는다. 어떤 generation과 fie
 - Transformers 5.15.1 `550d7b3` — [`chat_template_utils.py:420-496`, `_compile_jinja_template`](https://github.com/huggingface/transformers/blob/550d7b3834670483a4df436541272c055dc364bf/src/transformers/utils/chat_template_utils.py#L420-L496): sandboxed environment와 generation tracking을 준비한다.
 - Transformers 5.15.1 `550d7b3` — [`chat_template_utils.py:498-590`, `render_jinja_template`](https://github.com/huggingface/transformers/blob/550d7b3834670483a4df436541272c055dc364bf/src/transformers/utils/chat_template_utils.py#L498-L590): conversation별 rendered output과 generation span을 만든다.
 - Transformers 5.15.1 `550d7b3` — [`processing_utils.py:1976-2235`, `ProcessorMixin.apply_chat_template`](https://github.com/huggingface/transformers/blob/550d7b3834670483a4df436541272c055dc364bf/src/transformers/processing_utils.py#L1976-L2235): multimodal conversation과 media/processor 경계다.
-- vLLM 0.27.1 `6e448d0` — [`chat_utils.py:1315-1394`, validation/loading](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/entrypoints/chat_utils.py#L1315-L1394): file, literal, builtin template resolution이다.
-- vLLM 0.27.1 `6e448d0` — [`chat_utils.py:1954-2035`, chat parsing](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/entrypoints/chat_utils.py#L1954-L2035): structured content와 multimodal data를 conversation으로 바꾼다.
-- vLLM 0.27.1 `6e448d0` — [`serving.py:192-330`, OpenAI chat rendering/ingress](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/entrypoints/openai/chat_completion/serving.py#L192-L330): online renderer 결과를 engine request로 잇는다.
-- SGLang 0.5.18 `71de97b` — [`serving_chat.py:1280-1355`, reasoning/render/encode](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/entrypoints/openai/serving_chat.py#L1280-L1355): effective kwargs, assistant prefill, render와 encode 분리다.
-- SGLang 0.5.18 `71de97b` — [`protocol.py:811-844`, request template kwargs](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/entrypoints/openai/protocol.py#L811-L844): request schema의 compiler flag 경계다.
-- SGLang 0.5.18 `71de97b` — [`tiktoken_tokenizer.py:106-157`, `TikTokenTokenizer.apply_chat_template`](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/tokenizer/tiktoken_tokenizer.py#L106-L157): 비-Hugging Face tokenizer backend의 자체 template 경로다.
+- vLLM 0.36.0 `770a0d5` — [`chat_template.py:17-116`, validation/loading](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/renderers/chat_utils/chat_template.py#L17-L116): file, literal, builtin template resolution이다.
+- vLLM 0.36.0 `770a0d5` — [`chat_message.py:781-862`, chat parsing](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/renderers/chat_utils/chat_message.py#L781-L862): structured content와 multimodal data를 conversation으로 바꾼다.
+- vLLM 0.36.0 `770a0d5` — [`serving.py:251-399`, OpenAI chat rendering/ingress](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/entrypoints/openai/chat_completion/serving.py#L251-L399): online renderer 결과를 engine request로 잇는다.
+- SGLang 1.0.1 `48602b7` — [`serving_chat.py:2691-2785`, reasoning/render/encode](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/entrypoints/openai/serving_chat.py#L2691-L2785): effective kwargs, assistant prefill, render와 encode 분리다.
+- SGLang 1.0.1 `48602b7` — [`protocol.py:1097-1137`, request template kwargs](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/entrypoints/openai/protocol.py#L1097-L1137): request schema의 compiler flag 경계다.
+- SGLang 1.0.1 `48602b7` — [`tiktoken_tokenizer.py:92-144`, `TikTokenTokenizer.apply_chat_template`](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/tokenizer/tiktoken_tokenizer.py#L92-L144): 비-Hugging Face tokenizer backend의 자체 template 경로다.
 - llama.cpp `bb4caa7` — [`llama-model.cpp:2844-2868`, `llama_model_chat_template`](https://github.com/ggml-org/llama.cpp/blob/bb4caa7540188872173c44d161602d9271386413/src/llama-model.cpp#L2844-L2868): GGUF model metadata의 default/named template 조회다.
 - llama.cpp `bb4caa7` — [`common/chat.cpp:753-850`, `common_chat_templates_init`](https://github.com/ggml-org/llama.cpp/blob/bb4caa7540188872173c44d161602d9271386413/common/chat.cpp#L753-L850): override, default/tool template, BOS/EOS와 template object를 결합한다.
 - llama.cpp `bb4caa7` — [`common/chat.cpp:3600-3742`, Jinja apply](https://github.com/ggml-org/llama.cpp/blob/bb4caa7540188872173c44d161602d9271386413/common/chat.cpp#L3600-L3742): tools/reasoning/generation prompt를 포함하는 Jinja 경로다.

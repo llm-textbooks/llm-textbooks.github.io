@@ -1,8 +1,13 @@
 # 2장. 역전파에서 optimizer step까지
 
-1장의 logit–target 오차가 어떤 parameter gradient로 나뉘는지가 이 장의 출발점이다. 11장은 여기서 만든 gradient를 AdamW state와 update로 바꾸고, 14장은 같은 backward가 저정밀·fused CUDA 경로에서 어디서 다르게 누적되는지 보여 준다.
+> **이 장의 킥** — `loss.backward()`가 끝났다고 곧바로 가중치가 바뀌는 것이 아니다. `손실 증폭(scale) → 역전파 누적 → GPU 간 합산 → 원래 단위 복원(unscale) → 전 구간 정상 확인 → 기울기 자르기(clip) → 옵티마이저 커밋 → 초기화(zero_grad)`라는 **엄격한 작업 순서**에서 한 줄만 뒤집혀도 전혀 다른 함수를 학습하게 된다.
+>
+> - **왜 읽는가:** 기울기 폭발·소실(`NaN`), 메모리 계단식 누수(graph retention), 혼합 정밀도(AMP) 스케일 꼬임, 누적 스텝 분모 오류의 최초 발생 지점을 자동 미분 그래프(VJP) 수준에서 정확히 짚어 낸다.
+> - **읽기 가이드:** **꼭 읽을 때** — 학습 루프를 직접 짜거나 커스텀 역전파·혼합 정밀도·기울기 클리핑에서 수상한 수치 차이와 `NaN`을 만났을 때 정독한다. · **건너뛰어도 될 때** — 역전파와 AMP·클리핑 순서가 이미 익숙하고 전체 학습 루프의 저장·재개 구조가 더 궁금하다면 3장으로 바로 넘어가도 좋다.
 
-이 장을 읽는 동안 붙들 상태 사슬은 하나다.
+1장에서 구한 ‘점수판(logit)과 정답 사이의 오차’가 수십 개 층을 거슬러 내려가며 각 부품(파라미터)의 수정량(gradient)으로 어떻게 배분되는지가 이 장의 출발점이다. 공장에서 완제품에 1mm 오차가 났을 때 조립 라인을 역순으로 되짚어 어느 나사를 몇 도씩 조여야 할지 계산서를 돌리는 과정과 닮았다. 11장은 여기서 모은 수정 계산서를 AdamW의 관성(moment) 장부와 결합해 실제 파라미터를 움직이고, 14장은 똑같은 역전파가 저정밀 숫자 형식이나 합쳐진(fused) CUDA 커널에서 어디서부터 미세하게 다른 누적값을 만드는지 보여 준다.
+
+이 장을 읽는 동안 손에서 놓지 말아야 할 상태 사슬은 딱 한 줄이다.
 
 > `scalar loss` → `autograd graph` → `saved tensor와 version` → `local VJP` → `leaf .grad 누적` → `DDP reduction` → `unscale·finite 합의` → `global clip` → `optimizer commit`
 
@@ -63,7 +68,7 @@ flowchart LR
 
 **Jacobian을 만들지 않고 기울기를 운반한다**
 
-벡터 함수 `y=f(x)`의 Jacobian을 `J_f=∂y/∂x`라 하자. reverse mode가 각 node에서 계산하는 것은 `J_f` 자체가 아니라, 뒤에서 온 covector `v̄=∂L/∂y`와의 곱 `x̄=v̄J_f`다. PyTorch의 `Tensor.backward()`는 scalar output이면 시작 covector 1을 암묵적으로 넣는다. output이 scalar가 아니면 어떤 선형 결합을 미분할지 나타내는 `gradient`를 제공해야 한다. `torch.autograd.grad(outputs, inputs, grad_outputs=...)`도 같은 VJP를 반환하지만, 결과를 어느 leaf `.grad`에 누적할지와 graph를 보존할지는 호출 계약에서 따로 읽어야 한다.
+수백만 차원의 벡터를 입력받아 또 다른 수백만 차원의 벡터를 내놓는 층 `y=f(x)`가 있다고 해 보자. 모든 출력 칸을 모든 입력 칸으로 미분한 거대한 격자표인 야코비안(Jacobian) 행렬 `J_f=∂y/∂x`를 메모리에 통째로 만들려면 수조 개의 숫자가 필요해 컴퓨터가 즉시 멈춰 버린다. 다행히 역전파(reverse mode autograd)는 이 거대한 표를 통째로 그리지 않는다. 대신 뒷단에서 내려온 한 줄짜리 민감도 메모(`v̄=∂L/∂y`, “내 출력이 1만큼 변할 때 최종 손실이 얼마나 흔들리는가”)를 받아, 현재 층의 변화율과 곧장 곱한 `x̄=v̄J_f`(**벡터-야코비안 곱, VJP**)만 계산해 앞단으로 건네준다. PyTorch에서 최종 손실 스칼라에 `loss.backward()`를 호출하는 순간 시작값 `1`(“손실 자신에 대한 손실의 변화율은 1”)이라는 첫 메모가 출발해 그래프 끝의 파라미터까지 단 한 번의 역주행으로 도달하는 원리다. 만약 출력이 숫자 하나(스칼라)가 아니라 여러 칸짜리 텐서라면 어느 칸을 어떤 비중으로 합쳐 미분할지 알려 주는 시작 메모(`gradient`)를 직접 넘겨주어야 한다. `torch.autograd.grad(outputs, inputs, grad_outputs=...)` 역시 똑같은 VJP를 계산하지만, 결과를 말단 파라미터의 `.grad` 서랍에 누적할지 그래프를 살려 둘지는 호출 인자에서 따로 확인해야 한다.
 
 기하적으로 gradient는 “loss가 커지는 화살표”이기 전에 좌표계와 내적을 정했을 때 미분 covector를 vector로 표현한 것이다. 그래서 parameterization을 바꾸면 같은 함수 변화라도 Euclidean gradient와 norm이 달라진다. Adam이나 Muon이 gradient를 변환하는 이유, global norm clipping이 function-space trust region과 같지 않은 이유가 여기서 시작한다. 이 장에서는 우선 각 구현이 같은 parameter 좌표에서 같은 VJP를 만드는지를 확인하고, 11장에서 preconditioner가 그 방향과 크기를 어떻게 바꾸는지 본다.
 
@@ -122,9 +127,9 @@ hidden.register_hook(grad_probe("block.0.hidden"))
 
 **accumulation·AMP·unscale·clip·step**
 
-`K`개 microbatch를 큰 batch 하나처럼 만들려면 각 loss를 `K`로 나누거나 loss sum과 전역 분모를 끝에서 한 번 적용한다. FP16에서는 scaled loss로 backward한 뒤 gradient를 unscale하고, 그 다음 norm clipping을 하고, overflow가 없을 때 optimizer를 step한다. clipping 뒤 unscale하면 threshold의 단위가 달라진다.
+한 번에 메모리에 다 안 들어가는 큰 배치를 `K`개의 작은 조각(microbatch)으로 나누어 처리할 때는, 각 조각의 손실을 미리 `K`로 나누거나 조각별 손실 합과 전체 유효 토큰 분모를 맨 끝에서 한 번에 맞춰 주어야 큰 배치 하나를 처리한 것과 같아진다. 여기에 자릿수가 좁은 FP16 혼합 정밀도(AMP)까지 겹치면 **작업 순서**가 생명줄이 된다. 아주 가벼운 우편물 무게를 눈금이 거친 저울로 재기 위해 먼저 무게를 1,024배 부풀려(loss scaling) 역전파한 상황을 떠올려 보자. 부품마다 모인 기울기는 모두 1,024배 부풀려진 숫자다. 따라서 “기울기 크기가 기준치 1.0을 넘지 않게 깎아라(gradient clipping)”라는 안전장치를 작동시키기 전에 반드시 먼저 1,024로 도로 나누어 원래 단위(unscale)로 돌려놓아야 한다. 만약 원래 단위로 되돌리기 전에 먼저 깎아 버리면 실제로는 기준치의 1/1,024밖에 안 되는 아주 작은 보폭으로 억울하게 잘려 나가고, 마지막에 모든 숫자가 정상(overflow 없음)일 때만 옵티마이저가 한 걸음(step)을 내디뎌야 한다.
 
-nanoGPT의 고정 revision은 마지막 accumulation microstep에서만 DDP gradient sync를 켠다. 이어 `scaler.unscale_`, `clip_grad_norm_`, `scaler.step`, `scaler.update`, `zero_grad(set_to_none=True)`를 차례로 호출한다. 이는 옵션 목록이 아니라 상태 변경 순서다. 하나를 옮기면 다른 함수를 학습한다.
+nanoGPT의 고정 리비전 코드는 이 조립 순서를 교과서처럼 보여 준다. 여러 조각을 모으는 동안에는 GPU 간 통신을 잠시 미뤄 두었다가 마지막 microstep에서만 DDP 기울기 동기화를 켠다. 그 직후 `scaler.unscale_` → `clip_grad_norm_` → `scaler.step` → `scaler.update` → `zero_grad(set_to_none=True)`를 한 줄도 바꾸지 않고 차례대로 호출한다. 이것은 취향껏 섞어 써도 되는 옵션 목록이 아니라 앞 단계가 뒷 단계의 입력 단위를 보증하는 엄격한 상태 기계다. 순서 하나만 뒤집어도 모델은 전혀 다른 함수를 학습하게 된다.
 
 **호출 흐름과 상태.** nanoGPT `train.py:290-305`는 K microstep에서 forward와 scaled backward를 수행한다. `293-298`은 마지막 microstep에만 DDP sync를 켠다. `306-314`는 unscale, clip, optimizer/scaler step, zeroing이다. optimizer는 `train.py:198-202`에서 만들어지고 resume이면 moment state를 load한다. 이 line range가 보여 주지 않는 sampler/RNG/scaler checkpoint 결손은 3장에서 다룬다.
 
@@ -168,7 +173,7 @@ nanoGPT의 고정 revision은 마지막 accumulation microstep에서만 DDP grad
 
 | 관측된 최초 차이 | 아직 의심하지 않을 것 | 바로 고정할 fixture | 다음으로 볼 상태 |
 |---|---|---|---|
-| loss numerator·count | optimizer·DDP | token 2~4개의 손계산 CE | target, mask, reduction |
+| loss numerator·count | optimizer·DDP | token 2–4개의 손계산 CE | target, mask, reduction |
 | forward 중간값 | backward kernel | 동일 parameter·입력 FP64 eager | dtype, alias, RNG, selected backend |
 | forward는 같고 VJP가 다름 | LR·scheduler | 한 방향의 central difference | saved tensor, transpose, detach, mutation |
 | local VJP는 같고 leaf grad가 다름 | optimizer formula | shared leaf를 두 번 쓰는 diamond graph | accumulation, hook, 두 번째 backward |
@@ -524,7 +529,7 @@ CPU toy가 CUDA fused optimizer를 증명하지 않고 kernel unit test가 sampl
 
 **leaf, view, saved tensor의 생명주기**
 
-PyTorch의 `loss.backward()`는 식을 상징적으로 미분하는 한 줄이 아니다. forward에서 만들어진 grad function graph의 dependency를 세고 준비된 node를 queue에 넣어 vector-Jacobian product를 실행한다. leaf parameter에는 accumulator가 gradient를 모은다. intermediate tensor는 `.retain_grad()`를 요청하지 않으면 일반적으로 `.grad`를 보존하지 않는다. 그러므로 probe가 없다는 사실을 gradient가 흐르지 않았다는 증거로 읽으면 안 된다.
+PyTorch에서 `loss.backward()` 한 줄을 실행하는 순간, 내부에서는 칠판에 적힌 수학 공식을 기호로 미분하는 대신 **대기열(ready queue)을 가진 작업반장(autograd engine)**이 움직이기 시작한다. 순전파(forward) 동안 연산마다 차곡차곡 매달아 둔 역방향 이정표(grad function graph)에서 “내 뒤쪽 경로의 기울기가 모두 도착했는가?”를 세어 보고, 준비가 끝난 노드부터 대기열에 넣어 벡터-야코비안 곱(VJP)을 차례로 실행한다. 사슬 맨 끝에 매달린 학습 파라미터(leaf parameter)에는 전용 저금통(accumulator)이 붙어 있어 여러 갈래에서 흘러온 기울기를 차곡차곡 모으지만, 중간 계산 단계의 임시 텐서들은 미리 `.retain_grad()`를 부탁하지 않는 한 역전파가 지나가자마자 메모리를 아끼기 위해 `.grad`를 버린다. 따라서 중간 텐서의 `.grad`가 비어 있다고 해서 “기울기가 끊겼다”고 성급히 오해해서는 안 된다.
 
 view는 base storage를 공유하고 backward에서 gradient를 원래 layout으로 되돌린다. in-place 수정에는 version counter가 있어 backward에 필요한 값이 바뀌면 오류를 내도록 한다. 그러나 `.data` 같은 우회로로 mutation하면 detector를 피할 수 있다. anomaly detection은 디버깅에 유용하지만 모든 step에 켜면 synchronization과 overhead가 크다. 최소 재현에서 first bad node를 찾고 production에는 저비용 finite probe와 selected hooks를 둔다.
 

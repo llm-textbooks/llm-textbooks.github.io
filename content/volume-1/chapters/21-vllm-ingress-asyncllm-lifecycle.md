@@ -1,10 +1,15 @@
 # 21장. vLLM ingress에서 AsyncLLM까지 요청 수명
 
-client가 text completion 요청 하나를 보냈다. HTTP route는 즉시 request object를 받았지만 GPU는 아직 아무 일도 하지 않았다. prompt validation과 tokenization을 통과하고 AsyncLLM이 request ID를 등록하고 EngineCore client가 work를 받아야 비로소 engine 수명이 시작된다. 생성 token이 나와도 API stream이 commit하기 전에는 client에게 전달되지 않았다.
+> **이 장의 킥** — HTTP 요청이 서버에 도착했다고 GPU가 곧바로 계산을 시작하는 것이 아니다 — 앞단 카운터(`HTTP/AsyncLLM`)와 분리된 주방(`EngineCore` 프로세스) 사이를 주문 번호표(`request_id`) 하나가 건너갔다가 결과 접시를 찾아 돌아오는 **프로세스 경계 수명 주기**를 이해해야, "GPU는 한가한데 첫 토큰은 늦고 취소해도 메모리가 안 비는" 미스터리가 한눈에 풀린다.
+>
+> - **왜 읽는가:** `vLLM` 서빙 현장에서 전처리·토크나이저 CPU 병목, 주문 등록(`add`)과 취소(`abort`)가 엇갈려 생기는 유령 요청(`ghost request`), 느린 클라이언트 하나가 공용 결과 배달 루프(`output handler`)를 막는 현상, 코어 프로세스 종료 뒤 HTTP 리스너만 살아 먹통이 되는 장애의 정확한 소유자를 가려내기 위해 읽는다.
+> - **읽기 가이드:** **꼭 읽을 때** — `vLLM`에서 GPU 사용률은 낮은데 TTFT·ITL이 튀거나, 연결 종료(`disconnect`) 후에도 KV 블록이 회수되지 않는 장애를 추적할 때 · **건너뛰어도 될 때** — SGLang의 `TokenizerManager` 경계가 궁금하면 22장으로, 단일 프로세스 라이브러리(`Transformers`·`llama.cpp`) 수명 주기가 목적이라면 23–25장으로 바로 넘어가도 좋다.
 
-이 장은 vLLM `v0.27.1`, commit `6e448d0ea9bf3d88d898b65449ca6dc2aec170ac`의 대표 text request 하나를 OpenAI entrypoint→preprocessing/tokenization→`AsyncLLM.generate`와 `add_request`→EngineCore client→output handler와 stream→abort·shutdown까지 따라간다. V1/V2나 selector 목록부터 외우지 않는다. 요청 하나의 identity, queue와 output ownership을 먼저 닫는다.
+클라이언트가 텍스트 생성 요청 하나를 보냈다고 해 보자. 식당에 비유하면 HTTP 라우터가 요청 객체를 받은 순간은 입구 카운터 직원이 주문서 종이를 받아 든 순간일 뿐, 분리된 주방(`EngineCore`)의 화구(GPU)는 아직 불도 켜지 않았다. 주문서가 메뉴 규칙에 맞는지 검사(`validation`)하고 글자를 숫자 재료로 손질(`tokenization`)한 뒤, 홀 매니저(`AsyncLLM`)가 손님별 픽업 트레이(`output stream`)에 주문 번호표(`request ID`)를 붙여 등록하고 주방 창구(`EngineCore client`)로 일감을 넘겨야 비로소 엔진 수명이 시작된다. 반대로 주방에서 완성된 토큰이 나와도 홀의 스트리밍 통로(`API stream`)가 손님 테이블로 내보내기(`commit`) 전까지는 클라이언트 화면에 한 글자도 전달되지 않는다.
 
-source만 읽고 model/server/CUDA를 실행하지 않는다. source에 branch가 있다는 사실과 현재 deployment가 그 branch를 선택했다는 사실을 분리한다. 실제 queue latency와 backpressure는 관찰 field로 정의하되 측정 결과를 만들지 않는다.
+이 장은 vLLM `v0.36.0`, commit `770a0d5eab903ce8c34f7fd24334cb190dabae94`의 대표 텍스트 요청 하나를 OpenAI 진입점→전처리와 토크나이징→`AsyncLLM.generate`와 `add_request`→`EngineCore client`→`output handler`와 스트림 전달→`abort`·`shutdown`까지 순서대로 따라간다. 처음부터 V1/V2 분기나 내부 선택기(`selector`) 목록을 외우지 않는다. 요청 하나의 신원(`identity`), 대기열(`queue`), 출력 소유권(`ownership`)이 어디서 누구에게 넘어가는지부터 닫는다.
+
+코드를 직접 실행해 모델·서버·CUDA를 돌리지 않고 고정 소스만으로 경계를 확인한다. 소스에 특정 분기가 존재한다는 사실과 현재 배포 환경이 그 분기를 선택했다는 사실은 엄격히 분리하며, 실제 큐 지연과 배압(`backpressure`)은 관측 필드로 정의하되 임의의 측정 수치를 꾸며내지 않는다.
 
 ## 21.1 HTTP 요청 하나가 engine request가 되기 전까지
 
@@ -12,15 +17,15 @@ source만 읽고 model/server/CUDA를 실행하지 않는다. source에 branch�
 
 문제 장면부터 보자. `/v1/completions`에 prompt와 `max_tokens=32`, `stream=true`를 보냈는데 400 error가 즉시 왔다. GPU utilization은 0이다. 이를 engine failure라 부르면 조사 시작점이 너무 아래다. route·schema·preprocessor 어느 곳에서 거절됐는지 먼저 찾는다.
 
-OpenAI completion route는 [`completion/api_router.py`](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/entrypoints/openai/completion/api_router.py#L1-L70)에서 serving object에 request와 raw HTTP context를 넘긴다.
+OpenAI completion route는 [`completion/api_router.py`](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/entrypoints/openai/completion/api_router.py#L1-L78)에서 serving object에 request와 raw HTTP context를 넘긴다.
 
-실제 completion lifecycle은 [`completion/serving.py:120-330`](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/entrypoints/openai/completion/serving.py#L120-L330)에서 model validation, prompt preparation, sampling conversion과 engine generator 준비를 잇는다.
+실제 completion lifecycle은 [`completion/serving.py:211-464`](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/entrypoints/openai/completion/serving.py#L211-L464)에서 model validation, prompt preparation, sampling conversion과 engine generator 준비를 잇는다.
 
 route가 body를 parse했다는 사실은 request가 scheduler에 들어갔다는 뜻이 아니다. model alias가 loaded model과 맞는지, prompt type이 허용되는지, token length가 context 안인지, sampling fields가 valid한지 검사한다. 이 단계의 error는 request ID가 API에만 존재하고 EngineCore에는 없을 수 있다.
 
 대표 prompt를 `Hello`로 두자. raw request에는 text와 API options가 있다. typed request는 defaults를 가진다. preprocessing은 model config와 tokenizer/template policy를 보고 engine prompt representation을 만든다. tokenizer는 text를 integer IDs로 바꾼다. max model length와 requested output budget을 함께 검사한다.
 
-vLLM preprocessing의 공통 owner는 [`entrypoints/openai/serving_engine.py:1-320`](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/entrypoints/openai/completion/serving.py#L1-L320)와 input preprocessing 경로다. [`inputs/preprocess.py:1-300`](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/inputs/preprocess.py#L1-L291)에서 text/token prompt, multimodal inputs와 tokenization 결과가 model input이 되는 source symbol을 따라간다.
+vLLM preprocessing의 공통 owner는 [`entrypoints/openai/completion/serving.py:1-456`](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/entrypoints/openai/completion/serving.py#L1-L456)와 `OnlineRenderer` 아래 모듈화된 input preprocessing 경로다. [`renderers/inputs/preprocess.py:1-283`](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/renderers/inputs/preprocess.py#L1-L283)(`prompt_to_seq`, `conversation_to_seq`)에서 text/token prompt, multimodal inputs와 tokenization 결과가 model input이 되는 source symbol을 따라간다.
 
 tokenizer 호출은 CPU work다. request receive 시각과 tokenize start/end, engine enqueue를 나누면 queue 이전 지연을 설명할 수 있다. prompt가 길거나 tokenizer worker가 밀리면 GPU가 한가해도 TTFT가 늦을 수 있다. API latency를 모두 scheduler queue로 귀속하지 않는다.
 
@@ -50,11 +55,11 @@ first divergence가 token IDs 이전이면 model runner profile을 열지 않는
 
 ## 21.2 AsyncLLM.generate는 generator와 engine 수명을 묶는다
 
-preprocessing 뒤 serving layer는 `AsyncLLM.generate`를 호출해 async iterator를 얻는다. 겉으로는 token stream을 순회하는 generator지만 내부에는 request 등록, output queue와 cancellation cleanup이 연결된다.
+전처리가 끝나면 서빙 계층은 `AsyncLLM.generate`를 호출해 비동기 반복자(`async iterator`)를 받아 든다. 겉으로 보기에는 토큰이 하나씩 나오는 평범한 파이썬 제너레이터를 순회하는 것처럼 보이지만, 그 안쪽에는 손님별 픽업 트레이(`output queue`) 등록, 주방(`EngineCore`) 주문 접수, 그리고 손님이 중간에 자리를 떴을 때의 취소 뒷정리(`cancellation cleanup`)가 한 묶음으로 묶여 있다.
 
-고정 source의 [`vllm/v1/engine/async_llm.py:150-360`](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/v1/engine/async_llm.py#L150-L360)에서 `generate`, `add_request`, abort와 output processor 연결을 읽는다. exact line은 symbol 선언과 caller를 고정 commit tree에서 검산한다.
+고정 source의 [`vllm/v1/engine/async_llm.py:226-534`](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/v1/engine/async_llm.py#L226-L534)에서 `generate`, `add_request`, abort와 output processor 연결을 읽는다. exact line은 symbol 선언과 caller를 고정 commit tree에서 검산한다.
 
-직관적으로 `generate`는 request를 넣고 output을 기다린다. 그러나 generator body가 언제 실행되는지 주의한다. async generator는 object를 만들었을 때와 첫 iteration을 시작했을 때 side effect 시점이 다를 수 있다. serving layer가 iterator를 반환했지만 client disconnect로 iteration이 시작되지 않으면 request가 등록됐는지 source ordering을 확인한다.
+직관적으로 `generate`는 주문을 넣고 결과를 기다리는 함수다. 하지만 파이썬 비동기 제너레이터(`async generator`)는 **객체를 처음 만든 시점**과 **`async for`로 첫 순회(`iteration`)를 시작한 시점**이 다르다는 점에 주의해야 한다. 제너레이터 본문 안의 등록 코드가 첫 순회 때 비로소 실행되는 구조라면, 서빙 계층이 제너레이터 객체를 만들어 둔 직후 클라이언트가 연결을 끊어 순회가 아예 시작되지 않았을 때 엔진에 요청이 등록됐는지 안 됐는지 소스의 실행 순서를 반드시 확인해야 한다.
 
 request 등록에는 request ID와 prompt, params뿐 아니라 output kind, adapters, priority, trace headers와 arrival time이 들어갈 수 있다. `add_request`가 preprocessing을 다시 수행하는지 이미 prepared prompt를 받는지 caller/callee contract를 본다. 같은 validation을 두 번 한다고 가정하지 않는다.
 
@@ -112,13 +117,13 @@ state transition마다 owner를 적는다. serving coroutine은 NEW prompt를 �
 
 AsyncLLM은 직접 scheduler method를 호출하지 않을 수 있다. EngineCore client가 IPC 또는 in-process transport를 통해 add, abort와 utility requests를 보낸다. 동일 Python function call처럼 보여도 process boundary와 serialization, queue ordering이 있다.
 
-client abstraction과 concrete implementations는 [`vllm/v1/engine/core_client.py:1-360`](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/v1/engine/core_client.py#L1-L360)에서 add_request, abort_requests, get_output과 shutdown을 읽는다. selector는 deployment에 맞는 client를 고르지만 이 장의 중심은 공통 request command와 output semantics다.
+client abstraction과 concrete implementations는 [`vllm/v1/engine/core_client.py:1-496`](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/v1/engine/core_client.py#L1-L496)에서 add_request, abort_requests, get_output과 shutdown을 읽는다. selector는 deployment에 맞는 client를 고르지만 이 장의 중심은 공통 request command와 output semantics다.
 
 add command가 enqueue됐다는 사실과 core가 처리했다는 사실은 다르다. input queue put 시각, core receive, scheduler add를 나눈다. queue가 bounded인지, full일 때 await·block·error 중 무엇인지가 ingress backpressure를 정한다.
 
 serialization은 request state snapshot을 만든다. API-side object를 이후 mutate해도 core가 보는 값이 바뀌지 않아야 한다. shared memory나 zero-copy를 쓴다면 lifetime과 ownership이 더 중요하다. source에서 message type과 serialization boundary를 확인한다.
 
-command ordering도 본다. add 직후 disconnect로 abort가 들어오면 core가 add보다 abort를 먼저 볼 수 있는가. 같은 channel FIFO인지, 별도 queues인지, unknown ID abort를 저장하거나 drop하는지 확인한다. abort가 add보다 먼저 도착해 drop되고 add가 나중에 실행되면 ghost request가 생긴다.
+command ordering도 본다. 주문을 넣자마자 클라이언트가 연결을 끊어 취소(`abort`)가 뒤따라 들어올 때, 코어가 `add`보다 `abort`를 먼저 볼 수 있을까? 비유하자면 주문 전표는 일반 창구 줄에 서고 취소 전표는 급행 창구로 따로 들어가 버리면, 주방이 취소 전표를 먼저 보고 "그런 주문 번호는 없는데요?"라며 버린 직후 뒤늦게 도착한 주문 전표대로 아무도 받지 않을 요리를 끝까지 조리하는 **유령 요청(`ghost request`)**이 생긴다. 두 명령이 같은 선입선출(`FIFO`) 통로를 타는지, 별도 큐를 타는지, 모르는 ID의 취소를 흔적표(`tombstone`)로 잠시 기억해 두는지 소스에서 확인한다.
 
 core output에는 request ID와 token/logprob/finish/state updates가 있다. batched output 한 개가 여러 requests를 포함할 수 있다. API output handler는 ID별 stream으로 나눈다. core connection epoch와 output generation이 stale batch를 배제하는지 본다.
 
@@ -166,9 +171,9 @@ overload recovery는 throughput만 보지 않는다. bounded memory, reject late
 
 ## 21.4 output handler는 batched engine output을 request stream으로 되돌린다
 
-EngineCore는 여러 requests를 함께 step으로 처리한다. output handler는 core output을 받아 request ID별 state와 stream에 전달한다. 이 층이 멈추면 GPU는 일하고 scheduler도 outputs를 내지만 API stream은 멈출 수 있다.
+주방(`EngineCore`)은 여러 손님의 요리를 한 판(`step`)에 묶어 동시에 조리한다. 결과 배달 루프(`output handler`)는 주방에서 한 쟁반에 담겨 나온 묶음 결과(`batched output`)를 받아 주문 번호표(`request ID`)별로 분류한 뒤 각 손님의 픽업 트레이(`stream`)에 꽂아 준다. 만약 이 배달 루프가 멈추면 화구(GPU)는 열심히 돌아가고 스케줄러도 결과를 계속 내놓는데 정작 클라이언트 화면의 스트림은 딱 멈춰 버리는 현상이 벌어진다.
 
-AsyncLLM initialization과 output handler loop는 [`async_llm.py:360-620`](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/v1/engine/async_llm.py#L360-L620)에서 core client output read, output processor와 stream put을 연결한다. exact symbols와 task startup/shutdown을 고정 source에서 확인한다.
+AsyncLLM initialization과 output handler loop는 [`async_llm.py:534-857`](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/v1/engine/async_llm.py#L534-L857)에서 core client output read, output processor와 stream put을 연결한다. exact symbols와 task startup/shutdown을 고정 source에서 확인한다.
 
 handler는 request-local output processor state를 갱신할 수 있다. incremental detokenization, logprobs와 finish, metrics가 intermediate output에서 누적된다. core token IDs와 API-visible text는 이 processor를 지나며 달라진다. stop trim과 stream delta는 상위 OpenAI serving과 역할을 나눌 수 있다.
 
@@ -226,7 +231,7 @@ error object에 request ID와 core epoch, first bad field를 남기되 raw text/
 
 client가 첫 content 뒤 연결을 끊었다. API coroutine은 disconnect 또는 generator cancellation을 보고 AsyncLLM abort를 호출한다. 하지만 abort method 반환이 scheduler removal과 KV free 완료를 뜻하는지는 source contract를 읽어야 한다.
 
-vLLM OpenAI serving generator의 disconnect handling과 AsyncLLM abort를 [completion stream path](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/entrypoints/openai/completion/serving.py#L330-L700), [`async_llm.py`](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/v1/engine/async_llm.py#L200-L420), core client abort command에서 잇는다.
+vLLM OpenAI serving generator의 disconnect handling과 AsyncLLM abort를 [completion stream path](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/entrypoints/openai/completion/serving.py#L464-L951), [`async_llm.py`](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/v1/engine/async_llm.py#L423-L613), core client abort command에서 잇는다.
 
 event chain은 client close, API detection, abort call, core command enqueue, core receive, scheduler remove, in-flight drain, block free, local output stream close다. 어느 두 사건도 자동으로 같은 timestamp가 아니다.
 
@@ -312,7 +317,7 @@ TCP close 전에 bytes 일부가 전달됐는지 server가 정확히 모를 수 
 
 배포가 SIGTERM을 받았다. HTTP listener만 닫으면 new requests는 막히지만 active streams, output handler와 EngineCore process가 남을 수 있다. 반대로 core를 먼저 죽이면 active clients가 terminal 없이 hang한다. shutdown ordering이 서비스 계약이다.
 
-AsyncLLM shutdown과 context manager는 [`async_llm.py:620-820`](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/v1/engine/async_llm.py#L620-L820), core client shutdown은 [`core_client.py:300-520`](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/v1/engine/core_client.py#L300-L520)에서 handler task, pending requests와 process teardown 순서를 읽는다.
+AsyncLLM shutdown과 context manager는 [`async_llm.py:863-1091`](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/v1/engine/async_llm.py#L863-L1091), core client shutdown은 [`core_client.py:399-659`](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/v1/engine/core_client.py#L399-L659)에서 handler task, pending requests와 process teardown 순서를 읽는다.
 
 graceful shutdown은 readiness를 내려 new traffic을 막고 load balancer drain을 기다린다. active requests를 일정 deadline까지 완료하거나 abort한다. output buffers와 terminal을 flush하고 EngineCore/worker를 닫는다. process와 IPC resources를 정리한다.
 
@@ -370,10 +375,10 @@ backpressure fixture는 A slow consumer와 B normal consumer다. shared handler�
 
 소스 지도는 다음 다섯 의미 경계를 순서대로 연결한다.
 
-- HTTP 요청의 도착점은 [completion route](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/entrypoints/openai/completion/api_router.py#L1-L70)다.
-- 프로토콜을 내부 요청으로 바꾸는 과정은 [serving conversion](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/entrypoints/openai/completion/serving.py#L120-L330)과 [preprocess](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/inputs/preprocess.py#L1-L291)에서 확인한다.
-- 비동기 수명 주기의 소유자는 [AsyncLLM](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/v1/engine/async_llm.py#L150-L820)이다.
-- 엔진 프로세스와 맞닿는 경계는 [core client](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/v1/engine/core_client.py#L1-L520)에서 닫힌다.
+- HTTP 요청의 도착점은 [completion route](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/entrypoints/openai/completion/api_router.py#L1-L78)다.
+- 프로토콜을 내부 요청으로 바꾸는 과정은 [serving conversion](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/entrypoints/openai/completion/serving.py#L211-L464)과 [preprocess](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/renderers/inputs/preprocess.py#L1-L283)에서 확인한다.
+- 비동기 수명 주기의 소유자는 [AsyncLLM](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/v1/engine/async_llm.py#L226-L1091)이다.
+- 엔진 프로세스와 맞닿는 경계는 [core client](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/v1/engine/core_client.py#L1-L659)에서 닫힌다.
 
 ### 21.8.2 scheduler로 넘기기 전의 출구 질문
 

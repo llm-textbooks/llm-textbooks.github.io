@@ -1,20 +1,25 @@
 # 22장. SGLang TokenizerManager에서 scheduler까지 요청이 건너가는 법
 
-HTTP server가 JSON을 받았다고 GPU scheduler가 곧바로 request를 아는 것은 아니다. OpenAI chat request는 message와 tool·sampling 계약을 검증하고 chat template를 거쳐 text 또는 token IDs가 된다. multimodal request라면 image/video/audio 전처리 state도 만들어진다. `TokenizerManager`는 이 결과를 IPC message로 보내고 request ID별 async state를 보유하다가 detokenizer/output 경로에서 돌아오는 batch output을 원 HTTP coroutine에 배달한다.
+> **이 장의 킥** — SGLang의 `TokenizerManager`는 이름처럼 글자를 숫자로 바꾸기만 하는 단순 변환기가 아니라, 요청마다 전용 사서함(`mailbox`)을 배정하고 프로세스 경계(`IPC`) 너머 GPU 스케줄러와 편지를 주고받으며 돌아온 묶음 출력을 원래 HTTP 코루틴에 정확히 분류해 배달하는 **중앙 우체국**이다.
+>
+> - **왜 읽는가:** GPU와 스케줄러 대기열만 봐서는 원인이 보이지 않는 CPU 템플릿·토크나이징 적체, 사서함 등록보다 IPC 전송이 앞설 때 생기는 응답 실종(`lost wakeup`), 챗 템플릿 이중 적용으로 인한 프리픽스 캐시 깨짐, 그리고 `overlap`·`P/D 분리` 모드에서의 취소 누수를 막기 위해 읽는다.
+> - **읽기 가이드:** **꼭 읽을 때** — SGLang 서버에서 요청이 스케줄러(`Req`)에 닿기 전후의 지연·빈 스트림·무한 대기(`hang`)를 디버깅하거나 4단계 대기열을 분리 계측할 때 · **건너뛰어도 될 때** — 앞단 프로세스 간 통신(IPC) 구조를 이미 파악했고 연속 배칭·토큰 예산 원리가 급하다면 26–28장으로 바로 넘어가도 좋다.
 
-이 경계를 tokenizer 호출 한 번으로 줄이면 queue와 ownership이 사라진다. tokenizer가 느려 GPU가 굶는 문제, request ID가 IPC 전에 abort되어 취소가 놓치는 race, client가 느려 stream queue가 쌓이는 문제, worker가 죽었는데 scheduler request가 남는 문제를 설명하지 못한다. 이 장은 SGLang v0.5.18 commit `71de97b264b04dcd514cf904003028aefe9775c8`의 source로 대표 text 요청을 먼저 완주한다.
+HTTP 서버가 JSON 요청을 받았다고 해서 별도 프로세스에서 도는 GPU 스케줄러가 곧바로 그 요청의 존재를 아는 것은 아니다. 우체국에 비유하면 손님이 창구에 편지(OpenAI chat 요청)를 내밀었을 때, 먼저 규격과 옵션(`messages`, `tools`, `sampling`)을 검사하고 표준 봉투 양식(`chat template`)으로 옮겨 적은 뒤 우편번호 격인 정수 토큰(`token IDs`)으로 변환해야 한다. 이미지·영상·오디오가 섞인 멀티모달 요청이라면 소포 전처리 상태도 함께 꾸려진다. 중앙 우체국 역할을 하는 `TokenizerManager`는 손님마다 고유 번호(`rid`)가 적힌 전용 사서함(`async state / mailbox`)을 먼저 열어 두고, 손질된 요청을 프로세스 간 통신(`IPC`) 우편망으로 스케줄러에 보낸 뒤, 나중에 디토크나이저(`detokenizer`) 경로에서 한 꾸러미로 돌아오는 묶음 출력을 다시 손님별 사서함에 분류해 원래 HTTP 코루틴으로 배달한다.
+
+이 두꺼운 프로세스 경계를 "토크나이저 함수 한 번 호출하는 곳"으로 납작하게 줄여 생각하면 중간 대기열(`queue`)과 소유권(`ownership`)이 시야에서 사라진다. 그러면 CPU 토크나이저가 밀려 GPU가 일감 없이 굶는 문제, 요청 번호(`rid`)가 IPC로 넘어가기 직전 취소되어 취소 명령이 허공에 증발하는 경합(`race`), 느린 클라이언트 하나 때문에 출력 사서함이 넘치는 문제, 워커가 죽었는데 스케줄러 요청만 고아처럼 남는 장애를 설명할 수 없다. 이 장은 SGLang `v1.0.1`, commit `48602b700b00aab999a28a1925c8012bec4c604a` 소스를 기준으로 대표 텍스트 요청(`R17`) 하나의 왕복 여정을 끝까지 완주한다.
 
 ## 22.1 HTTP ingress에서 R17의 첫 identity를 만든다
 
 사용자가 `/v1/chat/completions`에 messages와 stream=true를 보낸다. FastAPI route는 protocol object로 validation한 뒤 OpenAI serving handler에 넘긴다. handler는 model name, chat template, tools/response format와 sampling fields를 SGLang `GenerateReqInput`으로 적응시킨다. 이 객체가 아직 scheduler `Req`는 아니다.
 
-HTTP 경로를 읽을 때는 [chat endpoint](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/entrypoints/http_server.py#L1700-L1740)를 첫 기준점으로 삼는다. 가공하지 않은 생성 요청의 입구는 [generate_request](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/entrypoints/http_server.py#L894-L935)다.
+HTTP 경로를 읽을 때는 [chat endpoint](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/entrypoints/http_server.py#L1954-L1994)를 첫 기준점으로 삼는다. 가공하지 않은 생성 요청의 입구는 [generate_request](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/entrypoints/http_server.py#L1002-L1062)다.
 
-그다음 프로토콜의 [ChatCompletionRequest](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/entrypoints/openai/protocol.py#L758-L930)와 서빙 핸들러를 함께 읽는다. 그래야 외부 필드가 내부 요청으로 바뀌는 지점을 놓치지 않는다.
+그다음 프로토콜의 [ChatCompletionRequest](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/entrypoints/openai/protocol.py#L1006-L1237)와 서빙 핸들러를 함께 읽는다. 그래야 외부 필드가 내부 요청으로 바뀌는 지점을 놓치지 않는다.
 
 request identity ledger에는 HTTP trace ID, OpenAI response ID, SGLang rid, batch index와 incarnation을 둔다. 한 API request가 n generations로 여러 rid를 만들 수 있다. client retry는 같은 payload여도 새 logical request다. rid가 할당되기 전 disconnect가 오면 무엇을 abort할지 애매하다.
 
-non-stream은 generator를 끝까지 소비해 JSON 하나를 만들고 stream은 각 output을 SSE chunk로 바꾼다. 첫 byte 뒤 error는 HTTP status를 바꾸기 어렵다. route가 background abort task를 붙이는 [response construction](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/entrypoints/http_server.py#L894-L935)을 읽을 때 generator cleanup까지 본다.
+non-stream은 generator를 끝까지 소비해 JSON 하나를 만들고 stream은 각 output을 SSE chunk로 바꾼다. 첫 byte 뒤 error는 HTTP status를 바꾸기 어렵다. route가 background abort task를 붙이는 [response construction](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/entrypoints/http_server.py#L1002-L1062)을 읽을 때 generator cleanup까지 본다.
 
 ### 사건으로 first divergence를 찾는 순서
 
@@ -54,13 +59,13 @@ clock source와 unit이 process마다 다른지 확인한다. wall clock skew가
 
 ## 22.2 messages와 token IDs의 identity를 고정한다
 
-`TokenizerManager`는 tokenizer object만 감싼 class가 아니다. scheduler socket, detokenizer receive loop, request state mapping, multimodal receiver, metrics와 abort control을 구성한다. [TokenizerManager initialization](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/managers/tokenizer_manager.py#L386-L620)에서 owner를 찾는다.
+`TokenizerManager`는 tokenizer object만 감싼 class가 아니다. scheduler socket, detokenizer receive loop, request state mapping, multimodal receiver, metrics와 abort control을 구성한다. [TokenizerManager initialization](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/managers/tokenizer_manager.py#L726-L1139)에서 owner를 찾는다.
 
-대표 request는 [generate_request](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/managers/tokenizer_manager.py#L765-L890)로 들어온다. handle loop를 보장하고 input을 tokenize/normalize하며 request state를 등록하고 IPC로 보낸 뒤 output을 기다리거나 yield한다. await 지점마다 owner가 바뀐다.
+대표 request는 [generate_request](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/managers/tokenizer_manager.py#L1327-L1510)로 들어온다. handle loop를 보장하고 input을 tokenize/normalize하며 request state를 등록하고 IPC로 보낸 뒤 output을 기다리거나 yield한다. await 지점마다 owner가 바뀐다.
 
 rid별 state/queue/event는 handle loop가 받은 batch output을 원 coroutine에 전달하는 mailbox다. 단일 receive loop가 batch를 rid별로 demultiplex한다. state는 rid, output event/queue, finished, accumulation과 created/dispatch timestamps를 가진다. IPC send 전에 등록해야 빠른 output을 놓치지 않고, 등록 뒤 send failure면 orphan을 cleanup해야 한다.
 
-text가 들어오면 tokenizer와 context validation이 필요하다. input IDs를 직접 받으면 tokenization은 생략할 수 있지만 vocab range와 special token semantics 책임이 caller 쪽으로 이동한다. [GenerateReqInput](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/managers/io_struct.py#L160-L360)과 [TokenizedGenerateReqInput](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/managers/io_struct.py#L941-L1054)의 field 차이를 읽는다.
+text가 들어오면 tokenizer와 context validation이 필요하다. input IDs를 직접 받으면 tokenization은 생략할 수 있지만 vocab range와 special token semantics 책임이 caller 쪽으로 이동한다. [GenerateReqInput](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/managers/io_struct.py#L232-L489)과 [TokenizedGenerateReqInput](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/managers/io_struct.py#L1276-L1423)의 field 차이를 읽는다.
 
 ### template를 두 번 적용하는 사건
 
@@ -134,7 +139,7 @@ template override는 cache identity와 semantic deployment identity를 바꾼다
 
 OpenAI messages는 chat template가 문자열 또는 token IDs로 compile한다. system/user/assistant/tool role, generation prompt와 special token semantics는 7·8장이 소유한다. 여기서는 serving handler가 template를 적용했는지와 manager가 언제 tokenization하는지 본다.
 
-batch/text tokenize는 [_tokenize_texts](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/managers/tokenizer_manager.py#L891-L994), 단일 request는 [_tokenize_one_request](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/managers/tokenizer_manager.py#L995-L1180)에서 추적한다. rendered bytes digest, tokenizer/template revision, token count와 bounded IDs를 evidence로 남긴다.
+batch/text tokenize는 [_tokenize_texts](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/managers/tokenizer_manager.py#L1511-L1617), 단일 request는 [_tokenize_one_request](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/managers/tokenizer_manager.py#L1619-L1932)에서 추적한다. rendered bytes digest, tokenizer/template revision, token count와 bounded IDs를 evidence로 남긴다.
 
 ```text
 messages + sampling params
@@ -146,15 +151,15 @@ messages + sampling params
 
 context length validation이 input tokens와 max new tokens, server limit을 어떻게 비교하는지 본다. truncation이 있으면 어느 쪽을 자르고 cache identity가 어떻게 변하는지 말한다. option accepted와 실제 IDs 변경을 분리한다.
 
-`TokenizedGenerateReqInput`은 process boundary contract다. field를 추가하면 producer/consumer와 batch wrapper를 함께 바꿔야 한다. tokenized object 생성/send는 [construction path](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/managers/tokenizer_manager.py#L1330-L1660), batch wrapper는 [BatchTokenizedGenerateReqInput](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/managers/io_struct.py#L1055-L1070)에서 본다.
+`TokenizedGenerateReqInput`은 process boundary contract다. field를 추가하면 producer/consumer와 batch wrapper를 함께 바꿔야 한다. tokenized object 생성/send는 [construction path](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/managers/tokenizer_manager.py#L2504-L2834), batch wrapper는 [BatchTokenizedGenerateReqInput](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/managers/io_struct.py#L1426-L1438)에서 본다.
 
 IPC send 완료는 scheduler admission이 아니다. socket enqueue, peer receive, Req 생성, waiting queue admission은 다른 event다. API received, tokenization done, IPC sent, scheduler received, admitted timestamp를 나눈다.
 
 ### mailbox를 send 전에 등록하는 이유를 race로 본다
 
-manager가 IPC send를 먼저 하고 state mapping을 나중에 등록한다고 가정하자. 아주 짧은 cached request가 scheduler와 detokenizer를 빠르게 지나 handle loop에 돌아온다. output R17을 받았지만 mapping에 R17이 없어 unknown으로 버린다. 이후 state가 등록되고 HTTP coroutine은 영원히 기다린다.
+왜 우체국(`TokenizerManager`)은 편지를 발송(`IPC send`)하기 전에 반드시 손님 사서함(`state mapping`)부터 먼저 열어 두어야 할까? 순서를 거꾸로 해 발송부터 먼저 하고 사서함은 그다음 줄에서 등록한다고 가정해 보자. 프리픽스 캐시에 적중한 아주 짧은 요청이 스케줄러와 디토크나이저를 번개처럼 통과해 결과 수신 루프(`handle_loop`)로 먼저 돌아와 버린다. 수신 루프는 `R17` 답장을 받아 들었지만 아직 사서함 명부에 `R17`이 없으니 "주인 없는 편지(`unknown rid`)"라며 버린다. 한 박자 늦게 사서함이 등록되지만 이미 버려진 답장은 다시 오지 않고, HTTP 코루틴은 빈 사서함 앞에서 영원히 기다리게(`lost wakeup`) 된다.
 
-반대 순서로 state를 먼저 등록하면 이 lost wakeup을 피한다. 대신 IPC serialization/send가 실패할 때 mapping을 제거하고 waiting coroutine에 exception을 전달해야 한다. state 등록 성공을 request dispatch 성공으로 metric에 세면 orphan이 생긴다.
+반대 순서로 사서함을 먼저 등록해 두면 이 응답 실종 사고를 원천 차단할 수 있다. 대신 사서함을 열어 둔 직후 IPC 직렬화나 소켓 전송 단계에서 예외가 터지면, 방금 만든 빈 사서함을 명부에서 즉시 지우고 기다리던 코루틴에 오류를 알려 주어야 고아 상태(`orphan`)가 남지 않는다. 사서함 등록 성공만으로 "스케줄러 발송 성공" 지표를 올리지 않는 이유도 바로 여기에 있다.
 
 registration, send begin/end, send failure cleanup을 transaction처럼 본다. 실제 DB transaction은 아니지만 invariant는 output producer가 가능해지기 전에 consumer mailbox가 존재하는 것이다. failure path는 mailbox를 terminal error로 완료하고 mapping을 pop한다.
 
@@ -178,7 +183,7 @@ child A는 끝났고 B는 running, C는 waiting일 때 client disconnect가 오�
 
 ### queue를 세 곳으로 나눈다
 
-첫째 API/tokenizer work queue다. CPU workers가 template/tokenization/multimodal preprocess를 기다린다. 둘째 IPC/socket queue다. tokenized messages가 scheduler receiver를 기다린다. 셋째 scheduler waiting queue다. Req가 token/KV budget과 policy를 기다린다. 모두 TTFT를 늘리지만 owner와 해결책이 다르다.
+"대기열이 밀려 첫 토큰(`TTFT`)이 늦다"는 말은 너무 뭉뚱그려진 진단이다. 요청이 건너가는 길목에는 주인과 해법이 전혀 다른 세 개의 입장 줄과 한 개의 퇴장 줄이 따로 존재한다. 첫째는 **API·토크나이저 작업 줄**로, CPU 워커들이 템플릿 렌더링·토크나이징·멀티모달 전처리를 기다리는 곳이다. 둘째는 **IPC·소켓 우편 줄**로, 토큰화가 끝난 메시지가 스케줄러 수신기(`SchedulerRequestReceiver`)가 읽어 가기를 기다리는 통로다. 셋째는 **스케줄러 대기 줄(`waiting queue`)**로, `Req` 객체가 GPU 토큰 예산과 KV 캐시 빈자리를 기다리는 곳이다. 셋 다 `TTFT`를 늘리지만 병목의 주인이 완전히 다르다.
 
 tokenizer queue가 크면 CPU parallelism, tokenizer implementation, long input distribution을 본다. IPC queue가 크면 receiver throughput, serialization, control message와 backpressure를 본다. scheduler queue가 크면 GPU capacity와 scheduling/admission을 본다. queue length만 비교하지 않고 arrival/service rate와 age를 본다.
 
@@ -253,9 +258,9 @@ batch message에서 item 하나 serialization failure가 전체 batch를 막는�
 
 
 
-[SchedulerRequestReceiver](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/managers/scheduler_components/request_receiver.py#L49-L298)는 tokenized generate/batch/control message의 ingress owner다. scheduler [message dispatch](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/managers/scheduler.py#L1510-L1560)가 handler를 고른다.
+[SchedulerRequestReceiver](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/managers/scheduler_components/request_receiver.py#L93-L399)는 tokenized generate/batch/control message의 ingress owner다. scheduler [message dispatch](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/managers/scheduler.py#L2210-L2244)가 handler를 고른다.
 
-[handle_generate_request](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/managers/scheduler.py#L2370-L2510)는 message를 scheduler [Req](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/managers/schedule_batch.py#L803-L980)로 만든다. origin IDs, output IDs, sampling state, cache/prefix와 finish/scheduling metadata가 실행 수명을 얻는다.
+[handle_generate_request](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/managers/scheduler.py#L3871-L4011)는 message를 scheduler [Req](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/managers/req.py#L315-L515)로 만든다. origin IDs, output IDs, sampling state, cache/prefix와 finish/scheduling metadata가 실행 수명을 얻는다.
 
 Req 생성은 admission이 아니다. waiting queue에서 policy와 memory를 기다린다. tokenizer latency와 scheduler queue latency를 합쳐 TTFT로만 보면 ingress 병목을 못 찾는다. request receiver backlog, IPC high-water mark와 producer backpressure를 본다.
 
@@ -279,13 +284,13 @@ control endpoint authorization과 audit도 필요하다. abort-all/pause-all이 
 
 ## 22.5 output loop가 원 HTTP stream을 복원한다
 
-scheduler/runner output은 detokenizer를 거쳐 문자열 delta 또는 token batch로 manager에 온다. [handle_loop](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/managers/tokenizer_manager.py#L2174-L2215)는 receive socket을 읽고 output type을 dispatch한다.
+scheduler/runner output은 detokenizer를 거쳐 문자열 delta 또는 token batch로 manager에 온다. [handle_loop](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/managers/tokenizer_manager.py#L3900-L3941)는 receive socket을 읽고 output type을 dispatch한다.
 
-[_handle_batch_output](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/managers/tokenizer_manager.py#L2216-L2510)은 batch rids를 순회해 state를 찾고 delta text/IDs, finish reason, usage, logprobs와 timing을 조립한다. 한 batch output이 여러 HTTP generators로 갈라진다.
+[_handle_batch_output](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/managers/tokenizer_manager.py#L3942-L4287)은 batch rids를 순회해 state를 찾고 delta text/IDs, finish reason, usage, logprobs와 timing을 조립한다. 한 batch output이 여러 HTTP generators로 갈라진다.
 
-output이 cumulative text인지 delta인지 확인한다. previous length를 state에 저장해 delta를 자를 수 있고 UTF-8/token decode boundary 때문에 token 하나가 즉시 text를 만들지 않을 수 있다. OpenAI layer는 manager output을 SSE로 변환한다. [completion streaming](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/entrypoints/openai/serving_completions.py#L180-L380)을 manager output과 연결한다.
+output이 cumulative text인지 delta인지 확인한다. previous length를 state에 저장해 delta를 자를 수 있고 UTF-8/token decode boundary 때문에 token 하나가 즉시 text를 만들지 않을 수 있다. OpenAI layer는 manager output을 SSE로 변환한다. [completion streaming](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/entrypoints/openai/serving_completions.py#L188-L393)을 manager output과 연결한다.
 
-handle loop는 한 느린 client의 socket write를 직접 기다리면 안 된다. rid mailbox로 dispatch하고 consumer가 따로 send해야 head-of-line blocking을 피한다. queue가 unbounded면 slow client memory가 늘고 bounded이면 backpressure/coalescing/abort policy가 필요하다. gRPC의 [chunk backpressure](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/entrypoints/grpc_bridge.py#L100-L160)는 이 문제를 드러낸다.
+handle loop는 한 느린 client의 socket write를 직접 기다리면 안 된다. rid mailbox로 dispatch하고 consumer가 따로 send해야 head-of-line blocking을 피한다. queue가 unbounded면 slow client memory가 늘고 bounded이면 backpressure/coalescing/abort policy가 필요하다. SGLang `v1.0.1`에서 옛 파이썬 `grpc_bridge.py`를 대체한 네이티브 Rust 서버 크레이트(`rust/sglang-server`)의 [`RuntimeHandle::submit_with_generation` 역압력 경로](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/rust/sglang-server/src/api_server/handlers/handle.rs#L399-L468)는 `rid`별 유한 `mpsc::channel` 사서함과 `TokenizerManager` 수신함 역압력으로 이 문제를 선명히 드러낸다.
 
 ### output demux가 빠르게 다음 receive로 돌아가야 하는 이유
 
@@ -377,7 +382,7 @@ disconnect를 queue full 직전/후에 주어 abort와 mailbox cleanup race를 �
 
 client는 rid 할당 전, state 등록 후 send 전, IPC 뒤 admission 전, running 중 어느 때든 끊길 수 있다. abort를 한 번 enqueue하고 끝내면 dispatch 뒤 생긴 Req가 살아남을 수 있다. 정상 finish 뒤 stale abort가 같은 numeric rid의 새 incarnation을 죽여서도 안 된다.
 
-[abort_request](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/managers/tokenizer_manager.py#L1991-L2045), [create_abort_task](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/managers/tokenizer_manager.py#L2160-L2174), IPC [AbortReq](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/managers/io_struct.py#L2005-L2018)을 하나의 handshake로 읽는다.
+[abort_request](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/managers/tokenizer_manager.py#L3654-L3708), [create_abort_task](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/managers/tokenizer_manager.py#L3887-L3898), IPC [AbortReq](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/managers/io_struct.py#L2725-L2738)을 하나의 handshake로 읽는다.
 
 state는 cancel requested, abort enqueued, scheduler removed/finished, output mailbox cleaned로 나눈다. abort API return은 enqueue만 의미할 수 있다. running batch가 token을 더 실행할 수 있고 client delivery가 끝난 뒤 compute가 남을 수 있다.
 
@@ -451,16 +456,16 @@ source evidence는 abort task timing, rid assignment, worker result receive와 s
 
 긴 text, tool schema와 template 처리는 CPU queue를 만든다. GPU utilization과 scheduler waiting이 낮은데 TTFT가 높다면 API accepted→tokenization done 구간과 worker backlog를 본다. malformed Unicode/worker exception에서 IPC가 보내졌는지, pending state가 정리되고 client error가 반환되는지 확인한다.
 
-multimodal은 image/video/audio fetch/decode/resize, placeholder와 grid state를 만든다. manager의 [multimodal receive path](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/managers/tokenizer_manager.py#L1040-L1110)를 tokenized message와 잇는다. text IDs가 같아도 grid/mRoPE metadata가 다르면 output이 갈린다.
+multimodal은 image/video/audio fetch/decode/resize, placeholder와 grid state를 만든다. manager의 [multimodal receive path](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/managers/tokenizer_manager.py#L1697-L1791)를 tokenized message와 잇는다. text IDs가 같아도 grid/mRoPE metadata가 다르면 output이 갈린다.
 
 worker timeout을 API가 retry하면 첫 worker가 늦게 완료해 duplicate IPC message를 보낼 수 있다. tokenization은 pure해 보여도 dispatch side effect와 결합되면 attempt/incarnation이 필요하다. restart가 완료되어도 old futures가 자동 완료되지는 않는다.
 
 
-overlap scheduling은 CPU가 다음 batch를 준비하는 동안 GPU가 현재 batch를 실행한다. tokenized request→Req 의미는 유지되지만 buffer lifetime과 abort 위치가 늘어난다. future batch와 current running batch 양쪽에서 rid를 찾는다.
+overlap scheduling은 GPU가 현재 판(`batch s`)을 계산하는 동안 CPU가 한발 앞서 다음 판(`batch s+1`)의 입력과 메타데이터를 미리 조립해 두는 파이프라인 기법이다. 토큰화된 요청이 `Req`가 되는 의미 자체는 같지만, 준비된 버퍼의 수명과 취소(`abort`)가 찾아가야 할 장소가 두 군데로 늘어난다. 지금 실행 중인 배치와 미리 차려 둔 다음 배치(`future batch`) 양쪽에서 모두 `rid`를 찾아 정리해야 유령 실행이 생기지 않는다.
 
-P/D 분리는 prefill/decode stage identity와 KV transfer handle를 추가한다. HTTP mailbox는 하나지만 request는 prefill scheduler와 decode scheduler를 건넌다. rid, logical position과 transfer state가 이어져야 한다. 자세한 transfer는 60~65장이 맡는다.
+P/D 분리는 prefill/decode stage identity와 KV transfer handle를 추가한다. HTTP mailbox는 하나지만 request는 prefill scheduler와 decode scheduler를 건넌다. rid, logical position과 transfer state가 이어져야 한다. 자세한 transfer는 60–65장이 맡는다.
 
-speculative는 proposed/verified/accepted metrics와 여러 accepted token delta를 output에 넣는다. manager의 [spec metrics](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/managers/tokenizer_manager.py#L2760-L2805)를 client-committed token과 나눈다. rejected token은 emit하지 않는다.
+speculative는 proposed/verified/accepted metrics와 여러 accepted token delta를 output에 넣는다. manager의 [spec metrics](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/managers/tokenizer_manager.py#L4628-L4661)를 client-committed token과 나눈다. rejected token은 emit하지 않는다.
 
 특수 mode부터 설명하지 않는 이유는 모든 mode의 공통 invariant가 rid, tokenized input, IPC ownership, scheduler admission, output demux와 abort cleanup이기 때문이다. 특수 mode는 handoff를 더할 뿐 기준 수명을 없애지 않는다.
 
@@ -478,7 +483,7 @@ prefill scheduler가 token IDs와 positions로 KV를 만들고 transfer handle�
 
 TokenizerManager mailbox는 prefill progress를 client에 직접 emit하지 않을 수 있고 decode output만 받는다. prefill failure, transfer failure와 decode failure를 같은 rid 아래 다른 stage로 기록한다. abort는 두 stages와 transfer manager에 전파된다.
 
-prefill 완료 뒤 decode admission 전에 disconnect가 오면 transferred KV가 orphan될 수 있다. ownership handoff와 abort acknowledgement를 state machine으로 둔다. 60~65장에서 네트워크/transfer를 확대하되 ingress correlation을 유지한다.
+prefill 완료 뒤 decode admission 전에 disconnect가 오면 transferred KV가 orphan될 수 있다. ownership handoff와 abort acknowledgement를 state machine으로 둔다. 60–65장에서 네트워크/transfer를 확대하되 ingress correlation을 유지한다.
 
 ### speculative output에서 accepted count를 지킨다
 
@@ -542,17 +547,17 @@ manager로 보인다.
 
 **최종 source 지도와 다음 장 handoff**
 
-입구는 HTTP [generate route](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/entrypoints/http_server.py#L894-L935)와 OpenAI [chat route](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/entrypoints/http_server.py#L1700-L1740)다.
+입구는 HTTP [generate route](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/entrypoints/http_server.py#L1002-L1062)와 OpenAI [chat route](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/entrypoints/http_server.py#L1954-L1994)다.
 
-요청 수명 주기의 소유자는 TokenizerManager다. [generate](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/managers/tokenizer_manager.py#L765-L890)와 [tokenize](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/managers/tokenizer_manager.py#L891-L1180)를 이어 읽으면 소유권의 범위가 드러난다.
+요청 수명 주기의 소유자는 TokenizerManager다. [generate](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/managers/tokenizer_manager.py#L1327-L1510)와 [tokenize](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/managers/tokenizer_manager.py#L1511-L1932)를 이어 읽으면 소유권의 범위가 드러난다.
 
-프로세스 경계는 [tokenized message construction](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/managers/tokenizer_manager.py#L1330-L1660)과 스케줄러의 [request receiver](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/managers/scheduler_components/request_receiver.py#L49-L298) 사이에 있다.
+프로세스 경계는 [tokenized message construction](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/managers/tokenizer_manager.py#L2504-L2834)과 스케줄러의 [request receiver](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/managers/scheduler_components/request_receiver.py#L93-L399) 사이에 있다.
 
-실행 상태는 [handle_generate_request](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/managers/scheduler.py#L2370-L2510)와 `Req`에서 시작한다.
+실행 상태는 [handle_generate_request](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/managers/scheduler.py#L3871-L4011)와 `Req`에서 시작한다.
 
-결과의 귀환은 매니저 [handle loop](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/managers/tokenizer_manager.py#L2174-L2215)와 [batch output demux](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/managers/tokenizer_manager.py#L2216-L2510)를 따라간다.
+결과의 귀환은 매니저 [handle loop](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/managers/tokenizer_manager.py#L3900-L3941)와 [batch output demux](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/managers/tokenizer_manager.py#L3942-L4287)를 따라간다.
 
-취소 경로는 [abort_request](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/managers/tokenizer_manager.py#L1991-L2045)와 `AbortReq`를 연결해 읽는다.
+취소 경로는 [abort_request](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/managers/tokenizer_manager.py#L3654-L3708)와 `AbortReq`를 연결해 읽는다.
 
 다음 scheduler 장은 여기서 확정된 Req를 받는다. 그 장에서는 waiting/running, token budget, prefix/KV memory와 preemption을 본다. 이 장은 scheduler policy를 미리 설명하지 않고 정확히 어떤 input/state/timestamp가 ingress에서 넘어왔는지 보장한다.
 
@@ -630,7 +635,7 @@ multimodal은 raw media가 아니라 placeholder/grid/processor state가 어디�
 
 failure 설명은 tokenizer exception, IPC send/receive, scheduler reject, output loop, slow client와 disconnect race를 서로 구분해야 한다. 모든 현상을 TTFT 또는 abort 하나로 합치면 미완성이다. source line과 관측 field가 같은 handoff를 가리켜야 한다.
 
-마지막으로 no-runtime 범위를 정직하게 남긴다. 이 장은 v0.5.18 source에서 가능한 path와 invariants를 고정했으며 특정 deployment가 어떤 worker/overlap/P-D branch를 실제 선택했는지는 effective config와 runtime evidence가 필요하다. 측정값을 꾸며내지 않고 test와 trace 계약을 제공한다.
+마지막으로 no-runtime 범위를 정직하게 남긴다. 이 장은 v1.0.1 source에서 가능한 path와 invariants를 고정했으며 특정 deployment가 어떤 worker/overlap/P-D branch를 실제 선택했는지는 effective config와 runtime evidence가 필요하다. 측정값을 꾸며내지 않고 test와 trace 계약을 제공한다.
 
 이 판정을 통과하면 독자는 다음 scheduler 장에서 Req가 어디서 왔는지 되묻지 않아도 된다. exact IDs, rid/incarnation, sampling/multimodal state와 API timestamps를 입구 증거로 받아 GPU scheduling과 KV ownership을 파고들 수 있다.
 

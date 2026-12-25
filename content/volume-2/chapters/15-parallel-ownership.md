@@ -1,6 +1,11 @@
 # 15장. 병렬화의 소유권 지도
 
-여러 GPU를 쓰는 순간 “모델이 GPU에 있다”는 문장은 쓸모를 잃는다. 어느 모델이냐고 묻기 전에 **무슨 상태가, 어느 시간 구간에, 어느 rank의 어떤 storage에 있는가**를 물어야 한다. 같은 weight라도 forward 직전에는 FSDP rank들이 모아 만든 full parameter이고, optimizer step 직후에는 다시 흩어진 shard다. 같은 activation도 pipeline stage의 출력인 동안에는 다음 stage로 보내야 할 메시지이고, backward가 시작되면 반대 방향으로 gradient를 돌려받기 위한 autograd 경계다.
+> **이 장의 킥** — GPU가 여러 대로 늘어나는 순간 “모델이 GPU에 올라가 있다”는 말은 의미를 잃는다. FSDP·ZeRO·TP·PP·EP·CP라는 복잡한 약어들은 별개의 마법이 아니라, **‘어떤 상태 조각을 어느 시간 구간에 어느 GPU(rank)가 소유하고 언제 합치는가’**를 적은 한 장의 등기부등본으로 깔끔하게 통일된다.
+>
+> - **왜 읽는가:** 분산 학습에서 터지는 메모리 부족(OOM), 무한 대기(hang), 단일 GPU 대비 조용한 손실 왜곡은 거의 항상 텐서 조각의 주인과 합산 분모를 잘못 맞춘 데서 비롯된다.
+> - **읽기 가이드:** **꼭 읽을 때** — 단일 GPU 코드를 멀티 GPU(DDP·FSDP·TP·MoE EP)로 확장하거나 병렬화 옵션을 바꾼 뒤 수치가 달라졌을 때 정독한다. · **건너뛰어도 될 때** — 단일 GPU에서 작은 어댑터 학습만 다룬다면 18장(SFT·LoRA)으로 바로 넘어가도 좋다.
+
+여러 대의 GPU를 묶어 쓰는 순간 “모델이 GPU 메모리에 있다”는 문장은 더 이상 쓸모가 없다. 어떤 모델이냐고 묻기 전에 **무슨 상태가, 어느 시간 구간에, 어느 번호의 GPU(rank) 속 어떤 저장 공간에 놓여 있는가**를 먼저 물어야 한다. 똑같은 가중치 행렬이라도 순전파 계산 직전에는 여러 FSDP GPU들이 조각을 모아 잠시 완성한 전체 행렬이었다가, 옵티마이저 스텝이 끝나자마자 다시 잘게 흩어진 조각(shard)으로 돌아간다. 똑같은 중간 활성화(activation) 텐서도 파이프라인 병렬화(PP)의 스테이지 경계에서는 옆 GPU로 건네주어야 할 택배 상자이고, 역전파가 시작되면 반대 방향으로 기울기를 돌려받기 위한 미분 이음매가 된다.
 
 이 장은 DP·FSDP·ZeRO·TP·PP·EP·CP를 서로 경쟁하는 제품 이름처럼 비교하지 않는다. 11–14장의 `ParameterGroupManifest`에 공간축의 owner와 시간축의 lifetime을 더한 뒤, 각 방식이 그 원장을 어떻게 바꾸는지 추적한다. 독자가 끝까지 붙잡을 질문은 다음 네 가지다.
 
@@ -54,11 +59,11 @@ sample shard
 
 ### persistent owner와 transient full tensor를 분리한다
 
-DDP에서는 각 data-parallel rank가 같은 parameter와 optimizer state의 replica를 갖고 서로 다른 sample shard를 처리한다. forward 동안 owner는 달라지지 않는다. backward에서 처음 만들어지는 것은 global gradient가 아니라 rank `r`의 local contribution `g_r`다. autograd hook은 이 contribution이 들어 있는 bucket이 ready가 되는 순간 all-reduce를 예약하고, reducer의 평균 convention을 거친 뒤에야 모든 replica가 같은 update용 gradient를 갖는다.
+체인점 식당에 비유하면 **DDP(Distributed Data Parallel)**는 모든 지점(data-parallel rank)이 두꺼운 전체 레시피북(가중치)과 메모장(옵티마이저 상태) 사본을 똑같이 한 권씩 통째로 들고, 서로 다른 손님 주문(데이터 조각)만 나누어 요리하는 방식이다. 순전파 동안에는 누구의 소유권도 바뀌지 않는다. 역전파가 시작될 때 각 지점에서 처음 만들어지는 기울기는 전체 평균이 아니라 그 지점 손님에게서만 나온 지역 의견(`g_r`)이다. 자동 미분 훅(hook)이 이 의견들을 양동이(bucket) 단위로 모으다가 양동이가 가득 차는 즉시 전 지점 합산 통신(`all-reduce`)을 예약하고, 약속된 평균 규칙을 거친 뒤에야 모든 지점이 똑같은 업데이트용 기울기를 손에 쥔다.
 
 따라서 DDP의 핵심 상태 전이는 `local gradient contribution -> bucket view -> reduced replica gradient`다. `no_sync()`는 앞 microbatch에서 이 전이를 미루어 `.grad`에 local contribution을 누적한다. gradient를 없애는 옵션도, 마지막 microbatch만 학습하는 옵션도 아니다. 마지막 동기화 backward가 이전 contribution까지 포함했는지 one-step reference로 확인해야 한다.
 
-FSDP full shard에서는 step 사이의 정상 상태가 parameter·gradient·optimizer state shard다. 연산 직전 all-gather가 잠시 full parameter를 만들고, 그 full storage를 쓰는 layer 연산이 끝나면 reshard 정책에 따라 해제하거나 backward까지 보존한다. backward에서 생긴 full-shaped gradient contribution은 reduce-scatter를 지나서야 optimizer owner가 소비할 local shard가 된다.
+반면 **FSDP(Fully Sharded Data Parallel)** 전체 샤딩 모드에서는 평소 스텝 사이의 기본 상태가 백과사전을 몇십 페이지씩 찢어 나눠 가진 **조각(shard)**이다. 가중치도, 기울기도, 옵티마이저 모멘트도 각자 자기 몫의 조각만 들고 있다가, 해당 층을 계산하기 바로 직전에만 전원이 조각을 모아(`all-gather`) 잠시 온전한 전체 가중치 책을 펼친다. 그 층의 계산이 끝나면 메모리 정책에 따라 즉시 책을 도로 치우거나(reshard) 역전파 때까지 잠시 남겨 둔다. 역전파에서 만들어진 전체 모양의 기울기 역시 합치면서 동시에 자기 몫만 챙겨 가는 통신(`reduce-scatter`)을 거친 뒤에야 비로소 각 구역 주인이 옵티마이저에 넣을 지역 조각이 된다.
 
 그러므로 `FULL_SHARD`, hybrid shard, mixed precision, CPU offload는 단순 메모리 옵션이 아니다. replica group, shard owner, device 이동 경로, full storage의 수명을 바꾼다. `use_orig_params`는 optimizer와 사용자에게 보이는 parameter view 및 group 구성 가능성을 바꾼다.
 
@@ -76,9 +81,9 @@ DDP bucket 크기는 parameter owner가 아니라 gradient의 **ready granularit
 
 ### TP group을 행렬의 입력·출력 shard 의미로 정의한다
 
-column-parallel linear는 weight `W[Hout,Hin]`의 `Hout`을 나눈다. 입력 `X[B,T,Hin]`이 복제돼 있다면 rank `i`는 `W_i[Hout/Tp,Hin]`으로 `Y_i[B,T,Hout/Tp]`를 만든다. 이 `Y_i`는 불완전한 값이 아니라 output-feature 구간의 완전한 owner다. 다음 row-parallel layer가 같은 partition을 소비하면 gather 없이 이어갈 수 있다.
+**텐서 병렬화(TP)**는 큰 행렬 곱셈 하나를 세로로 자를지 가로로 자를지에 따라 결과물의 정체가 완전히 달라진다. 먼저 출력 칸을 세로로 나누는 **열 병렬 선형층(column-parallel linear)**은 가중치 `W[Hout,Hin]`의 출력 축 `Hout`을 쪼갠다. 입력 `X[B,T,Hin]`을 모든 TP GPU가 똑같이 들고 있다면, `i`번 GPU는 자기 조각 `W_i[Hout/Tp,Hin]`만 곱해 출력의 `i`번째 구역 `Y_i[B,T,Hout/Tp]`를 완성한다. 이 `Y_i`는 덜 계산된 미완성 숫자가 아니라 해당 출력 채널 구간의 **완전한 최종값**이다. 따라서 바로 다음에 이어지는 행 병렬 층이 똑같은 구역 분할로 입력을 받는다면 굳이 중간에 통신으로 합칠 필요 없이 곧장 넘겨줄 수 있다.
 
-row-parallel linear는 입력 feature와 weight의 `Hin`을 나눈다. 각 rank의 matmul 결과 `Z_i[B,T,Hout]`는 output 전체 shape를 갖지만 **partial sum**일 뿐이다. all-reduce 뒤에는 복제된 complete output이 되고, reduce-scatter 뒤에는 다른 축으로 나눈 complete shard가 된다. shape가 같다는 이유로 collective 전 `Z_i`를 완성된 activation처럼 읽으면 수치가 조용히 틀린다. autograd에서도 forward의 gather/reduce가 backward에서 어떤 split/reduce로 대응되는지 custom function이나 framework symbol까지 따라간다.
+반대로 입력 칸을 가로로 나누는 **행 병렬 선형층(row-parallel linear)**은 입력 특징과 가중치의 입력 축 `Hin`을 쪼갠다. 각 GPU가 자기 몫의 입력 조각과 가중치 조각을 곱해 만든 `Z_i[B,T,Hout]`는 겉보기 텐서 모양이 최종 출력 전체(`[B,T,Hout]`)와 똑같지만, 사실은 전체 내적 합계 중 자기 담당 구간만 더한 **미완성 부분합(partial sum)**일 뿐이다! 전원의 부분합을 모두 더하는 `all-reduce`를 거쳐야 비로소 복제된 완전체 출력이 되고, `reduce-scatter`를 거치면 다른 축으로 나뉜 완성 조각이 된다. 텐서 모양이 같다는 이유만으로 합산 통신 전의 `Z_i`를 완성된 활성화처럼 읽어 버리면 에러 하나 없이 수치가 조용히 틀어진다. 역전파에서도 순전파의 모으기/합치기가 어떤 쪼개기/합치기(수반 연산, adjoint)로 짝지어지는지 커스텀 함수와 프레임워크 심벌까지 끝까지 확인해야 한다.
 
 attention head와 MLP hidden dimension이 TP 크기로 나뉘는지만 봐서는 부족하다. fused QKV의 실제 shard 축, GQA에서 Q head와 KV head의 replica/partition 규칙, bias owner, vocab-parallel cross entropy의 max·exp-sum·target-logit reduction을 함께 적는다.
 
@@ -1570,7 +1575,7 @@ test copy에서 group axis, bucket offset, PP ordinal, EP split, scheduler gener
 
 최종 certificate는 code revisions, topology/placement, tensor/event ledgers, numerical oracle, failure/recovery와 performance를 immutable child로 보존한다. next library, CUDA/NCCL, hardware 또는 parallel option change는 affected audit cells를 새로 만든다.
 
-독립 reviewer가 same artifacts로 normal update와 rank-failure recovery를 재생하고 동일 pass/fail·rollback 결론을 얻으면 병렬 소유권의 운영 봉인이 닫힌다. 이 evidence가 16~17장과 29~30장의 scheduler/checkpoint/failure recipe에 exact input으로 이어진다.
+독립 reviewer가 same artifacts로 normal update와 rank-failure recovery를 재생하고 동일 pass/fail·rollback 결론을 얻으면 병렬 소유권의 운영 봉인이 닫힌다. 이 evidence가 16–17장과 29–30장의 scheduler/checkpoint/failure recipe에 exact input으로 이어진다.
 
 **production drift와 support 유지**
 

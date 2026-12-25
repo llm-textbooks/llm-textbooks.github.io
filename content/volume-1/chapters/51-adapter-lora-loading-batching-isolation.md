@@ -1,10 +1,15 @@
 # 51장. 한 GPU에서 여러 LoRA를 안전하게 섞는 법
 
-어댑터 A와 B를 각각 단독으로 실행하면 답이 정확하다. 두 요청을 같은 서버에 순서대로 보내도 대개 정확하다. 그런데 traffic이 늘어 prefill과 decode가 한 batch에 섞이고, 방금 끝난 A의 자리에 B가 적재되는 순간부터 아주 드물게 B 요청이 A의 말투를 보인다. 서버는 오류를 내지 않는다. tensor shape도 맞고 CUDA kernel도 끝까지 실행된다. 이런 사고는 “LoRA 품질이 좋지 않다”거나 “GPU 수치 오차가 있다”는 말로 설명할 수 없다. 요청의 identity가 어딘가에서 다른 요청의 weight와 연결된 것이다.
+> **이 장의 킥** — 멀티 LoRA 서빙은 무거운 기본 지도(베이스 모델) 한 장을 공유하면서 요청마다 얇은 투명 필름(저랭크 `A`·`B` 행렬)을 GPU 슬롯에 끼워 토큰 줄마다 다른 필름을 겹쳐 읽는 기술이며, **슬롯 번호는 물리 주차칸일 뿐 어댑터의 신분증이 아니기 때문에** 슬롯 세대(generation)·토큰 매핑·프리픽스 캐시 키 중 하나라도 어긋나면 에러 한 줄 없이 남의 말투가 섞여 나온다.
+>
+> - **왜 읽는가:** 단독 테스트에서는 완벽하던 LoRA 어댑터들이 트래픽이 몰려 한 배치에 섞이거나 핫 리로드·LRU 교체가 일어나는 순간 간헐적으로 다른 고객 어댑터의 응답을 내뱉는 무언의 오염 사고를 원천 차단할 수 있다.
+> - **읽기 가이드:** **꼭 읽을 때** — 하나의 베이스 모델 위에서 다수의 테넌트별 LoRA 어댑터를 동적 적재·배칭·캐싱·언로드하는 서빙 파이프라인을 설계하거나 격리 버그를 추적할 때 · **건너뛰어도 될 때** — 어댑터 서빙을 쓰지 않고 최신 모델 아키텍처(Llama·Qwen3.5·Gemma4·MoE)의 상태 구조 차이부터 비교하고 싶다면 52장으로 바로 넘어가도 좋다.
 
-이 장은 그 연결을 처음부터 끝까지 따라간다. API에 들어온 adapter 이름은 artifact path로 해석되고, artifact는 base model과 target module에 맞는 A/B tensor로 검증된다. tensor는 TP rank별로 나뉘어 resident slot에 들어간다. scheduler는 서로 다른 adapter를 요구하는 request를 한 batch로 만들고, flattened token마다 어느 slot을 사용할지 mapping을 만든다. low-rank kernel은 mapping에 따라 delta를 계산해 base output에 더한다. 끝난 요청은 mapping과 cache reference를 놓고, adapter는 drain·evict·free 단계를 거친다.
+어댑터 A와 어댑터 B를 각각 혼자 실행해 보면 답이 아주 정확하다. 두 요청을 같은 서버에 한 번씩 차례대로 보내 봐도 대개 아무 문제가 없다. 그런데 실시간 트래픽이 불어나 프리필과 디코드 토큰들이 한 배치에 뒤섞이고, 방금 끝난 어댑터 A의 빈자리에 어댑터 B가 올라타는 순간부터 아주 드물게 B 고객의 응답에서 A 고객 전용 말투가 튀어나오기 시작한다. 서버 로그는 평온하다. 에러도 없고, 텐서 모양도 딱 맞고, CUDA 커널도 끝까지 정상 종료됐다. 이런 사고는 “LoRA 학습 품질이 나쁘다”거나 “부동소수점 오차다”라는 말로는 절대 설명되지 않는다. 요청의 신분증(identity)이 파이프라인 어딘가에서 남의 가중치 슬롯이나 남의 캐시와 잘못 이어진 것이다.
 
-중요한 질문은 “LoRA가 로드됐는가?”가 아니다. 이름, artifact hash, internal id, resident slot, token mapping, cache identity가 같은 adapter generation을 가리키는가가 질문이다. slot 번호는 주소일 뿐 정체성이 아니다. LRU가 slot 2에서 A를 내리고 B를 넣으면 같은 숫자의 의미가 달라진다. stale mapping이 여전히 2를 가리키면 shape가 완벽한 wrong answer가 만들어진다.
+멀티 LoRA 서빙을 직관적으로 그려 보면, 수십 기가바이트짜리 무거운 기본 백과사전(베이스 모델 가중치 `W`) 한 권을 책상 가운데 펼쳐 두고, 고객마다 수십 메가바이트짜리 얇은 투명 보정 필름(`ΔW = BA · scale`)만 옆 슬롯꽂이에 꽂아 둔 채 토큰 한 줄을 읽을 때마다 그 줄이 요청한 번호의 투명 필름을 잠깐 겹쳐 읽는 방식이다. 문제는 **슬롯 번호(`slot 2`)가 주차칸 번호일 뿐 그 안에 들어 있는 필름의 정체성이 아니라는 점**이다. LRU 관리자가 2번 칸에서 A 필름을 빼고 B 필름을 꽂는 순간 숫자 `2`의 의미는 완전히 바뀐다. 만약 아직 돌고 있던 이전 배치 매핑이나 CUDA Graph가 여전히 옛 2번 칸을 가리키거나, 프리픽스 캐시가 “어차피 같은 프롬프트니까”라며 A 필름을 끼고 계산했던 KV 블록을 B 요청에 그대로 내주면, 모양은 완벽하지만 내용은 남의 것인 오답이 탄생한다.
+
+이 장은 그 신분증 연결 고리를 처음부터 끝까지 빈틈없이 따라간다. API에 들어온 어댑터 별칭이 실제 파일 경로와 해시로 확정되고, TP 워커마다 조각나 GPU 상주 슬롯에 올라가며, 스케줄러가 여러 어댑터 요청을 한 배치로 묶어 토큰 줄마다 슬롯 번호표를 붙이고, 저랭크 커널이 보정값을 더해 준 뒤, 요청이 끝나면 참조를 모두 비우고(drain) 안전하게 내려가기까지의 전 과정을 작은 손계산 예제로 검증한다.
 
 여기서는 작은 Llama fixture를 사용한다. base linear weight는 고정하고 rank 2인 adapter A와 B의 값은 서로 구별되는 상수로 둔다. batch에는 A token 둘, B token 하나, base-only token 하나를 넣는다. 다음 iteration에서는 request가 끝나고 순서가 바뀌며 slot도 재사용된다. 이 fixture 하나로 load, TP slice, token permutation, kernel scatter, cache key, unload를 차례로 심사한다.
 
@@ -24,7 +29,7 @@
 
 이 단계의 실패는 GPU failure가 아니다. unknown name, forbidden tenant, revision mismatch, hash mismatch는 weight allocation 전에 거절하는 것이 좋다. 일부 worker가 이미 파일을 읽은 뒤 authorization이 실패하면 불필요한 자원 사용과 cleanup 부담이 생긴다. ingress에서 가능한 validation과 worker에서만 가능한 tensor validation을 구분한다.
 
-vLLM의 [`LoRARequest`](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/lora/request.py#L8-L71)는 name, integer id와 path를 운반하며 equality와 hash의 기준도 정의한다. 이 기준을 읽지 않고 Python object가 다르니 서로 다른 adapter라고 생각하면 안 된다. 반대로 name만 같으면 내용도 같다고 확대해서도 안 된다. 현재 class가 제공하는 identity contract와 배포 registry가 보장해야 할 content immutability는 별도다.
+vLLM의 [`LoRARequest`](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/lora/request.py#L10-L70)는 name, integer id와 path를 운반하며 equality와 hash의 기준도 정의한다. 이 기준을 읽지 않고 Python object가 다르니 서로 다른 adapter라고 생각하면 안 된다. 반대로 name만 같으면 내용도 같다고 확대해서도 안 된다. 현재 class가 제공하는 identity contract와 배포 registry가 보장해야 할 content immutability는 별도다.
 
 ### slot에는 generation이 필요하다
 
@@ -110,15 +115,15 @@ Safetensors header shape가 맞아도 content가 올바른 target를 뜻하지�
 
 ### vLLM의 load와 LRU activation 경계
 
-vLLM의 [`WorkerLoRAManager._load_adapter`](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/lora/worker_manager.py#L105-L171)는 request path를 해석하고 model-compatible LoRA object를 만드는 경계다. local file을 찾는 것, model configuration에 맞추는 것, device에 resident하게 만드는 것을 한 단어 “load”로 뭉치지 말고 branch별로 기록한다.
+vLLM의 [`WorkerLoRAManager._load_adapter`](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/lora/worker_manager.py#L106-L206)는 request path를 해석하고 model-compatible LoRA object를 만드는 경계다. local file을 찾는 것, model configuration에 맞추는 것, device에 resident하게 만드는 것을 한 단어 “load”로 뭉치지 말고 branch별로 기록한다.
 
-[`LRUCacheWorkerLoRAManager`](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/lora/worker_manager.py#L241-L319)는 요청된 adapter 집합을 적용하고 필요하면 load한 뒤 activate한다. LRU는 무엇을 내릴지 정하는 capacity policy다. running request의 reference safety는 별도 불변식이다. “가장 오래 안 썼다”는 사실만으로 아직 graph나 persistent batch가 참조하는 slot을 덮어써서는 안 된다.
+[`LRUCacheWorkerLoRAManager`](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/lora/worker_manager.py#L277-L357)는 요청된 adapter 집합을 적용하고 필요하면 load한 뒤 activate한다. LRU는 무엇을 내릴지 정하는 capacity policy다. running request의 reference safety는 별도 불변식이다. “가장 오래 안 썼다”는 사실만으로 아직 graph나 persistent batch가 참조하는 slot을 덮어써서는 안 된다.
 
 `max_loras`, host cache capacity와 rank cap은 같은 숫자가 아니다. 하나는 동시 resident 또는 active 다양성을, 하나는 재적재를 줄이는 host-side cache를, 하나는 buffer shape 상한을 결정할 수 있다. 옵션 사전으로 나열하지 않고 세 번째 adapter가 들어왔을 때 어떤 state transition이 일어나는지 source에서 확인한다.
 
 ### SGLang의 fan-out과 rollback을 읽는다
 
-SGLang의 dynamic load/unload control은 [`tokenizer_control_mixin.py`](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/managers/tokenizer_control_mixin.py#L575-L780)에서 여러 결과를 합치는 경계를 제공한다. 여기서 질문은 함수 이름이 아니라 성공 조건이다. 모든 scheduler/worker가 성공해야 전체 성공인지, partial failure에서 이미 load한 worker를 unload하는지, timeout 뒤 늦은 success가 orphan resident를 만드는지 본다.
+SGLang의 dynamic load/unload control은 [`tokenizer_control_mixin.py`](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/managers/tokenizer_control_mixin.py#L738-L897)에서 여러 결과를 합치는 경계를 제공한다. 여기서 질문은 함수 이름이 아니라 성공 조건이다. 모든 scheduler/worker가 성공해야 전체 성공인지, partial failure에서 이미 load한 worker를 unload하는지, timeout 뒤 늦은 success가 orphan resident를 만드는지 본다.
 
 Transaction log에는 operation id, adapter content identity, target worker set, rank별 prepare/commit/rollback 결과, slot allocation, 최종 registry publication을 둔다. 재시도는 이전 operation이 resolving인지 rollback 중인지 구별해야 한다. 같은 public name으로 다른 hash를 동시에 load하는 요청은 serialization하거나 새 generation으로 분리한다.
 
@@ -132,19 +137,19 @@ Batch가 request A의 prompt token 3개, request B의 decode token 1개, base re
 
 ### vLLM의 mapping과 segment metadata
 
-vLLM의 [`LoRAMapping`](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/lora/layers/utils.py#L27-L43)은 prompt mapping과 token mapping을 구분한다. Sampling에 필요한 mapping과 hidden-state token mapping이 왜 다른 길이를 가질 수 있는지 forward와 output path를 연결해 읽는다.
+vLLM의 [`LoRAMapping`](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/lora/layers/utils.py#L27-L43)은 prompt mapping과 token mapping을 구분한다. Sampling에 필요한 mapping과 hidden-state token mapping이 왜 다른 길이를 가질 수 있는지 forward와 output path를 연결해 읽는다.
 
-GPU kernel은 같은 adapter의 token을 모아 효율적으로 처리할 수 있다. [`LoRAKernelMeta.prepare_tensors`](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/lora/ops/triton_ops/lora_kernel_metadata.py#L109-L171)는 token mapping을 device buffer에 복사하고 정렬과 unique counts를 준비한다. 이 정렬은 semantic order 변경이 아니라 compute grouping이다. 결과는 inverse mapping 또는 scatter index를 통해 원 token row로 돌아와야 한다.
+GPU kernel은 같은 adapter의 token을 모아 효율적으로 처리할 수 있다. [`LoRAKernelMeta.prepare_tensors`](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/lora/ops/triton_ops/lora_kernel_metadata.py#L107-L165)는 token mapping을 device buffer에 복사하고 정렬과 unique counts를 준비한다. 이 정렬은 semantic order 변경이 아니라 compute grouping이다. 결과는 inverse mapping 또는 scatter index를 통해 원 token row로 돌아와야 한다.
 
 Kernel entry가 mapping length `M`을 assert해도 identity correctness는 증명하지 못한다. A와 B가 뒤바뀐 vector도 길이는 같다. Distinct constant fixture로 row별 delta를 비교해야 한다. mapping buffer의 logical adapter id가 resident slot index로 변환되는 시점도 기록한다.
 
 ### SGLang의 batch diversity gate와 memory pool
 
-SGLang ingress는 [`_validate_and_resolve_lora`](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/managers/tokenizer_manager.py#L3297-L3338)에서 요청 adapter를 해석하고 unique adapter 수 조건을 확인한다. 요청 batch 안의 다양성과 scheduler iteration의 active diversity는 같지 않을 수 있다. 여러 API request가 합쳐지는 뒤쪽에서 상한을 다시 지켜야 한다.
+SGLang ingress는 [`_validate_and_resolve_lora`](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/managers/tokenizer_manager.py#L5395-L5436)에서 요청 adapter를 해석하고 unique adapter 수 조건을 확인한다. 요청 batch 안의 다양성과 scheduler iteration의 active diversity는 같지 않을 수 있다. 여러 API request가 합쳐지는 뒤쪽에서 상한을 다시 지켜야 한다.
 
-Scheduler의 [`_can_schedule_lora_req`](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/managers/scheduler.py#L3453-L3495)는 현재 running adapter와 새 request의 관계를 admission에 반영한다. 용량이 찼을 때 무조건 reject하는지, 기다리게 하는지, drainer로 전환하는지가 latency와 fairness를 바꾼다. 하지만 어떤 정책이든 running token의 slot이 중간에 바뀌지 않는 불변식은 지켜야 한다.
+Scheduler의 [`_can_schedule_lora_req`](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/managers/scheduler.py#L5801-L5843)는 현재 running adapter와 새 request의 관계를 admission에 반영한다. 용량이 찼을 때 무조건 reject하는지, 기다리게 하는지, drainer로 전환하는지가 latency와 fairness를 바꾼다. 하지만 어떤 정책이든 running token의 slot이 중간에 바뀌지 않는 불변식은 지켜야 한다.
 
-[`prepare_lora_batch`](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/lora/mem_pool.py#L740-L785)는 active/pinned adapter와 buffer slot을 준비한다. Backend의 [`prepare_lora_batch`](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/lora/backend/triton_backend.py#L265-L351)는 indices, ranks와 scalings를 device batch info로 내린다. Rank와 scaling은 adapter마다 다를 수 있으므로 단일 batch-wide scalar로 축약하면 안 된다.
+[`prepare_lora_batch`](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/lora/mem_pool.py#L774-L818)는 active/pinned adapter와 buffer slot을 준비한다. Backend의 [`prepare_lora_batch`](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/lora/backend/triton_backend.py#L511-L620)는 indices, ranks와 scalings를 device batch info로 내린다. Rank와 scaling은 adapter마다 다를 수 있으므로 단일 batch-wide scalar로 축약하면 안 된다.
 
 이 절에서 request name은 실제 token row의 slot 선택으로 내려왔다. 다음 절은 그 mapping이 shrink·expand 계산과 TP shard에서 어떻게 사용되는지 본다.
 
@@ -466,27 +471,27 @@ kernel이 adapter별 rows를 sort하면 original `[0..7]`은 base0,1→A1 2,3,4�
 맞아도 inverse permutation이 틀리면 올바른 delta가 다른 request row에 더해진다.
 
 vLLM per-token metadata는 request mapping을 token segments로 확장하는 source 경계다.
-[vLLM token metadata](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/lora/ops/triton_ops/lora_kernel_metadata.py#L109-L171)
+[vLLM token metadata](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/lora/ops/triton_ops/lora_kernel_metadata.py#L107-L165)
 
 logical request identity는 request source에서, device residency와 LRU는 worker manager에서 잇는다.
-[vLLM request identity](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/lora/request.py#L8-L71)
-[vLLM worker manager](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/lora/worker_manager.py#L105-L319)
+[vLLM request identity](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/lora/request.py#L10-L70)
+[vLLM worker manager](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/lora/worker_manager.py#L106-L357)
 
 registry는 Red alias generation7→A1, generation8→A2를 소유한다. R1이 generation7에서 admission됐으면
 decode까지 A1을 쓴다. 실행 중 alias를 다시 resolve하면 prefill A1, decode A2가 섞이고 이미 만든 KV와
 identity가 달라진다. new alias generation은 new admission에만 적용한다.
 
 SGLang ingress와 distributed control도 identity resolution, worker fan-out과 rollback을 잇는다.
-[SGLang ingress](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/managers/tokenizer_manager.py#L3297-L3338)
-[SGLang load control](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/managers/tokenizer_control_mixin.py#L575-L780)
+[SGLang ingress](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/managers/tokenizer_manager.py#L5395-L5436)
+[SGLang load control](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/managers/tokenizer_control_mixin.py#L738-L897)
 
 일부 TP worker만 commit했는데 API success를 반환하거나 scheduler admission을 열면 rank별 delta가 갈린다.
 
 SGLang scheduler와 memory pool/backend는 resident diversity에서 batch row metadata로 내려간다.
-[SGLang admission](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/managers/scheduler.py#L3453-L3495)
-[SGLang pool](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/lora/mem_pool.py#L740-L785)
+[SGLang admission](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/managers/scheduler.py#L5801-L5843)
+[SGLang pool](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/lora/mem_pool.py#L774-L818)
 
-[SGLang Triton metadata](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/lora/backend/triton_backend.py#L265-L351)
+[SGLang Triton metadata](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/lora/backend/triton_backend.py#L511-L620)
 
 Transformers PEFT의 model-wide active adapter 변경은 continuous mixed-request row mapping과 다르다.
 [Transformers PEFT load](https://github.com/huggingface/transformers/blob/550d7b3834670483a4df436541272c055dc364bf/src/transformers/integrations/peft.py#L80-L238)
@@ -543,7 +548,7 @@ race fixture는 unload 직후 slot2에 C1을 copy하면서 R1 old kernel complet
 work drain, ref0, generation increment, C1 copy/commit 순서다. old completion이 C1 ref를 release하거나 R1이
 C1 tensor를 읽으면 실패다. device-wide synchronize로 숨기지 않고 exact stream/event fence를 둔다.
 
-TP ranks0~3 중 rank2 A2 load가 실패하면 ranks0,1,3 provisional slots를 inactive rollback하고 alias generation8을
+TP ranks 0–3 중 rank2 A2 load가 실패하면 ranks0,1,3 provisional slots를 inactive rollback하고 alias generation8을
 publish하지 않는다. retry는 새 operation/generation을 사용하고 old late success를 무시한다. worker inventory가
 수렴하기 전 scheduler admission을 막는다.
 
@@ -745,7 +750,7 @@ kernel80µs가 든다고 하자. unique adapters8에서 segment 준비가 adapte
 늘면 compute arithmetic보다 sorting, metadata와 launch 고정비가 지배할 수 있다. 따라서 단순 tokens/s 그래프에
 unique adapter count 축이 없으면 병목을 잘못 해석한다.
 
-반대로 한 adapter가 480 tokens, 나머지 일곱 adapter가 각 4~5 tokens인 skewed batch와 여덟 adapter가 64 tokens씩인
+반대로 한 adapter가 480 tokens, 나머지 일곱 adapter가 각 4–5 tokens인 skewed batch와 여덟 adapter가 64 tokens씩인
 balanced batch는 unique count가 같아도 다르다. 작은 segment를 합치거나 지연시키면 throughput은 좋아질 수 있지만
 per-tenant latency와 fairness가 악화된다. scheduler 정책은 최대 diversity, 최소 segment size, 대기 시간 budget과
 SLO를 함께 드러내야 한다. 어느 정책도 content identity를 합치는 허가가 되지는 않는다.
@@ -941,24 +946,24 @@ API는 성공했는데 adapter가 worker의 active set에 없을 때는 여기�
 
 - [Transformers v5.15.1 — PEFT adapter load](https://github.com/huggingface/transformers/blob/550d7b3834670483a4df436541272c055dc364bf/src/transformers/integrations/peft.py#L80-L238)
 - [Transformers v5.15.1 — add/set/enable/disable](https://github.com/huggingface/transformers/blob/550d7b3834670483a4df436541272c055dc364bf/src/transformers/integrations/peft.py#L390-L509)
-- [vLLM v0.27.1 — LoRA request identity](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/lora/request.py#L8-L71)
-- [vLLM v0.27.1 — worker load와 LRU activation](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/lora/worker_manager.py#L105-L319)
+- [vLLM v0.36.0 — LoRA request identity](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/lora/request.py#L10-L70)
+- [vLLM v0.36.0 — worker load와 LRU activation](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/lora/worker_manager.py#L106-L357)
 
 ### Mixed batch에서 다른 adapter가 섞이는가
 
 단독 요청은 맞지만 mixed batch나 reorder 뒤에만 출력이 틀릴 때는 여기서 시작한다. Per-token metadata, ingress resolution, scheduler admission과 memory-pool row mapping을 같은 request order로 비교한다.
 
-- [vLLM v0.27.1 — per-token LoRA metadata](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/lora/ops/triton_ops/lora_kernel_metadata.py#L109-L171)
-- [SGLang v0.5.18 — ingress LoRA resolution](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/managers/tokenizer_manager.py#L3297-L3338)
-- [SGLang v0.5.18 — distributed load/unload control](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/managers/tokenizer_control_mixin.py#L575-L780)
-- [SGLang v0.5.18 — LoRA scheduler admission](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/managers/scheduler.py#L3453-L3495)
-- [SGLang v0.5.18 — memory-pool batch preparation](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/lora/mem_pool.py#L740-L785)
+- [vLLM v0.36.0 — per-token LoRA metadata](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/lora/ops/triton_ops/lora_kernel_metadata.py#L107-L165)
+- [SGLang v1.0.1 — ingress LoRA resolution](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/managers/tokenizer_manager.py#L5395-L5436)
+- [SGLang v1.0.1 — distributed load/unload control](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/managers/tokenizer_control_mixin.py#L738-L897)
+- [SGLang v1.0.1 — LoRA scheduler admission](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/managers/scheduler.py#L5801-L5843)
+- [SGLang v1.0.1 — memory-pool batch preparation](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/lora/mem_pool.py#L774-L818)
 
 ### Kernel metadata와 artifact contract가 맞는가
 
 Admission과 row mapping은 맞지만 kernel 결과 또는 다른 format에서만 차이가 날 때는 여기서 시작한다. Triton batch metadata, llama.cpp metadata key와 LoRA/Punica의 계산 계약을 함께 읽는다.
 
-- [SGLang v0.5.18 — Triton backend batch metadata](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/lora/backend/triton_backend.py#L265-L351)
+- [SGLang v1.0.1 — Triton backend batch metadata](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/lora/backend/triton_backend.py#L511-L620)
 - [llama.cpp v0.2.0 — adapter metadata keys](https://github.com/ggml-org/llama.cpp/blob/bb4caa7540188872173c44d161602d9271386413/src/llama-arch.cpp#L380-L390)
 - [LoRA paper v2](https://arxiv.org/abs/2106.09685v2)
 - [Punica paper v1](https://arxiv.org/abs/2308.16369v1)

@@ -1,5 +1,10 @@
 # 15장. MLP·MoE·GDN/SSM을 서빙 관점에서 읽기
 
+> **이 장의 킥** — 어텐션 뒷단에 놓인 네모 한 칸(‘Feed-Forward 구간’)은 모델 아키텍처에 따라 세 가지 완전히 다른 물리 기계로 작동한다. **Dense MLP**는 거대한 가중치를 얼마나 여러 토큰에 재사용하느냐의 메모리 대역폭 싸움이고, **MoE**는 토큰을 전문가 GPU로 분류·배송했다가 원래 자리로 되조립하는 택배 허브(`route→dispatch→combine`)의 편중·대기 싸움이며, **GDN/SSM**은 과거 전체를 고정 크기 장부에 덮어쓰는 상태 기계(`mutable state`)여서 취소 직후 슬롯 재사용 타이밍이 어긋나면 다음 요청이 곧바로 오염된다.
+>
+> - **왜 읽는가:** 어텐션 커널과 `KV cache`가 모두 정상인데도 `decode` 지연이 치솟거나(`Dense`), 특정 GPU 한 장만 늘 발목을 잡고(`MoE straggler`), 하이브리드 모델에서 취소된 요청 뒤 새 요청의 첫 토큰이 오염되는(`GDN/SSM`) 실전 장애를 단 하나의 중간 체크포인트 표로 갈라낼 수 있기 때문이다.
+> - **읽기 가이드:** **꼭 읽을 때** — `SwiGLU` 패킹, `MoE` 올투올(`all-to-all`) 통신과 전문가 불균형, 혹은 `Qwen3.5`·`Mamba`류 하이브리드 모델의 순환 상태(`recurrent state`) 풀과 용량·수명을 운영·디버깅해야 할 때 · **건너뛰어도 될 때** — 레이어 내부 연산 구조는 익숙하고 마지막 `LM head`에서 어휘 점수(`logits`)를 뽑아 다음 토큰을 고르는 과정이 궁금하다면 16장으로 바로 넘어가도 좋다.
+
 새 모델을 서버에 올린 운영자가 있다고 하자. 메모리에는 여유가 있고 attention kernel도 예상한
 경로를 탔다. 그런데 decode가 생각보다 느리다. 프로파일에는 작은 GEMM이 빽빽하게 나타나고,
 GPU가 여러 장인 구성에서는 일부 rank만 늦는다. 다른 모델에서는 KV cache 사용량이 충분한데도
@@ -38,6 +43,8 @@ flowchart LR
 ```
 
 ## 15.1 gated MLP는 왜 hidden 폭을 넓혔다가 다시 줄이는가
+
+어텐션이 주변 토큰들의 문맥 메모를 모아 왔다면, `MLP`는 **각 토큰이 자기 자리에서 그 메모들을 넓은 작업대(`intermediate width`, `I`) 위에 펼쳐 놓고 조합·가공한 뒤 다시 메인 컨베이어 벨트 폭(`H`)으로 접어 넣는 개인 작업실**이다. 이때 요즘 디코더 모델이 즐겨 쓰는 `gated MLP`(`SwiGLU` 등)는 작업대에 재료를 펼치는 통로(`up`) 옆에 **각 칸의 밸브를 얼마나 열지 조절하는 밝기 조절기(`gate`)**를 하나 더 둔다.
 
 Attention을 막 통과한 token row 하나를 먼저 잡자. Residual width가 2인 설명용 row `x=[1,2]`가
 post-attention normalization 뒤 `n=[0.5,1.0]`이 됐다고 하자. Gate와 up projection이 각각
@@ -135,6 +142,8 @@ group의 경계, fused activation kernel이 지원하는 alignment, graph에 cap
 collective-completeness를 증명하지 못한다.
 
 ## 15.3 MoE는 token마다 다른 weight를 선택한다
+
+`Dense MLP`에서는 모든 토큰이 똑같은 거대 작업실 하나를 줄 서서 통과했다. 반면 **`MoE`(Mixture of Experts)는 전국 각지(여러 GPU)에 수십 개의 전문 작업실을 차려 두고, 중앙 분류기(`router`)가 토큰마다 가장 알맞은 전문 작업실 `K`곳(예: `top-2`)으로 택배 송장을 붙여 배송(`dispatch`)했다가, 작업이 끝나면 다시 원래 토큰 자리로 회수해 합치는(`combine`) 물류 허브**와 같다.
 
 Dense 예의 한 row는 항상 같은 gate/up/down weight를 읽었다. MoE에서는 token row가 먼저 router를 만나
 assignment rows로 늘어난다. Token `t0,t1,t2`가 top-2로 각각 `(E1,E3)`, `(E0,E1)`, `(E3,E0)`을 고르면 세
@@ -280,7 +289,9 @@ MoE layer의 p99가 길어졌다고 하자. 첫 가설은 router imbalance, 둘�
 
 ## 15.5 GDN·SSM 계열은 KV가 아닌 recurrent state를 소유한다
 
-여기서 독자는 계산 family를 한 번 바꿔야 한다. Dense와 MoE는 현재 token row를 임시 intermediate 또는 assignment로
+여기서 독자는 머릿속의 계산 기계를 한 번 완전히 전환해야 한다. `Dense`와 `MoE`는 현재 토큰을 잠시 넓히거나 다른 GPU로 다녀오게 할 뿐, 계산이 끝나면 기억을 남기지 않고 `[T,H]` 결과만 돌려준다. 반면 `GDN`(Gated DeltaNet)이나 `SSM`(`Mamba` 계열) 같은 선형·순환 레이어는 **과거 영수증을 한 장씩 계속 철해 두는 바인더(`KV cache`) 대신, 매 거래가 일어날 때마다 잔액과 요약 메모를 제자리에서 고쳐 적는 ‘고정 크기 회계 원장(`recurrent state`)’과 직전 몇 글자만 기억하는 ‘짧은 창문 버퍼(`short convolution ring buffer`)’**를 남긴다. 과거 영수증을 무한정 쌓지 않으니 문맥이 아무리 길어져도 원장 한 권 크기만 유지할 수 있지만, **원본 장부를 제자리에서 덮어쓰기 때문에(`in-place mutation`)** 중간에 요청이 취소되거나 추측 디코딩(`speculative decoding`)이 빗나갔을 때 장부를 어떻게 되돌리고 언제 다른 사람에게 넘겨줄지가 훨씬 까다로워진다.
+
+다시 정리하면, Dense와 MoE는 현재 token row를 임시 intermediate 또는 assignment로
 늘렸다가 같은 forward 안에서 `[T,H]`로 되돌린다. GDN·SSM 계열은 output row뿐 아니라 다음 token이 읽을 mutable
 frontier를 남긴다. Attention KV는 과거 position별 K/V를 append하거나 page로 보존하지만 recurrent state는 과거를
 고정 크기 convolution/SSM state에 접어 넣고 같은 slot을 갱신한다. 그래서 position-page owner만 맞아도 충분하지 않고,
@@ -665,17 +676,17 @@ Qwen3.5의 hybrid reference는
 분리한다. layer constructor가 linear attention과 full attention 가운데 무엇을 만드는지도 이어
 읽는다.
 
-SGLang v0.5.18의 serving-specific GDN path는
-[`Qwen3_5GatedDeltaNet`](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/models/qwen3_5.py#L227-L705)에서
+SGLang v1.0.1의 serving-specific GDN path는
+[`Qwen3_5GatedDeltaNet`](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/models/qwen3_5.py#L354-L1124)에서
 fused projection, head ratio와 backend 조건을 드러낸다. source에 여러 fast path가 있으므로 model
 이름만으로 선택을 단정하지 않고 condition과 resolved backend를 본다.
 
 MoE 대표 구현은 model마다 router, shared expert와 expert parallel primitive가 다르다. SGLang의
-[`MixtralMoE`](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/models/mixtral.py#L57-L150)처럼
+[`MixtralMoE`](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/models/mixtral.py#L61-L153)처럼
 구체 model path를 출발점으로 삼고 fused MoE layer와 weight mapping으로 내려간다.
 
-vLLM v0.27.1에서는 모델 클래스만 읽고 멈추면 dispatch와 임시 메모리의 수명을 볼 수 없다.
-[`FusedMoEKernelModularImpl`](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/model_executor/layers/fused_moe/modular_kernel.py#L1095-L1174)은
+vLLM v0.36.0에서는 모델 클래스만 읽고 멈추면 dispatch와 임시 메모리의 수명을 볼 수 없다.
+[`FusedMoEKernelModularImpl`](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/model_executor/layers/fused_moe/modular_kernel.py#L1278-L1393)은
 prepare/finalize와 expert 계산을 별 객체로 받아 조립하고, `_allocate_buffers`에서 chunk용 workspace와
 전체 output shape를 구분한다.
 
@@ -685,14 +696,14 @@ prepare/finalize와 expert 계산을 별 객체로 받아 조립하고, `_alloca
 마지막 사용이 끝나는지도 함께 증명해야 한다.
 
 같은 버전의
-[`MambaSpec`](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/v1/kv_cache_interface.py#L709-L759)은
+[`MambaSpec`](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/v1/kv_cache_interface.py#L681-L710)은
 recurrent state를 추상적인 ‘고정 크기 cache’ 한 덩어리로 취급하지 않는다. 여러 state shape와 dtype의
 byte를 합하고, `mamba_cache_mode`가 `all`, `align`, 그 밖의 값일 때 request당 필요한 page 수를 서로
 다르게 계산한다. `align`에서는 실제 resident state가 적어도 block-table row는 전체 position을 가리킬
 수 있어야 한다. 메모리 사용량과 주소 공간 길이가 같은 수치라고 가정하면 안 되는 구체적인 사례다.
 
 GDN의 실행 분기는
-[`QwenGatedDeltaNetAttention.forward_cuda`](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/model_executor/layers/mamba/gdn/qwen_gdn_linear_attn.py#L829-L920)에서
+[`QwenGatedDeltaNetAttention.forward_cuda`](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/model_executor/layers/mamba/gdn/qwen_gdn_linear_attn.py#L1817-L1908)에서
 이어 읽는다. 이름에 `cuda`가 붙었다고 하나의 kernel만 호출하는 것은 아니다. metadata가 나타내는
 prefill·decode 구성, convolution state와 recurrent state의 위치, backend가 지원하는 경로에 따라
 실제 호출과 update 방식이 달라진다. 따라서 profiler에서 Python symbol 하나를 본 사실만으로 scan과
@@ -960,12 +971,12 @@ top-k 후 renormalize, sigmoid와 correction bias, routed scaling을 사용하�
 scaling 시점을 따로 찾는다.
 
 SGLang 고정 source의 Inkling MoE 경로는 이 permutation을 구체적으로 보여 준다.
-[`run_moe_preprocess`](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/models/inkling_common/moe.py#L515-L550)는
+[`run_moe_preprocess`](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/models/inkling_common/moe.py#L513-L551)는
 top-k IDs를 평평하게 만들고 stable sort 또는 fused preprocess를 통해 reordered expert IDs와 row
 indices를 만든다.
 
 Forward 입력의
-[`make_forward_inputs_2d`](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/models/inkling_common/moe.py#L492-L512)는
+[`make_forward_inputs_2d`](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/models/inkling_common/moe.py#L488-L510)는
 hidden, top-k weight와 IDs의 2D 계약을 고정한다. Packed top-k representation은 standard tensors와
 동일하지 않으므로 producer와 quantized runner가 같은 mode를 소비해야 한다.
 
@@ -1074,7 +1085,7 @@ equivalence가 recurrent serving의 기본 correctness fixture인 이유다.
 
 실제 state는 scalar 하나가 아니다. Convolution window는 최근 input feature의 ring을 보존하고 SSM
 state는 head·state dimension의 temporal accumulator를 가진다. SGLang의
-[`MambaMixer2.forward`](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/layers/attention/mamba/mamba.py#L445-L760)는
+[`MambaMixer2.forward`](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/layers/attention/mamba/mamba.py#L450-L796)는
 metadata의 cache indices로 `conv_state`와 `ssm_state` row를 선택한다.
 
 Prefill에서는 variable-length
@@ -1266,14 +1277,14 @@ convolution state, selective scan과 SSM state shape를 가진다. 동일한 것
 소스 walk는 model constructor에서 state shape·dtype calculator, pool spec, forward metadata,
 prefill/decode kernel, speculative intermediate, copy/restore와 free path를 각각 찾는다. vLLM Qwen3.5
 wrapper의
-[`get_mamba_state_shape_from_config`](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/model_executor/models/qwen3_5.py#L381-L401)와
+[`get_mamba_state_shape_from_config`](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/model_executor/models/qwen3_5.py#L399-L420)와
 
-[`get_mamba_state_copy_func`](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/model_executor/models/qwen3_5.py#L403-L407)는
+[`get_mamba_state_copy_func`](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/model_executor/models/qwen3_5.py#L423-L426)는
 model이 runner에 state shape와 copy contract를 제공하는 입구다. 이것만으로 allocator rollback이
 안전하다고 주장하지 않고 pool·scheduler terminal까지 이어 간다.
 
 SGLang Qwen3.5의
-[`Qwen3_5GatedDeltaNet.forward`](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/models/qwen3_5.py#L631-L674)는
+[`Qwen3_5GatedDeltaNet.forward`](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/models/qwen3_5.py#L995-L1069)는
 input projection 뒤 forward batch에 따라 backend를 소비하는 model-level 경계다. 실제 state mutation은
 selected linear-attention backend와 pool index에서 확인한다. Model 함수 이름만 보고 conv/SSM
 buffer가 어디서 commit되는지 추측하지 않는다.

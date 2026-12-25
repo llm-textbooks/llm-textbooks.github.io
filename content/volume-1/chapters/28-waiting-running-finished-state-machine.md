@@ -1,10 +1,15 @@
 # 28장. 상태 이름보다 먼저 보아야 할 것: 요청·배치·KV·스트림의 네 수명
 
-운영자가 보는 로그에는 요청 R이 `RUNNING`이라고 찍혀 있다. 그런데 다음 GPU 실행 batch에는 R이 없다. 잠시 뒤 preemption 경고가 나오고 KV 블록 사용량은 감소한다. 그 뒤 이미 취소한 R의 token 조각 하나가 output queue에 도착한다. “running 요청이 실행되지 않았고, 끝난 요청이 답했다”는 모순처럼 보인다. 하지만 request의 논리 상태, 이번 runner batch의 membership, KV 소유권, output stream의 개방 여부를 하나의 상태로 간주했기 때문에 생긴 착시다.
+> **이 장의 킥** — 로그에 찍힌 `WAITING`·`RUNNING`·`FINISHED` 상태 이름 하나만 믿으면 반드시 속는다 — 서빙 엔진 안에서는 **논리 요청(`Request`) · 이번 GPU 실행 배치(`Batch`) · 물리 KV 블록(`KV`) · 클라이언트 출력 통로(`Stream`)**라는 네 개의 시계가 서로 다른 속도와 세대 번호(`generation`)로 돌고 있기 때문이다.
+>
+> - **왜 읽는가:** "`RUNNING`인데 왜 이번 GPU 배치에 없지?", "이미 취소(`abort`)했는데 왜 토큰이 한 글자 더 날아오지?", "선점(`preempt`) 뒤 복귀(`resume`)했는데 왜 남의 KV가 깨지거나 블록이 두 번 해제(`double free`)되지?"처럼 현장에서 가장 잡기 까다로운 비동기 경합(`race condition`)을 네 개의 수명과 완료 울타리(`fence`)로 명쾌하게 해부하기 위해 읽는다.
+> - **읽기 가이드:** **꼭 읽을 때** — 고부하 환경에서 선점(`preemption`), 중도 취소(`disconnect/abort`), 지연 해제(`delayed free`)가 겹칠 때 발생하는 메모리 누수·출력 오염·무한 대기를 뿌리 뽑고 싶을 때 · **건너뛰어도 될 때** — 상태 기계와 자원 회수 순서는 익숙하고 긴 프롬프트를 조각내 섞는 청크 프리필(`chunked prefill`) 스케줄링 정책이 당장 궁금하다면 29장으로 바로 넘어가도 좋다.
 
-이 장에서는 요청 R 하나를 끝까지 따라간다. R은 처음 admission에 실패해 기다린다. 자원을 얻어 실행되지만 다른 요청 때문에 preempt된다. KV를 반납하고 waiting으로 돌아간 뒤 resume한다. 한 갈래에서는 stop token으로 자연 종료한다. 다른 갈래에서는 client disconnect로 abort된다. 마지막에는 preemption 또는 abort 전에 제출된 GPU step의 늦은 output이 돌아온다. 각 사건에서 어느 list·queue·map이 바뀌고, 어떤 predicate가 전이를 허용하며, 어떤 순서로 resource를 free해야 하는지 고정 소스 함수로 확인한다.
+운영자가 들여다보는 로그에는 요청 `R`이 분명히 `RUNNING`이라고 찍혀 있다. 그런데 바로 다음 GPU 실행 배치 명단에는 `R`이 보이지 않는다. 잠시 뒤 선점(`preemption`) 경고가 뜨고 KV 블록 사용량이 줄어든다. 그러더니 이미 취소(`abort`) 처리까지 끝난 `R`의 토큰 조각 하나가 뒤늦게 출력 큐(`output queue`)에 툭 도착한다. 겉으로만 보면 "실행 중인 요청이 실행되지 않았고, 끝난 요청이 대답을 보냈다"는 기묘한 모순처럼 보인다. 하지만 이는 버그의 유령이 아니라, 식당에 비유하면 **손님 예약 명부(논리 요청 상태), 지금 화구에 올라간 조리 팬(이번 러너 배치 멤버십), 재료를 보관 중인 사물함(KV 소유권), 손님 테이블로 이어진 호출벨 통로(출력 스트림 개방 여부)**라는 네 가지 서로 다른 수명을 하나의 상태 이름표로 뭉뚱그려 읽었기 때문에 생긴 착시다.
 
-vLLM 기준은 커밋 `6e448d0ea9bf3d88d898b65449ca6dc2aec170ac`, SGLang 기준은 `71de97b264b04dcd514cf904003028aefe9775c8`, llama.cpp 기준은 `bb4caa7540188872173c44d161602d9271386413`이다. Transformers는 서버 scheduler가 아니라 generation 호출 안의 sequence 종료 mask와 streamer 수명을 비교하는 경계로만 사용한다.
+이 장에서는 파란만장한 요청 `R` 하나를 처음부터 끝까지 밀착 추적한다. `R`은 도착 직후 첫 입장(`admission`)에 실패해 대기열에서 기다린다. 가까스로 자원을 얻어 실행되지만, 곧 메모리 압력 때문에 희생양으로 뽑혀 선점(`preempt`)된다. 쥐고 있던 KV 사물함을 반납하고 대기열 맨 앞으로 돌아간 뒤 다시 복귀(`resume`)한다. 그 뒤 이야기는 두 갈래로 갈라진다. 한 갈래에서는 정지 토큰(`stop token`)을 만나 자연 종료하고, 다른 갈래에서는 클라이언트가 연결을 끊어 강제 취소(`abort`)된다. 그리고 마지막에는 선점이나 취소 직전에 이미 화구(GPU)에 들어갔던 이전 스텝의 늦은 결과(`stale output`)가 뒤늦게 돌아온다. 각각의 사건마다 어느 리스트·큐·맵이 바뀌고, 어떤 조건(`predicate`)이 상태 전이를 허락하며, 정확히 어떤 순서와 울타리(`fence`)를 거쳐 자원을 반납해야 안전할지 고정 소스 함수로 하나씩 확인한다.
+
+vLLM 기준은 커밋 `770a0d5eab903ce8c34f7fd24334cb190dabae94`, SGLang 기준은 `48602b700b00aab999a28a1925c8012bec4c604a`, llama.cpp 기준은 `bb4caa7540188872173c44d161602d9271386413`이다. Transformers는 서버 스케줄러가 아니라 단일 `generate()` 호출 안의 시퀀스 종료 마스크와 스트리머 수명을 대조하는 기준선으로만 사용한다.
 
 ## 28.1 사건 0: R이 도착했지만 아직 실행 요청은 아니다
 
@@ -12,7 +17,7 @@ vLLM 기준은 커밋 `6e448d0ea9bf3d88d898b65449ca6dc2aec170ac`, SGLang 기준�
 
 R의 prompt와 sampling parameter가 검증되어 engine request가 만들어졌다고 하자. vLLM scheduler는 request를 `requests` map에 넣고 waiting queue에 enqueue한다. 이 순간 R의 논리 상태는 waiting이지만 KV block을 반드시 소유하는 것은 아니다. runner가 실행할 이번 batch에도 아직 없다. API 쪽 output collector는 R의 stream을 열고 결과를 기다릴 수 있다. 네 축은 이미 서로 다른 값을 가진다.
 
-이 구분은 “waiting request가 100개이니 KV가 100개 request 분량 필요하다”는 계산을 막는다. waiting 중 prefix cache lookup이나 remote KV transfer처럼 일부 자원과 연결될 수는 있지만, status 이름만으로 물리 block 소유를 추론하지 않는다. 실제 block table과 connector 상태를 확인한다. vLLM의 새 요청 등록과 queue mutation은 [`Scheduler.add_request()` 주변](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/v1/core/sched/scheduler.py#L2207-L2235)에 고정되어 있다.
+이 구분은 “waiting request가 100개이니 KV가 100개 request 분량 필요하다”는 계산을 막는다. waiting 중 prefix cache lookup이나 remote KV transfer처럼 일부 자원과 연결될 수는 있지만, status 이름만으로 물리 block 소유를 추론하지 않는다. 실제 block table과 connector 상태를 확인한다. vLLM의 새 요청 등록과 queue mutation은 [`Scheduler.add_request()` 주변](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/v1/core/sched/scheduler.py#L3435-L3470)에 고정되어 있다.
 
 admission이 실패했다는 말도 두 뜻을 가른다. 유효하지 않은 요청이라 영구 거절된 것과, 이번 scheduling iteration의 token·KV·running request 제약 때문에 아직 선택되지 않은 것은 다르다. 후자는 waiting queue의 소유권을 유지하며 다음 iteration에서 재평가된다. output stream도 닫지 않는다. 전이 predicate가 false였다고 finished status를 기록하거나 collector를 종료하면 재시도할 요청이 사라진다.
 
@@ -48,7 +53,7 @@ Rollback은 commit의 역순 삭제가 아니다. Batch 생성이 실패했다�
 
 ### 28.2.1 status 대입보다 queue mutation이 먼저 보인다
 
-vLLM scheduler는 running request들을 먼저 검토한 뒤 waiting 후보를 살핀다. 선택된 R은 waiting queue에서 제거되고 `running` list에 append되며 status가 `RUNNING`으로 바뀐다. KV manager가 필요한 block을 제공하고 이번 step의 scheduled token 수가 output에 기록되어야 runner가 R을 계산한다. “status가 running으로 바뀜”은 이 묶음의 한 조각일 뿐이다. [waiting admission과 running append](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/v1/core/sched/scheduler.py#L683-L1075)를 함께 읽어야 한다.
+vLLM scheduler는 running request들을 먼저 검토한 뒤 waiting 후보를 살핀다. 선택된 R은 waiting queue에서 제거되고 `running` list에 append되며 status가 `RUNNING`으로 바뀐다. KV manager가 필요한 block을 제공하고 이번 step의 scheduled token 수가 output에 기록되어야 runner가 R을 계산한다. “status가 running으로 바뀜”은 이 묶음의 한 조각일 뿐이다. [waiting admission과 running append](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/v1/core/sched/scheduler.py#L1209-L1786)를 함께 읽어야 한다.
 
 중간 실패에는 rollback이 필요하다. block을 할당했지만 multimodal encoder budget이나 structured output 준비가 충족되지 않아 R을 실행시키지 못한다면, waiting ownership과 할당 자원을 일관되게 되돌려야 한다. queue에서 뺀 뒤 예외가 나서 어느 queue에도 넣지 않으면 고아 request가 된다. running에 append했지만 scheduler output에 빠지면 논리 running과 runner membership이 어긋난다.
 
@@ -94,7 +99,7 @@ Admission transaction의 종료 조건은 네 가지다. 실패한 generation이
 
 R이 `RUNNING`일 때 자원 압력으로 victim이 되었다. vLLM `_preempt_request()`는 진입 시 status가 `RUNNING`인지 assert한다. 함수 호출자는 R을 running list에서 제거할 책임이 있다. 함수는 request KV block과 encoder cache를 free하고 in-flight prefill set에서 제거한다. 그 뒤 status를 `PREEMPTED`로 바꾸고 `num_computed_tokens`를 0으로 되돌리며 speculative token을 지운다. 마지막에 preemption 횟수와 event를 기록하고 waiting queue 앞에 prepend한다.
 
-실제 순서는 [`_preempt_request()`](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/v1/core/sched/scheduler.py#L1274-L1315)에 있다.
+실제 순서는 [`_preempt_request()`](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/v1/core/sched/scheduler.py#L2048-L2094)에 있다.
 
 왜 KV free가 중요할까. preemption의 목적은 단순 우선순위 표식이 아니라 자원 회수다. status만 PREEMPTED로 바꾸고 block table을 남기면 새 요청 admission은 계속 실패한다. 반대로 block을 free한 뒤 R을 running batch에 남기면 runner가 반환된 block id에 쓰거나 읽을 수 있다. SGLang의 priority preemption 코드에도 “KV는 이미 free됐지만 running batch에는 filter 전 request가 남을 수 있다”는 경고가 있다. 그래서 free와 batch filter 사이의 짧은 과도 상태를 알고 그 사이에 batch를 실행하지 않아야 한다.
 
@@ -106,7 +111,7 @@ output handler가 현재 status만 보고 “PREEMPTED인데 결과가 왔으니
 
 ### 28.3.3 논리 free와 allocator 반환 사이에 fence가 있다
 
-KV 소유권을 설명할 때 `free`를 한 순간으로 그리면 중요한 경쟁이 사라진다. 최소한 세 사건을 구별해야 한다. scheduler가 R이 앞으로 그 block을 사용하지 않는다고 결정하는 논리 release, block table에서 R의 reference를 제거하는 metadata mutation, allocator가 block id를 다른 요청에 줄 수 있게 만드는 물리 반환이다. GPU work가 완전히 끝났다면 세 사건이 가까이 붙는다. 비동기 실행이나 connector가 끼면 서로 다른 step에 일어난다.
+KV 사물함 소유권을 설명할 때 `free`(해제)를 눈 깜짝할 한순간의 사건으로 그리면 가장 치명적인 비동기 경합이 시야에서 사라진다. 비유하자면 카운터 장부에서 손님 `R`의 사물함 이름을 지우는 것과, 아직 그 사물함에 짐을 넣고 있는 직원이 손을 뗀 것을 확인한 뒤 다음 손님 `S`에게 열쇠를 넘겨주는 일 사이에는 반드시 **완료 확인 울타리(`fence`)**가 있어야 한다. 코드에서는 최소한 세 사건을 구별해야 한다. 첫째는 스케줄러가 `R`이 앞으로 그 블록을 더 쓰지 않는다고 선언하는 **논리적 해제(`logical release`)**, 둘째는 블록 테이블에서 `R`의 참조를 지우는 **메타데이터 변경(`metadata mutation`)**, 셋째는 할당기(`allocator`)가 그 블록 번호를 실제 빈 풀(`free pool`)에 돌려보내 다른 요청이 가져갈 수 있게 만드는 **물리적 반환(`physical return`)**이다. 앞선 GPU 작업이 이미 완전히 끝난 상태라면 세 사건이 거의 동시에 일어나지만, 비동기 커널 실행이나 원격 KV 전송(`connector`)이 끼어들면 서로 다른 스텝에 걸쳐 시간차를 두고 일어난다.
 
 R이 step 70에 block 31을 사용해 decode를 제출했다고 하자. CPU는 다음 iteration에서 자원 부족을 발견해 R을 preempt한다. 논리 release 시각은 step 71의 scheduling 중이다. 그러나 step 70 kernel이 아직 block 31에 KV 또는 output metadata를 쓸 수 있다면 allocator 반환은 completion 관측 뒤여야 한다. block table에서 R을 제거한 사실만 보고 block 31을 S에게 주면 과거 R kernel이 S의 새 cache를 덮는다. 이 장애는 R보다 S의 품질 저하로 나타나 원인 request를 놓치기 쉽다.
 
@@ -144,7 +149,7 @@ output collector는 같은 request id와 열린 stream을 유지한다. 사용�
 
 SGLang에서는 `retract_decode()`가 희생 요청의 자원을 `release_req()`로 해제한다. 이어 `filter_batch()`로 배치를 걸러 낸 뒤, 철회된 요청을 대기 경로로 돌린다.
 
-요청의 출력 ID와 접두부 관련 상태를 어디까지 보존하는지는 기수 트리 캐시와 재계산 정책에 연결된다. [decode retraction](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/managers/schedule_batch.py#L2816-L2918)과 [batch filtering](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/managers/schedule_batch.py#L3125-L3206)을 한 쌍으로 읽는다.
+요청의 출력 ID와 접두부 관련 상태를 어디까지 보존하는지는 기수 트리 캐시와 재계산 정책에 연결된다. [decode retraction](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/managers/schedule_batch.py#L346-L422)과 [batch filtering](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/managers/schedule_batch.py#L1839-L1930)을 한 쌍으로 읽는다.
 
 ### 28.4.1 보존하는 진행과 다시 만드는 실행 상태를 가른다
 
@@ -198,7 +203,7 @@ Resume 종료 조건은 원래 latency를 회복했다는 것이 아니다. R의
 
 R이 resume 후 token을 생성하다 stop token을 만난다. 자연 종료 predicate는 단순 EOS 하나가 아니다. stop token id, stop string, 최대 새 token, 모델별 종료 조건, grammar와 abort 표식이 finish reason을 정할 수 있다. SGLang `Req`는 `finished_reason`이 설정되었는지를 `finished()`로 노출하고, stop string의 실제 끝 위치를 `finished_len`으로 보존한다. 중간에 곧바로 finished reason을 설정하면 request가 filter되어 응답을 못 할 수 있어 `to_finish`로 지연하는 경로가 있다는 주석은 output과 batch 제거 순서가 계약임을 보여 준다.
 
-근거는 [SGLang 종료 판정](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/managers/schedule_batch.py#L1500-L1666)에 있다.
+근거는 [SGLang 종료 판정](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/managers/req.py#L1321-L1514)에 있다.
 
 자연 종료에서는 마지막 token의 output 반영, finish reason 생성, final output 전송, batch filtering, KV release, request map 제거가 모두 필요하다. 순서를 하나의 원자적 사건처럼 로그에 찍으면 double free와 누락을 찾기 어렵다. output에 필요한 token과 통계를 resource free 전에 snapshot하고, runner가 다시 참조하지 않게 membership을 제거하며, connector hook이 request state를 읽어야 한다면 그 전에 객체를 삭제하지 않는다.
 
@@ -236,7 +241,7 @@ llama.cpp slot에서는 stop을 판정한 뒤 final result를 response queue로 
 
 ## 28.6 사건 4B: client disconnect가 abort를 만든다
 
-abort는 자연 stop과 같은 finished 계열로 귀결될 수 있지만 시작 owner가 다르다. API output processor가 collector를 닫고 engine core에 request id를 전달한다. scheduler `finish_requests()`는 id가 없거나 이미 finished이면 건너뛴다. 유효한 request를 먼저 모아 running list 또는 waiting queue에서 일괄 제거한다. 그 다음 status를 `FINISHED_ABORTED`로 바꾸고 `_free_request()`를 부른다. [외부 finish 처리](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/v1/core/sched/scheduler.py#L2237-L2298)에 이 두 pass가 드러난다.
+abort는 자연 stop과 같은 finished 계열로 귀결될 수 있지만 시작 owner가 다르다. API output processor가 collector를 닫고 engine core에 request id를 전달한다. scheduler `finish_requests()`는 id가 없거나 이미 finished이면 건너뛴다. 유효한 request를 먼저 모아 running list 또는 waiting queue에서 일괄 제거한다. 그 다음 status를 `FINISHED_ABORTED`로 바꾸고 `_free_request()`를 부른다. [외부 finish 처리](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/v1/core/sched/scheduler.py#L3508-L3576)에 이 두 pass가 드러난다.
 
 두 pass의 의도는 iteration 중 list를 하나씩 바꾸며 탐색을 깨뜨리지 않고, 모든 valid request의 membership을 먼저 제거하는 데 있다. 그 뒤 connector finish hook, encoder cache free, finished id 기록, KV block free와 request map 삭제가 이어진다. remote KV 수신이나 in-flight GPU write가 있으면 block 반환을 지연할 수 있다. status가 finished라고 물리 block이 이미 free됐다고 단정해서는 안 되는 또 하나의 사례다.
 

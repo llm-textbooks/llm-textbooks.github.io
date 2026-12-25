@@ -1,48 +1,59 @@
-# 75장. 릴리스가 같아 보여도 프로그램은 달라진다 — 이틀 release·ABI 감사
+# 75장. 릴리스가 같아 보여도 프로그램은 달라진다 — 이틀 동안 끝내는 배포판·이진 호환 규약(ABI) 감사
 
-새 image는 import도 되고 server도 뜬다. 짧은 prompt는 맞다. 그런데 long-context에 adapter를 붙인 첫 token만 이전 release와 다르고 graph capture memory도 늘었다. 시작 로그에는 익숙한 backend 이름이 찍힌다. Changelog는 “backend support 개선”과 “config cleanup”이라고만 썼다. 이 장의 `U75`는 이 장면에서 시작한다. 목표는 commit을 많이 읽는 것이 아니다. Old와 new가 같은 입력을 어떤 상태, 표현, native artifact와 hardware lane으로 실행했는지 맞춘 뒤 변경을 승인, 거절, 의도적 보류 또는 근거 부족으로 판정하는 것이다.
+> **이 장의 킥** — 파이썬 함수 이름과 호출 모양(API) 자체가 글자 하나 바뀌지 않은 소규모 버전 업그레이드라도, 속핀에 해당하는 C++/CUDA 기계어 맞물림 규격(ABI) 자체나 압축 가중치의 메모리 배치 세대가 1밀리미터만 어긋나면 서버는 멀쩡히 뜬 채 특정 요청에서만 터지거나 아무 경고 없이 틀린 답을 내놓는다.
+>
+> - **왜 읽는가:** 서버 구동과 짧은 상태 점검 요청은 거뜬히 통과했는데 운영 트래픽의 긴 문맥·어댑터 조합에서만 오답이 나거나 느린 우회 경로로 빠져 지연 시간이 폭증하는 사고를 막고, 커밋 수백 개를 헤매는 대신 딱 이틀 만에 배포 승인·거절·원상 복구 범위를 판정하는 공학 절차를 손에 넣기 위해서다.
+> - **읽기 가이드:** **꼭 읽을 때** — 새 서빙 엔진 버전이나 새 CUDA 주버전(`cu129 → cu130`/`cu132`) 이미지를 운영 서버군에 올리기 전 무엇을 점검하고 어디까지 되돌려야 할지 막막할 때 정독한다 · **건너뛰어도 될 때** — 이미 API와 ABI의 5층 경계와 롤링 배포 호환 행렬을 꿰고 있어 당장 감사 서류철 양식만 필요하다면 75.2.4절의 이전 검증 행렬과 75.14절의 판정 장부로 바로 넘어가도 좋다.
 
-이 장은 repository 좌표를 많이 담지만, 첫 독서의 중심은 좌표가 아니다. 75.1~75.5에서 “같은 이름의 릴리스가 어느 producer→consumer 계약에서 달라졌는가”를 배우고, 75.6~75.9에서 그 계약을 wheel·CUDA·NCCL과 fixture로 확인한다. 75.10~75.12은 사건을 rollout/rollback decision으로 바꾸는 응용편이다. 75.14의 상세 dossier와 75.2.1의 revision 목록은 실제 감사를 수행할 때 펼치는 reference다. 처음부터 모든 symbol과 artifact를 따라가면 ABI의 본질인 dtype·layout·ownership·workspace·stream·representation generation보다 파일명이 먼저 기억된다. 따라서 각 좌표는 잘못된 compatibility 또는 rollback 판단을 막는 대표 edge로만 읽고, 전수 inventory는 dossier에 맡긴다.
+새 컨테이너 이미지를 올렸더니 파이썬 모듈 불러오기(`import`)도 잘 되고 서버도 멀쩡히 뜬다. 짧은 질문(프롬프트)에는 정답도 잘 내놓는다. 그런데 긴 문맥(long-context) 요청에 미세 조정 어댑터(adapter)를 끼운 첫 번째 토큰만 이전 배포판과 결과가 다르고, 쿠다 그래프(CUDA graph)를 갈무리하는 메모리 사용량도 훌쩍 늘었다. 시작 로그에는 늘 보던 익숙한 연산 엔진(백엔드) 이름이 찍혀 있고, 변경 기록표(changelog)에는 그저 "백엔드 지원 개선"과 "설정 정리(`config cleanup`)"라고만 적혀 있다.
 
-## 75.1 U75-M1: cu129에서 cu130으로 옮긴 사건부터 시작한다
+이 장의 실습 사건인 `U75`는 바로 이 당혹스러운 장면에서 출발한다. 감사의 목표는 변경된 커밋(commit) 수백 개를 처음부터 끝까지 읽는 것이 아니다. 이전 판(구버전)과 새 판(신버전)이 똑같은 입력을 어떤 내부 상태, 메모리 표현, 기계어 부품(네이티브 산출물), 하드웨어 실행 노선(lane)으로 처리했는지 나란히 맞춘 뒤, 이 변경을 **승인**, **거절**, **의도적 보류**, **근거 부족** 가운데 하나로 또렷이 판정하는 것이다.
 
-U75-M1은 server ready 뒤 첫 long prefill만 실패한 migration이다. 먼저 old/new release identity와 CUDA lane을 고정하고, public·Python·native ABI를 비교하고, wheel·shared object·device code artifact를 inventory하고, 같은 semantic fixture를 두 환경에 실행한 뒤, old image뿐 아니라 JIT cache·graph·communicator·stored state까지 rollback한다. 이 다섯 단계가 이틀 감사의 spine이다. CUDA 12.x/13.x의 PTX·SASS·cubin·driver 메커니즘은 44장의 설명을 참조하고 여기서는 migration 판정만 수행한다.
+겉상자에 적힌 모델 번호가 똑같은 전기 플러그나 레고 블록 두 개를 떠올려 보자. 설명서에 적힌 이름과 꽂는 방법—즉 사람이 코드로 부르는 겉모양 약속인 **소스 호출 규약(API, Application Programming Interface)**—은 어제와 오늘이 완전히 같을 수 있다. 하지만 이미 기계어로 구워진 두 부품이 실제로 맞물리는 속핀의 간격이 1밀리미터라도 어긋나면 어떻게 될까? 이 물리적 맞물림 규격이 바로 **이진 호환 규약(ABI, Application Binary Interface, 이미 컴파일된 두 기계어 부품이 함수 이름·메모리 칸 배치·호출 규칙을 서로 맞춰 끼우는 물리적 맞물림 규격)**이다. 핀 구멍이 아예 다르면 아예 꽂히지 않아 시작조차 못 하겠지만, 더 무서운 경우는 억지로 꽂히긴 했는데 전선이 엉뚱한 핀에 닿아 경고음 하나 없이 틀린 신호를 내보내는 상황이다.
 
-### 75.1.1 작은 default가 큰 프로그램을 만든다
+이 장에는 저장소 파일 경로와 줄 번호가 많이 나오지만, 처음 읽을 때 중심에 두어야 할 것은 파일 주소가 아니다. 75.1–75.5절에서는 "같은 이름이 붙은 배포판이 어느 생산자(값을 만들어 넘기는 쪽)→소비자(값을 받아 읽는 쪽) 약속에서 달라졌는가"를 익히고, 75.6–75.9절에서는 그 약속을 미리 구워 묶은 파이썬 배포 꾸러미(wheel, 휠)·CUDA·NCCL·고정 시험대(fixture)로 직접 확인한다. 75.10–75.12절은 현장에서 벌어지는 여덟 가지 사건을 단계적 배포(rollout)와 원상 복구(rollback, 되돌리기) 결정으로 바꾸는 응용편이다. 75.14절의 상세 감사 서류철과 75.2.1절의 리비전 목록은 실제로 감사를 진행할 때 펼쳐 보는 참고표다. 처음부터 모든 함수 기호(심벌)와 산출물을 다 쫓아가려 들면, 이진 호환 규약의 본질인 자료형(`dtype`)·메모리 배치·소유권·임시 작업 공간(workspace)·스트림 순서·데이터 표현 세대보다 파일 이름만 머릿속에 남는다. 그러므로 각 코드 좌표는 잘못된 호환성 판정이나 불완전한 되돌리기를 막아 주는 대표 경계선으로만 읽고, 전체 부품 목록은 감사 서류철에 맡기면 된다.
 
-함수 수백 줄이 다른 파일로 이동해도 input, mutation과 output owner가 같으면 semantic change가 아닐 수 있다. 반대로 default 한 줄이 `auto`의 해석을 바꾸면 scheduler budget, graph mode, attention backend와 packed weight consumer가 연쇄적으로 달라진다. 그래서 diff denominator는 changed lines가 아니라 74장에서 만든 semantic anchor다.
+## 75.1 U75-M1: `cu129`에서 `cu130`으로 옮긴 사건부터 시작한다
+
+`U75-M1`은 서버가 준비 완료 신호를 낸 뒤 첫 번째 긴 문맥 사전 채우기(long prefill) 요청에서만 실패한 이전(마이그레이션) 사건이다. 이틀 감사의 뼈대는 다섯 단계로 이루어진다. 첫째, 구버전과 신버전의 배포판 신원(identity) 및 CUDA 실행 노선을 고정한다. 둘째, 공개 호출 규약·파이썬 내부 규약·기계어 이진 호환 규약(ABI) 경계를 층별로 비교한다. 셋째, 파이썬 휠 꾸러미·공유 라이브러리(`.so`)·GPU 기계어 코드 산출물의 부품 목록을 조사한다. 넷째, 의미가 고정된 똑같은 시험 입력을 두 환경에 넣어 대조한다. 다섯째, 문제 발생 시 컨테이너 이미지뿐 아니라 실행 중 즉석 컴파일(JIT) 캐시·그래프·통신기·저장된 상태까지 통째로 되돌린다. CUDA 12.x와 13.x의 가상 중간어(`PTX`)·실제 기계어(`SASS`/`cubin`)·드라이버 작동 원리는 44장의 설명을 바탕으로 삼고, 여기서는 배포 이전 판정에 집중한다.
+
+### 75.1.1 작은 기본값 하나가 전혀 다른 프로그램을 만든다
+
+함수 코드 수백 줄이 다른 파일로 이사를 가더라도 입력, 상태 변경(mutation), 출력 담당 주체(소유자)가 그대로라면 프로그램의 실제 의미는 바뀌지 않은 셈이다. 반대로 기본값 설정 딱 한 줄이 자동 선택(`auto`)의 해석 규칙을 바꾸면, 스케줄러의 토큰 예산, 그래프 갈무리 방식, 어텐션 연산 엔진, 압축된 가중치를 읽는 소비자가 도미노처럼 연쇄적으로 달라진다. 따라서 두 배포판을 비교하는 분모는 '바뀐 코드 줄 수'가 아니라 74장에서 세운 **의미 기준점(semantic anchor)**이어야 한다.
 
 ```mermaid
 flowchart LR
-  A[semantic anchor] --> O[old owner/state]
-  A --> N[new owner/state]
-  O --> C{compatibility edge}
+  A["의미 기준점"] --> O["구버전 담당 주체/상태"]
+  A --> N["신버전 담당 주체/상태"]
+  O --> C{"호환성 맞물림 경계"}
   N --> C
-  C --> B[artifact/capability]
-  B --> F[boundary fixture]
-  F --> D[accept/reject/defer]
+  C --> B["기계어 산출물/지원 능력"]
+  B --> F["경계 검증 시험대"]
+  F --> D["승인 / 거절 / 보류"]
 ```
 
-U75의 첫 anchor는 `attention backend option`이 아니다. `long prefill의 normalized shape가 effective backend와 graph mode를 선택하고 그 consumer가 어느 packed/cache representation을 읽는가`다. Option rename을 고쳐 startup을 통과해도 이 anchor가 old/new에서 같다는 보장은 없다.
+`U75` 사건의 첫 번째 의미 기준점은 단순히 '어텐션 백엔드 설정값 이름'이 아니다. **"긴 문맥 사전 채우기 요청의 정규화된 텐서 모양이 실제로 어느 연산 엔진과 그래프 모드를 고르고, 그렇게 선택된 소비자가 어떤 방식으로 압축·저장된 캐시 표현을 읽는가"**가 진짜 기준점이다. 설정 옵션 이름을 고쳐 서버 구동에 성공했더라도 이 기준점이 구버전과 신버전에서 똑같이 유지된다는 보장은 없다.
 
-### 75.1.2 API와 ABI를 다섯 경계로 나눈다
+### 75.1.2 호출 규약(API)부터 이진 호환 규약(ABI)까지 다섯 겹의 경계로 나눈다
 
-Public schema, Python internal API, dispatcher/custom-op schema, C++/CUDA ABI, stored/network representation을 별 행으로 둔다. Python signature가 같아도 tensor layout, aliasing, workspace lifetime과 stream contract가 달라질 수 있다. Exported symbol이 같아도 embedded cubin target이나 PTX ISA가 달라 current GPU에서 다른 path가 선택될 수 있다. Shape와 dtype가 같아도 scale permutation이나 page-table entry 의미가 달라지면 representation ABI가 깨진다.
+겉모양만 보고 속핀이 맞물린다고 착각하지 않으려면 비교 표를 다섯 줄로 나누어야 한다. ① 외부 공개 요청 규격(public schema), ② 파이썬 내부 호출 규약, ③ 디스패처 및 사용자 정의 연산자 규격(custom-op schema), ④ C++/CUDA 이진 호환 규약, ⑤ 디스크·네트워크에 저장되거나 전송되는 데이터 표현 규격이다.
 
-### 75.1.3 U75의 정답 범위
+파이썬 함수의 인자 목록(시그니처)이 똑같아도 텐서의 메모리 배치, 같은 메모리를 가리키는 별칭(aliasing) 허용 여부, 임시 작업 공간의 수명 주기, 쿠다 스트림 동기화 약속이 달라질 수 있다. 밖으로 노출된 심벌 이름이 같아도 파일 속에 내장된 `cubin` 목표 아키텍처나 `PTX` 명령어 집합 버전이 달라 현재 GPU에서 전혀 다른 실행 갈래가 선택될 수 있다. 텐서 모양과 자료형이 똑같아도 양자화 배율(scale)의 축 순서나 페이지 테이블 항목의 뜻이 달라지면 데이터 표현 규약이 깨져 조용히 틀린 답이 나온다.
 
-이 장은 실제 rollout을 하지 않는다. Source와 보존 artifact를 정적으로 감사하고 fixture specification과 expected result를 만든다. 모델, server, CUDA와 NCCL runtime은 실행하지 않는다. 실행 관측이 필요한 칸은 evidence gap으로 남겨 canary 전 승인 조건에 넣는다. 76장이 승인된 artifact와 rollback set을 배포 manifest로 고정한다.
+### 75.1.3 U75 감사의 정답 범위
 
-## 75.2 U75-M1 상세 장부와 migration matrix
+이 장에서는 실제 운영 서버에 배포하거나 GPU 런타임을 직접 구동하지 않는다. 소스 코드와 보존된 배포 산출물을 정적으로 정밀 감사하고, 어떤 시험 입력을 넣었을 때 어떤 결과가 나와야 하는지 검증 명세서를 설계한다. 실제 실행 관측이 꼭 필요한 빈칸은 어림짐작으로 메우지 않고 **근거 공백(evidence gap)**으로 또렷이 남겨 선발 시험 배포(카나리) 전 필수 통과 조건에 넣는다. 이어지는 76장에서는 여기서 승인된 산출물과 되돌리기 묶음을 흔들리지 않는 배포 명세서로 봉인할 것이다.
 
-### 75.2.1 증상과 관측 — server ready 뒤 첫 long prefill만 실패했다
+## 75.2 U75-M1 상세 감사 장부와 이전 검증 행렬
 
-U75-M1은 H100 SM90 node pool에서 vLLM v0.27.1 cu129 image를 같은 source revision의 cu130 image로 바꾼 migration이다. Driver는 branch 570이었고 health probe와 짧은 decode는 통과했다. 첫 32K prefill에서 optional FlashInfer path가 lazy load되자 `libcudart.so.13`을 찾지 못한다는 loader error가 났다. 다른 Pod에서는 import가 성공했지만 long prefill이 reference backend로 fallback해 TTFT가 41% 늘었다. 팀은 `nvidia-smi`에 CUDA 13이 표시된 node도 있었으므로 toolkit 설치 문제나 kernel regression으로 추정했다.
+### 75.2.1 증상과 관측 — 서버 준비 완료 뒤 첫 긴 문맥 요청만 실패했다
 
-첫 관측은 CUDA 숫자를 하나 더 찾는 일이 아니었다. Old/new image digest, vLLM wheel filename과 digest, `torch.version.cuda`, extension별 `DT_NEEDED`, container에서 resolve된 library, host driver, GPU UUID/SM과 selected backend를 한 행에 놓았다. `nvidia-smi`의 CUDA 표시는 driver가 제공하는 capability의 한 표지이지 container에 `libcudart.so.13`이 있다는 증거가 아니다. System `nvcc --version`도 prebuilt wheel의 build toolkit이나 embedded device code를 바꾸지 않는다.
+`U75-M1`은 역사적 실전 사례(`vllm-0.27.1` 업그레이드 당시 보존된 `cu129 → cu130` 휠 전환 사건; 현행 기준 핀인 vLLM `v0.36.0`은 CUDA 13을 `cu132`로 매핑한다)를 그대로 복원한 사건이다. H100(`SM90`) GPU 서버군에서 동일 소스 리비전의 `cu129` 이미지를 `cu130` 이미지로 교체했을 때, 호스트 서버의 드라이버는 `570` 계열이었고 상태 점검 신호(health probe)와 짧은 문장 생성은 거뜬히 통과했다. 그런데 첫 번째 32K 길이의 사전 채우기 요청이 들어와 선택적 FlashInfer 경로를 뒤늦게 불러오는(lazy load) 순간, `libcudart.so.13` 파일을 찾지 못했다는 동적 로더 오류가 터졌다. 더 헷갈리게도 다른 파드(Pod)에서는 모듈 불러오기까지 성공했지만, 긴 문맥 처리가 느린 기본 참조(reference) 엔진으로 우회(fallback)하면서 첫 토큰 지연 시간(TTFT)이 41%나 늘어났다. 일부 서버에서 `nvidia-smi` 명령을 치면 화면 오른쪽 위에 `CUDA Version: 13.0`이 찍혀 있었기 때문에, 운영팀은 처음에 툴킷 설치 실수나 커널 계산 성능 저하를 의심했다.
+
+첫 번째 올바른 관측은 화면에서 CUDA 버전 숫자 하나를 더 찾아내는 일이 아니었다. 구버전·신버전 컨테이너 이미지의 내용 지문(해시 다이제스트), vLLM 휠 파일 이름과 지문, 파이썬 안의 `torch.version.cuda`, 각 확장 모듈(`.so`)의 필수 동적 라이브러리 목록(`DT_NEEDED`), 컨테이너 안에서 실제로 찾아 연결된 라이브러리 경로, 호스트 드라이버 버전, GPU 고유 번호와 아키텍처(`SM90`), 그리고 실제로 선택된 백엔드를 한 줄에 나란히 늘어놓았다. `nvidia-smi`에 찍히는 CUDA 숫자는 호스트 드라이버가 최대 어디까지 지원할 수 있는지 보여 주는 표지판일 뿐, 컨테이너 파일 시스템 안에 `libcudart.so.13` 파일이 들어 있다는 증거가 아니다. 마찬가지로 시스템에 깔린 `nvcc --version`을 확인해 봤자, 이미 외부에서 구워져 들어온 휠 꾸러미 내부의 빌드 툴킷이나 내장 GPU 기계어 코드가 바뀌는 것도 아니다.
 
 ```text
-source revision     old=new: 6e448d0…
+source revision     old=new: 770a0d5…
 vLLM artifact       old=cu129 wheel, new=cu130 wheel
 core extension      old NEEDED libcudart.so.12, new NEEDED libcudart.so.13
 node driver         570.x
@@ -51,304 +62,292 @@ short fixture       pass/pass
 long effective path old=FlashInfer, new=loader fail or reference fallback
 ```
 
-NVIDIA의 [CUDA Compatibility 13.0.2 minor-version 표](https://docs.nvidia.com/cuda/archive/13.0.2/cuda-compatibility/index.html#minor-version-compatibility)는 CUDA 12.x와 13.x application family의 driver 범위를 구분한다. 같은 문서의 [forward compatibility 절](https://docs.nvidia.com/cuda/archive/13.0.2/cuda-compatibility/index.html#forward-compatibility)은 `cuda-compat` package가 별도 조건과 배포 경로를 가진다는 점을 설명한다. 이를 “driver 570에서도 CUDA 13 wheel은 모두 실행된다”는 일반 허가로 읽지 않는다.
+엔비디아 공식 문서인 [CUDA Compatibility 13.0.2 부버전 호환성 표](https://docs.nvidia.com/cuda/archive/13.0.2/cuda-compatibility/index.html#minor-version-compatibility)는 CUDA 12.x 계열 프로그램과 13.x 계열 프로그램이 요구하는 호스트 드라이버 범위를 엄격히 구분한다. 같은 문서의 [상위 호환성(forward compatibility) 절](https://docs.nvidia.com/cuda/archive/13.0.2/cuda-compatibility/index.html#forward-compatibility) 역시 `cuda-compat` 꾸러미가 별도의 지원 조건과 라이브러리 경로 설정을 요구한다는 점을 분명히 밝힌다. 이 문서를 "드라이버 570에서도 CUDA 13으로 빌드한 휠은 무조건 다 돌아간다"는 만능 허가증으로 읽으면 안 된다.
 
-U75-M1은 우선 host loader가 필요한 cudart major를 찾지 못한 사건이며, 그 경계를 통과한 다음에야 driver API·device image를 판정할 수 있다.
+결국 `U75-M1`은 무엇보다 먼저 호스트의 동적 로더가 새 확장 모듈이 요구하는 주버전 런타임(`libcudart.so.13`)을 찾지 못해 멈춘 사건이다. 이 첫 번째 관문을 통과한 뒤에야 비로소 드라이버 API 호환성과 GPU 기계어 코드 유무를 따질 수 있다.
 
-### 75.2.2 분기와 원인 — loader, image, selector를 순서대로 가른다
+### 75.2.2 분기와 원인 — 동적 로더, GPU 기계어, 선택기를 차례대로 가른다
 
-첫 분기는 Python import 전 host dependency다. Wheel을 풀고 `.so`별 `readelf -d`의 `NEEDED`, `RPATH/RUNPATH`를 수집한다. Container 안에서 loader diagnostic 또는 `/proc/<pid>/maps`로 실제 resolve된 `libcudart`, PyTorch·C++ runtime을 확인한다. Missing `libcudart.so.13`이면 PTX, cubin과 kernel을 아직 열지 않는다. Old cudart 12 symlink를 이름만 13으로 만들어 통과시키는 것은 ABI 검증이 아니라 위험한 위장이다.
+원인을 좁힐 때는 세 갈래 관문을 순서대로 확인한다.
 
-둘째 분기는 device code다. Host extension이 load된 뒤 failing effective backend와 symbol에 현재 SM용 native cubin이 있는지, 없으면 어떤 PTX virtual target이 있는지 inventory한다. 전체 wheel의 cubin/PTX 개수는 탐색 신호일 뿐이다. [CUDA C++ Programming Guide 12.9.1의 application compatibility](https://docs.nvidia.com/cuda/archive/12.9.1/cuda-c-programming-guide/index.html#application-compatibility)에 따라 native code와 PTX JIT 경로를 구분하고, PTX-only라면 embedded PTX와 deployment driver JIT capability를 판정한다.
+**첫째 관문은 파이썬 모듈이 메모리에 올라오기 전에 작동하는 호스트 라이브러리 의존성이다.** 휠 압축을 풀고 `.so` 파일마다 `readelf -d`를 실행해 필수 동적 라이브러리 목록(`NEEDED`)과 내장 라이브러리 탐색 경로(`RPATH`/`RUNPATH`)를 뽑아낸다. 이어서 컨테이너 안에서 로더 진단 로그나 `/proc/<pid>/maps`를 열어 실제로 어느 경로의 `libcudart`, PyTorch, C++ 표준 런타임이 연결됐는지 확인한다. 만약 `libcudart.so.13` 자체가 없다면 `PTX`나 `cubin`, 커널 코드는 아직 열어 볼 필요도 없다. 이때 구버전 `libcudart.so.12`에 이름만 `libcudart.so.13`으로 가짜 바로가기(심볼릭 링크)를 걸어 억지로 통과시키는 행위는 호환성 검증이 아니라 시한폭탄을 숨기는 위험한 위장이다.
 
-No-image와 unsupported PTX는 host loader failure와 다른 terminal이다.
+**둘째 관문은 GPU 기계어 코드(device code) 내장 여부다.** 호스트 확장 모듈이 무사히 메모리에 올라온 뒤, 실패한 연산 엔진과 심벌 안에 현재 GPU(`SM90`)에서 바로 실행할 수 있는 전용 기계어(`cubin`) 코드가 들어 있는지, 없다면 어떤 가상 아키텍처용 중간 코드(`PTX`)가 들어 있는지 목록을 만든다. 휠 전체에 들어 있는 `cubin`이나 `PTX`의 총개수는 대략적인 탐색 단서일 뿐이다. [CUDA C++ 프로그래밍 가이드 12.9.1의 애플리케이션 호환성 절](https://docs.nvidia.com/cuda/archive/12.9.1/cuda-c-programming-guide/index.html#application-compatibility)에 따라 전용 기계어 직접 실행 경로와 `PTX` 즉석 컴파일(JIT) 경로를 구분하고, 만약 `PTX`만 들어 있다면 내장된 `PTX` 버전과 운영 서버 드라이버의 JIT 번역 능력을 대조해 판정한다. 실행할 코드 이미지가 아예 없는 오류(`no kernel image`)나 지원되지 않는 `PTX` 오류는 호스트 로더 실패와는 완전히 다른 종착점이다.
 
-셋째 분기는 selector다. Backend package가 설치되고 extension이 load돼도 model·dtype·head dimension·shape·phase와 graph 조건 때문에 선택되지 않을 수 있다. U75-M1의 짧은 probe는 generic path만 실행해 lazy extension과 long-prefill specialization을 건드리지 않았다. 따라서 startup 성공을 migration 합격으로 쓰지 않고 fixed long fixture의 requested/effective backend, fallback reason, graph mode와 kernel boundary를 기록한다.
+**셋째 관문은 연산 엔진 선택기(selector)다.** 백엔드 패키지가 잘 깔려 있고 확장 모듈이 메모리에 올라왔더라도, 모델 구조·자료형·어텐션 헤드 차원·입력 모양·실행 단계(사전 채우기/디코딩)·그래프 조건이 맞지 않으면 선택기는 그 엔진을 탈락시킨다. `U75-M1`의 짧은 상태 점검 요청은 누구나 통과하는 기본 경로만 밟았기 때문에 뒤늦게 불러오는 확장 모듈도, 긴 문맥 전용 최적화 경로도 전혀 건드리지 않았다. 그러므로 "서버가 무사히 떴다"는 사실을 이전 합격증으로 쓰지 말고, 길이가 고정된 긴 문맥 시험 입력에서 사용자가 요청한 백엔드, 실제로 채택된 백엔드, 우회 사유, 그래프 모드, 커널 경계를 반드시 기록해야 한다.
 
-vLLM v0.27.1의 [`detect_system_cuda_variant`](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/setup.py#L538-L570)는 CUDA major를 cu129/cu130 hosted wheel variant로 매핑하고 explicit `VLLM_MAIN_CUDA_VERSION`, PyTorch CUDA와 `nvidia-smi`를 차례로 볼 수 있다. 이 코드는 설치 variant 선택점이지 runtime compatibility oracle이 아니다. 특히 PyTorch CUDA를 얻지 못해 `nvidia-smi` 표지를 사용하면 container runtime closure와 다른 variant를 선택할 수 있다.
+현행 기준 리비전인 vLLM `v0.36.0`의 [`detect_system_cuda_variant`](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/setup.py#L604-L645) 코드는 CUDA 주버전 매핑표를 과거 `{12: "cu129", 13: "cu130"}`에서 **`{12: "cu129", 13: "cu132"}`**로 갱신했으며, 명시적 환경 변수 `VLLM_MAIN_CUDA_VERSION`, PyTorch에 내장된 CUDA 버전, `nvidia-smi` 출력을 차례로 살핀다. 주의할 점은 이 코드가 '어떤 설치용 휠을 고를지 정하는 갈림길'이지 '실행 시점 호환성을 보증하는 심판관'이 아니라는 사실이다. 특히 PyTorch CUDA 버전을 읽지 못한 상태에서 `nvidia-smi` 표지판만 보고 휠을 고르면, 정작 컨테이너 내부 런타임 묶음과는 아귀가 맞지 않는 변종이 설치될 수 있다.
 
-Source build에서는 [`CUDA_HOME`의 nvcc를 CMake compiler로 전달하는 지점](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/setup.py#L295-L313)과 [`nvcc` version을 읽는 함수](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/setup.py#L1003-L1015)를 고정한다.
+소스 코드에서 직접 빌드하는 경우에는 [`CUDA_HOME`의 `nvcc`를 CMake 컴파일러로 넘기는 지점](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/setup.py#L313-L331)과 [`nvcc` 버전을 읽어 들이는 함수](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/setup.py#L1338-L1350)를 대조 기준으로 고정한다. 빌드 서버의 `PATH` 환경 변수에 다른 버전의 `nvcc`가 섞여 있을 수 있으므로 CMake 인자와 실제 빌드 로그에서 어느 컴파일러가 쓰였는지 확인해야 한다. [`CMakeLists.txt`의 컴파일러 버전별 목표 아키텍처 집합](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/CMakeLists.txt#L103-L141)을 보면 CUDA 12.8, 13.0, 13.4마다 지원하는 GPU 아키텍처 목록이 달라질 수 있음을 알 수 있다. 소스 코드 커밋이 글자 하나 안 바뀌어도 컴파일러 버전이 달라지면 최종 기계어 묶음(fat binary)은 다른 프로그램이 된다.
 
-Build host의 PATH에 다른 nvcc가 있어도 CMake argument와 build log에서 실제 compiler를 확인한다. [`CMakeLists.txt`의 compiler-version별 architecture set](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/CMakeLists.txt#L100-L139)은 CUDA 12.8, 13.0, 13.4에서 supported target 집합이 달라질 수 있음을 보여 준다. Source revision이 같아도 compiler가 달라 fat binary는 달라진다.
+정리하면 `U75-M1`의 직접 원인은 두 가지였다. `cu130` 산출물 묶음에서 `libcudart.so.13`이 빠진 불완전한 이미지를 배포한 것, 그리고 CUDA 13.x 요구 조건을 충족하지 못하는 드라이버 노선에 이를 동시에 밀어 넣은 것이다. 일부 파드가 오류 없이 조용히 느려졌던 현상은 커널 산술 성능이 나빠진 게 아니라, 선택적 확장 모듈 로딩 실패를 백엔드 선택기가 삼키고 느린 참조 엔진으로 우회한 결과였다. 한 번의 배포 안에 두 가지 실패 양상이 섞여 있었기 때문에 "어느 파드 하나에서는 `import`가 잘 됐다"는 사례는 전체 서버군의 안전성을 증명하는 반증이 될 수 없었다.
 
-U75-M1의 직접 원인은 cu130 artifact closure에서 `libcudart.so.13`이 누락된 image와 CUDA 13.x 요구를 충족하지 않는 driver lane을 동시에 rollout한 것이다. 일부 Pod의 silent fallback은 backend selector가 optional extension failure를 흡수한 결과였다. Kernel 산술 회귀가 아니었다. 같은 rollout에 두 failure mode가 있었으므로 “한 Pod는 import 성공”이라는 반증도 전체 fleet에는 성립하지 않았다.
+**첫 실패 경계 판정 규칙.** 동적 로딩(`dlopen`)이 일어나기 전에 `DT_NEEDED` 라이브러리가 없으면 호스트 의존성 완결성 실패다. 확장 모듈은 올라왔는데 사용자 정의 연산자 심벌 등록이 안 되어 있으면 프레임워크·확장 모듈 간 ABI 불일치이거나 빌드 누락이다. 등록까지 마쳤는데 모듈 적재 단계에서 `no kernel image`가 터지면 현재 GPU 아키텍처(`SM`)용 `cubin`/`PTX` 누락이다. `PTX`가 선택된 뒤 지원 불가 툴체인 오류가 나면 내장 `PTX` 버전과 호스트 드라이버 JIT 번역기 사이의 계약 위반이다. 커널 실행(launch)까지 성공했는데 출력 숫자가 다르면 그제야 인자 전달·데이터 표현·커널 내부 산술로 내려간다. 애초에 느린 참조 엔진만 선택됐다면 선택기·지원 조건 사건이므로, 그 지연 시간을 커널 자체의 성능 퇴보라고 적지 않는다.
 
-**첫 실패 경계 판정표.** `dlopen` 전에 `DT_NEEDED` library가 없으면 host closure failure다. Extension은 load되지만 custom op symbol registration이 없으면 framework/extension ABI 또는 build omission이다. Registration까지 되지만 module load에서 no-image가 나면 current SM의 cubin/PTX coverage다. PTX가 선택되고 unsupported-toolchain 오류가 나면 embedded PTX와 driver JIT 계약이다. Launch는 성공하지만 output이 다르면 argument·representation·kernel behavior로 내려간다. Reference fallback만 선택되면 selector/capability 사건이며, latency를 kernel 성능 regression으로 쓰지 않는다.
+각 단계로 내려가려면 반드시 앞선 관문을 통과했다는 증거가 있어야 한다. 예컨대 "GPU 기계어 이미지가 없다"고 주장하려면 호스트 `.so` 파일이 어떤 의존성과 심벌로 무사히 적재됐는지부터 제시해야 한다. "커널 계산이 틀렸다"고 주장하려면 실제로 선택된 네이티브 심벌 이름, 입력 데이터 표현 방식, 처음으로 값이 갈라진 텐서 좌표가 있어야 한다. 오류 메시지 한 줄에 여러 원인이 뭉뚱그려져 있거나 선택적 백엔드가 예외를 조용히 삼켜 버릴 때 이 단계별 관문 규칙이 오진을 막아 준다.
 
-각 분기는 앞 gate를 통과한 증거를 요구한다. 예를 들어 no-image를 주장하려면 host `.so`가 어떤 dependencies와 symbol로 load됐는지 있어야 한다. Kernel wrong answer를 주장하려면 selected native symbol, input representation과 first differing tensor가 있어야 한다. 이 규칙은 오류 문자열이 여러 원인을 한 문장에 담거나 optional backend가 예외를 흡수할 때 특히 중요하다.
+**휠 꾸러미와 소스 직접 빌드가 뒤섞인 반례.** 파이썬 vLLM 본체는 `cu130` 휠로 깔았는데, 개발자가 수정 가능한(editable) 로컬 확장 모듈 하나만 서버에 깔린 CUDA 12.8 `nvcc`로 다시 빌드했다고 해 보자. 본체 패키지 버전과 소스 커밋은 똑같아 보이지만, 본체 확장 모듈은 `libcudart.so.13`을 찾고 로컬 확장 모듈은 `libcudart.so.12`와 다른 아키텍처 목록을 요구하게 된다. 파이썬이 어느 모듈을 먼저 불러오는지와 `RPATH` 순서에 따라 둘 다 올라오기도 하고 한쪽이 깨지기도 하며, 특정 텐서 모양이 로컬 연산자를 처음 호출할 때만 시한폭탄처럼 장애가 터진다. `pip freeze`가 출력하는 버전 목록만 쳐다봐서는 이 위험한 혼합을 절대 찾아낼 수 없다.
 
-**Wheel과 source-build 혼합 반례.** Python vLLM은 cu130 wheel인데 editable extension 하나를 node의 CUDA 12.8 nvcc로 다시 빌드했다고 하자. Main package version과 source commit은 같아도 core extension은 cudart 13, local extension은 cudart 12 및 다른 architecture list를 요구할 수 있다. Import 순서와 RPATH에 따라 둘 다 load되거나 한쪽이 실패하며, 특정 shape가 local op를 처음 호출할 때만 문제가 드러난다. `pip freeze`만으로 이 혼합을 찾을 수 없다.
+따라서 산출물 명세서에는 패키지 설치 기록(`RECORD`)뿐 아니라 실제로 파이썬이 불러온 모듈의 파일 시스템 절대 경로, 파일 고유 번호(inode)와 해시 지문, ELF 빌드 식별자(build ID), `DT_NEEDED`, 내장 목표 아키텍처를 함께 적어야 한다. 파이썬이 출력하는 패키지 버전 문자열과 실제로 메모리에 적재된 공유 라이브러리의 출처 이력을 분리해서 다루는 것이다. 만약 JIT 캐시에서 불러온 모듈이라면 캐시 열쇠(key), 컴파일러 경로와 버전, 컴파일 플래그, 원본 소스·템플릿 지문, 목표 `SM`, 생성 시각까지 남긴다. 컨테이너 이미지 자체를 읽기 전용으로 단단히 고정했더라도 쓰기 가능한 외부 캐시 폴더 하나가 실제 실행되는 기계어를 통째로 바꿔치기할 수 있기 때문이다.
 
-Artifact manifest에는 distribution RECORD뿐 아니라 실제 import된 module의 filesystem path, inode/hash, ELF build ID, `DT_NEEDED`와 embedded target을 둔다. Python에서 package version을 출력한 결과와 loaded shared-object provenance를 분리한다. JIT cache에서 가져온 module이면 cache key, compiler path/version, compile flags, source/template digest, target SM과 생성 시각을 기록한다. Container image가 immutable이어도 writable cache가 실행 프로그램을 바꿀 수 있다.
+SGLang 생태계에서도 본체 휠, `sglang-kernel`, FlashInfer, 그 밖의 동반 패키지들이 제각기 다른 경로에서 들어올 수 있다. 설정 파일에 `cu13` 의존성 선언이 적혀 있다고 해서 현재 실행 환경의 모든 부품이 같은 CUDA 세대로 깔끔하게 맞춰졌다고 단정하면 안 된다. 의존성 해결기(resolver) 출력, 설치된 파일 이름과 지문, 실제로 불러온 경로를 대조하고, 파이썬 래퍼가 사용자 정의 연산자를 처음 호출하는 고정 시험 입력을 돌려 확인해야 한다. 만약 CUDA 12 이전 노선이 해당 프로젝트가 공식 문서로 안내하는 빌드·설치 경로 바깥에 있다면, 임의로 추가 옵션(`extras`) 이름만 바꿔 끼우지 말고 '미지원' 또는 '소스 직접 빌드 필요'로 정직하게 판정한다.
 
-SGLang에서는 main wheel, `sglang-kernel`, FlashInfer와 optional companion이 각각 다른 origin을 가질 수 있다. Cu13 dependency declaration이 보인다고 현재 environment가 완전한 matching set임을 단정하지 않는다. Resolver output, installed filenames/digests와 실제 imported paths를 맞추고, wrapper가 custom op를 처음 부르는 fixed fixture를 실행한다. CUDA 12 migration lane이 project의 documented build/install 경로 밖이라면 임의로 extras 이름만 치환하지 않고 unsupported 또는 source-build-required로 판정한다.
+### 75.2.3 수정 검증과 원상 복구 — 옛 컨테이너 이미지만 되돌린다고 끝나지 않는다
 
-### 75.2.3 수정 검증과 rollback — old image만 되돌리지 않는다
+`U75-M1`의 수정 후보는 두 갈래로 명확히 나누었다. 후보 A는 드라이버와 CUDA 13 런타임 완결 묶음이 검증된 선발 시험(카나리) 서버군에만 `cu130` 이미지를 배치하는 길이다. 후보 B는 드라이버 업그레이드 준비가 끝날 때까지 기존 `cu129` 산출물 묶음을 그대로 유지하는 길이다. 호스트 서버의 라이브러리를 임의로 마운트하거나 전역 `LD_LIBRARY_PATH`를 건드려 여러 이미지의 `cudart`를 한 냄비에 섞는 편법은 쓰지 않는다. 상위 호환(`cuda-compat`) 패키지를 쓰더라도 엔비디아가 공식 문서로 보증한 GPU·운영체제·드라이버 범위와 실제 적재 경로를 별도 노선으로 분리해 검증한다.
 
-수정 후보는 두 개로 분리했다. A는 driver와 CUDA 13 runtime closure가 검증된 canary node pool에 cu130 image를 배치한다. B는 driver rollout이 준비될 때까지 cu129 artifact closure를 유지한다. 임의의 host library mount나 global `LD_LIBRARY_PATH`로 여러 image의 cudart를 섞지 않는다. Forward-compat package를 쓸 경우에도 NVIDIA가 문서화한 GPU·OS·driver 범위, 설치 package와 실제 load path를 별 lane으로 검증한다.
+검증 또한 '모듈 불러오기 → 짧은 요청 한 번'으로 끝내지 않는다. 핵심 확장 모듈과 선택적 백엔드를 각각 즉시 적재(eager-load)해 보는 로더 시험대, `SM90` 전용 기계어/`PTX` 부품 목록 점검, 고정된 짧은·긴 사전 채우기, 디코딩, 그래프 모드와 즉시 실행(eager) 모드, 운영 환경의 어댑터·양자화 조합을 모두 실행 계획에 넣는다. 모든 시험은 실제로 선택된 백엔드와 우회 사유를 기록으로 남긴다. `PTX` JIT 노선은 빈 캐시(cold cache)와 채워진 캐시(warm cache)를 나누어 번역 오류와 첫 실행 지연을 따로 재고, 전용 `cubin` 노선 역시 실제로 선택된 심벌에 정확한 기계어 이미지가 들어 있는지 확인한다.
 
-검증은 import→short request로 끝내지 않는다. Core extension과 optional backend를 각각 eager-load하는 loader fixture, SM90 native/PTX inventory, fixed short/long prefill, decode, graph eager와 adapter/quant production 조합을 실행 계획에 둔다. 각 fixture는 selected backend와 fallback reason을 저장한다. PTX JIT lane은 cold cache와 warm cache를 나누고 JIT error·latency를 본다. Native cubin lane도 exact selected symbol image가 있는지 확인한다.
+원상 복구(되돌리기)는 쿠버네티스 배포 태그를 `cu129`로 바꾸는 명령 한 줄보다 훨씬 큰 작업이다. 먼저 신규 `cu130` 파드 반입을 닫고 처리 중인 요청을 안전하게 비운(drain) 뒤, `cu13` 환경에서 만들어진 JIT·확장 모듈 캐시를 돌아온 `cu129` 프로세스가 잘못 읽지 않도록 캐시 세대(generation) 이름공간을 분리한다. 의존성 잠금 파일(lockfile)과 동반 휠 꾸러미, 마운트된 런타임 라이브러리, 환경 변수 경로도 모두 구버전 완결 묶음으로 되돌린다. 새 백엔드가 디스크나 공유 메모리에 남겨 둔 영구 그래프·캐시 데이터 표현을 구버전 소비자가 재사용하지 못하게 무효화하거나 격리한다. 만약 호스트 드라이버까지 즉시 내리는 다운그레이드가 필요하다면 서버 비우기와 다른 서비스와의 호환성 점검을 별도의 변경 작업 창으로 잡아야 한다.
 
-Rollback은 Deployment tag를 cu129로 돌리는 것보다 크다. Cu130 Pod admission을 닫고 in-flight를 drain한 뒤, cu13 전용 JIT/extension cache를 cu129 process가 읽지 않게 generation을 분리한다. Resolver lock과 companion wheels, mounted runtime library와 environment path도 old closure로 되돌린다. New backend가 만든 persistent graph/cache representation을 old consumer가 재사용하지 않게 invalidate 또는 quarantine한다. Driver를 즉시 downgrade해야 한다면 node drain과 다른 workload compatibility가 별 변경 창이다.
+원상 복구의 완료 종착점(terminal)은 화면상 구버전 파드 개수가 목표 숫자와 같아진 순간이 아니다. 현재 떠 있는 모든 프로세스(`PID`)의 이미지·휠 지문이 승인된 `cu129` 묶음과 일치하고, 메모리에 올라온 `cudart`·확장 모듈 구성이 맞으며, 신규 `cu130` 유입과 잘못된 캐시 재사용 건수가 모두 `0`이어야 한다. 나아가 고정된 긴 문맥 시험 입력이 의도한 FlashInfer(또는 승인된 대체 경로)를 실제로 선택해 정확도와 첫 토큰 지연 시간 예산을 통과해야 하며, 뒤늦게 도착한 `cu130` 지표나 JIT 산출물이 현재 운영 모집단 통계에 섞이지 않아야 비로소 복구가 끝난다.
 
-Rollback terminal은 old image count가 desired가 된 순간이 아니다. 모든 running PID의 image/wheel digest가 approved cu129 set이고 loaded cudart·extension closure가 일치하며, cu130 new admission과 old cache acceptance가 0이어야 한다. Fixed long fixture가 intended FlashInfer 또는 approved fallback을 실제 선택하고 correctness·TTFT budget을 통과해야 한다. Late cu130 metric과 JIT artifact도 current population에 섞이지 않아야 한다.
+**검증 기록물 예시.** `migration-cell.yaml`의 각 행에는 빌드 소스와 휠·컨테이너 지문, `nvcc --version` 원본 문자열, PyTorch CUDA 버전, 아키텍처 컴파일 플래그, `.so` 의존성·심벌·`fatbin` 목록, 운영 서버 드라이버와 GPU `SM`, 실제 선택된 백엔드 추적 기록, 시험 결과가 빠짐없이 들어간다. 원본 명령어 출력에는 해시 지문과 수집 시각을 붙인다. "`cu130` 합격"이라는 참/거짓 한 칸으로 어느 선택적 확장 모듈과 어떤 텐서 모양을 시험했는지 얼버무리지 않는다.
 
-**검증 artifact 예시.** `migration-cell.yaml`의 각 행에는 build source와 wheel/container digests, `nvcc --version` 원본, PyTorch CUDA, architecture compile flags, `.so` dependency·symbol·fatbin inventory, deployment driver/GPU SM, effective backend trace와 fixture 결과가 있다. Raw command output은 hash와 수집 시각을 가진다. “cu130 pass” 한 boolean으로 어느 optional extension과 shape를 시험했는지 숨기지 않는다.
+정확도 시험대는 최종 출력 단어만 비교하지 않고 토크나이저 토큰 ID, 스케줄러가 자른 청크 모양, 백엔드 입력 기술자(descriptor), 그리고 첫 번째 핵심 텐서 점검 지점을 구버전과 신버전에서 나란히 맞춘다. 로더 시험대와 기계어 이미지 시험대가 먼저 통과한 뒤에야 수치 오차 비교로 들어간다. 성능 시험대는 캐시가 비어 있는 첫 JIT·그래프 갈무리 구간과 예열이 끝난 정상 상태 구간을 분리하고, 우회 경로로 빠진 요청 집단은 별도 분모로 집계한다. 그렇지 않으면 느린 참조 엔진으로 빠진 요청이 늘어난 상태에서 전체 평균만 비교하다가 최적화 경로의 실제 성능을 잘못 읽게 된다.
 
-Correctness fixture는 token output만 보지 않고 tokenizer IDs, scheduler shape, backend input descriptor와 첫 중요한 tensor checkpoint를 old/new로 맞춘다. Loader fixture와 code-image fixture가 통과한 뒤에만 numerical comparison을 수행한다. Performance fixture는 cold JIT/capture와 warm steady state를 분리하고 fallback cohort를 별 분모로 둔다. Otherwise reference fallback이 늘어난 상태에서 전체 평균만 비교해 optimized path 성능으로 오인할 수 있다.
+선발 시험 배포(카나리)는 아무 서버 한 대가 아니라 아래 검증 행렬의 한 칸(cell)을 정확히 대표해야 한다. 똑같은 컨테이너 이미지라도 호스트 드라이버 계열과 GPU `SM`이 다르면 전혀 다른 검증 칸이다. 클러스터 스케줄러가 토폴로지 제약 때문에 의도한 서버에 파드를 배치하지 못했다면 카나리 결과는 '통과'가 아니라 '미확인(unknown)'이다. 파드 고유 번호, 노드 드라이버, GPU 고유 번호/`SM`, 적재된 라이브러리 지도, 실제 실행된 커널 경로를 하나의 추적 기록으로 묶고, 배포 제어기는 단순 파드 개수가 아니라 '검증된 칸별로 승인된 파드 수'를 세어야 한다.
 
-Canary는 node 하나가 아니라 matrix cell을 대표해야 한다. Same image라도 driver branch와 GPU SM이 다르면 다른 cell이다. Scheduler가 topology 때문에 intended node에 배치하지 못하면 canary unknown이지 pass가 아니다. Pod UID, node driver, GPU UUID/SM, loaded libraries와 effective kernel path를 trace에 결합한다. Rollout controller는 desired replicas가 아니라 validated cell별 admitted replicas를 센다.
+### 75.2.4 독자가 직접 실행할 CUDA 이전 검증 행렬과 점검표
 
-### 75.2.4 독자가 실행할 CUDA migration matrix와 checklist
+이전 검증 행렬을 짤 때는 소스 배포판, 툴킷 주버전, 서버 드라이버를 한꺼번에 대각선으로 바꾸어 한 번만 시험하지 않는다. 실험 과학에서 변인을 하나씩 통제하듯, 최소한 같은 소스의 `cu129`/`cu130` 산출물, 기존/신규 드라이버, 운영 `SM`, 그리고 전용 기계어/`PTX`/우회 경로를 교차해 확인한다.
 
-Migration matrix는 source release, toolkit major와 node driver를 한 대각선으로만 시험하지 않는다. 최소한 같은 source의 cu129/cu130 artifact, current/new driver, production SM과 native/PTX/fallback path를 교차한다.
-
-| cell | build/toolkit artifact | deployment driver | device/SM | expected image path | 필수 판정 |
+| 검증 칸(cell) | 빌드/툴킷 산출물 | 운영 호스트 드라이버 | 장치 / `SM` | 예상 기계어 경로 | 필수 판정 항목 |
 |---|---|---|---|---|---|
-| control | cu129 | current approved | production SM | native 우선 | old semantic baseline |
-| artifact-only | cu130 | current | same SM | loader/native/PTX | unsupported면 reject |
-| driver-only | cu129 | new | same SM | native | backward/collateral regression |
-| intended | cu130 | new approved | same SM | native 또는 documented PTX | full boundary fixture |
-| new-GPU | cu130 | new approved | new SM | exact native/PTX/fallback | selector와 JIT cold/warm |
-| rollback | cu129 | new/current rollback lane | production SM | approved old path | cache·library closure 복원 |
+| 대조군(`control`) | `cu129` | 현재 승인된 드라이버 | 운영 `SM` | 전용 `cubin` 우선 | 구버전 의미 기준선 확립 |
+| 산출물 단독 변경(`artifact-only`) | `cu130` | 현재 드라이버 | 동일 `SM` | 로더 / 전용 `cubin` / `PTX` | 미지원 조합이면 즉시 거절 |
+| 드라이버 단독 변경(`driver-only`) | `cu129` | 신규 드라이버 | 동일 `SM` | 전용 `cubin` | 하위 호환성 및 부수적 퇴보 점검 |
+| 목표 조합(`intended`) | `cu130` | 신규 승인 드라이버 | 동일 `SM` | 전용 `cubin` 또는 문서화된 `PTX` | 전체 경계 시험대 통과 여부 |
+| 신규 GPU(`new-GPU`) | `cu130` | 신규 승인 드라이버 | 신규 `SM` | 정확한 전용 `cubin` / `PTX` / 우회 | 선택기 작동 및 JIT 빈 캐시/예열 캐시 |
+| 원상 복구(`rollback`) | `cu129` | 신규/기존 복구 노선 | 운영 `SM` | 승인된 기존 경로 | 캐시·라이브러리 완결 묶음 복원 |
 
-각 cell의 build artifact에는 source commit, wheel/container digest, PyTorch CUDA variant, nvcc/toolkit, compiler flags, architecture list, embedded cubin/PTX targets, `DT_NEEDED`, companion package와 JIT cache schema를 적는다. Deployment에는 driver, optional compat package, mounted library, GPU UUID/SM, MIG와 effective library map을 적는다. Runtime에는 requested/effective backend, graph mode, native symbol/image kind, fallback reason과 completion 결과를 적는다.
+각 칸의 빌드 산출물 기록에는 소스 커밋, 휠·컨테이너 지문, PyTorch CUDA 변종, `nvcc`/툴킷 버전, 컴파일러 플래그, 아키텍처 목록, 내장 `cubin`/`PTX` 목표 목록, `DT_NEEDED`, 동반 패키지와 JIT 캐시 규격을 적는다. 운영 환경 기록에는 드라이버, 선택적 호환 패키지, 마운트된 라이브러리, GPU 고유 번호/`SM`, MIG 분할 여부와 실제 적재된 라이브러리 지도를 적는다. 실행 기록에는 요청된 백엔드와 실제 채택된 백엔드, 그래프 모드, 네이티브 심벌과 기계어 이미지 종류, 우회 사유, 완료 결과를 적는다.
 
-실행 전 checklist는 다음과 같다.
+실행 전 필수 점검표는 다음과 같다.
 
-- mutable tag가 아닌 image·wheel·companion digest를 고정했는가.
-- build nvcc, PyTorch build CUDA, bundled cudart와 host driver를 별 값으로 기록했는가.
-- vLLM/SGLang의 CUDA variant 선택과 dependency extra가 실제 lockfile·wheel closure와 일치하는가.
-- production selected symbol별 native cubin과 PTX target을 확인했는가.
-- PTX lane은 official driver/JIT 조건과 cold-cache fixture를 통과했는가.
-- ABI symbol뿐 아니라 tensor schema·layout·workspace·stream·representation generation을 비교했는가.
-- short probe가 건드리지 않는 long prefill, graph, adapter·quant와 distributed lane을 넣었는가.
-- fallback이 성공 응답으로 숨지 않도록 effective backend와 reason을 수집했는가.
-- rollback image, runtime libraries, resolver lock, JIT/graph/cache generation과 node driver 절차를 시험했는가.
+- 내용이 바뀔 수 있는 이름표(태그)가 아니라 이미지·휠·동반 패키지의 해시 지문을 고정했는가?
+- 빌드 시점 `nvcc`, PyTorch 빌드 기준 CUDA, 컨테이너 내장 `cudart`, 호스트 드라이버를 서로 다른 칸에 구분해 기록했는가?
+- vLLM/SGLang의 CUDA 변종 선택 규칙과 추가 의존성(`extra`)이 실제 잠금 파일 및 휠 완결 묶음과 일치하는가?
+- 운영 환경에서 선택되는 심벌마다 전용 `cubin`과 `PTX` 목표 아키텍처를 확인했는가?
+- `PTX` 경로는 공식 드라이버/JIT 지원 조건과 빈 캐시(cold-cache) 시험을 통과했는가?
+- 이진 심벌 이름뿐 아니라 텐서 규격·메모리 배치·작업 공간·스트림·데이터 표현 세대를 비교했는가?
+- 짧은 상태 점검이 건드리지 못하는 긴 사전 채우기, 그래프, 어댑터·양자화, 분산 통신 노선을 포함했는가?
+- 느린 우회 경로로 빠진 요청이 '성공 응답' 뒤에 숨지 않도록 실제 실행 백엔드와 우회 사유를 수집했는가?
+- 되돌리기용 이미지, 런타임 라이브러리, 의존성 잠금 파일, JIT·그래프·캐시 세대 분리와 노드 드라이버 복구 절차를 실제로 시험했는가?
 
-승인 문장은 “CUDA 13 지원”이 아니다. “vLLM revision R의 cu130 digest D, companion set C는 driver lane N과 SM90에서 host closure·selected native image·long/adapter correctness·graph와 fallback budget을 통과했으며 cu129 rollback set O도 동일 node lane에서 검증됐다”고 쓴다. 시험하지 않은 SM, PTX JIT와 mixed companion은 exclusion으로 남긴다.
+최종 승인 문장은 막연한 "CUDA 13 지원 완료"가 되어서는 안 된다. 대신 이렇게 적는다. **"vLLM 리비전 `R`의 `cu130` 지문 `D`와 동반 패키지 묶음 `C`는 드라이버 노선 `N` 및 `SM90` 환경에서 호스트 의존성 완결성, 선택된 전용 기계어 이미지, 긴 문맥·어댑터 정확도, 그래프 및 우회 예산을 모두 통과했으며, `cu129` 복구 묶음 `O` 역시 동일한 노드 노선에서 복원 검증을 마쳤다."** 시험하지 않은 `SM`, `PTX` JIT, 혼합 동반 패키지는 승인 제외 대상(exclusion)으로 명확히 남겨 둔다.
 
-**Matrix 결과를 읽는 법.** Artifact-only cell이 host loader에서 실패하고 intended cell이 통과하면 새 driver/runtime closure가 migration의 선행 조건이다. Artifact-only가 native cubin으로 통과하면 current driver lane을 즉시 전체 승인하는 것이 아니라 production selected paths의 범위를 확인한다. Native는 통과하지만 PTX-only optional path가 실패할 수 있다. Driver-only cell이 깨지면 application image를 바꾸지 않아도 driver rollout이 regression을 만들었으므로 두 변경을 결합하지 않는다.
+**검증 행렬 결과를 읽는 법.** '산출물 단독 변경' 칸이 호스트 로더에서 실패하고 '목표 조합' 칸이 통과한다면, 새 드라이버와 런타임 묶음 배치가 애플리케이션 이전의 필수 선행 조건이라는 뜻이다. 만약 '산출물 단독 변경' 칸이 전용 `cubin` 덕분에 현재 드라이버에서도 통과하더라도 곧바로 기존 드라이버 노선 전체를 승인하지 말고, 운영에서 쓰이는 모든 선택 경로를 덮는지 범위를 먼저 확인해야 한다. 주력 경로는 전용 `cubin`으로 통과하지만 `PTX`만 들어 있는 선택적 경로에서 뒤늦게 실패할 수 있기 때문이다. 반대로 '드라이버 단독 변경' 칸이 깨진다면 애플리케이션 이미지를 바꾸지 않아도 드라이버 업그레이드 자체가 퇴보를 일으킨 것이므로 두 변경을 절대 한꺼번에 묶어 배포하지 않는다.
 
-Intended cell이 reference fallback으로만 통과하면 correctness 보호는 확인했지만 capability migration은 미완료다. Decision은 `safe-degraded`이며 fallback latency·capacity를 감당할 수 있을 때만 제한적으로 admission한다. Effective optimized path가 한 번도 실행되지 않은 fixture를 cu130 kernel pass로 쓰지 않는다. 반대로 optimized path correctness가 통과해도 cold JIT가 startup deadline을 넘거나 cache publish가 race를 만들면 lifecycle terminal은 열려 있다.
+'목표 조합' 칸이 느린 참조 엔진 우회로만 겨우 통과했다면 정답 보호 장치는 작동했지만 목표했던 성능·기능 이전은 아직 끝나지 않은 상태다. 이때 판정은 `안전한 성능 저하(safe-degraded)`이며, 우회 경로의 지연 시간과 처리 용량 감소를 감당할 수 있는 범위 안에서만 제한적으로 반입을 허용한다. 최적화된 본래 경로가 단 한 번도 실행되지 않은 시험 결과를 "`cu130` 커널 합격"이라고 기록해서는 안 된다. 반대로 최적화 경로의 계산 정확도가 통과했더라도 빈 캐시 상태의 첫 JIT 컴파일이 서버 시작 제한 시간을 넘기거나 여러 프로세스가 캐시에 동시에 쓰면서 경쟁 상태(race condition)를 일으킨다면 수명 주기 검증은 아직 닫히지 않은 것이다.
 
-New-GPU cell에서는 GPU 제품명보다 SM과 selected image를 기록한다. 같은 family라도 plain, architecture-specific와 family-specific target의 적용 범위를 공식 compiler/application 계약으로 확인한다. Target 문자열을 수치 정렬해 “더 높은 코드가 더 좋다”고 결론 내리지 않는다. Compiler가 flag를 받아들였다는 사실, binary가 image를 포함한다는 사실, driver가 load/JIT했다는 사실과 selector가 실행했다는 사실을 네 증거로 분리한다.
+'신규 GPU' 칸에서는 그래픽카드 상품명보다 정확한 `SM` 번호와 실제로 선택된 기계어 이미지를 기록한다. 같은 세대 제품군이라도 일반 목표, 특정 아키텍처 전용(`a` 접미사), 제품군 전용(`f` 접미사) 코드의 적용 범위를 공식 컴파일러 계약으로 확인해야 한다. 아키텍처 번호 문자열을 숫자 크기순으로 줄 세워 "번호가 더 높은 코드가 무조건 더 좋다"고 단정하지 않는다. ① 컴파일러가 플래그를 받아들였다는 사실, ② 생성된 바이너리에 해당 기계어 이미지가 들어 있다는 사실, ③ 호스트 드라이버가 적재 또는 JIT 번역에 성공했다는 사실, ④ 프레임워크 선택기가 그 커널을 실제로 호출했다는 사실을 네 개의 독립된 증거로 분리해 기록한다.
 
-Rollback cell은 release 전에 실제로 실행한다. Cu130 canary가 graph/JIT cache를 만든 뒤 cu129 Pod를 올려 generation collision이 없는지, resolver가 old companion set을 복원하는지, long fixture가 intended old backend를 선택하는지 본다. Rollback 시간이 SLO를 넘으면 기술적으로 가능한 rollback이라도 운영 계획은 불충분하다. 필요한 image pull, node drain, cache quarantine와 warm-up 시간을 합쳐 budget을 정한다.
+'원상 복구' 칸은 실제 배포 전에 미리 리허설한다. `cu130` 카나리가 그래프와 JIT 캐시를 만들어 놓은 상태에서 `cu129` 파드를 띄워 캐시 세대 충돌이 없는지, 의존성 해결기가 구버전 동반 패키지 묶음을 정확히 복원하는지, 긴 문맥 시험 입력이 원래 의도한 구버전 백엔드를 다시 선택하는지 직접 확인한다. 기술적으로 되돌릴 수 있더라도 복구에 걸리는 시간이 서비스 수준 목표(SLO)를 넘기면 운영 계획으로는 불합격이다. 이미지 내려받기, 노드 비우기, 캐시 격리, 재예열 시간을 모두 더해 현실적인 복구 시간 예산을 잡아야 한다.
 
-최종 review에는 각 실패 cell의 owner와 다음 행동이 있다. Host closure는 image/package owner, driver/PTX는 node platform owner, missing code image는 build owner, selector fallback은 framework/config owner, representation/first tensor는 loader·kernel owner다. “CUDA 팀 확인”처럼 넓은 owner는 terminal을 닫지 못한다. Evidence artifact와 수정 가능한 경계를 가진 owner에게 배정해야 migration이 반복 가능한 절차가 된다.
+최종 검토 회의록에는 실패한 칸마다 명확한 담당 주체와 다음 행동을 적는다. 호스트 라이브러리 누락은 이미지·패키징 담당자, 드라이버·`PTX` 불일치는 노드 플랫폼 담당자, 기계어 이미지 누락은 빌드 담당자, 선택기 우회는 프레임워크·설정 담당자, 데이터 표현과 첫 텐서 오차는 로더·커널 담당자가 맡는다. "CUDA 관련 팀 확인 요망"처럼 두루뭉술한 담당자 지정으로는 사건을 끝낼 수 없다. 증거 산출물과 실제로 고칠 수 있는 코드 경계를 가진 담당자에게 배정해야 이전 감사가 언제든 반복 가능한 공학 절차가 된다.
 
-Migration 승인에는 만료 조건도 붙인다. Driver branch, GPU pool, wheel/companion digest, build flags 또는 effective selector predicate가 바뀌면 기존 cell 판정을 재사용하지 않는다. Traffic model이 long context나 adapter·quant 조합을 새로 포함해도 matrix를 확장한다. 같은 application tag를 유지한 node 증설도 새 SM이나 driver를 들이면 compatibility rollout이다.
+이전 승인서에는 유효 기간(만료 조건)도 함께 못 박는다. 드라이버 계열, GPU 서버군, 휠·동반 패키지 지문, 빌드 플래그, 혹은 백엔드 선택 조건식이 바뀌면 과거의 합격 판정을 재사용하지 않는다. 서비스 트래픽에 긴 문맥이나 새로운 어댑터·양자화 조합이 추가될 때도 행렬을 넓혀 다시 확인한다. 똑같은 애플리케이션 태그를 유지한 채 서버 대수만 늘리더라도 새 서버에 다른 `SM`이나 새 드라이버가 깔려 있다면 그 증설 자체가 새로운 호환성 배포다.
 
-이 원칙은 모든 조합을 영원히 시험하라는 뜻이 아니다. Production population과 silent-corruption 위험을 기준으로 cell을 선택하고 exclusion을 명시한다. 다만 제외된 cell이 scheduler placement나 resolver 변화로 production에 들어오지 않도록 admission guard를 둔다. Matrix와 실제 fleet membership이 어긋나면 과거 합격표는 현재 배포의 증거가 아니다.
+물론 세상의 모든 조합을 영원히 다 시험하라는 뜻은 아니다. 실제 운영 모집단 비중과 '조용히 틀린 답을 낼 위험'을 기준으로 핵심 검증 칸을 고르고 나머지는 승인 제외 대상으로 명시하면 된다. 다만 제외된 조합이 클러스터 스케줄러의 자동 배치나 패키지 해결기의 변덕 때문에 운영 환경에 슬그머니 흘러들어오지 못하도록 반입 차단막(admission guard)을 세워야 한다. 검증 행렬과 실제 운영 서버 구성이 어긋나는 순간 과거의 합격표는 현재 배포를 지켜 주는 증거가 되지 못한다.
 
-승인자는 마지막으로 running Pod 표본의 loaded-library map과 matrix cell을 대조한다. 선언된 image가 맞더라도 writable volume이나 host mount가 library closure를 바꾸면 즉시 admission을 멈추고 artifact identity부터 다시 수집한다.
+승인권자는 마지막으로 현재 돌아가고 있는 파드 표본에서 실제 적재된 라이브러리 지도를 뽑아 검증 행렬 칸과 대조한다. 선언된 컨테이너 이미지가 맞더라도 쓰기 가능한 공유 볼륨이나 호스트 마운트가 라이브러리 구성을 바꿔 놓았다면 즉시 신규 반입을 멈추고 산출물 신원부터 다시 수집한다.
 
-SGLang도 main package 하나로 닫지 않는다. 고정 v0.5.18의 [`pyproject.toml` dependency set](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/pyproject.toml#L25-L52)은 `cuda-python`, FlashInfer cu13, humming-kernels cu13와 CUTLASS DSL cu13 같은 companion 경계를 보여 준다. Cu12 lane을 만들 때 단순히 server wheel 이름만 바꾸지 않고 해당 release가 선언·제공하는 dependency variant와 build recipe를 확인한다. 지원되지 않는 임의 혼합은 migration matrix의 reject/defer cell이다.
+SGLang 역시 본체 패키지 하나만 보고 감사를 닫지 않는다. 고정 리비전 `v1.0.1`의 [`pyproject.toml` 빌드·의존성 선언 묶음](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/pyproject.toml#L1-L61)을 보면 `setuptools-rust>=1.11`로 컴파일되는 네이티브 Rust 서버 확장(`rust/sglang-server`)과 함께 `torch==2.15.0`, `cuda-python>=13.0`, `flashinfer_python[cu13]==0.7.7`, `humming-kernels[cu13]==0.1.18`, `nvidia-cutlass-dsl[cu13]==4.8.0`처럼 긴밀하게 얽힌 동반 패키지 경계가 한눈에 드러난다. CUDA 12 노선을 꾸릴 때 서버 본체 휠 이름만 덜컥 바꾸지 말고, 해당 배포판이 공식 선언하고 제공하는 의존성 변종과 Rust·CUDA 빌드 조리법을 함께 확인해야 한다. 지원되지 않는 임의의 부품 혼합은 이전 행렬에서 곧바로 거절 또는 보류 칸으로 분류한다.
 
+## 75.3 첫째 날 오전 — 비교할 두 대상을 먼저 단단히 고정한다
 
-## 75.3 Day 1 오전 — 비교할 두 대상을 먼저 고정한다
+### 75.3.1 버전 문자열은 프로그램의 신원증명서가 아니다
 
-### 75.3.1 version 문자열은 identity가 아니다
+아래 표의 비교 축은 구버전·신버전에 붙은 이름표가 아니라 똑같은 실행 노선을 재현하기 위한 신원 계층이다. 가장 눈여겨볼 대표 행은 `휠 꾸러미(wheel)`다. 소스 리비전이 의도한 코드 변경이 똑같더라도 휠 파일 지문과 그 안에 동봉된 네이티브 기계어 부품이 다르면 실제로 돌아가는 프로그램은 전혀 다르다. 반대로 휠 파일이 완전히 똑같아도 바닥의 하드웨어나 연결 구조(토폴로지)가 달라지면 실행 시점에 선택되는 기계어 이미지가 바뀔 수 있다. 그래서 어느 한 줄이 같다고 섣불리 호환 완료를 선언하지 않으며, 처음으로 값이 달라지는 줄이 뒤이을 시험대에서 검증할 경쟁 가설을 결정한다.
 
-아래 표의 비교 축은 old/new 이름이 아니라 동일한 실행 lane을 재현하는 identity 층이다. 대표 행은
-`wheel`이다. Source revision이 의도한 변경이 같아도 wheel digest와 vendored native payload가 다르면 실제
-program은 다르다. 반대로 wheel이 같아도 hardware/topology가 달라 selected code image가 바뀔 수 있다.
-그래서 어느 한 행의 일치로 compatible을 선언하지 않고, 첫 불일치 행이 뒤 fixture의 경쟁 가설을 정한다.
+구버전과 신버전 기록지에는 소스 커밋, 태그, 외부 포함 모듈(vendor/submodule) 리비전, 빌드 조리법, 휠 지문, 기반 컨테이너 이미지 지문, 의존성 잠금 파일을 빠짐없이 적는다. 버전 문자열이 똑같아도 vLLM의 `cu129` 휠과 CUDA 13 기본 휠(역사적 `U75` 사건 당시 `cu130`, 현행 `v0.36.0` 기준 `cu132`)은 서로 다른 산출물이다. `U75` 당시 보존된 산출물 표본을 보면 `cu129` 변종은 `vllm-0.27.1+cu129-cp38-abi3-manylinux_2_28_x86_64.whl`이고, `cu130` 기본 변종은 `vllm-0.27.1-cp38-abi3-manylinux_2_28_x86_64.whl`이었다. 파일 이름 뒤에 `+cu13x` 꼬리표가 생략되어 있다고 해서 이를 "CUDA 버전과 무관하게 어디서나 도는 휠"이라고 오해하면 큰일 난다.
 
-Old/new record에는 source commit, tag, vendor/submodule revision, build recipe, wheel digest, container base digest와 lockfile을 모두 넣는다. `v0.27.1`이라는 문자열이 같아도 vLLM cu129 wheel과 suffix 없는 cu130 wheel은 다른 artifact다. 보존 표본에서 cu129는 `vllm-0.27.1+cu129-cp38-abi3-manylinux_2_28_x86_64.whl`, cu130 기본은 `vllm-0.27.1-cp38-abi3-manylinux_2_28_x86_64.whl`이다. 파일명 suffix가 없다는 사실을 CUDA-independent라고 읽으면 안 된다.
-
-| identity 필드 | old U75 | new U75 | 판정 의미 |
+| 신원 확인 항목 | 구버전 `U75` | 신버전 `U75` | 감사 판정에서의 의미 |
 |---|---|---|---|
-| source | vLLM v0.26.0 보존 revision | `6e448d0…` v0.27.1 | semantic diff denominator |
-| wheel | v0.26.0 cu129 digest | v0.27.1 cu129 digest | same CUDA-major release diff |
-| variant | cu129 또는 cu130 | cu129 또는 cu130 | toolkit/runtime major 분리 |
-| vendor | old FlashAttention pin | `28e862d…` | kernel source 승계 여부 |
-| hardware | SM과 topology snapshot | 같은 lane | fixture 비교 가능성 |
+| 소스 코드(`source`) | vLLM `v0.26.0` 보존 리비전 | `770a0d5…` (`v0.36.0`) | 의미 변화 비교의 기준 분모 |
+| 휠 꾸러미(`wheel`) | `v0.26.0` `cu129` 지문 | `v0.36.0` `cu129` 지문 | 동일 CUDA 주버전 내 배포판 차이 |
+| CUDA 변종(`variant`) | `cu129` 또는 `cu130` | `cu129` 또는 `cu130` | 툴킷·런타임 주버전 영향 분리 |
+| 외부 커널(`vendor`) | 기존 FlashAttention 고정 커밋 | `cb32b88…` | 커널 소스 동작의 승계 가능 여부 |
+| 하드웨어(`hardware`) | `SM` 및 토폴로지 스냅샷 | 동일한 실행 노선 | 시험대 결과의 공정한 비교 가능성 |
 
-Old cu129와 new cu130을 바로 비교하면 release change와 CUDA-major change가 교란된다. 먼저 v0.26.0 cu129→v0.27.1 cu129를 비교하고, 같은 v0.27.1 안에서 cu129→cu130을 비교한다. 두 축이 모두 통과한 뒤 production migration 조합을 본다.
+구버전 `cu129`와 신버전 `cu130`을 곧장 맞대어 비교하면 '배포판 코드 변경'과 'CUDA 주버전 변경'이라는 두 변수가 한꺼번에 뒤엉켜 무엇이 원인이었는지 알 수 없게 된다. 먼저 `v0.26.0 cu129 → v0.36.0 cu129`로 순수 배포판 코드 변경만 비교하고, 이어서 같은 `v0.36.0` 안에서 `cu129 → cu130`으로 툴킷 산출물 변경만 따로 비교한다. 두 축이 각각 무사히 통과한 뒤에야 실제 운영 환경의 복합 이전 조합을 평가한다.
 
-### 75.3.2 artifact는 source의 결과이지 그림자가 아니다
+### 75.3.2 산출물은 소스 코드의 그림자가 아니라 독립된 실체다
 
-소스 commit이 같아도 build flags, compiler, architecture list와 optional dependency가 다르면 다른 프로그램이다. vLLM v0.27.1 보존 wheel 감사에서 cu129와 cu130은 각각 17개 native object를 갖지만 전체 embedded code-object 수와 `.so` bytes가 다르다. Cu129 inventory는 cubin 865개와 PTX 119개, cu130은 cubin 869개와 PTX 76개다. 개수가 많다는 것이 더 compatible하다는 뜻은 아니다. 실제 selected symbol에 current SM image 또는 driver가 해석 가능한 PTX가 있는지를 본다.
+소스 커밋이 글자 하나 다르지 않아도 빌드 플래그, 컴파일러 버전, 목표 아키텍처 목록, 선택적 의존성이 달라지면 결과물은 다른 프로그램이 된다. `U75` 사건의 보존된 `vllm-0.27.1` 휠 쌍을 정밀 해부해 보면, `cu129`와 `cu130` 휠은 둘 다 네이티브 공유 객체(`.so`)를 17개씩 품고 있었지만 내장된 GPU 기계어 객체 총개수와 바이트 크기가 서로 달랐다. `cu129` 목록에는 `cubin` 865개와 `PTX` 119개가 들어 있던 반면, `cu130` 목록에는 `cubin` 869개와 `PTX` 76개가 들어 있었다(현행 `v0.36.0`의 `cu129` 대 `cu132` 휠 감사에서도 똑같은 절차로 아티팩트별 목록을 직접 추출한다). 물론 기계어 조각 개수가 더 많다고 해서 호환성이 더 넓다는 뜻은 아니다. 오직 우리 운영 환경에서 실제로 호출되는 심벌 안에 현재 GPU `SM`용 기계어 이미지나 현재 드라이버가 번역할 수 있는 `PTX`가 들어 있는지만이 판정의 기준이다.
 
-### 75.3.3 supported lane이 denominator다
+### 75.3.3 지원하는 운영 노선(supported lane)이 감사의 분모다
 
-Model, dtype/quantization, adapter, prompt boundary, prefill/decode role, TP/PP/DP/EP, GPU SM, CUDA/driver, graph mode를 risk로 축약한다. U75는 short/plain, long/plain, short/adapter, long/adapter 네 semantic fixture를 최소 집합으로 둔다. Production이 P/D라면 old-P/new-D와 new-P/old-D를 별 lane으로 추가한다. “모든 조합”을 무한 생성하지 않고 실제 traffic와 highest-risk representation edge를 우선한다.
+모델 종류, 자료형·양자화 방식, 어댑터 부착 여부, 프롬프트 길이 경계, 사전 채우기/디코딩(P/D) 역할, 병렬화 구성(TP/PP/DP/EP), GPU `SM`, CUDA·드라이버 버전, 그래프 모드를 위험도에 따라 핵심 노선으로 추려 낸다. `U75` 감사에서는 `짧은 문맥/기본`, `긴 문맥/기본`, `짧은 문맥/어댑터`, `긴 문맥/어댑터` 네 가지 의미 시험대를 최소 필수 집합으로 삼는다. 만약 운영 환경이 사전 채우기 서버(P)와 디코딩 서버(D)를 분리해 돌리고 있다면 `구버전 P + 신버전 D`와 `신버전 P + 구버전 D` 혼합 노선을 별도로 추가해야 한다. 모든 가능한 조합을 끝없이 늘리는 대신, 실제 트래픽 비중과 데이터 표현이 깨질 위험이 가장 큰 경계를 최우선으로 삼는다.
 
-Lane 축을 고를 때 pairwise coverage를 기계적으로 최대화하지 않는다. U75 symptom이 long+adapter에서만 나타났으므로 prompt page boundary, adapter set/generation, graph mode와 selected backend가 함께 있는 조합을 최우선으로 둔다. Quantized model을 production에서 쓰면 packed representation을 추가한다. TP가 1인 smoke만으로 TP 8의 shard/repack과 collective path를 대표하지 않는다. Traffic이 작아도 silent wrong answer blast radius가 크면 높은 risk다.
+노선 축을 고를 때도 기계적인 짝맞추기 개수만 늘리지 않는다. `U75`의 이상 증상이 오직 '긴 문맥 + 어댑터' 조합에서만 나타났으므로, 프롬프트 페이지 경계·어댑터 묶음 세대·그래프 모드·선택된 백엔드가 한자리에서 만나는 노선을 맨 앞줄에 놓는다. 운영에서 양자화 모델을 쓴다면 압축 가중치 표현 노선을 반드시 추가한다. 텐서 병렬화(TP)가 1인 단일 GPU 약식 시험(smoke test) 하나만 통과했다고 해서 TP 8 환경의 가중치 분할·재배열(repack)과 집합 통신 경로가 안전하다고 대표할 수는 없다. 트래픽 비율이 작더라도 경고 없이 틀린 답을 내보낼 피해 반경(blast radius)이 크다면 최고 위험 등급으로 다룬다.
 
-| lane | production population | correctness risk | 포함 이유 | 제외/보류 조건 |
+| 검증 노선(lane) | 운영 트래픽 비중 | 정확도 위험도 | 감사 포함 이유 | 제외 또는 보류 조건 |
 |---|---:|---:|---|---|
-| short/plain/cu129/SM90 | 높음 | 중간 | baseline과 rollback control | 없음 |
-| long/plain/cu129/SM90 | 중간 | 높음 | page/graph boundary | exact long fixture 필요 |
-| long/adapter/cu129/SM90 | 낮음 | 매우 높음 | U75 symptom cohort | first-value ledger 필수 |
-| long/adapter/cu130/SM100 | 계획 | 매우 높음 | new capability claim | image/driver fixture 전 배치 금지 |
-| old-P/new-D | rollout 중 | 매우 높음 | mixed descriptor | explicit protocol evidence 없으면 금지 |
+| 짧은 문맥 / 기본 / `cu129` / `SM90` | 높음 | 중간 | 기본 대조군 및 복구 기준선 | 없음 |
+| 긴 문맥 / 기본 / `cu129` / `SM90` | 중간 | 높음 | 페이지·그래프 경계 확인 | 정확한 긴 문맥 시험대 필수 |
+| 긴 문맥 / 어댑터 / `cu129` / `SM90` | 낮음 | 매우 높음 | `U75` 이상 증상 발생 집단 | 첫 오차 추적 장부 필수 |
+| 긴 문맥 / 어댑터 / `cu130` / `SM100` | 도입 계획 | 매우 높음 | 신규 하드웨어 지원 주장 검증 | 이미지·드라이버 검증 전 배치 금지 |
+| 구버전 P / 신버전 D 혼합 | 무중단 배포 중 | 매우 높음 | 버전이 다른 전송 기술자 맞물림 | 명시적 프로토콜 호환 증거 없으면 금지 |
 
-“계획” lane은 현재 traffic이 0이어도 release claim에 포함되므로 감사 대상이다. 반대로 CPU, 다른 architecture와 사용하지 않는 quant format은 exclusion에 남긴다. 제외했다는 사실을 전체 release compatible이라는 문장에서 숨기지 않는다. 최종 판정은 “지원 lane 집합 L에서 compatible”이라고 쓴다.
+현재 실시간 트래픽이 `0`인 '도입 계획' 노선이라도 이번 배포판의 공식 지원 주장에 포함된다면 당연히 감사 대상에 넣는다. 반대로 CPU 전용 경로, 쓰지 않는 타사 아키텍처, 사용하지 않는 양자화 형식은 승인 제외 목록에 명확히 적는다. 시험에서 빼놓았다는 사실을 숨긴 채 "이번 배포판 전체 호환 완료"라고 두루뭉술하게 적지 않고, 최종 판정문에 **"지원 노선 집합 `L` 범위 안에서 호환 확인"**이라고 못 박는다.
 
-Fixture 비용도 denominator 설계에 반영한다. Full model long-context를 모든 조합에서 실행하기 전에 small boundary fixture로 schema/layout을 검증하고, 통과한 lane만 end-to-end로 올린다. Runtime은 이 장의 범위 밖이지만 release gate plan은 이 순서를 가진다. Representation fixture가 실패한 lane에 expensive performance run을 예약하지 않는다.
+시험 비용 역시 분모 설계에 반영한다. 거대 모델의 긴 문맥 전체 추론을 모든 조합에서 무작정 돌리기 전에, 가벼운 경계 시험대로 규격과 메모리 배치를 먼저 확인하고 통과한 노선만 종단간(end-to-end) 시험으로 올린다. 실제 런타임 구동은 이 장의 범위 밖이지만 배포 관문 계획서는 반드시 이 순서를 따른다. 데이터 표현 시험조차 실패한 노선에 값비싼 대규모 성능 벤치마크를 예약하는 낭비는 하지 않는다.
 
-동등 비교를 위해 hardware lane은 GPU model 이름만 쓰지 않는다. SM, HBM capacity, MIG 여부, driver, interconnect/topology와 rank placement를 고정한다. CUDA 12/13 variant 비교에서 node가 달라지면 topology와 clock/power policy가 교란될 수 있다. Correctness는 reference semantics로 비교할 수 있어도 performance denominator는 더 엄격해야 한다.
+공정한 비교를 위해 하드웨어 노선에는 그래픽카드 상품명만 적지 않는다. `SM` 번호, HBM 메모리 용량, MIG 분할 여부, 드라이버 버전, GPU 간 연결망 토폴로지와 랭크 배치까지 고정한다. CUDA 12와 13 변종을 비교할 때 실행 노드가 달라지면 토폴로지나 클록·전력 제한 정책이 뒤섞여 결과를 왜곡할 수 있다. 계산 정확도는 수학적 기준값과 대조할 수 있어도 성능 비교의 분모는 훨씬 더 엄격하게 통제해야 한다.
 
-Artifact identity와 lane identity가 합쳐져 comparison cell을 만든다. Old source+old wheel+cu129+SM90과 new source+new wheel+cu129+SM90이 release-diff cell이다. New source+new cu129와 new source+new cu130은 toolkit/artifact cell이다. Old cu129와 new cu130 하나만 비교하고 “upgrade가 느려졌다”고 쓰지 않는다.
+이렇게 고정한 산출물 신원과 실행 노선 신원이 만나 하나의 비교 칸(comparison cell)을 이룬다. `구버전 소스 + 구버전 휠 + cu129 + SM90`과 `신버전 소스 + 신버전 휠 + cu129 + SM90`을 맞대면 순수한 **배포판 코드 변경 칸**이 된다. `신버전 소스 + 신버전 cu129`와 `신버전 소스 + 신버전 cu130`을 맞대면 **툴킷·산출물 변경 칸**이 된다. 구버전 `cu129`와 신버전 `cu130` 딱 두 개만 비교해 놓고 "버전을 올렸더니 느려졌다"고 결론 내리지 않는다.
 
-Day 1 오전 stop rule은 각 high-risk cell이 source, artifact closure, hardware와 fixture input digest를 갖는가다. 하나라도 mutable tag나 “동일 cluster” 같은 문장뿐이면 afternoon semantic diff를 시작하지 않는다. 나중에 denominator를 바꾸면 이미 읽은 diff와 benchmark를 다시 해석해야 하기 때문이다.
+첫째 날 오전의 멈춤 규칙(stop rule)은 분명하다. 위험도가 높은 모든 비교 칸이 소스 커밋, 산출물 완결 묶음, 하드웨어 명세, 시험 입력 지문을 빠짐없이 갖추었는가? 어느 하나라도 바뀔 수 있는 태그 이름이나 "같은 클러스터에서 시험함" 같은 모호한 문장으로 남아 있다면 오후의 의미 변화 분석을 시작하지 않는다. 도중에 비교 분모가 흔들리면 이미 읽은 코드 차이와 벤치마크 숫자를 처음부터 다시 해석해야 하기 때문이다.
 
-## 75.4 Day 1 오후 — option과 상태 변화의 semantic diff
+## 75.4 첫째 날 오후 — 설정 옵션과 상태 변화의 의미 차이(semantic diff) 추적
 
-### 75.4.1 이름이 같아도 provenance가 다를 수 있다
+### 75.4.1 옵션 이름이 같아도 값이 결정되는 출처 이력은 달라질 수 있다
 
-74장의 trace를 old/new에서 다시 그린다. CLI field 이름, default, environment override, config file, API per-request override와 model metadata precedence를 비교한다. `None`, `auto`, empty string과 explicit default를 같은 값으로 합치지 않는다. Old `auto`가 FlashInfer 우선이고 new `auto`가 graph compatibility 때문에 FA3 우선이면 parser signature가 같아도 program은 달라졌다.
+첫째 날 오후에는 74장에서 익힌 옵션 추적 지도를 구버전과 신버전 양쪽에 나란히 다시 그린다. 명령줄(CLI) 인자 이름, 기본값, 환경 변수 덮어쓰기, 설정 파일, 요청별 API 덮어쓰기, 모델 메타데이터 사이의 우선순위 규칙을 하나씩 대조한다. 이때 `None`, `'auto'`, 빈 문자열(`""`), 명시적으로 적은 기본값을 같은 값이라고 한데 뭉뚱그리지 않는다. 예컨대 구버전의 `'auto'`는 FlashInfer를 1순위로 골랐는데 신버전의 `'auto'`는 쿠다 그래프 호환성을 우선하느라 FlashAttention-3(FA3)를 먼저 고른다면, 명령줄 파서의 함수 모양이 글자 하나 안 바뀌었어도 실제 실행되는 프로그램은 완전히 달라진 것이다.
 
 ```mermaid
 flowchart TD
-  R[raw recipe] --> P[parse]
-  P --> M[merge/precedence]
-  M --> N[normalize]
-  N --> V{validate/capability}
-  V -->|yes| E[effective consumer]
-  V -->|no| F[fallback/reject]
-  E --> S[state mutation]
+  R["원본 실행 조리법(설정 입력)"] --> P["구문 해석(parse)"]
+  P --> M["병합 및 우선순위 적용"]
+  M --> N["표준 형태로 정규화"]
+  N --> V{"유효성 및 지원 능력 검사"}
+  V -->|통과| E["실제 채택된 소비자 객체"]
+  V -->|실패| F["우회 경로 전환 또는 거절"]
+  E --> S["실행 상태 변경(mutation)"]
 ```
 
-각 diamond를 old/new source anchor로 맞춘다. Field가 rename됐는데 compatibility alias가 old value를 new field로 옮기면 public schema는 compatible할 수 있다. 그러나 warning 뒤 new default가 적용되면 alias가 있어도 semantic compatibility는 아니다.
+위 흐름도의 각 마름모와 상자를 구버전·신버전 소스 코드의 기준점과 짝지어 맞춘다. 설정 필드 이름이 바뀌었더라도 호환용 별칭(alias)이 옛 값을 새 필드로 잘 옮겨 준다면 외부 공개 규격은 호환된다고 볼 수 있다. 하지만 경고 한 줄만 띄운 뒤 슬그머니 새 기본값을 덮어써 버린다면 별칭이 남아 있어도 의미 호환성은 깨진 것이다.
 
-### 75.4.2 vLLM v0.26.0→v0.27.1 anchor
+### 75.4.2 vLLM `v0.26.0 → v0.36.0` 의미 기준점 비교
 
-보존 delta에서 중요한 변화는 단순 version bump가 아니다. v0.27.1의 runner selection은 명시 환경변수뿐 아니라 PCP>1, DSpark, mixed sliding/full DFlash와 diffusion 같은 조건이 default architecture 검사보다 앞서 V2를 강제할 수 있다. 같은 recipe가 runner generation을 바꾸면 scheduler output consumer, graph dispatcher와 supported backend 집합이 달라질 수 있다. U75는 `requested runner`, `normalized generation`, `forcing predicate`, `constructed runner`를 별 필드로 둔다.
+보존된 코드 변경분에서 가장 핵심적인 변화는 단순한 버전 숫자 상승이 아니다. 초기 과도기 릴리스에서는 설정 함수가 문맥 병렬화(`PCP > 1`), 슬라이딩·전체 혼합 `DFlash`, 확산 모델 조건을 평가해 V2 실행기로 강제 전환했고, 현행 `v0.36.0`에서는 마침내 레거시 V1 실행기와 전환 분기 자체가 퇴역해 V2 실행기(`vllm/v1/worker/gpu/model_runner.py`)가 유일한 GPU 실행기로 승격되었다. 똑같은 실행 조리법을 넣었는데 실행기 세대(generation)가 바뀌면, 스케줄러 출력을 받아먹는 소비자(`add_requests`/`update_requests`), 그래프 관리자(`CudaGraphManager`), 지원 가능한 백엔드 집합이 줄줄이 달라진다. 따라서 `U75` 감사 장부에는 `요청된 실행기`, `정규화된 세대`, `미지원 기능 검증 조건식`, `실제 생성된 실행기 객체`를 각각 별도 칸으로 나누어 적는다.
 
-또한 external vLLM FlashAttention pin은 v0.26.0에서 감사한 `caaa4eb…`에서 v0.27.1의 `28e862d21806bc3580207aa0ad4e2759151e9827`로 바뀌었다. 이전 pin의 paged layout, launch geometry와 kernel claim을 이름이 같다는 이유로 승계할 수 없다. New pin에서 같은 symbol과 representation contract를 다시 찾거나 `deferred`로 표시한다.
+게다가 vLLM이 외부에서 끌어다 쓰는 FlashAttention 고정 커밋(vendor pin) 역시 `v0.26.0`에서 감사했던 `caaa4eb…`에서 `v0.36.0`의 `cb32b88131573a3d10784b851e583f3d8d47d406`로 바뀌었다. 패키지 이름이 같다는 이유만으로 예전 커밋에서 확인했던 페이지 메모리 배치, 커널 실행 격자 모양, 수치 정확도 주장을 그대로 물려받아 쓸 수는 없다. 새 고정 커밋 안에서 똑같은 심벌과 데이터 표현 약속을 다시 확인하거나, 아직 확인하지 못했다면 정직하게 `보류(deferred)`로 표시해야 한다.
 
-### 75.4.3 네 owner의 state table
+### 75.4.3 네 핵심 담당 주체의 상태 비교표
 
-| owner | old state | new state | U75 질문 |
+| 상태 담당 주체(owner) | 구버전 상태 | 신버전 상태 | `U75` 핵심 감사 질문 |
 |---|---|---|---|
-| scheduler | chunk/token budget A | forcing predicate 뒤 budget B | iteration 수가 달라지는가 |
-| allocator/cache | layout generation G0 | backend-selected G1 | old cache를 new consumer가 읽는가 |
-| runner/graph | capture key K0 | bucket/key K1 | memory와 fallback population은 |
-| connector | descriptor V0 | descriptor V1 | mixed P/D가 fail closed하는가 |
+| 스케줄러(`scheduler`) | 청크·토큰 예산 A | 강제 조건식 평가 뒤 예산 B | 한 요청을 처리하는 반복 횟수가 달라지는가? |
+| 할당기 / 캐시(`allocator/cache`) | 메모리 배치 세대 `G0` | 선택된 백엔드 맞춤 세대 `G1` | 구버전이 만든 캐시를 신버전 소비자가 읽는가? |
+| 실행기 / 그래프(`runner/graph`) | 그래프 갈무리 열쇠 `K0` | 버킷·열쇠 `K1` | 갈무리 메모리 크기와 우회 발생 비율은 어떠한가? |
+| 전송 연결기(`connector`) | 기술자 버전 `V0` | 기술자 버전 `V1` | 구버전·신버전 혼합 P/D가 안전하게 차단되는가? |
 
-함수가 분할됐으면 old symbol 하나를 new symbols 여러 개에 매핑한다. Rename/move는 accepted refactor일 수 있다. Mutation 순서, exception과 abort cleanup owner가 달라졌다면 lifecycle change다. 특히 config가 lazy first request에 소비되면 startup fixture는 의미가 없다.
+큰 함수 하나가 여러 작은 함수로 쪼개졌다면 구버전 심벌 하나를 신버전 심벌 여러 개에 연결해 대응시킨다. 단순한 이름 변경이나 파일 이동은 승인 가능한 리팩터링일 수 있다. 그러나 상태를 고치는 순서나 예외 처리·요청 중단 시 뒷정리(cleanup)를 맡는 주체가 달라졌다면 이는 수명 주기 계약의 변경이다. 특히 설정값이 서버 시작 시점이 아니라 첫 번째 요청이 들어올 때 비로소 읽히고 소비되는 구조라면, 서버 구동만 확인하는 시작 시험대는 아무런 안전장치도 되지 못한다.
 
-실제 vLLM current anchor는 [`VllmConfig.use_v2_model_runner`](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/config/vllm.py#L578-L623)다. 감사자는 old/new에서 이 함수 이름만 대응시키지 않는다. Predicate의 평가 순서, explicit override가 강제 조건보다 앞서는지, unsupported architecture가 어떤 fallback을 만드는지와 returned boolean의 consumer를 표로 만든다. New에서 PCP, DFlash 또는 diffusion branch가 먼저 true가 되면 같은 explicit option 부재가 다른 runner generation으로 정규화된다. 이것이 U75의 `config cleanup`을 semantic change로 승격시키는 근거다.
+실제 vLLM `v0.36.0` 소스의 출발 기준점은 옛 `use_v2_model_runner`를 대체한 [`VllmConfig._get_model_runner_unsupported_features`](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/config/vllm.py#L3572-L3599)와 [`VllmConfig._validate_model_runner`](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/config/vllm.py#L3920-L3935)다. 감사자는 구버전의 세대 선택 함수가 신버전에서 단일 실행기 검증 함수로 바뀐 사실을 단순한 `"config cleanup"`으로 넘기지 않는다. 모든 GPU 경로가 V2 `gpu/model_runner.py`로 단일화되면서 어떤 조합(`external_launcher` + `PP > 1`, 마이크로배치 제약 등)이 즉시 거절(`ValueError`)되는지, 그리고 과거 V1 실행기에 기대던 암묵적 동작이 어떻게 바뀌었는지를 표로 정리한다.
 
-Runner generation이 바뀐 뒤에는 [`Scheduler.schedule`](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/v1/core/sched/scheduler.py#L439-L625)과 [`GPUModelRunner._update_states`](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/v1/worker/gpu_model_runner.py#L1192-L1325)를 anchor로 잇는다.
+실행기 단일화와 검증 조건을 확인한 뒤에는 [`Scheduler.schedule`](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/v1/core/sched/scheduler.py#L802-L1014)과 [`GPUModelRunner.add_requests` / `update_requests`](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/v1/worker/gpu/model_runner.py#L1363-L1459)를 다음 기준점으로 이어 붙인다. 구버전과 신버전 스케줄러가 똑같은 `num_scheduled_tokens`(이번 단계에 처리할 토큰 수)를 내놓더라도, GPU 쪽에 상주하는 영구 입력 배치(`InputBatch`)가 요청 추가·제거, 블록 ID, 샘플링된 토큰, 어댑터 상태를 갱신하는 순서는 달라질 수 있다. 따라서 `U75`의 '긴 문맥 + 어댑터' 시험대는 스케줄러 출력이 같다는 이유만으로 실행기 동작까지 같다고 판정하지 않는다.
 
-Old/new scheduler가 같은 `num_scheduled_tokens`를 내더라도 persistent input batch가 request add/remove, block IDs, sampled tokens와 adapter state를 갱신하는 순서가 달라질 수 있다. U75 long+adapter fixture는 scheduler equality만으로 runner semantics가 같다고 판정하지 않는다.
+KV 캐시 슬롯 할당 역시 빼놓을 수 없는 수명 주기 기준점이다. [`KVCacheManager.allocate_slots`](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/v1/core/kv_cache_manager.py#L430-L710)는 접두사 캐시 적중(cache hit), 새 블록 할당, 인코더 예산, 외부 전송 연결기 관련 상태를 하나의 묶음 거래(트랜잭션)로 처리한다. 구버전이 만들어 놓은 캐시 세대를 그대로 둔 채 신버전이 다른 메모리 배치를 요구하는 백엔드를 고르면, 블록 할당기는 성공 신호를 내보내더라도 그 데이터를 읽는 소비자 쪽 표현이 어긋나 오답이 나온다. 그러므로 배포판 비교 장부에는 할당된 논리 블록 개수뿐 아니라 블록·페이지 기술자의 세대 번호와 그 캐시를 읽는 모든 소비자를 함께 기록해야 한다.
 
-KV allocation도 lifecycle anchor다. [`KVCacheManager.allocate_slots`](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/v1/core/kv_cache_manager.py#L344-L565)는 cache hit, new block, encoder budget와 connector-related state를 하나의 allocation transaction으로 연결한다. Old cache generation을 유지한 채 new backend layout을 선택하면 allocator가 성공해도 consumer representation이 틀릴 수 있다.
+요청 중단(abort) 경로는 정상 실행 흐름도와는 별도로 챙겨야 하는 독립 기준점이다. 스케줄러가 중간에 선점(preempt)해 밀어낸 요청의 계산 결과가 뒤늦게 도착할 때 [`Scheduler.update_from_output`](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/v1/core/sched/scheduler.py#L2627-L2722)이 철 지난 결과물(stale output)을 어떻게 차단막(fence)으로 걸러 내는지, 그리고 [`Scheduler._free_request`](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/v1/core/sched/scheduler.py#L3577-L3638)가 외부 전송 연결기와 캐시 블록 반납을 어떤 순서로 처리하는지 구버전·신버전을 맞대어 확인한다. 정상 경로의 토큰 출력 시험이 100% 일치하더라도, 요청 취소 직후 빈 슬롯을 재사용하는 규칙이 달라졌다면 두 배포판은 수명 주기상 호환되지 않는다.
 
-Release diff에는 allocation result의 logical block count뿐 아니라 block/page descriptor generation과 every reader를 기록한다.
+이 추적 작업의 최종 산출물은 "`v0.36.0`에서 함수가 몇 개 늘었다" 같은 감상문이 아니다. **요청된 설정 조리법이 실행기 세대를 고르고, 그 세대의 스케줄러 출력이 영구 배치와 캐시 기술자를 갱신하며, 중단 신호가 아직 끝나지 않은 비동기 출력을 안전하게 차단하는 하나의 일관된 계약 사슬**이다. 구버전 소스에서 동일한 의미 기준점이 여러 함수에 흩어져 있었다면 각각을 짝지어 연결하면 된다. 심벌 개수가 달라졌다고 해서 곧바로 호환 불가로 단정할 필요는 없다.
 
-Abort path는 정상 call graph와 별 semantic anchor다. Scheduler가 preempt한 request의 output이 늦게 돌아올 때 [`Scheduler.update_from_output`](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/v1/core/sched/scheduler.py#L1670-L1745)이 stale output을 어떻게 fence하는지, [`Scheduler._free_request`](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/v1/core/sched/scheduler.py#L2300-L2349)가 connector와 cache release를 어떤 순서로 수행하는지 old/new로 맞춘다.
+## 75.5 첫째 날 저녁 — 호출 규약(API)부터 기계어 호환 규약(ABI)까지 층별로 감사한다
 
-Happy-path token fixture만 같아도 cancel 뒤 slot reuse semantics가 다르면 release는 lifecycle incompatible다.
+### 75.5.1 외부 공개 API·파이썬 내부 API·사용자 정의 연산자는 서로 다른 계약이다
 
-이 walk의 결과는 “v0.27.1에서 함수가 늘었다”가 아니다. Requested recipe가 runner generation을 선택하고, 그 generation의 scheduler output이 persistent batch와 cache descriptor를 갱신하며, abort가 outstanding output을 fence하는 한 계약이다. Old source에서 해당 semantic anchor가 여러 symbols로 나뉘었다면 각각을 대응한다. Symbol 수가 다르다고 바로 incompatible로 판정하지 않는다.
+첫 번째 표는 외부 클라이언트가 보내는 요청 필드와 오류·스트리밍 응답 규칙을 다룬다. 두 번째 표는 파이썬 객체의 수명 주기와 상태 변경을 다룬다. 세 번째 표는 파이썬과 C++/CUDA를 잇는 사용자 정의 연산자 규격(custom-op schema)을 다룬다. 사용자 정의 연산자는 입력 텐서 개수, 생략 가능한 선택 인자, 자료형과 장치 위치, 메모리 배치, 별칭 허용 여부, 반환 버퍼의 소유권 규칙을 모두 품고 있다. 파이썬 래퍼 함수가 옛 인자를 기본값으로 감싸 주더라도, 바닥의 네이티브 확장 모듈이 다른 규격으로 등록되어 있다면 해당 연산자를 처음 호출하는 순간 런타임 오류가 터진다.
 
-## 75.5 Day 1 저녁 — API와 native ABI를 층별로 감사한다
-
-### 75.5.1 public·Python·custom-op는 다른 계약이다
-
-첫 표는 public request field와 error/streaming behavior다. 둘째는 Python object lifetime과 mutation이다. 셋째는 custom-op schema다. Custom op는 tensor 수, optional argument, dtype/device, layout, aliasing과 returned buffer ownership을 가진다. Python wrapper가 old argument를 default로 채워도 native extension이 다른 schema로 등록됐으면 lazy first call에서 실패한다.
-
-| 경계 | compatible 증거 | incompatible 예 | smoke의 한계 |
+| 맞물림 경계 | 호환 성립 증거 | 호환 파괴 사례 | 단순 구동 시험(smoke test)의 한계 |
 |---|---|---|---|
-| public API | field/default/error 의미 동등 | `auto` 의미 변경 | request boundary 미실행 |
-| Python API | signature+mutation+lifetime 동등 | cleanup owner 이동 | import만 성공 |
-| custom op | schema와 tensor contract 동등 | stride/optional arg 변경 | op lazy registration |
-| C++/CUDA | symbol+struct+stream 동등 | enum/align/workspace 변경 | loader만 성공 |
-| representation | producer와 모든 consumer generation 동등 | scale/page descriptor 변경 | short path가 안 읽음 |
+| 외부 공개 API | 필드·기본값·오류 의미가 완전히 동등함 | `'auto'` 선택 규칙의 의미 변경 | 특수 요청 경계를 실행하지 않음 |
+| 파이썬 내부 API | 함수 모양 + 상태 변경 + 수명 주기 동등 | 뒷정리(cleanup) 담당 주체 이동 | 모듈 `import` 성공만 확인함 |
+| 사용자 정의 연산자 | 등록 규격과 텐서 메모리 계약 동등 | 보폭(`stride`)·선택 인자 규칙 변경 | 첫 호출 전까지 지연 등록됨 |
+| C++ / CUDA 기계어 | 심벌 + 구조체 크기 + 스트림 규칙 동등 | 열거형 번호·정렬·작업 공간 변경 | 동적 로더 적재 성공만 확인함 |
+| 저장·전송 데이터 표현 | 생산자와 모든 소비자의 세대 번호 동등 | 양자화 배율 축·페이지 기술자 변경 | 짧은 문맥 경로가 해당 영역을 안 읽음 |
 
-### 75.5.2 C++ ABI는 symbol 이름보다 넓다
+### 75.5.2 C++ 이진 호환 규약(ABI) 범위는 심벌 이름 하나보다 훨씬 넓다
 
-Exported name, C++ mangling, symbol version, struct size/alignment, enum integer, pointer const/alias, stride unit, workspace bytes/alignment, stream과 completion을 비교한다. Same symbol이 load돼도 caller가 old struct size를 넘기고 callee가 new tail field를 읽으면 memory corruption이 가능하다. Header-only template나 inline change는 exported symbol diff에 보이지 않을 수 있으므로 extension과 framework가 같은 header/build generation인지 확인한다.
+C++와 CUDA 경계에서는 밖으로 노출된 심벌 이름, 컴파일러가 함수 인자 타입을 기호에 새겨 넣는 **심벌 이름 암호화(name mangling)**, 심벌 버전, 구조체(`struct`)의 바이트 크기와 메모리 정렬(alignment), 열거형(`enum`)에 매겨진 정수 번호, 포인터의 읽기 전용(`const`)·별칭 약속, 텐서 보폭(`stride`)의 단위(원소 개수인지 바이트인지), 임시 작업 공간의 크기와 정렬, 쿠다 스트림과 완료 동기화 규칙을 모두 비교해야 한다.
 
-### 75.5.3 representation ABI가 조용한 오답을 만든다
+심벌 이름이 같아 동적 로더가 아무 불평 없이 연결해 주었더라도, 호출하는 쪽(caller)은 옛날 작은 구조체 크기로 메모리를 넘겼는데 호출받는 쪽(callee)이 새로 추가된 꼬리 필드를 읽으려 들면 그 자리에서 메모리가 오염된다. 특히 헤더 파일에만 적힌 템플릿(`template`)이나 인라인(`inline`) 함수 변경은 밖으로 드러나는 심벌 목록 차이에는 전혀 잡히지 않으므로, 확장 모듈과 본체 프레임워크가 정확히 같은 헤더와 빌드 세대로 함께 컴파일되었는지 반드시 확인해야 한다.
 
-U75의 long-context+adapter first token divergence는 loader failure보다 representation mismatch를 의심하게 한다. Short prompt가 page boundary를 넘지 않고 adapter가 다른 kernel을 선택하지 않으면 정상일 수 있다. New backend가 per-head scale을 기대하지만 loader가 old per-tensor scale layout을 재사용하거나, graph key가 old slot generation을 읽으면 allocation과 launch는 성공하면서 값만 틀린다.
+### 75.5.3 데이터 표현 규약(representation ABI) 경계가 어긋나면 경고 없는 오답이 나온다
+
+`U75` 사건에서 긴 문맥에 어댑터를 붙였을 때만 첫 번째 토큰이 달라진 증상은, 로더 적재 실패가 아니라 **데이터 표현 규약 불일치**를 강하게 가리킨다. 짧은 프롬프트는 단일 메모리 페이지 경계를 넘지 않고 어댑터도 다른 커널 갈래를 깨우지 않아 멀쩡히 정답을 낼 수 있다. 하지만 새 연산 엔진은 어텐션 헤드별 배율(`per-head scale`) 배치를 기대하는데 가중치 로더가 예전의 텐서 전체 단일 배율(`per-tensor scale`) 배치를 그대로 넘겨주거나, 그래프 열쇠가 예전 슬롯 세대를 다시 읽어 버리면 메모리 할당도 커널 실행도 모두 성공하면서 계산 결과 숫자만 조용히 틀어진다.
 
 ```mermaid
 flowchart LR
-  W[checkpoint/native bytes] --> L[loader]
-  L --> R[repack/layout generation]
-  R --> C[cache/graph persistent state]
-  C --> K[effective kernel consumer]
-  K --> Y[first divergent value]
-  F[fallback consumer] --> Y
+  W["원본 체크포인트 바이트"] --> L["가중치 로더"]
+  L --> R["재배열(repack) 및 메모리 배치 세대"]
+  R --> C["캐시·그래프 상주 상태"]
+  C --> K["실제 선택된 최적화 커널 소비자"]
+  K --> Y["처음으로 값이 갈라지는 지점"]
+  F["우회 경로(fallback) 소비자"] --> Y
   R --> F
 ```
 
-Native와 fallback이 같은 logical weight를 읽더라도 packed representation은 다를 수 있다. Repacked Marlin buffer를 generic GPTQ fallback에 그대로 넘기면 fallback이 “안전한 경로”가 아니다. Producer generation, selected consumer와 every fallback consumer를 한 표에 넣는다.
+최적화 네이티브 커널과 우회 경로 커널이 논리적으로는 똑같은 가중치 행렬을 읽더라도, 메모리에 압축·재배열된 물리적 모양은 서로 다를 수 있다. 예컨대 Marlin 커널 전용으로 타일을 뒤섞어 재배열(repack)한 버퍼를 범용 GPTQ 우회 커널에 그대로 넘기면 우회 경로는 더 이상 '느리지만 안전한 비상구'가 아니라 오답 제조기가 된다. 따라서 데이터를 빚어내는 생산자 세대, 주력으로 선택된 소비자, 그리고 비상시 호출될 모든 우회 소비자를 반드시 한 표에 놓고 대조해야 한다.
 
-U75가 값 divergence를 찾는 표는 단순 max error가 아니다.
+`U75` 감사에서 값이 처음 갈라지는 지점을 추적하는 표는 단순히 최종 오차 최댓값 하나만 적지 않는다.
 
-| checkpoint 좌표 | old expected | new observed | 이 지점이 처음 다를 때 |
+| 점검 지점(checkpoint) 좌표 | 구버전 기대값 | 신버전 관측값 | 이 지점에서 처음 달라졌을 때의 뜻 |
 |---|---|---|---|
-| tokenizer/token IDs | exact IDs | exact IDs | template drift 아님 |
-| native weight/scale sample | logical `(expert,k,n)` | same | artifact payload baseline |
-| shard 후 sample | TP coordinate | same/different | loader shard semantics |
-| repack 후 inverse sample | old kernel logical value | new value | repack generation mismatch |
-| runner pointer descriptor | layout/stride/scale axis | consumer expectation | binding ABI mismatch |
-| first attention/MLP output | tolerance interval | divergence | native math/argument 후보 |
+| 토크나이저 / 토큰 ID 열 | 정확한 정수 ID 열 | 동일한 정수 ID 열 | 대화 템플릿이나 토큰화 변화는 원인 아님 |
+| 원본 가중치·배율 표본 | 논리 좌표 `(expert, k, n)` 값 | 동일함 | 원본 체크포인트 파일 자체는 정상 기준선 |
+| 병렬 분할(shard) 직후 표본 | TP 랭크별 분할 좌표 값 | 같거나 다름 | 로더의 텐서 분할 규칙 변화 의심 |
+| 재배열(repack) 역변환 표본 | 구버전 커널이 읽는 논리값 | 달라진 논리값 | 재배열 세대 불일치 확정 (커널 내부 아님) |
+| 실행기 포인터 기술자 | 배치·보폭·배율 축 정보 | 소비자가 기대하는 규격 | 파이썬↔네이티브 바인딩 ABI 불일치 |
+| 첫 어텐션 / MLP 층 출력 | 허용 오차 범위 안 | 허용 범위 밖으로 이탈 | 네이티브 커널 인자 순서 또는 산술 경로 후보 |
 
-Repack inverse sample이 처음 다르면 CUDA kernel을 profile하지 않는다. Loader가 source bytes를 어떤 packed coordinate로 옮겼는지와 fallback이 어느 layout을 기대하는지 본다. Runner descriptor까지 같고 first op output에서 갈라져야 native argument order, stream ordering과 kernel numerical path를 연다. 이 stop rule이 이틀 감사를 무한 kernel 독해로 변하는 일을 막는다.
+만약 '재배열 역변환 표본' 단계에서 이미 숫자가 달라졌다면 애써 CUDA 커널 내부 코드를 한 줄씩 프로파일링할 필요가 없다. 가중치 로더가 원본 바이트를 어떤 압축 좌표로 옮겨 담았는지, 그리고 우회 소비자가 어느 배치를 기대하는지만 확인하면 된다. 실행기 포인터 기술자까지 완벽히 똑같은데 첫 번째 연산자 출력에서 비로소 숫자가 갈라졌을 때만 네이티브 함수 인자 순서, 스트림 실행 순서, 커널 내부 수치 계산 경로를 열어 본다. 이 명확한 멈춤 규칙 덕분에 이틀짜리 감사가 끝없는 커널 코드 해독의 늪에 빠지지 않는다.
 
-Graph representation도 같은 방법을 쓴다. Old/new graph key에 batch size만 비교하지 않고 active token count, adapter set/generation, KV page-table generation, selected backend, dtype와 workspace layout을 넣는다. Key가 일부를 빼도 capture buffer population이 올바르면 우연히 맞을 수 있지만 compatibility 증거는 아니다. Adapter attach 뒤 old graph가 replay되는 U75 branch는 key omission 또는 invalidation owner를 조사한다.
+쿠다 그래프 표현 역시 똑같은 방식으로 감사한다. 구버전과 신버전의 그래프 조회 열쇠(key)를 비교할 때 배치 크기 하나만 보지 않고 활성 토큰 수, 부착된 어댑터 집합과 세대, KV 페이지 테이블 세대, 선택된 백엔드, 자료형, 작업 공간 배치가 열쇠에 빠짐없이 들어가는지 확인한다. 열쇠에서 일부 항목이 빠져 있더라도 우연히 버퍼 내용이 맞아떨어지면 당장은 정답이 나올 수 있지만, 이는 요행일 뿐 호환성 증거가 아니다. 어댑터를 갈아 끼운 뒤 옛 그래프가 그대로 재생(replay)되는 `U75` 갈래에서는 열쇠 필드 누락이나 캐시 무효화 담당 주체를 집중 조사한다.
 
-ABI table에는 ownership과 completion도 필수다. Old custom op가 caller-owned workspace를 한 call 동안만 썼는데 new op가 async kernel 뒤까지 보유한다면 pointer type과 bytes가 같아도 lifetime incompatible다. New wrapper가 temporary tensor를 함수 반환과 함께 해제하면 device work가 늦게 읽을 수 있다. Source에서 record stream/event 또는 dependent consumer를 찾지 못하면 `runtime fixture required`로 보류한다.
+이진 호환 규약 점검표에는 **버퍼 소유권과 비동기 완료 시점**도 필수다. 구버전 사용자 정의 연산자는 호출자가 넘겨준 임시 작업 공간을 함수 호출이 끝날 때까지만 쓰고 돌려주었는데, 신버전 연산자가 비동기 GPU 커널이 끝날 때까지 그 포인터를 계속 붙들고 있다면 포인터 타입과 바이트 크기가 똑같아도 수명 주기 호환성이 깨진다. 파이썬 래퍼가 함수 반환과 동시에 임시 텐서를 해제해 버리면 뒤늦게 도는 GPU 커널이 이미 다른 용도로 재할당된 메모리를 읽게 된다. 소스 코드에서 스트림 기록(`record_stream`)이나 이벤트 대기, 혹은 종속된 소비자 사슬을 확인하지 못했다면 어림짐작으로 넘기지 않고 `실행 시험대 확인 필수`로 보류한다.
 
-또 하나의 조용한 오류는 enum과 optional argument다. Python schema가 `mode: int`를 그대로 유지해도 old `1=decode`, new `1=prefill`이면 loader와 dispatcher가 성공한다. Optional scale tensor가 `None`일 때 old는 symmetric path, new는 inferred zero-point path로 가면 같은 signature가 다른 수식을 만든다. ABI diff는 type만 비교하지 않고 value domain과 absence semantics를 기록한다.
+또 하나 흔히 놓치는 조용한 함정은 열거형(`enum`) 정수와 생략 가능한 선택 인자다. 파이썬 호출 규격이 `mode: int`를 그대로 유지하더라도 구버전에서는 `1 = 디코딩`, 신버전에서는 `1 = 사전 채우기`로 번호가 밀렸다면 로더와 디스패처는 아무 오류 없이 통과한 채 엉뚱한 계산을 수행한다. 선택 인자인 배율 텐서가 `None`일 때 구버전은 대칭 양자화 경로로 가고 신버전은 영점(`zero-point`) 추론 경로로 간다면 똑같은 함수 호출이 전혀 다른 수식을 실행하게 된다. 그러므로 ABI 비교에서는 인자의 자료형만 맞추지 말고 값의 정의역과 '값이 비어 있을 때의 의미'까지 꼼꼼히 기록해야 한다.
 
-## 75.6 Day 2 오전 — wheel 안의 실제 프로그램을 읽는다
+## 75.6 둘째 날 오전 — 휠 꾸러미 속에 들어 있는 진짜 프로그램을 해부한다
 
-### 75.6.1 filename에서 멈추지 않는다
+### 75.6.1 파일 이름만 읽고 멈추지 않는다
 
-Archive member, `METADATA`, `WHEEL`, RECORD digest, ELF class/machine, `DT_NEEDED`, RPATH/RUNPATH, GNU symbol version, embedded fatbin/cubin/PTX와 architecture target을 inventory로 만든다. Filename `manylinux_2_28`은 wheel 전체와 transitive system dependency의 실측 하한을 보장하지 않는다. `cp38-abi3`도 bundled CUDA extension의 PyTorch C++ ABI를 보장하지 않는다.
+둘째 날 오전에는 휠 압축 파일 속 구성원 목록, `METADATA`, `WHEEL`, `RECORD` 해시 지문, ELF 바이너리 규격, `DT_NEEDED`, `RPATH`/`RUNPATH`, GNU 심벌 버전 요구치, 내장 `fatbin`/`cubin`/`PTX`와 목표 아키텍처를 샅샅이 뽑아 부품 대장을 만든다. 파일 이름에 적힌 `manylinux_2_28` 꼬리표는 휠 전체와 연쇄적으로 얽힌 시스템 라이브러리의 실제 최소 요구 버전을 자동으로 보증해 주지 않는다. 마찬가지로 `cp38-abi3` 꼬리표 역시 내장된 CUDA 확장 모듈이 링크한 PyTorch C++ ABI 호환성까지 보장해 주지는 않는다.
 
-vLLM cu129 core extension은 `libcudart.so.12`, cu130은 `libcudart.so.13`을 직접 요구한다. 이는 명확한 host loader boundary다. 반면 `libcuda.so.1`은 driver API boundary다. Driver가 충분히 새롭다는 사실이 missing `libcudart.so.13`이나 PyTorch undefined symbol을 해결하지 않는다.
+앞서 확인했듯 vLLM `cu129` 핵심 확장 모듈은 `libcudart.so.12`를, `cu130`은 `libcudart.so.13`을 직접 요구한다. 이는 타협의 여지가 없는 호스트 동적 로더 경계다. 반면 `libcuda.so.1`은 호스트 커널 드라이버와 대화하는 드라이버 API 경계다. 호스트 드라이버가 최신 버전이라고 해서 컨테이너 안에 빠진 `libcudart.so.13`이나 PyTorch의 미정의 심벌(`undefined symbol`) 오류가 저절로 해결되지는 않는다.
 
-### 75.6.2 SGLang companion wheel을 하나로 합치지 않는다
+### 75.6.2 SGLang의 동반 휠 꾸러미들을 한 덩어리로 뭉뚱그리지 않는다
 
-SGLang 본체, `sglang-kernel`, DeepGEMM, DeepEP와 optional FA package는 distribution과 Python ABI가 다를 수 있다. 보존 `sglang-kernel 0.4.6.post1`에는 cu129와 cu130 wheel이 별도로 있다. Main package version만 고정하고 companion resolver가 다른 variant를 고르면 source identity와 runtime artifact가 어긋난다. U75 identity에는 모든 companion filename과 digest, resolved dependency edge를 넣는다.
+SGLang 본체, `sglang-kernel`, DeepGEMM, DeepEP, 그리고 선택적 FlashAttention 패키지는 배포 경로와 파이썬 ABI 태그가 제각각일 수 있다. 보존된 `sglang-kernel 0.4.6.post1`만 보아도 `cu129` 휠과 `cu130` 휠이 따로 존재한다. 본체 패키지 버전만 고정해 놓은 채 동반 패키지 해결기가 다른 CUDA 변종을 집어 오도록 내버려 두면 소스 신원과 실제 실행 산출물이 어긋난다. 따라서 `U75` 신원 대장에는 모든 동반 휠의 정확한 파일 이름, 해시 지문, 해결된 의존성 연결선을 빠짐없이 적는다.
 
-SGLang source walk는 server argument 정의에서 멈추지 않는다. Long+adapter lane의 effective backend가 어떤 `ModelRunner`와 phase-specific graph runner를 구성하는지, 그 runner가 `sglang-kernel` 또는 JIT module의 어느 wrapper를 호출하는지를 먼저 찾는다. 그 역방향으로 package distribution까지 올라가야 필요한 companion artifact가 정해진다. Package inventory부터 시작하면 실행되지 않는 수백 개 kernels를 모두 감사하게 된다.
+SGLang 소스 추적 역시 서버 시작 인자 정의에서 멈추지 않는다. '긴 문맥 + 어댑터' 노선에서 실제 선택된 백엔드가 어떤 `ModelRunner`와 단계별 그래프 실행기를 조립하는지, 그리고 그 실행기가 `sglang-kernel`이나 JIT 모듈의 어느 래퍼 함수를 호출하는지를 먼저 찾아낸다. 거기서 거꾸로 패키지 배포 단위까지 거슬러 올라가야 이번 노선에 꼭 필요한 동반 산출물 범위가 확정된다. 반대로 패키지 파일 목록부터 무작정 펼쳐 놓으면 실제로는 단 한 번도 호출되지 않는 수백 개의 커널까지 다 감사하느라 이틀을 다 써 버리게 된다.
 
-Current pin `71de97b264b04dcd514cf904003028aefe9775c8`에서 [`DecodeCudaGraphRunner`](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/model_executor/runner/decode_cuda_graph_runner.py#L200-L290)는 attention backend, static buffers, padding policy, TP gather와 graph backend를 instance state로 만든다. Old/new에서 constructor signature가 같아도 server args default, backend construction과 hardware predicate가 다르면 capture set이 달라진다.
+고정 커밋 `48602b700b00aab999a28a1925c8012bec4c604a`의 [`DecodeCudaGraphRunner`](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/model_executor/runner/decode_cuda_graph_runner.py#L259-L357)를 보면 어텐션 백엔드, 고정 주소 버퍼(static buffers), 패딩 정책, TP 수집 연산, 그래프 백엔드를 인스턴스 상태로 묶어 관리한다. 구버전과 신버전에서 생성자 인자 모양이 똑같더라도 서버 인자 기본값, 백엔드 조립 방식, 하드웨어 판별 조건이 달라지면 갈무리되는 그래프 집합이 달라진다. `U75` 감사지에는 `disable_padding` 설정, 실제 조립된 어텐션 백엔드 객체, 그래프 백엔드 신원을 구버전과 신버전 나란히 기록한다.
 
-U75는 `disable_padding`, effective attention backend object와 graph backend identity를 old/new worksheet에 기록한다.
+사전 채우기(prefill) 단계는 별도의 독립 기준점이다. [`PrefillCudaGraphRunner`](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/model_executor/runner/prefill_cuda_graph_runner.py#L480-L620)가 받아들이는 텐서 모양과 버퍼 계약을 디코딩 단계와 똑같을 것이라 넘겨짚지 않는다. `U75`의 이상 증상이 첫 번째 토큰에서 나타났다면 긴 사전 채우기 경로를 최우선으로 살피고, 어댑터가 디코딩에도 걸리는 시험대라면 두 단계를 각각 따로 들여다본다. "쿠다 그래프 메모리가 늘었다"는 현상을 디코딩 그래프 실행기 하나의 갈무리 개수만으로 성급히 설명하려 들지 않는다.
 
-Prefill은 별 anchor다. [`PrefillCudaGraphRunner`](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/model_executor/runner/prefill_cuda_graph_runner.py#L245-L340)의 accepted shapes와 buffer contract를 decode에 자동 전이하지 않는다. U75 symptom이 first token이면 long-prefill path를 우선하고, adapter가 decode에만 적용되는 fixture라면 두 phase를 각각 본다. “CUDA graph memory 증가”를 decode runner 하나의 capture count로 설명하지 않는다.
+SGLang의 산출물 혼합 행렬은 본체 구버전·신버전뿐 아니라 동반 패키지 조합까지 교차해 점검한다.
 
-SGLang artifact mixed matrix는 본체 old/new뿐 아니라 companion을 교차한다.
-
-| Python owner | kernel wheel | DeepGEMM/DeepEP | 판정 질문 |
+| 파이썬 본체 담당 | `sglang-kernel` 휠 | DeepGEMM / DeepEP | 핵심 호환성 판정 질문 |
 |---|---|---|---|
-| old | old matching CUDA | old | baseline |
-| new | new matching CUDA | new | intended closure |
-| new | old | old/new | wrapper schema와 symbol 호환인가 |
-| old | new | new/old | new optional arg를 old wrapper가 모르는가 |
-| new cu130 | cu129 companion | any | libcudart major와 code image mismatch |
+| 구버전 | 구버전 (동일 CUDA) | 구버전 | 기준 대조군(baseline) |
+| 신버전 | 신버전 (동일 CUDA) | 신버전 | 의도된 목표 완결 묶음 |
+| 신버전 | 구버전 | 구버전 / 신버전 | 파이썬 래퍼 규격과 네이티브 심벌이 호환되는가? |
+| 구버전 | 신버전 | 신버전 / 구버전 | 새로 추가된 선택 인자를 옛 래퍼가 몰라 깨지는가? |
+| 신버전 `cu130` | `cu129` 동반 휠 | 임의 조합 | `libcudart` 주버전 충돌 및 기계어 이미지 불일치 (금지) |
 
-Resolver가 우연히 설치 가능한 조합과 project가 지원한다고 선언한 조합은 다르다. Mixed row는 exact boundary fixture와 explicit compatibility claim이 없으면 defer 또는 reject다. Import 성공은 wrapper가 lazy custom op를 부르기 전의 결과일 수 있다.
+패키지 설치 도구가 오류 없이 깔아 주는 조합과 프로젝트가 공식 지원한다고 보증한 조합은 전혀 다르다. 위 표의 혼합 행들은 정확한 경계 시험대와 명시적인 호환 보증이 없는 한 무조건 **보류** 또는 **거절**로 판정한다. 모듈 `import`가 성공했다는 사실은 래퍼가 아직 지연 등록된 사용자 정의 연산자를 처음 부르기 전의 정적 상태일 뿐이다.
 
-U75 long+adapter incident에서 SGLang lane의 first divergence가 graph runner construction이라면 companion wheel bytes를 곧바로 원인으로 쓰지 않는다. Source predicate가 new backend를 골랐고 그 backend가 old image에 없다는 artifact evidence가 이어질 때 `artifact drift`다. Source predicate는 같은데 resolver가 cu129 대신 cu130 companion을 골랐다면 packaging drift다. 둘은 rollback owner가 다르다.
+`U75`의 '긴 문맥 + 어댑터' 사건에서 SGLang 노선의 첫 분기점이 그래프 실행기 조립 단계였다면, 동반 휠의 바이트 차이를 곧바로 근본 원인으로 적지 않는다. 소스 코드의 선택 조건식이 새 백엔드를 골랐는데 그 백엔드가 옛 이미지에 들어 있지 않다는 산출물 증거가 이어질 때 비로소 `산출물 불일치(artifact drift)`로 분류한다. 반대로 소스 조건식은 그대로인데 의존성 해결기가 `cu129` 대신 `cu130` 동반 휠을 잘못 집어 왔다면 `패키징 불일치(packaging drift)`다. 두 사건은 되돌리기를 책임질 담당 주체가 서로 다르다.
 
-### 75.6.3 FlashInfer JIT cache의 크기 차이를 해석한다
+### 75.6.3 FlashInfer JIT 캐시 휠의 용량 차이를 올바르게 해석한다
 
-FlashInfer 0.6.17 cu129/cu130 JIT-cache wheel은 각각 965 members와 959 shared objects로 archive 구조 수는 같지만 bytes는 약 1.94GB와 1.51GB로 다르다. 표본 `api_log_stats.so`는 cu129에서 `libcudart.so.12`, cu130에서 `libcudart.so.13`을 요구한다. 같은 member count는 binary equivalence가 아니다. 특정 API의 `.so`가 존재해도 U75 selected specialization의 code image가 있다는 증거는 아니다.
+보존된 FlashInfer `0.6.17`의 `cu129` 및 `cu130` 미리 구운 JIT 캐시(JIT-cache) 휠을 열어 보면, 두 파일 모두 전체 압축 항목 965개, 공유 객체(`.so`) 959개로 겉 구조 개수는 똑같지만 전체 용량은 각각 약 1.94GB와 1.51GB로 꽤 크게 차이 난다. 표본 모듈인 `api_log_stats.so`를 검사해 보면 `cu129` 휠에서는 `libcudart.so.12`를, `cu130` 휠에서는 `libcudart.so.13`을 요구한다. 파일 개수가 같다고 해서 이진 기계어가 동등하다는 뜻은 절대 아니다. 또한 특정 API 이름을 가진 `.so` 파일이 들어 있다고 해서 `U75` 경로가 요구하는 특수 조합(specialization)용 기계어 이미지까지 그 안에 들어 있다는 증거도 되지 못한다.
 
-이 inventory는 archive 파일 목록을 책에 나열하려는 것이 아니다. U75 selected path에서 필요한 logical operation을 archive member와 native symbol, 그 member의 dynamic dependency와 device code로 좁히기 위한 index다. Core package가 Python wrapper를 운반하고 companion cubin package 또는 JIT-cache package가 implementation을 운반한다면 세 digest가 하나의 executable closure다. Core만 rollback하면 new JIT cache가 남아 old wrapper가 다른 binary를 열 수 있다.
+이 부품 대장을 만드는 목적은 수백 개의 파일 목록을 책에 나열하려는 것이 아니다. `U75`의 실제 선택 경로에 꼭 필요한 논리 연산을 특정 압축 항목과 네이티브 심벌, 그 파일의 동적 라이브러리 의존성, 내장 GPU 기계어로 좁혀 가기 위한 색인이다. 본체 패키지가 파이썬 래퍼를 나르고 동반 `cubin` 패키지나 JIT 캐시 패키지가 실제 기계어 구현을 나른다면, 이 세 꾸러미의 해시 지문이 하나로 묶여야 비로소 온전한 **실행 완결 묶음(executable closure)**이 된다. 본체만 옛 버전으로 되돌리고 새 JIT 캐시를 남겨 두면 옛 래퍼가 새 기계어를 여는 위험한 혼종이 생긴다.
 
-Artifact evidence에는 negative finding의 한계도 쓴다. `strings`에서 `sm_100`을 찾지 못했다는 사실은 architecture image 부재를 증명하지 않는다. Fatbin parser가 cubin/PTX entry와 target을 읽어야 한다. 반대로 `.nv_fatbin` section 존재는 selected symbol이 current SM을 지원한다는 증거가 아니다. Inspection tool, scope와 blind spot을 artifact row에 붙인다.
+산출물 증거를 적을 때는 '찾지 못했다'는 음성(negative) 관측의 한계도 함께 밝혀 적는다. 예컨대 바이너리에 `strings` 명령을 쳐서 `sm_100` 문자열이 안 나왔다고 해서 해당 아키텍처용 기계어 이미지가 없다는 증명은 되지 못한다. 반드시 `fatbin` 전용 분석 도구로 내부 `cubin`/`PTX` 항목과 목표 아키텍처 헤더를 직접 읽어야 한다. 반대로 `.nv_fatbin` 섹션이 존재한다는 사실만으로는 우리가 쓰는 특정 심벌이 현재 GPU `SM`을 지원한다는 증거가 되지 못한다. 따라서 부품 대장 각 줄에는 사용한 검사 도구, 확인 범위, 도구의 사각지대를 나란히 기록한다.
 
-Dynamic loader row는 `DT_NEEDED`만으로 끝나지 않는다. RPATH/RUNPATH, loader search order, framework가 이미 global namespace에 올린 library와 symbol version을 함께 본다. vLLM wheel 표본의 native objects에 RPATH/RUNPATH가 없으면 deployment environment와 framework packaging이 resolution을 더 크게 좌우한다. 같은 wheel digest가 node별로 다른 `libtorch_cuda` 또는 runtime을 resolve할 수 있으므로 container/base digest와 loaded-library fixture가 필요하다.
+동적 로더 점검 역시 `DT_NEEDED` 한 줄로 끝나지 않는다. `RPATH`/`RUNPATH`, 운영체제 로더의 탐색 순서, 상위 프레임워크(PyTorch 등)가 이미 전역 심벌 공간에 올려 둔 라이브러리, 심벌 버전을 함께 살핀다. vLLM 휠 표본 속 네이티브 객체들처럼 자체 `RPATH`/`RUNPATH`가 비어 있는 경우에는 배포 컨테이너 환경과 프레임워크 패키징 구조가 실제 어느 파일을 연결할지 좌우한다. 완전히 똑같은 휠 지문이라도 서버마다 다른 경로의 `libtorch_cuda`나 런타임을 집어 올 수 있으므로, 기반 컨테이너 지문 고정과 실제 적재 라이브러리 확인 시험대가 꼭 필요하다.
 
-Python ABI tag도 경계를 하나만 말한다. `abi3` wheel은 CPython extension API 범위를 넓힐 수 있지만 extension이 링크한 PyTorch C++ symbols, C++ standard library version, CUDA runtime과 external plugins의 ABI를 안정화하지 않는다. U75는 “pip가 설치했다”를 loader 호환 판정으로 승격시키지 않는다.
+파이썬 ABI 태그 역시 딱 한 겹의 경계만 말해 줄 뿐이다. `abi3` 태그가 붙은 휠은 여러 파이썬 버전에서 CPython 확장 API를 공용으로 쓸 수 있게 해 주지만, 그 확장 모듈이 내부적으로 링크한 PyTorch C++ 심벌, C++ 표준 라이브러리(`libstdc++`) 버전, CUDA 런타임, 외부 플러그인의 ABI까지 마법처럼 고정해 주지는 않는다. "`pip install`이 오류 없이 끝났다"는 사실을 동적 로더 호환 합격증으로 둔갑시키지 않는 이유가 여기에 있다.
 
-아래 artifact closure가 Day 2 오전 terminal이다.
+아래 YAML 기록이 둘째 날 오전 산출물 감사의 완료 종착점이다.
 
 ```yaml
 component: effective_long_adapter_backend
@@ -368,321 +367,312 @@ jit_cache:
 decision: fixture_required
 ```
 
-이 record의 빈 target 목록은 실패가 아니라 bounded gap이다. 다만 production lane을 승인하려면 selected symbol의 image 또는 validated JIT plan이 채워져야 한다.
+위 기록에서 `cubin_targets`와 `ptx_targets`가 비어 있는 것은 감사 실패가 아니라 정적 조사의 한계를 명확히 가둔 **범위가 정해진 공백(bounded gap)**이다. 다만 실제 운영 노선을 최종 승인하려면 선택된 심벌의 기계어 이미지 또는 검증된 JIT 실행 계획으로 이 빈칸을 반드시 채워 넣어야 한다.
 
-## 75.7 CUDA compatibility 판정은 44장의 mechanism에서 가져온다
+## 75.7 CUDA 호환성 판정은 44장의 작동 원리 위에서 수행한다
 
-### 75.7.1 toolkit, runtime, driver를 한 숫자로 쓰지 않는다
+### 75.7.1 빌드 툴킷, 내장 런타임, 호스트 드라이버를 숫자 하나로 뭉개지 않는다
 
-Build nvcc/toolkit, PyTorch build CUDA, bundled `libcudart`와 deployment driver를 별 필드로 둔다. `nvidia-smi`의 CUDA label은 installed toolkit version이 아니다. CUDA 12.x minor compatibility와 CUDA 13.x minimum driver 조건은 host runtime family와 code image 종류에 따라 읽는다. Native cubin path와 PTX JIT path는 driver 요구가 다를 수 있다.
+빌드 시점의 `nvcc` 툴킷 버전, PyTorch가 빌드될 때 기준 삼은 CUDA 버전, 컨테이너에 동봉된 `libcudart` 버전, 운영 호스트 서버의 커널 드라이버 버전을 모두 별도 칸에 나누어 적는다. 거듭 강조하듯 `nvidia-smi`에 찍히는 CUDA 숫자는 서버에 설치된 빌드 툴킷 버전이 아니다. CUDA 12.x의 부버전 호환성과 CUDA 13.x의 최소 드라이버 요구 조건은 호스트 런타임 계열과 내장된 기계어 이미지 종류(`cubin`인지 `PTX`인지)에 따라 나누어 읽어야 한다. 전용 `cubin` 직접 실행 경로와 `PTX` 즉석 번역(JIT) 경로는 호스트 드라이버에 요구하는 최소 버전이 다를 수 있기 때문이다.
 
-### 75.7.2 code image matrix
+### 75.7.2 기계어 코드 이미지 점검 행렬
 
-| artifact path | SM native cubin | PTX fallback | driver question | U75 판정 |
+| 산출물 경로 | 현재 `SM` 전용 `cubin` | `PTX` 대체본 유무 | 드라이버에게 던질 질문 | `U75` 판정 방식 |
 |---|---|---|---|---|
-| core extension | selected symbol별 확인 | PTX ISA 확인 | image load/JIT 가능 | lane-specific |
-| FA2/FA3 | 별 `.so` inventory | 0일 수 있음 | no-image 가능 | fallback 포함 |
-| JIT extension | cache key/build input | runtime compile | compiler/toolchain | cold fixture |
-| allocator/IO | fatbin 없을 수 있음 | 별 module | host symbol 우선 | loader fixture |
+| 핵심 확장 모듈 | 선택된 심벌별 개별 확인 | `PTX` 명령어 버전 확인 | 기계어 적재 또는 JIT 번역 가능 여부 | 실행 노선별 개별 판정 |
+| FA2 / FA3 커널 | 별도 `.so` 부품 대장 확인 | 아예 없을(`0`) 수 있음 | `no kernel image` 발생 가능성 | 우회 경로 안전성 포함 |
+| JIT 컴파일 모듈 | 캐시 열쇠 및 빌드 입력 확인 | 실행 중 실시간 컴파일 | 런타임 컴파일러·툴체인 유무 | 빈 캐시(cold) 시험대 필수 |
+| 메모리 할당기 / IO | `fatbin`이 없을 수도 있음 | 별도 시스템 모듈 의존 | 호스트 심벌 연결 우선 확인 | 로더 시험대로 검증 |
 
-Cu130 wheel에 cubin 총수가 더 많아도 U75 long-prefill kernel의 SM image가 없을 수 있다. 반대로 총 PTX가 적어도 production selected paths가 native cubin을 모두 가지면 문제가 아닐 수 있다. 총계는 탐색 신호이지 승인 근거가 아니다.
+`cu130` 휠 전체에 들어 있는 `cubin` 총개수가 더 많더라도 정작 `U75`의 긴 문맥 사전 채우기 커널에 우리 GPU `SM`용 이미지가 빠져 있을 수 있다. 반대로 전체 `PTX` 개수가 줄었더라도 운영 환경에서 선택되는 모든 핵심 경로가 전용 `cubin`을 빠짐없이 품고 있다면 아무 문제가 되지 않는다. 전체 합계 숫자는 처음 방향을 잡는 탐색 신호일 뿐 승인 근거가 될 수 없다.
 
-### 75.7.3 capability는 conjunction이다
+### 75.7.3 실제 지원 능력은 모든 조건의 논리곱(AND)이다
 
-Package present ∧ loader success ∧ driver/runtime compatibility ∧ GPU SM ∧ dtype/layout ∧ shape ∧ feature composition ∧ phase가 모두 맞아야 effective candidate다. “Blackwell 지원 추가”라는 changelog 문장은 branch와 source intent다. Wheel이 corresponding image를 운반하고 selector가 current model/adapter/graph 조합을 허용하며 boundary fixture가 맞아야 accepted capability expansion이다.
+**패키지 설치 완료 ∧ 동적 로더 적재 성공 ∧ 드라이버·런타임 호환 ∧ GPU `SM` 일치 ∧ 자료형·메모리 배치 일치 ∧ 텐서 모양 충족 ∧ 부가 기능(어댑터·그래프) 조합 허용 ∧ 실행 단계(사전 채우기/디코딩) 일치**—이 여덟 고리가 단 하나도 빠짐없이 동시에 참이어야 비로소 실제 실행 후보가 된다. 변경 기록표에 적힌 "Blackwell 아키텍처 지원 추가"라는 문장은 코드 분기와 개발자의 의도를 말해 줄 뿐이다. 배포된 휠이 해당 기계어 이미지를 실제로 품고 있고, 선택기가 현재 모델·어댑터·그래프 조합을 통과시키며, 경계 시험대에서 정답이 확인되어야 비로소 승인된 기능 확장으로 인정한다.
 
-llama.cpp는 이 conjunction을 build-source에서 선명하게 보여 준다. [`ggml-cuda/CMakeLists.txt`](https://github.com/ggml-org/llama.cpp/blob/bb4caa7540188872173c44d161602d9271386413/ggml/src/ggml-cuda/CMakeLists.txt#L1-L60)는 compiler version에 따라 virtual/real architecture target을 추가하고 newer target을 조건부로 다룬다.
+`llama.cpp`는 이 겹겹의 조건 결합을 빌드 소스 단계에서 아주 투명하게 보여 준다. [`ggml-cuda/CMakeLists.txt`](https://github.com/ggml-org/llama.cpp/blob/bb4caa7540188872173c44d161602d9271386413/ggml/src/ggml-cuda/CMakeLists.txt#L1-L60)를 보면 감지된 컴파일러 버전에 따라 가상(`PTX`) 및 실제(`cubin`) 목표 아키텍처를 추가하고 최신 아키텍처는 조건부로 분기해 다룬다. 이어지는 [`ggml/CMakeLists.txt`](https://github.com/ggml-org/llama.cpp/blob/bb4caa7540188872173c44d161602d9271386413/ggml/CMakeLists.txt#L199-L213)에서는 CUDA 활성화, 행렬 곱셈(`MMQ`/`cuBLAS`) 강제 선택, 피어 간 직접 복사, 가상 메모리 관리(`VMM`), FlashAttention, 쿠다 그래프, NCCL 빌드 옵션을 정의한다. 똑같은 소스 태그라도 이 빌드 플래그들과 당시 감지된 컴파일러가 다르면 완성된 실행 파일의 능력은 완전히 달라진다.
 
-[`ggml/CMakeLists.txt`](https://github.com/ggml-org/llama.cpp/blob/bb4caa7540188872173c44d161602d9271386413/ggml/CMakeLists.txt#L199-L213)는 CUDA, MMQ/cuBLAS forcing, peer copy, VMM, FlashAttention, graph와 NCCL build options를 정의한다. 같은 source tag라도 이 flags와 detected compiler가 다르면 executable capability가 다르다.
+따라서 `llama.cpp` 배포판 차이를 감사할 때 구버전·신버전 소스 코드만 비교해 보고 "`GGML_CUDA_FA` 기본값이 여전히 켜져(`ON`) 있네"라며 덮으면 안 된다. 실제 빌드에 쓰인 CMake 캐시와 빌드 명세서에서 옵션 값, 컴파일러 버전, 목표 아키텍처 목록을 뽑아 완성된 바이너리 부품 대장과 대조해야 한다. 상위 문맥에서 `GGML_CUDA_GRAPHS`의 기본값을 결정하는 주체가 바뀌었거나 배포 패키징 스크립트가 명시적으로 옵션을 덮어썼다면 소스 코드에 적힌 기본값과 실제 배포 바이너리는 다르게 작동한다.
 
-Release diff에서 llama.cpp old/new source만 비교하고 `GGML_CUDA_FA`가 여전히 ON이라고 끝내면 안 된다. Actual CMake cache/build manifest에서 option value, compiler와 architecture list를 얻고 binary inventory와 대조한다. `GGML_CUDA_GRAPHS`의 default owner가 top-level context에서 달라지거나 packaging이 explicit override를 쓰면 source default와 effective build가 다를 수 있다.
+한편 Hugging Face `Transformers`에서는 본체가 기계어 바이너리를 직접 소유하지 않고 외부로 위임하는 경계를 읽는 것이 핵심이다. [`_check_and_adjust_attn_implementation`](https://github.com/huggingface/transformers/blob/550d7b3834670483a4df436541272c055dc364bf/src/transformers/modeling_utils.py#L1799-L1912)은 페이지 기반 구현과 기본 구현을 나누고, 패키지 설치 여부와 우회 규칙을 조정하며 지연 불러오기(lazy import)를 수행한다. 구버전과 신버전에 똑같은 `attn_implementation` 문자열을 넘겼더라도 내부 우회 지도, 선택적 패키지 유무, 모델별 지원 조건이 달라지면 실제로 호출되는 함수(callable)가 바뀐다.
 
-Transformers에서는 binary를 직접 소유하지 않는 경계가 핵심이다. [`_check_and_adjust_attn_implementation`](https://github.com/huggingface/transformers/blob/550d7b3834670483a4df436541272c055dc364bf/src/transformers/modeling_utils.py#L1799-L1912)는 paged/base implementation을 나누고 availability와 fallback을 조정하며 lazy import를 수행한다. Old/new에서 같은 `attn_implementation` string이더라도 fallback map, optional package availability와 model capability가 다르면 effective callable이 바뀐다.
+또한 [`set_attn_implementation`](https://github.com/huggingface/transformers/blob/550d7b3834670483a4df436541272c055dc364bf/src/transformers/modeling_utils.py#L2042-L2133)은 복합 모델 내부의 하위 모듈과 하위 설정까지 변경 사항을 전파한다. 그러므로 배포판 감사에서는 최상위 설정 문자열 하나만 비교하지 말고 텍스트 디코더, 비전 타워, 어댑터로 감싼 하위 모듈 각각에 실제로 적용된 값을 모두 점검해야 한다. 하위 모듈 일부만 새 함수를 배정받으면 짧은 일반 텍스트 시험은 멀쩡히 통과하고 멀티모달이나 어댑터 시험에서만 결과가 갈라질 수 있다.
 
-[`set_attn_implementation`](https://github.com/huggingface/transformers/blob/550d7b3834670483a4df436541272c055dc364bf/src/transformers/modeling_utils.py#L2042-L2133)은 composite model의 submodule/subconfig까지 변경을 전파한다. Release 감사에서는 root config 문자열만 비교하지 않고 text decoder, vision tower와 adapter-wrapped submodule의 effective value를 inventory한다. 일부 submodule만 new callable을 얻으면 short text fixture는 통과하고 multimodal 또는 adapter fixture에서만 갈라질 수 있다.
+`Transformers` 소스가 실제 연산을 하위 프레임워크나 외부 커스텀 커널로 위임하는 순간, CUDA 이진 호환성 감사의 책임 주체도 그쪽으로 함께 이동한다. 따라서 PyTorch 휠 지문과 CUDA 변종, 선택적 `flash_attn` 패키지나 허브(Hub)에서 내려받는 커널 리비전을 모두 하나의 실행 완결 묶음에 넣어야 한다. `Transformers` 파이썬 패키지 버전만 옛것으로 되돌려 놓고 외부 커널 캐시는 새 버전 그대로 방치하는 실수를 막기 위함이다.
 
-Transformers current source가 framework/custom kernel로 위임하면 CUDA ABI 감사 owner도 이동한다. PyTorch wheel digest와 CUDA variant, optional `flash_attn` 또는 hub kernel revision을 executable closure에 넣는다. Transformers package version만 rollback하면서 external kernel cache를 남기지 않는다.
+## 75.8 NCCL과 분산 통신 ABI는 참여하는 모든 랭크의 공동 계약이다
 
-## 75.8 NCCL과 distributed ABI는 모든 rank의 계약이다
+### 75.8.1 통신 라이브러리 교체는 버전 숫자 한 줄의 차이가 아니다
 
-### 75.8.1 library 교체는 version 문자열만의 diff가 아니다
+분산 환경에서는 NCCL `v2.30.7-1` 고정 소스(`73cf112…`)를 신버전 의존성 기준점으로 삼아 구버전 이미지 속 실제 라이브러리 빌드본과 대조한다. 외부 노출 API, 설정 구조체(`ncclConfig_t`)의 크기와 버전 번호, 환경 변수 기본값, 서버 간 연결 구조(토폴로지) 탐색 규칙, 전송 계층·네트워크 플러그인 연결, 장애 감지(RAS)·오류 보고 방식, 집합 통신 스케줄링을 각각 분리해 점검한다. C 코드 수준에서 NCCL 함수를 똑같이 호출할 수 있다는 소스 호환성이 여러 GPU 랭크가 주고받는 집합 통신 순서(sequence)의 호환성까지 자동으로 보장해 주지는 않는다.
 
-NCCL v2.30.7-1 고정 source `73cf112…`를 new dependency anchor로 두고 old image의 exact library build와 비교한다. Exported API, config struct size/version, environment default, topology discovery, transport/plugin resolution, RAS/error observation과 collective scheduling을 분리한다. NCCL API source compatibility가 collective sequence compatibility를 자동 보장하지 않는다.
+### 75.8.2 구버전·신버전 랭크 혼합 행렬
 
-### 75.8.2 mixed-rank matrix
-
-| rank group | host library | plugin | expected | 결정 |
+| 참여 랭크 구성 | 호스트 `libnccl` | 네트워크 플러그인 | 예상 동작 | 배포 판정 |
 |---|---|---|---|---|
-| all old | old | old | baseline | control |
-| all new | new | new | intended new | candidate |
-| old/new rank 혼합 | mixed | mixed | explicit support 없으면 금지 | reject/defer |
-| new library/old plugin | new | old | ABI handshake 필요 | fixture required |
+| 모든 랭크 구버전 | 구버전 | 구버전 | 기존 기준선 | 대조군(`control`) |
+| 모든 랭크 신버전 | 신버전 | 신버전 | 의도한 신규 구성 | 승인 후보(`candidate`) |
+| 구버전·신버전 랭크 혼합 | 혼합됨 | 혼합됨 | 명시적 지원 보증 없으면 금지 | 거절 또는 보류 |
+| 신버전 본체 + 구버전 플러그인 | 신버전 | 구버전 | 플러그인 ABI 버전 악수 필요 | 전용 시험대 검증 필수 |
 
-한 rank만 다른 NCCL 또는 network plugin을 load하면 communicator bootstrap이 성공해도 transport capability, protocol thresholds와 error observation이 달라질 수 있다. Collective는 rank×sequence 계약이므로 local import smoke를 전체 호환성으로 쓰지 않는다.
+여럿이 발맞춰 뛰는 분산 통신에서 단 하나의 랭크만 다른 버전의 NCCL이나 다른 네트워크 플러그인을 적재하면, 초기 통신 그룹 생성(bootstrap)은 무사히 넘어가더라도 실제 전송 능력, 프로토콜 전환 임계값, 비동기 오류 감지 방식이 엇갈릴 수 있다. 집합 통신은 **모든 랭크 × 호출 순서**가 한 치의 어긋남 없이 맞물려야 하는 공동 계약이므로, 단일 프로세스에서 모듈이 잘 불러와진다는 약식 시험을 분산 호환성의 증거로 삼아서는 안 된다.
 
-### 75.8.3 P/D network representation과 구분한다
+### 75.8.3 사전 채우기·디코딩(P/D) 분리 전송 규격과 집합 통신 ABI를 구별한다
 
-P/D KV descriptor와 NCCL collective ABI는 다른 층이다. Old P/new D가 page descriptor version을 이해하지 못하는 문제를 NCCL upgrade 탓으로 돌리지 않는다. 반대로 descriptor는 호환돼도 underlying transfer/collective completion semantics가 바뀔 수 있다. Wire generation, transfer library identity와 completion owner를 별 행으로 둔다.
+P/D 분리 서빙에서 주고받는 KV 캐시 기술자와 NCCL 집합 통신 ABI는 서로 다른 층위의 약속이다. 구버전 사전 채우기 서버(P)가 보낸 페이지 기술자 버전을 신버전 디코딩 서버(D)가 잘못 해석해 생기는 문제를 엉뚱하게 NCCL 업그레이드 탓으로 돌리면 안 된다. 반대로 상위 기술자 규격은 완벽히 호환되더라도 바닥의 데이터 전송 완료 시점이나 집합 통신 동기화 의미가 바뀔 수도 있다. 따라서 네트워크 전송 기술자 세대, 전송 라이브러리 신원, 완료 확인 담당 주체를 각각 별도 줄로 나누어 감사한다.
 
-NCCL current identity는 [`makefiles/version.mk`](https://github.com/NVIDIA/nccl/blob/73cf112295c33aee2b895f329f592f2a9b4b0f97/makefiles/version.mk#L1-L13)의 2.30.7-1 source pin과 실제 image 안 `libnccl.so` digest/SONAME을 함께 쓴다. Header version macro만 new이고 runtime library는 old인 조합, 또는 framework가 bundled NCCL을 먼저 load하는 조합을 구분한다. “pip package가 NCCL 2.30.7을 의존한다”는 resolution 결과가 아니다.
+NCCL의 현재 신원을 확정할 때는 [`makefiles/version.mk`](https://github.com/NVIDIA/nccl/blob/73cf112295c33aee2b895f329f592f2a9b4b0f97/makefiles/version.mk#L1-L13)에 적힌 `2.30.7-1` 소스 고정점과 실제 컨테이너 이미지 안 `libnccl.so` 파일의 해시 지문·`SONAME`을 함께 기록한다. 빌드할 때 참조한 헤더 매크로 버전만 신버전이고 실행 시점에 적재된 공유 라이브러리는 구버전인 조합, 혹은 상위 프레임워크가 자체 동봉한 NCCL을 시스템 라이브러리보다 먼저 가로채 올리는 조합을 가려내야 한다. "`pip` 패키지가 NCCL 2.30.7에 의존한다고 적혀 있다"는 선언문은 실제 프로세스 메모리에 그 파일이 올라왔다는 증거가 아니다.
 
-Config struct가 versioned size field를 가진다면 caller가 전달한 size와 callee가 읽는 tail fields를 old/new로 비교한다. Environment option이 추가됐는데 zero/default semantics가 바뀌면 struct layout은 compatible해도 behavior가 달라질 수 있다. Network plugin interface도 library와 독립 version boundary다. New core가 old plugin의 optional callback 부재를 허용하는지, capability를 낮추는지, load error로 끝내는지 source와 loader fixture로 분류한다.
+설정 구조체가 크기(`size`)와 버전 필드를 갖는 구조라면 호출자가 넘긴 구조체 크기와 피호출자가 읽는 꼬리 필드를 구버전·신버전으로 대조한다. 새로운 환경 변수 옵션이 추가되면서 `0`이나 미설정 기본값의 해석이 바뀌었다면, 메모리 구조체 배치는 완벽히 호환되더라도 실제 통신 동작은 달라진다. 외부 네트워크 플러그인 인터페이스 역시 `libnccl` 본체와는 독립된 버전 경계다. 신버전 NCCL 본체가 구버전 플러그인에 새로 추가된 선택적 콜백 함수가 없을 때 이를 허용하고 기능만 한 단계 낮추는지, 아니면 적재 오류로 멈춰 버리는지 소스 코드와 로더 시험대로 분류한다.
 
-Collective fixture는 단순 all-reduce 숫자 하나가 아니다. Rank별 library/build ID, plugin, selected transport, topology graph digest, collective sequence와 async error reporter를 ledger로 만든다. U75에서 all-new baseline이 맞더라도 old/new rank 혼합은 별 row다. 일부 rank가 다른 protocol threshold를 골라 동일 bytes를 다른 chunk/sequence로 기대하면 hang이 날 수 있다. Explicit mixed compatibility가 없으면 rolling rank replacement를 금지하고 communicator 단위 drain/recreate를 rollback consequence로 쓴다.
+집합 통신 시험대는 단순히 `AllReduce` 결과 숫자 하나만 맞춰 보는 시험이 아니다. 랭크별 적재 라이브러리와 빌드 ID, 플러그인, 선택된 전송 경로, 토폴로지 그래프 지문, 집합 통신 호출 순번, 비동기 오류 보고자를 하나의 장부로 묶는다. 모든 랭크를 신버전으로 통일한 시험이 통과했더라도 구버전·신버전 랭크가 한 통신 그룹에 섞이는 상황은 별도 행으로 다룬다. 일부 랭크만 다른 프로토콜 전환 임계값을 골라 똑같은 바이트를 다른 조각 크기나 순서로 주고받으려 들면 통신이 영원히 멈추는 교착(hang)에 빠진다. 명시적인 혼합 버전 호환 보증이 없다면 한 랭크씩 차례로 갈아 끼우는 롤링 교체(rolling rank replacement)를 금지하고, 통신 그룹 전체를 비운 뒤 새로 띄우는 절차를 배포 및 되돌리기 규칙으로 못 박는다.
 
 ```mermaid
 flowchart LR
-  H[header/build contract] --> L[loaded libnccl identity]
-  L --> P[network plugin ABI]
-  P --> T[topology/transport choice]
-  T --> Q[rank x collective sequence]
-  Q --> E[completion/error observation]
-  E --> D{mixed generation decision}
+  H["헤더 및 빌드 계약"] --> L["실제 적재된 libnccl 신원"]
+  L --> P["네트워크 플러그인 ABI 맞물림"]
+  P --> T["토폴로지 탐색 및 전송 경로 선택"]
+  T --> Q["랭크 x 집합 통신 호출 순서"]
+  Q --> E["완료 확인 및 비동기 오류 관측"]
+  E --> D{"버전 혼합 허용 여부 판정"}
 ```
 
-CUDA runtime compatibility와 NCCL ABI도 한 축이 아니다. `libnccl.so`가 load돼도 내부 device kernels의 target/JIT 조건이 current driver와 GPU에 맞아야 한다. 반대로 code image가 맞아도 plugin host symbol이 없으면 bootstrap 전에 실패한다. 오류가 loader relocation, CUDA API return, bootstrap timeout 또는 sequence hang인지 expected failure stage를 fixture에 쓴다.
+CUDA 런타임 호환성과 NCCL ABI 역시 하나의 축으로 합치지 않는다. 호스트에서 `libnccl.so` 적재에 성공했더라도 그 안에 내장된 통신용 GPU 커널들의 목표 아키텍처·JIT 조건이 현재 드라이버 및 GPU와 맞아야 돌아간다. 반대로 GPU 기계어 이미지는 완벽히 맞아도 네트워크 플러그인이 요구하는 호스트 심벌이 빠졌으면 통신 그룹 초기화 전에 실패한다. 장애가 터졌을 때 동적 로더 재배치 실패인지, CUDA API 오류 반환인지, 초기화 시간 초과인지, 실행 중 순서 어긋남 교착인지 예상 실패 단계를 시험 명세서에 미리 적어 둔다.
 
-P/D는 여기에 wire descriptor 축을 더한다. Old P가 new D에 KV metadata를 보내고 transport가 bytes를 성공적으로 옮겨도 page order와 scale generation이 다르면 오답이다. Transport completion을 representation validation commit으로 쓰지 않는다. Descriptor header/version 검증, payload transfer, D-side import와 first consume를 네 사건으로 나눈다.
+P/D 분리 환경은 여기에 전송 기술자(wire descriptor) 축을 하나 더 얹는다. 구버전 P 서버가 신버전 D 서버로 KV 메타데이터를 보내고 전송 계층이 바이트 덩어리를 한 치의 유실 없이 옮겼더라도, 페이지 순서나 양자화 배율 세대가 다르면 D 서버는 엉뚱한 문맥을 읽고 오답을 낸다. 따라서 '바이트 전송 완료' 신호를 '데이터 표현 검증 완료' 신호로 대용해서는 안 된다. ① 기술자 헤더·버전 검증, ② 실제 페이로드 바이트 전송, ③ D 서버 쪽 반입(import), ④ 첫 어텐션 연산 소비를 네 개의 뚜렷한 단계로 나누어 점검한다.
 
-## 75.9 Day 2 오후 — fixture를 다섯 층으로 쌓는다
+## 75.9 둘째 날 오후 — 검증 시험대(fixture)를 다섯 층으로 차곡차곡 쌓는다
 
-### 75.9.1 smoke가 답하지 못하는 것
+### 75.9.1 단순 구동 시험(smoke test)이 대답하지 못하는 질문들
 
-Import와 startup은 package discovery와 eager symbol 일부만 검증한다. Lazy custom-op registration, first request JIT, long-context page boundary, adapter-selected kernel, graph replay, cancellation cleanup과 multi-rank failure는 남는다. U75에서 startup PASS는 fixture 1/5일 뿐이다.
+모듈 `import`와 서버 시작 확인은 패키지 경로 탐색과 즉시 적재되는 일부 심벌만 검사할 뿐이다. 첫 요청에서 뒤늦게 일어나는 사용자 정의 연산자 등록, 실시간 JIT 컴파일, 긴 문맥의 메모리 페이지 경계, 어댑터 부착 시 깨어나는 특수 커널, 쿠다 그래프 재생, 요청 취소 뒷정리, 다중 랭크 부분 장애는 전혀 건드리지 못한다. `U75` 감사에서 서버 구동 성공은 5단계 시험대 가운데 겨우 1단계를 넘었을 뿐이다.
 
-### 75.9.2 semantic·representation boundary
+### 75.9.2 의미 경계와 데이터 표현 호환성 시험대
 
-Tokenizer revision, chat template, prompt IDs, sampling determinism과 reference logits를 고정한다. Short/long, adapter off/on, graph eager/replay와 native/fallback을 축으로 한다. Final token만 비교하지 않고 checkpoint-native sample, loader/repack output, runner input, first layer/tensor divergence와 logits를 coarse-to-fine으로 기록한다.
+토크나이저 리비전, 대화 템플릿, 입력 토큰 ID 열, 결정론적 샘플링 규칙, 기준 로짓(reference logits) 값을 단단히 고정한다. 그 위에서 `짧은/긴 문맥`, `어댑터 끔/켬`, `즉시 실행/그래프 재생`, `최적화 네이티브/우회 경로`를 교차 축으로 삼는다. 최종 출력 단어만 비교하는 대신 원본 체크포인트 표본, 로더·재배열 출력, 실행기 입력 기술자, 처음으로 값이 갈라지는 층·텐서 좌표, 최종 로짓을 굵은 경계에서 세밀한 경계 순서(coarse-to-fine)로 기록한다.
 
 ```mermaid
 flowchart TD
-  S[smoke] --> M[semantic boundary]
-  M --> R[representation compatibility]
-  R --> L[lifecycle/failure]
-  L --> P[performance]
-  M -->|FAIL| X[stop performance comparison]
-  R -->|FAIL| X
+  S["1층: 기본 구동 확인(smoke)"] --> M["2층: 의미 경계 검증"]
+  M --> R["3층: 데이터 표현 호환성 검증"]
+  R --> L["4층: 수명 주기 및 장애·취소 검증"]
+  L --> P["5층: 성능 및 용량 비교"]
+  M -->|실패| X["성능 비교 즉시 중단"]
+  R -->|실패| X
 ```
 
-Correctness가 닫히기 전 old/new latency 비교는 의미가 없다. New가 안전 fallback으로 가서 값은 맞지만 느리면 correctness PASS, performance FAIL이다. 오답 path가 빠르다는 결과를 regression 승인의 근거로 쓰지 않는다.
+계산 정확도와 데이터 표현이 검증되기 전에 구버전·신버전 지연 시간을 재며 성능을 비교하는 일은 아무 의미가 없다. 신버전이 안전한 우회 경로로 빠져 정답은 맞히지만 속도가 느려졌다면 정확도는 합격(`PASS`), 성능은 불합격(`FAIL`)으로 명확히 가른다. 반대로 오답을 내는 잘못된 경로가 속도는 더 빠르다고 해서 이를 성능 개선 승인의 근거로 삼는 일은 절대 없어야 한다.
 
-### 75.9.3 lifecycle과 failure fixture
+### 75.9.3 수명 주기와 장애·취소 시험대
 
-Cancel during prefill, adapter attach/detach, graph bucket change, OOM rollback, rank abort와 restart를 specification에 넣는다. New state가 partially committed된 뒤 old rollback image가 읽을 수 있는지 확인한다. Runtime은 이 장에서 실행하지 않으므로 expected producer/consumer generation과 required observation을 작성하고 실행은 release gate에 넘긴다.
+사전 채우기 도중 요청 취소, 실행 중 어댑터 부착·해제, 그래프 버킷 크기 전환, 메모리 부족(OOM) 발생 시 복구, 특정 랭크 비정상 종료 및 재시작을 시험 명세서에 빠짐없이 넣는다. 신버전이 상태 일부만 기록하다 멈춘 뒤 구버전 복구 이미지가 올라왔을 때 그 흔적을 안전하게 걸러 내거나 읽을 수 있는지도 확인한다. 이 장에서는 런타임을 직접 돌리지 않으므로 예상되는 생산자·소비자 세대와 필수 관측 항목을 명세서로 작성해 배포 관문 담당자에게 넘긴다.
 
-Fixture dossier에는 command보다 질문을 먼저 쓴다. `import_smoke`의 질문은 eager loader closure가 맞는가다. `first_native_call`은 lazy op schema와 selected artifact가 맞는가다. `long_adapter_boundary`는 page/graph/repack representation이 맞는가다. `cancel_reuse`는 outstanding producer가 new slot generation에 쓰지 않는가다. `rank_abort_rejoin`은 communicator와 connector state가 all-rank terminal에 도달하는가다.
+시험대 서류철에는 실행 명령어보다 **이 시험이 대답해야 할 핵심 질문**을 먼저 적는다. `import_smoke`의 질문은 "즉시 적재되는 호스트 라이브러리 완결 묶음이 맞는가?"다. `first_native_call`은 "지연 등록되는 연산자 규격과 실제 선택된 기계어 산출물이 맞는가?"다. `long_adapter_boundary`는 "페이지·그래프·재배열 데이터 표현 세대가 아귀가 맞는가?"다. `cancel_reuse`는 "취소된 요청의 미완료 비동기 작업이 새로 배정된 슬롯 세대에 뒤늦게 덮어쓰지 않는가?"다. `rank_abort_rejoin`은 "통신기와 외부 전송 연결기 상태가 모든 랭크에서 깔끔하게 종료 지점에 도달하는가?"다.
 
-| fixture | 고정 입력 | expected old/new | 첫 관측 | 중단 조건 |
+| 시험대 층위 | 고정 입력 조건 | 구버전 / 신버전 기대 결과 | 첫 핵심 관측 지점 | 즉시 중단 조건 |
 |---|---|---|---|---|
-| import | exact image/digest | loader success | loaded `.so`/symbols | relocation failure |
-| first op | shape/dtype/backend | same logical output | custom op schema/path | binding mismatch |
-| long+adapter | exact tokens/adapter | intended policy diff만 | first value divergence | representation mismatch |
-| cancel/reuse | cancel point/slot | no stale write | generation/fence | late writer |
-| distributed | rank/topology/sequence | all-rank completion | first incomplete edge | mixed ABI/sequence |
+| 1. 모듈 적재(`import`) | 정확한 이미지·휠 지문 | 동적 로더 적재 성공 | 적재된 `.so` 경로와 심벌 | 심벌 재배치·연결 실패 |
+| 2. 첫 네이티브 호출(`first op`) | 고정 모양·자료형·백엔드 | 동일한 논리 출력값 | 연산자 규격 및 실제 실행 경로 | 바인딩 ABI 불일치 |
+| 3. 긴 문맥 + 어댑터 | 고정 토큰 열·어댑터 지문 | 의도된 정책 차이만 허용 | 처음으로 값이 갈라지는 텐서 | 데이터 표현 세대 불일치 |
+| 4. 취소 후 재사용(`cancel/reuse`) | 취소 시점 및 재할당 슬롯 | 철 지난 덮어쓰기 0건 | 슬롯 세대 번호와 차단막 작동 | 뒤늦은 쓰기(late writer) 감지 |
+| 5. 분산 통신(`distributed`) | 랭크·토폴로지·호출 순번 | 모든 랭크 정상 완료 | 처음 멈춘 미완료 통신 구간 | 혼합 ABI 또는 호출 순서 어긋남 |
 
-Expected new가 old와 항상 동일할 필요는 없다. 의도된 backend expansion이면 effective path와 performance는 달라도 reference semantics가 tolerance 안에서 같아야 한다. Metric schema change라면 output series identity가 의도적으로 달라질 수 있다. Expected 차이는 source decision과 연결하고 surprise만 regression으로 분류한다.
+신버전의 기대 결과가 구버전과 무조건 모든 면에서 똑같아야 하는 것은 아니다. 의도된 새 백엔드 확장이라면 실제 실행 경로와 속도는 달라지더라도 수학적 출력 의미는 허용 오차 범위 안에서 같아야 한다. 관측 지표(메트릭) 규격을 개편한 배포라면 시계열 이름표가 의도적으로 달라질 수도 있다. 소스 코드에서 확인된 '의도된 변화'는 설계 결정과 연결해 승인하고, 설계 의도 밖의 '뜻밖의 차이'만 퇴보(regression)로 분류한다.
 
-Reference drift도 방지한다. Tokenizer/template, model snapshot, quantized artifact, adapter와 random/sampling policy를 release artifact와 독립 digest로 고정한다. New tokenizer를 new server와 묶어 비교하면 serving semantic regression과 input drift를 구분할 수 없다. 동일 token IDs로 model/runner를 비교한 뒤 public text-to-token behavior를 별 fixture로 본다.
+비교 기준선 자체가 흔들리는 일도 막아야 한다. 토크나이저와 대화 템플릿, 모델 가중치 스냅샷, 양자화 산출물, 어댑터, 난수 시드·샘플링 정책을 서버 배포 산출물과는 독립된 해시 지문으로 고정한다. 새 토크나이저와 새 서빙 엔진을 한꺼번에 묶어 비교하면 결과 차이가 서빙 엔진의 계산 퇴보 때문인지 입력 토큰이 달라진 탓인지 가려낼 수 없다. 반드시 완전히 똑같은 정수 토큰 ID 열을 넣어 모델·실행기를 먼저 비교한 뒤, 텍스트가 토큰으로 바뀌는 외부 공개 동작은 별도 시험대로 분리해 확인한다.
 
-Static audit의 한계는 fixture마다 명시한다. 이 장은 runtime을 실행하지 않았으므로 observed 칸에 결과를 발명하지 않는다. 대신 required signals, tolerance, timeout, cleanup terminal과 판정 owner를 작성한다. Release gate 실행자가 이를 채우기 전 production lane status는 `deferred`다. Source review PASS를 fixture PASS로 복사하지 않는다.
+정적 감사의 한계 역시 시험대마다 정직하게 적어 둔다. 런타임을 직접 실행하지 않은 상태에서 관측 결과 칸에 상상한 숫자를 적어 넣어서는 안 된다. 대신 반드시 수집해야 할 신호, 허용 오차, 제한 시간, 뒷정리 완료 조건, 판정 책임자를 빈틈없이 적어 둔다. 배포 관문 실행자가 실제 구동 결과로 이 빈칸을 채우기 전까지 해당 운영 노선의 상태는 `보류(deferred)`다. 소스 코드 검토 합격을 실행 시험대 합격으로 복사해 넣는 지름길은 금지한다.
 
-## 75.10 여덟 사건을 decision으로 바꾸는 법
+## 75.10 현장의 여덟 가지 단골 사건을 배포 판정으로 바꾸는 법
 
-### 75.10.1 option·registry·custom-op 사건
+### 75.10.1 옵션 해석·레지스트리 등록·사용자 정의 연산자 사건 (사건 1–3)
 
-사건 1에서 option 이름은 같지만 default consumer가 바뀐다. Parser diff가 아니라 effective object와 state mutation diff로 `intended policy change` 또는 regression을 판정한다. 사건 2에서 registry에는 새 backend가 있지만 wheel inventory에 native artifact가 없다. Capability expansion을 reject하고 validated fallback이 있으면 limited lane만 defer한다. 사건 3에서 Python API는 같지만 custom-op layout이 바뀐다. Wrapper adapter와 native schema가 같은 generation이 아니면 reject다.
+- **사건 1 (옵션 이름은 그대로인데 기본값 소비자가 바뀐 경우):** 명령줄 파서 코드 차이가 아니라 실제 생성되는 객체와 상태 변경 차이를 기준으로 `의도된 정책 변경`인지 `뜻밖의 퇴보`인지 판정한다.
+- **사건 2 (코드 레지스트리에는 새 백엔드가 등록됐지만 휠 안에 기계어 부품이 없는 경우):** 새 기능 지원 주장은 **거절**하고, 검증된 안전한 우회 경로가 있다면 제한된 노선만 조건부로 보류·허용한다.
+- **사건 3 (파이썬 함수 모양은 그대로인데 사용자 정의 연산자 메모리 배치가 바뀐 경우):** 파이썬 래퍼와 네이티브 확장 모듈이 정확히 같은 세대가 아니면 혼합 구성을 즉시 **거절**한다.
 
-사건 1의 changelog claim은 “config cleanup”이다. Source diff에서 parser field는 그대로이고 `auto` normalization predicate가 이동했다. Artifact는 old/new 모두 필요한 backend를 포함한다. Short fixture는 둘 다 같은 backend를 고르지만 long+adapter에서는 new만 graph-compatible backend를 선택한다. 이때 “option compatible”이라는 판정은 너무 거칠다. Public spelling은 compatible, effective policy는 intentionally changed, long+adapter correctness는 fixture pending으로 세 행을 만든다.
+사건 1을 조금 더 자세히 들여다보자. 변경 기록표에는 `"config cleanup"`이라고만 적혀 있다. 소스를 대조해 보니 파서 필드는 그대로인데 `'auto'` 값을 정규화하는 조건식이 자리를 옮겼다. 휠 산출물에는 구버전과 신버전 모두 필요한 백엔드가 잘 들어 있다. 짧은 문맥 시험에서는 둘 다 똑같은 백엔드를 고르지만, '긴 문맥 + 어댑터' 시험에서는 신버전만 쿠다 그래프 호환 백엔드를 새로 고른다. 이때 뭉뚱그려 "옵션 호환됨"이라고 적으면 너무 거칠다. ① 외부 옵션 철자 규격은 호환됨, ② 실제 선택 정책은 의도적으로 변경됨, ③ 긴 문맥 + 어댑터 정확도는 실행 시험대 대기 중—이렇게 세 줄로 나누어 판정해야 정확하다.
 
-반증은 normalized decision event다. Old/new에 같은 raw recipe를 넣었을 때 requested value, normalized value, candidate reject reason과 constructed object를 expected ledger로 만든다. Constructed object가 같다면 default-consumer 가설을 닫고 downstream state로 간다. 다르지만 release intent와 fixture가 맞으면 accepted policy change다. 다르고 long+adapter first value가 틀리면 selector 변경은 trigger일 뿐 root cause는 representation 또는 backend implementation일 수 있다.
+이 가설을 검증하는 반증 도구는 정규화 결정 기록이다. 구버전과 신버전에 똑같은 원본 설정 조리법을 넣었을 때 요청된 값, 정규화된 값, 후보 탈락 사유, 최종 생성된 객체를 예상 장부로 나란히 적는다. 만약 최종 생성된 객체까지 똑같다면 '기본값 소비자 변경' 가설을 닫고 그 아래 단계 상태 변경으로 내려간다. 생성된 객체가 다르지만 배포 의도와 일치하고 시험대 결과도 맞으면 '승인된 정책 변경'이다. 생성된 객체가 달라졌고 첫 텐서 값마저 틀렸다면, 선택기 변경은 숨어 있던 결함을 깨운 방아쇠(trigger)일 뿐 진짜 근본 원인은 데이터 표현 불일치나 백엔드 내부 구현 결함일 수 있다.
 
-사건 2의 bad decision은 registry entry와 import 성공을 근거로 capability expansion을 승인하는 것이다. Corrected decision은 selected wrapper가 요구하는 native symbol을 정하고, wheel member와 symbol, dynamic dependency, current SM image 또는 JIT plan을 잇는다. Artifact가 없지만 safe fallback이 있다면 requested capability는 unavailable이고 effective fallback subset만 승인한다. Fallback reason이 관측되지 않으면 performance comparison은 보류한다.
+사건 2에서 흔히 저지르는 나쁜 판정은 코드 레지스트리에 이름이 등록되어 있고 모듈 `import`가 성공했다는 이유만으로 새 기능 확장을 승인해 버리는 것이다. 올바른 판정은 선택된 파이썬 래퍼가 요구하는 네이티브 심벌을 특정하고, 휠 내부 파일·심벌·동적 의존성·현재 `SM` 기계어 이미지(또는 JIT 계획)까지 실선으로 이어 확인하는 것이다. 만약 휠 안에 해당 기계어 부품이 빠져 있더라도 안전한 우회 경로가 작동한다면 "요청된 신규 최적화 기능은 사용 불가, 검증된 우회 부분집합만 제한 승인"으로 정리한다. 우회 사유 로그조차 관측되지 않는다면 성능 비교는 즉시 보류한다.
 
-사건 3은 host loader가 성공해 더 위험하다. Old wrapper와 new extension의 op name이 같고 tensor shape도 같다. 그러나 old는 contiguous `[tokens, heads, dim]`, new는 paged descriptor와 byte stride를 기대한다고 하자. Undefined symbol은 없지만 pointer 의미가 다르다. Falsifier는 custom-op schema, wrapper preparation과 native launcher의 stride/layout 식을 old/new에서 맞추는 것이다. First op boundary fixture가 실패하면 broader model fixture를 계속하지 않는다.
+사건 3은 호스트 동적 로더가 아무 오류 없이 성공하기 때문에 훨씬 더 교묘하고 위험하다. 구버전 파이썬 래퍼와 신버전 확장 모듈이 부르는 연산자 이름도 같고 텐서 모양 배열도 같다. 그런데 구버전은 빈틈없이 이어진 연속 메모리(`[tokens, heads, dim]`)를 넘기던 자리에서 신버전이 페이지 기술자와 바이트 단위 보폭을 기대한다고 해 보자. 미정의 심벌 오류는 전혀 나지 않지만 포인터가 가리키는 메모리 해석 규칙이 완전히 어긋난다. 반증 방법은 사용자 정의 연산자 등록 규격, 래퍼의 입력 준비 코드, 네이티브 런처의 보폭·배치 계산식을 구버전과 신버전에서 일대일로 맞추는 것이다. 단일 연산자 경계 시험대에서 이미 틀렸다면 거대 모델 전체 시험으로 넘어가지 않고 그 자리에서 멈춘다.
 
-판정표는 다음처럼 층을 잃지 않는다.
+판정 요약표는 다음처럼 각 계층의 상태를 잃지 않게 적는다.
 
-| 사건 | source semantic | artifact | fixture | 결정 |
+| 사건 유형 | 소스 코드 의미 변화 | 산출물 내장 상태 | 시험대 결과 | 최종 배포 판정 |
 |---|---|---|---|---|
-| same option/new auto | effective object 변경 | both present | long+adapter pending | defer lane |
-| registry only | candidate 추가 | native member absent | fallback only | reject claim, accept fallback subset |
-| same op name/new layout | wrapper/native generation 차이 | load success | first op wrong | reject mixed closure |
+| 동일 옵션 / `'auto'` 규칙 변경 | 실제 생성 객체 변경 | 양쪽 모두 부품 존재 | 긴 문맥 + 어댑터 시험 대기 | 해당 노선 보류(`defer`) |
+| 레지스트리 이름만 등록 | 후보 클래스만 추가됨 | 네이티브 `.so` 부품 누락 | 우회 경로만 실행됨 | 신규 기능 주장 거절, 우회 부분집합만 승인 |
+| 동일 연산자 이름 / 새 메모리 배치 | 래퍼·네이티브 세대 불일치 | 로더 적재 자체는 성공 | 첫 연산자부터 오답 발생 | 혼합 완결 묶음 즉시 거절(`reject`) |
 
-### 75.10.2 cache·graph·quant 사건
+### 75.10.2 캐시 기술자·쿠다 그래프·양자화 재배열 사건 (사건 4–6)
 
-사건 4는 KV/P-D descriptor version이다. Version negotiation과 unknown fail behavior가 없으면 rolling mixed generation을 reject한다. 사건 5는 graph key/capture range 변경이다. Correctness가 같아도 capture memory와 fallback population이 SLO를 넘으면 performance reject다. 사건 6은 quant repack schema다. Native consumer만 갱신되고 legacy fallback이 old layout을 기대하면 silent wrong answer이므로 fallback disable 또는 dual representation이 필요하다.
+- **사건 4 (KV 캐시 및 P/D 전송 기술자 버전 변경):** 버전 협상 절차와 미확인 버전 안전 차단(fail-closed) 동작이 없다면 구버전·신버전이 섞이는 무중단 롤링 배포를 **거절**한다.
+- **사건 5 (쿠다 그래프 열쇠 및 갈무리 범위 변경):** 계산 정확도가 똑같더라도 그래프 갈무리 메모리와 우회 발생 비율이 서비스 수준 목표(SLO) 예산을 넘기면 용량·성능 불합격으로 **거절**한다.
+- **사건 6 (양자화 가중치 재배열 규격 변경):** 주력 네이티브 소비자만 새 규격으로 고치고 비상용 옛 우회 소비자는 구버전 배치를 그대로 기대하게 두었다면 조용히 오답을 내므로 우회 경로 비활성화 또는 이중 표현 유지가 갖춰지기 전까지 **거절**한다.
 
-사건 4에서 “bytes가 전송됐다”는 compatible 증거가 아니다. Old P descriptor의 block table entry가 physical block ID이고 new D가 generation-tagged handle로 읽는다면 width가 같아도 의미가 다르다. Wire header/version, length, checksum, layout generation과 import validation을 비교한다. Unknown version을 무시하고 payload를 읽는 branch가 있으면 mixed P/D를 reject한다. Validated miss 뒤 local recompute로 전환한다면 correctness-compatible fallback일 수 있지만 TTFT budget을 별 판정한다.
+사건 4에서 "네트워크로 바이트가 무사히 넘어갔다"는 사실은 호환성 증거가 아니다. 구버전 P 서버가 보낸 블록 테이블 항목은 물리 블록 번호인데, 신버전 D 서버가 이를 세대 꼬리표가 붙은 핸들로 읽는다면 비트 폭이 32비트로 똑같아도 뜻이 완전히 다르다. 전송 헤더와 버전 번호, 길이, 체크섬, 메모리 배치 세대, 수신 측 반입 검증 코드를 나란히 비교해야 한다. 모르는 버전 번호를 만났을 때 경고도 없이 무시하고 본문 바이트를 그대로 읽어 들이는 분기가 있다면 혼합 P/D 배포는 즉시 거절한다. 반대로 버전 불일치를 안전하게 감지해 캐시 미적중(miss)으로 처리하고 로컬에서 다시 계산한다면 정확도 측면에서는 호환 가능한 우회 경로가 되지만, 늘어나는 첫 토큰 지연 시간(TTFT) 예산은 별도로 판정해야 한다.
 
-첫 falsifier는 old P/new D와 new P/old D의 decode 전 validation result다. Import success 후 first consume에서야 실패한다면 validation boundary가 불충분하다. Corrected protocol은 incompatible generation을 payload publication 전에 reject하거나 cache miss로 낮춘다. Rolling rollout이 꼭 필요하다면 dual-reader 기간과 writer upgrade 순서, old generation drain terminal을 명시한다.
+첫 번째 반증 기준은 `구버전 P → 신버전 D`와 `신버전 P → 구버전 D` 조합에서 디코딩 시작 전에 반입 검증기가 어떤 판정을 내리는가다. 반입 단계는 무사히 통과해 놓고 첫 어텐션 연산이 메모리를 읽을 때야 깨진다면 검증 관문이 너무 허술하다는 뜻이다. 올바른 프로토콜은 호환되지 않는 세대를 페이로드 공개 전에 거절하거나 안전하게 재계산으로 돌린다. 무중단 롤링 배포가 꼭 필요하다면 양쪽 버전을 다 읽을 수 있는 이중 판독기(dual-reader) 유지 기간, 쓰기 주체 업그레이드 순서, 구버전 세대 완전 소진 종료 조건을 배포 계획서에 명시한다.
 
-사건 5에서는 capture count 증가를 곧바로 memory leak이라고 하지 않는다. New graph key가 adapter generation과 long-prefill bucket을 추가하면 의도된 specialization 수가 늘 수 있다. Old/new key fields, bucket set, capture workspace, eviction/reuse policy와 steady-state plateau를 계산한다. Correctness matrix는 eager/graph×adapter off/on×boundary shape를 통과해야 한다. Memory budget만 넘으면 correctness PASS, capacity/performance FAIL이다.
+사건 5에서는 그래프 갈무리 개수가 늘어난 현상을 보자마자 성급히 '메모리 누수(leak)'라고 부르지 않는다. 새 그래프 열쇠가 어댑터 세대와 긴 사전 채우기 버킷을 새로 포함하게 바뀌었다면, 설계 의도에 따라 특수화된 그래프 개수가 늘어난 것일 수 있다. 구버전·신버전의 열쇠 구성 필드, 버킷 집합, 갈무리 작업 공간 크기, 퇴거·재사용 정책, 정상 상태 메모리 고원(plateau) 높이를 먼저 계산한다. 정확도 행렬은 `즉시 실행/그래프 × 어댑터 끔/켬 × 경계 모양`을 모두 통과해야 한다. 정확도는 만점인데 메모리 예산만 넘겼다면 정확도 합격, 용량·성능 불합격으로 정확히 나누어 적는다.
 
-Graph falsifier는 key collision과 key expansion을 반대 가설로 둔다. Adapter가 달라도 같은 key면 stale replay correctness 위험이다. Adapter별 key가 생겨 graph 수가 늘면 memory/capture risk다. Active buffer content producer와 graph instance generation을 확인해 어느 쪽인지 판정한다. Startup capture memory와 lazy new-shape capture memory도 분리한다.
+그래프 사건의 반증 기준은 **열쇠 충돌(key collision)**과 **열쇠 팽창(key expansion)**을 정반대 경쟁 가설로 세우는 것이다. 서로 다른 어댑터인데 똑같은 열쇠로 묶이면 엉뚱한 옛 그래프를 재생해 오답을 낼 위험이 생기고, 반대로 어댑터마다 새 열쇠를 만들면 그래프 개수가 불어나 메모리 부족 위험이 생긴다. 활성 버퍼 내용을 채우는 생산자와 그래프 인스턴스 세대를 함께 확인해 어느 쪽 상황인지 가려내며, 서버 시작 시 미리 갈무리하는 메모리와 운영 중 새 모양을 만나 뒤늦게 갈무리하는 메모리도 분리해 측정한다.
 
-사건 6의 quant schema는 logical algorithm 이름으로 비교하지 않는다. GPTQ/AWQ/FP8/NVFP4 label 아래 packed word order, scale axis/direction, zero convention, tile interleave, shard/repack generation과 workspace contract를 적는다. New native consumer가 new repack을 읽고 old fallback이 checkpoint-native를 기대하면 하나의 pointer를 공유할 수 없다. Dual representation, reversible adapter 또는 fail-closed selector가 필요하다.
+사건 6의 양자화 규격 감사는 알고리즘 이름표 비교로 끝내지 않는다. `GPTQ`, `AWQ`, `FP8`, `NVFP4` 같은 겉이름 아래 실제로 비트가 묶인 워드 순서, 배율(`scale`)이 걸리는 축과 방향, 영점(`zero-point`) 규칙, 타일 교차 배치(interleave), 분할·재배열 세대, 임시 작업 공간 계약을 낱낱이 적는다. 새 네이티브 커널은 새 재배열 버퍼를 읽는데 옛 우회 커널은 원본 체크포인트 배치를 기대한다면, 두 소비자가 하나의 메모리 포인터를 함께 쓸 수는 없다. 두 가지 표현을 따로 들고 있거나, 되돌릴 수 있는 변환 어댑터를 두거나, 우회 경로 진입 자체를 안전하게 차단해야 한다.
 
-Quant falsifier는 `(expert,k,n)` 몇 좌표를 checkpoint-native, shard 후, repack inverse와 runner 직전에서 비교한다. First divergence가 repack이면 kernel 결과 tolerance를 넓히지 않는다. Native new는 맞고 fallback만 틀리면 fallback capability claim을 reject한다. Both consumers가 각자 맞는 representation을 받으면 schema migration은 accepted다.
+양자화 반증 시험은 논리 좌표 `(expert, k, n)` 몇 곳을 골라 원본 체크포인트 값, 병렬 분할 직후 값, 재배열 역변환 값, 실행기 투입 직전 값을 차례로 대조하는 것이다. 재배열 단계에서 이미 값이 달라졌다면 뒤따르는 커널 허용 오차를 넓혀 덮으려 해서는 절대 안 된다. 새 네이티브 경로는 정답이고 우회 경로만 오답이라면 우회 지원 주장을 거절하며, 양쪽 소비자 모두 각자 자기에게 맞는 데이터 표현을 건네받는 것이 확인될 때만 규격 이전을 승인한다.
 
-### 75.10.3 NCCL과 metric 사건
+### 75.10.3 분산 통신(NCCL) 교체와 관측 지표(메트릭) 규격 사건 (사건 7–8)
 
-사건 7은 CUDA/NCCL dependency 교체다. Loader, code image, topology/capability, sequence와 error observer를 각각 판정한다. 사건 8은 metric 이름이 같지만 population/reset semantics가 바뀐다. Query가 old/new series를 같은 histogram처럼 합치면 deployment는 정상이어도 dashboard comparison이 거짓이다. Metric schema와 recording site도 release contract다.
+- **사건 7 (CUDA/NCCL 핵심 의존성 교체):** 호스트 로더, 기계어 이미지, 토폴로지·전송 능력, 집합 통신 호출 순서, 비동기 오류 감시자를 단계별로 끊어 각각 판정한다.
+- **사건 8 (관측 지표 이름은 그대로인데 집계 모집단이나 초기화 규칙이 바뀐 경우):** 모니터링 쿼리가 구버전과 신버전 시계열을 같은 히스토그램으로 합산해 버리면 서버 배포 자체는 멀쩡해도 상황판 비교가 거짓말을 하게 된다. 지표 규격과 코드 안의 기록 지점 역시 엄연한 배포 계약의 일부다.
 
-사건 7의 changelog는 “CUDA 13 support” 또는 “NCCL update”일 수 있다. Source는 build requirement와 API call을, artifact는 `libcudart.so.13`, `libnccl.so`와 plugins를, hardware lane은 driver/SM/topology를 말한다. Import가 실패하면 host dependency에서 멈춘다. Import는 되고 first kernel이 no-image면 code object/JIT를 본다. Single rank는 맞고 collective가 멈추면 rank×sequence와 plugin/transport를 본다. 이 순서를 지키면 모든 실패를 “CUDA 호환성”으로 뭉개지 않는다.
+사건 7의 변경 기록표에는 흔히 `"CUDA 13 지원"` 또는 `"NCCL 업데이트"` 한 줄만 적힌다. 이때 소스 코드는 빌드 요구 조건과 API 호출을 말해 주고, 산출물은 `libcudart.so.13`·`libnccl.so`·플러그인 파일을 말해 주며, 하드웨어 노선은 드라이버·`SM`·토폴로지를 말해 준다. 모듈 `import`가 실패하면 호스트 의존성 단계에서 멈춘다. `import`는 되는데 첫 커널에서 `no kernel image`가 나면 내장 기계어 객체와 JIT를 본다. 단일 GPU 랭크는 잘 도는데 집합 통신에서 멈추면 랭크별 호출 순서와 플러그인·전송 계층을 본다. 이 순서를 지키면 온갖 장애를 뭉뚱그려 "CUDA 호환성 문제"라고 부르는 안개에서 벗어날 수 있다.
 
-Mixed-rank falsifier는 각 rank가 실제 load한 library/build ID와 plugin, collective ordinal을 수집하는 specification이다. Rank 3만 old plugin이면 homogeneous image assumption을 기각한다. 모든 identity가 같고 ordinal도 같다면 network edge/completion으로 내려간다. Timeout만 늘려 성공시키는 것은 ABI 판정이 아니다.
+혼합 랭크 반증 명세서는 각 랭크 프로세스가 실제로 적재한 라이브러리 경로·빌드 ID·플러그인과 집합 통신 호출 순번을 수집하도록 설계한다. 만약 3번 랭크 하나만 옛날 네트워크 플러그인을 물고 있었다면 "모든 서버가 동일한 환경이다"라는 전제를 즉시 기각할 수 있다. 반대로 모든 랭크의 산출물 신원이 같고 호출 순번도 일치한다면 그제야 실제 물리 네트워크 구간과 완료 통지 계층으로 내려간다. 근본 원인을 모른 채 통신 제한 시간(timeout)만 길게 늘려 우연히 통과시키는 조치는 호환성 판정이 아니다.
 
-사건 8은 더 조용하다. Metric `request_latency_seconds` 이름과 bucket이 같아도 old는 admission부터 first token, new는 scheduler queue부터 model output까지 기록할 수 있다. Reset point가 process에서 worker로 이동하거나 failed requests 포함 여부가 달라질 수도 있다. Dashboard가 두 population을 합치면 release regression과 개선을 모두 가짜로 만들 수 있다.
+사건 8은 오류 로그 하나 남기지 않아 더 조용히 사람을 속인다. 예컨대 `request_latency_seconds`라는 지표 이름과 히스토그램 구간(버킷)이 어제와 똑같더라도, 구버전은 요청이 대문에 들어온 시각부터 첫 토큰 생성까지를 쟀는데 신버전은 스케줄러 대기열 진입부터 전체 출력 완료까지를 재도록 기록 위치가 바뀌었을 수 있다. 카운터 초기화 시점이 마스터 프로세스에서 워커 프로세스로 옮겨 가거나 실패한 요청을 분모에 넣을지 말지가 달라지기도 한다. 모니터링 상황판이 의미가 달라진 두 모집단을 한 그래프에 합쳐 버리면 실제 성능 퇴보를 가짜 개선으로 둔갑시킬 수도 있고, 멀쩡한 배포를 가짜 장애로 오인하게 만들 수도 있다.
 
-Metric falsifier는 recording source anchor, unit, population inclusion, timestamp pair, reset owner, labels와 aggregation query를 old/new로 맞춘다. Semantics가 바뀌었다면 metric rename/schema generation 또는 query split이 필요하다. Image rollback과 dashboard rollback을 같은 change set에 넣는다. “값이 대략 비슷하다”는 schema compatibility가 아니다.
+지표 반증 감사는 코드 속 실제 기록 위치 기준점, 측정 단위, 집계 모집단 포함 조건, 시작·종료 시각 쌍, 초기화 담당 주체, 라벨 구성, 상황판 집계 쿼리를 구버전과 신버전에서 일대일로 맞춘다. 의미가 바뀌었다면 지표 이름을 새로 짓거나 규격 세대 라벨을 붙여 쿼리를 분리해야 하며, 만일 서버 이미지를 되돌릴 때는 상황판 쿼리 되돌리기도 반드시 같은 변경 묶음에 넣어야 한다. "그래프 숫자가 얼추 비슷해 보인다"는 감각은 지표 규격 호환성의 증거가 아니다.
 
-여덟 사건의 공통 terminal은 source claim, artifact evidence, boundary fixture, mixed matrix, decision과 rollback consequence 여섯 칸이다. 한 칸이 비면 production support가 아니라 evidence gap이다. Gap을 숨기지 않되 owner와 마감, 영향 lane을 명시하면 release 전체를 무기한 막지 않고 안전한 subset만 승인할 수 있다.
+여덟 사건 모두 최종 감사 기록지는 ① 소스 코드 주장, ② 산출물 증거, ③ 경계 시험대, ④ 혼합 버전 행렬, ⑤ 배포 판정, ⑥ 되돌리기 파급 효과의 여섯 칸으로 수렴한다. 한 칸이라도 비어 있으면 운영 지원 완료가 아니라 근거 공백이다. 공백을 숨기지 않고 담당자와 마감 시한, 영향받는 노선을 또렷이 적어 두면 전체 배포를 무기한 멈춰 세우지 않고도 검증이 끝난 안전한 부분집합부터 먼저 배포할 수 있다.
 
-## 75.11 rolling compatibility는 방향이 있는 matrix다
+## 75.11 무중단 롤링 배포 호환성은 방향성이 있는 행렬이다
 
-### 75.11.1 API client/server matrix
+### 75.11.1 API 클라이언트 ↔ 서버 방향별 행렬
 
-| client→server | old server | new server |
+| 호출 방향 (`클라이언트 → 서버`) | 구버전 서버 | 신버전 서버 |
 |---|---|---|
-| old client | baseline | alias/default/error contract fixture |
-| new client | unknown field rejection 확인 | intended new |
+| 구버전 클라이언트 | 기존 기준선 | 별칭·기본값·오류 응답 계약 시험대 |
+| 신버전 클라이언트 | 미지의 신규 필드 거절·처리 방식 확인 | 의도된 신규 목표 조합 |
 
-Bidirectional compatible이라고 한 단어로 쓰지 않는다. New client가 보내는 field를 old server가 무시하면 safe인지, default가 달라지는지 본다. Streaming error와 cancellation response도 matrix에 포함한다.
+무중단 배포 중에는 옛 클라이언트와 새 서버, 새 클라이언트와 옛 서버가 동시에 마주친다. 이를 두고 막연히 "양방향 호환"이라는 한 단어로 퉁치지 않는다. 새 클라이언트가 새로 추가된 필드를 실어 보낼 때 아직 남아 있는 구버전 서버가 이를 조용히 무시하면 안전한지, 아니면 기본값 해석이 틀어지는지 방향별로 확인한다. 스트리밍 도중 오류 전달과 요청 취소 응답 역시 이 행렬에 넣는다.
 
-### 75.11.2 P/D와 stored cache matrix
+### 75.11.2 사전 채우기·디코딩(P/D) 분리 및 저장 캐시 방향별 행렬
 
-| producer→consumer | old D/cache reader | new D/cache reader |
+| 데이터 흐름 (`생산자 → 소비자`) | 구버전 D 서버 / 캐시 판독기 | 신버전 D 서버 / 캐시 판독기 |
 |---|---|---|
-| old P/writer | baseline | old descriptor/layout reader 지원 |
-| new P/writer | version negotiation 없으면 reject | intended new |
+| 구버전 P 서버 / 캐시 기록기 | 기존 기준선 | 구버전 기술자·배치 하위 판독 지원 여부 |
+| 신버전 P 서버 / 캐시 기록기 | 버전 협상 절차 없으면 즉시 거절 | 의도된 신규 목표 조합 |
 
-Cache key에 representation generation이 없으면 new writer payload를 old reader가 hit로 오인할 수 있다. Unknown version은 fail closed하거나 verified recompute/fallback으로 간다. “rolling update 동안 cache를 비운다”면 drain과 invalidation 완료 조건을 rollback plan에 넣는다.
+공유 캐시 조회 열쇠에 데이터 표현 세대 번호가 빠져 있으면, 신버전 기록기가 새로 써 놓은 바이트를 구버전 판독기가 자기 것인 줄 알고 적중(hit)으로 잘못 읽어 들일 수 있다. 알 수 없는 버전 번호를 만나면 즉시 안전하게 차단(fail-closed)하거나 검증된 재계산 경로로 빠져야 한다. 만약 "롤링 업데이트 동안 공유 캐시를 아예 비운다"는 전략을 택했다면 기존 작업 비우기와 캐시 무효화가 끝났음을 확인하는 완료 조건을 되돌리기 계획서에도 똑같이 넣어야 한다.
 
-### 75.11.3 native library/plugin matrix
+### 75.11.3 네이티브 라이브러리와 플러그인 혼합 행렬
 
-Host extension, CUDA runtime, framework, NCCL와 network plugin을 한 version 칸에 합치지 않는다. Old extension/new framework, new extension/old framework, new NCCL/old plugin을 각각 unsupported, tested 또는 compatible로 분류한다. 테스트하지 않은 조합을 canary 한 번으로 compatible이라 쓰지 않는다.
+호스트 확장 모듈, CUDA 런타임, 프레임워크(PyTorch), NCCL 본체, 네트워크 플러그인을 '버전'이라는 한 칸에 뭉뚱그려 적지 않는다. `구버전 확장 + 신버전 프레임워크`, `신버전 확장 + 구버전 프레임워크`, `신버전 NCCL + 구버전 플러그인`을 각각 `미지원`, `시험 완료`, `호환 보증` 가운데 하나로 명확히 분류한다. 단 한 번도 시험하지 않은 혼합 조합을 카나리 파드 한 대가 우연히 살아남았다는 이유로 호환 완료라 적지 않는다.
 
-Matrix의 각 셀에는 방향뿐 아니라 state provenance를 붙인다. Old client가 new server를 호출했지만 server가 old cache payload를 hit했다면 API compatibility와 stored-state compatibility가 한 관측에 섞인다. Cold namespace와 warmed old namespace를 별 fixture로 둔다. P/D도 empty cache, old-produced cache와 new-produced cache를 구분한다. 한 번 성공한 요청이 어느 state를 읽었는지 모르면 셀을 채우지 않는다.
+행렬의 각 칸을 채울 때는 호출 방향뿐 아니라 **읽어 들인 상태의 출처 이력(state provenance)**을 함께 붙여야 한다. 예컨대 구버전 클라이언트가 신버전 서버를 호출해 성공했더라도, 그때 신버전 서버가 예전에 저장된 구버전 캐시 데이터를 읽었는지 새로 계산했는지에 따라 API 호환성과 저장 상태 호환성이 한 관측에 뒤섞인다. 따라서 텅 빈 새 캐시 이름공간(cold namespace)과 구버전이 채워 둔 캐시 이름공간을 별도 시험대로 분리해 돌려야 한다. P/D 분리 시험 역시 빈 캐시, 구버전 생산 캐시, 신버전 생산 캐시를 엄격히 구분한다. 한 번 성공한 요청이 실제로 어느 세대의 상태를 읽었는지 모른다면 그 검증 칸은 아직 비워 두어야 한다.
 
-Mixed matrix에서 `unsupported`와 `untested`는 다르다. Source나 vendor contract가 명시적으로 금지하고 safe rejection을 확인했으면 unsupported다. Evidence가 없으면 untested/deferred다. 실제로 silent read가 가능하지만 의미가 맞는지 모르면 unsupported보다 더 위험한 evidence gap이다. Release controller는 이 조합이 생기지 않도록 placement와 drain을 강제한다.
+혼합 행렬에서 `미지원(unsupported)`과 `미검증(untested)`은 뜻이 완전히 다르다. 소스 코드나 공식 규격이 명시적으로 금지하고 실제로 안전한 거절 오류가 나는 것까지 확인했다면 `미지원`이다. 반면 아무 증거가 없다면 `미검증/보류`다. 더 위험한 상태는 오류 없이 조용히 데이터를 읽어 들이기는 하는데 그 값의 의미가 맞는지 아무도 확인하지 못한 경우다. 이는 명시적 미지원보다 훨씬 위험한 근거 공백이므로 배포 제어기가 파드 배치와 트래픽 격리를 통해 이런 혼합 조합이 아예 태어나지 못하도록 원천 차단해야 한다.
 
-Old/new server가 protocol version을 negotiation할 때 highest common version을 선택하는지만 보지 않는다. Selected version이 serializer, payload layout과 consumer generation까지 전달되는지 본다. Handshake는 V0인데 writer가 new default layout을 쓰면 negotiation은 장식이다. Fixture는 wire header와 first consumer interpretation을 함께 관측한다.
+구버전 서버와 신버전 서버가 프로토콜 버전을 협상할 때도 단순히 '양쪽이 모두 아는 가장 높은 버전을 골랐는가'만 보아서는 안 된다. 그렇게 합의된 버전 번호가 실제 직렬화기(serializer), 메모리 배치, 소비자 세대까지 끝까지 전달되어 적용되는지를 확인해야 한다. 악수는 `V0` 버전으로 해 놓고 정작 기록기가 신버전 기본 메모리 배치로 데이터를 써 내려가면 버전 협상은 겉치레 장식에 불과하다. 시험대는 전송 헤더에 찍힌 버전과 첫 소비자가 실제로 해석한 규칙을 함께 관측해야 한다.
 
-Native matrix는 process 내부 load order까지 방향성이 있다. Old extension이 먼저 global symbols를 올린 뒤 new extension을 import한 결과와 clean process에서 new만 load한 결과가 다를 수 있다. 그래서 in-place Python package upgrade를 production migration과 동일하게 보지 않는다. Immutable image와 clean process를 기본 denominator로 하고, hot plugin reload를 지원한다면 별 lifecycle contract로 감사한다.
+네이티브 라이브러리 행렬은 한 프로세스 안에서 **어느 파일이 먼저 메모리에 올라왔는가**라는 순서 방향성까지 가진다. 옛 확장 모듈이 먼저 전역 심벌 공간에 이름을 올려놓은 뒤 새 확장 모듈을 불러온 결과와, 깨끗한 새 프로세스에서 처음부터 새 확장 모듈만 불러온 결과는 다를 수 있다. 그래서 실행 중인 환경에서 파이썬 패키지만 제자리 덮어쓰기(`pip install --upgrade`)로 올린 시험을 실제 운영 배포와 똑같다고 보지 않는다. 읽기 전용 이미지와 깨끗한 새 프로세스를 기본 분모로 삼고, 만약 무중단 플러그인 교체(hot reload)를 지원하는 시스템이라면 별도의 수명 주기 계약으로 분리해 감사한다.
 
 ```mermaid
 flowchart TD
-  M[Mixed-version cell] --> S{state provenance known?}
-  S -->|no| G[evidence gap / block placement]
-  S -->|yes| V{version negotiated?}
-  V -->|no| R[safe reject or reject release]
-  V -->|yes| C{producer and consumer generation match?}
-  C -->|yes| A[fixture candidate]
-  C -->|no| X[invalidate/recompute/dual reader]
+  M["버전 혼합 검증 칸"] --> S{"읽어 들인 상태의 출처 세대를 아는가?"}
+  S -->|아니오| G["근거 공백 / 혼합 배치 즉시 차단"]
+  S -->|예| V{"프로토콜 버전 협상이 이루어졌는가?"}
+  V -->|아니오| R["안전한 거절 확인 또는 배포 불허"]
+  V -->|예| C{"생산자와 소비자의 표현 세대가 일치하는가?"}
+  C -->|예| A["경계 시험대 검증 후보"]
+  C -->|아니오| X["캐시 무효화 / 재계산 / 이중 판독기 적용"]
 ```
 
-이 matrix의 목적은 가능한 모든 혼합을 허용하는 것이 아니다. Rolling 과정에서 실제로 생기는 조합을 알아내고, 검증하지 않은 조합이 생기지 않게 rollout 순서와 rollback set을 설계하는 것이다.
+이 혼합 행렬을 그리는 목적은 세상의 모든 기묘한 버전 짬뽕을 다 돌아가게 허용하자는 것이 아니다. 단계적 배포 도중 현실적으로 마주칠 수밖에 없는 과도기 조합을 미리 찾아내고, 검증하지 않은 위험한 만남이 아예 일어나지 않도록 배포 순서와 되돌리기 경계를 설계하는 데 있다.
 
-## 75.12 rollback은 old image보다 큰 집합이다
+## 75.12 원상 복구(rollback) 묶음은 옛 컨테이너 이미지 하나보다 훨씬 크다
 
-### 75.12.1 되돌려야 할 state
+### 75.12.1 함께 되돌려야 할 다섯 가지 상태
 
-Old option schema, model/quant artifact, cache/descriptor generation, connector protocol, native libraries, graph/JIT cache와 metric/query semantics가 rollback set이다. New image가 만든 graph cache나 repacked weight를 old image가 읽을 수 없다면 invalidate한다. New P가 쓴 KV를 old D가 읽을 수 없다면 drain/recompute한다.
+구버전 옵션 규격, 모델·양자화 산출물, 캐시·기술자 세대, 외부 연결기 프로토콜, 네이티브 라이브러리 묶음, 그래프·JIT 캐시, 그리고 관측 지표·상황판 쿼리 규칙이 모두 모여야 비로소 온전한 **원상 복구 묶음(rollback set)**이 된다. 신버전 이미지가 만들어 놓은 그래프 캐시나 재배열된 가중치를 구버전 이미지가 안전하게 읽을 수 없다면 복구와 동시에 무효화해야 한다. 신버전 P 서버가 기록한 KV 캐시를 구버전 D 서버가 올바로 읽지 못한다면 기존 세션을 비우고 다시 계산하게 만들어야 한다.
 
-### 75.12.2 rollback 가능성을 승인 전에 시험한다
+### 75.12.2 되돌리기 가능성은 배포 승인 전에 미리 시험한다
 
-Forward fixture만 통과하고 reverse transition을 시험하지 않으면 rollback은 희망이다. New canary가 만든 persistent state를 식별하고 old consumer가 이를 reject하는지 본다. Reject가 안전하면 invalidation time과 capacity를 계산한다. 조용히 읽는다면 versioning을 추가하기 전 release를 거절한다.
+앞으로 나아가는 전진(forward) 시험대만 통과해 놓고 뒤로 물러나는 역방향 전환을 한 번도 시험해 보지 않았다면, 비상시 원상 복구는 공학 계획이 아니라 막연한 희망 사항일 뿐이다. 신버전 카나리가 영구 저장소에 남겨 놓은 상태를 정확히 식별하고, 뒤이어 올라온 구버전 소비자가 이를 안전하게 거절하는지 직접 확인한다. 안전하게 거절한다면 캐시를 비우고 다시 채우는 데 걸리는 시간과 연산 용량을 계산하고, 만약 경고도 없이 조용히 잘못 읽어 들인다면 상태에 버전 꼬리표를 붙이기 전까지 이번 배포 자체를 거절한다.
 
-### 75.12.3 observability rollback
+### 75.12.3 관측 체계(observability)의 원상 복구
 
-Metric name이 같아도 unit, population과 reset point가 달라지면 old dashboard/query를 같이 되돌리거나 schema label로 분리한다. Alert silence와 false regression을 rollback risk에 포함한다. Software image만 old로 바꾸고 query가 new semantics를 유지하면 복구 판정이 틀릴 수 있다.
+지표 이름이 같더라도 단위, 집계 모집단, 초기화 지점이 바뀌었다면 서버를 되돌릴 때 옛 상황판과 경보 쿼리도 함께 되돌리거나 규격 세대 라벨로 분리해야 한다. 경보가 먹통이 되는 침묵이나 멀쩡한 상태를 장애로 오인하는 가짜 경보 역시 되돌리기 위험 목록에 넣는다. 소프트웨어 이미지만 구버전으로 내리고 모니터링 쿼리는 신버전 규칙 그대로 두면 "복구가 정상 완료되었다"는 판정 자체가 틀릴 수 있다.
 
-U75 rollback rehearsal은 네 phase로 쓴다. `quiesce`는 new writer와 outstanding device/network work를 멈춘다. `classify`는 new generation의 cache, graph/JIT, repacked weights와 protocol sessions를 식별한다. `dispose_or_convert`는 old consumer가 안전하게 읽지 못할 state를 invalidate, drain, recompute 또는 검증된 converter로 바꾼다. `resume_and_verify`는 old artifact closure와 old metric/query semantics로 boundary fixtures를 다시 통과한다.
+`U75`의 원상 복구 리허설은 네 단계 절차로 작성한다. ① `신규 유입 중지(quiesce)`: 신버전 기록기와 진행 중인 GPU·네트워크 비동기 작업을 안전하게 멈춘다. ② `상태 분류(classify)`: 신버전 세대가 만든 캐시, 그래프·JIT 산출물, 재배열 가중치, 프로토콜 세션을 식별한다. ③ `폐기 또는 변환(dispose_or_convert)`: 구버전 소비자가 안전하게 읽지 못할 상태를 무효화·비우기·재계산하거나 검증된 변환기로 바꾼다. ④ `재개 및 검증(resume_and_verify)`: 구버전 산출물 완결 묶음과 구버전 지표·쿼리 규칙 위에서 경계 시험대를 다시 통과시킨다.
 
-| rollback state | 식별 key | old consumer 행동 | 조치 | terminal |
+| 되돌릴 상태 종류 | 세대 식별 열쇠 | 구버전 소비자의 기본 반응 | 필수 복구 조치 | 완료 종착점(terminal) |
 |---|---|---|---|---|
-| KV/cache G1 | namespace+generation | silent read 가능 | invalidate/recompute | G1 hit=0 |
-| repacked weight R1 | model+method+ABI hash | incompatible | old repack reload | pointer inventory R0 |
-| graph/JIT K1 | source/toolkit/SM/key | stale load 위험 | purge namespace | old key only |
-| P/D session V1 | protocol generation | old D reject/오독 | drain sessions | in-flight V1=0 |
-| metric schema M1 | schema label/query | false compare | query rollback/split | old alert fixture |
+| KV / 접두사 캐시 `G1` | 이름공간 + 세대 번호 | 경고 없이 잘못 읽을 위험 있음 | 무효화 및 재계산 | `G1` 캐시 적중 건수 = `0` |
+| 재배열 가중치 `R1` | 모델 + 양자화 방식 + ABI 해시 | 메모리 배치 불일치 | 구버전 재배열본 다시 적재 | 포인터 대장이 `R0`와 일치 |
+| 그래프 / JIT 캐시 `K1` | 소스·툴킷·`SM`·열쇠 | 철 지난 기계어 적재 위험 | 해당 이름공간 격리·폐기 | 구버전 열쇠만 조회됨 |
+| P/D 전송 세션 `V1` | 프로토콜 세대 번호 | 구버전 D 서버 거절 또는 오독 | 진행 중 세션 완전 비우기 | 처리 중인 `V1` 세션 = `0` |
+| 관측 지표 규격 `M1` | 규격 라벨 및 집계 쿼리 | 모집단 혼합으로 거짓 비교 | 쿼리 원상 복구 또는 분리 | 구버전 경보 시험대 정상 작동 |
 
-Rollback time budget도 capacity contract다. Long cache invalidation으로 hit rate가 0이 되고 all requests가 prefill로 돌아오면 old image가 정상이어도 overload할 수 있다. Recompute traffic, graph recapture와 JIT cold start를 합산해 rollback SLO를 만든다. “몇 분이면 image가 내려간다”는 service recovery 시간이 아니다.
+복구 시간 예산 또한 엄연한 처리 용량 계약이다. 긴 문맥 캐시를 한꺼번에 무효화해 적중률이 `0%`로 떨어지고 밀려드는 모든 요청이 처음부터 긴 사전 채우기를 다시 계산해야 한다면, 구버전 이미지 자체에는 아무 결함이 없어도 서버군이 과부하로 쓰러질 수 있다. 재계산 트래픽, 쿠다 그래프 재갈무리, JIT 빈 캐시 컴파일 비용을 모두 합산해 현실적인 복구 서비스 수준 목표(SLO)를 세워야 한다. "컨테이너 이미지 내리는 데 몇 분 안 걸린다"는 말은 실제 서비스 회복 시간과는 전혀 다른 이야기다.
 
-Outstanding async work가 terminal인지 확인한다. CUDA enqueue, NCCL collective, P/D transfer와 connector import가 완료되거나 abort fence를 통과하기 전에 buffer/cache generation을 재사용하면 rollback이 stale writer를 만든다. Process kill이 모든 remote registration과 peer state를 즉시 해제한다고 가정하지 않는다. Lease/revocation 또는 peer timeout terminal을 protocol별로 적는다.
+아직 끝나지 않은 비동기 작업이 완전히 종착점에 닿았는지도 끝까지 확인한다. 쿠다 스트림에 쌓인 연산, NCCL 집합 통신, P/D 원격 전송, 외부 연결기 반입 작업이 모두 완료되거나 중단 차단막(abort fence)을 통과하기 전에 버퍼나 캐시 슬롯을 성급히 재사용하면 복구 과정 자체가 뒤늦은 메모리 오염을 일으킨다. 프로세스를 강제 종료(`kill`)했다고 해서 원격 RDMA 메모리 등록이나 상대 피어 노드의 상태까지 즉시 깨끗이 풀린다고 가정해서는 안 된다. 임대 만료(lease revocation)나 상대방 시간 초과 완료 조건을 프로토콜마다 분명히 적어 두어야 한다.
 
-Rollback converter가 있다면 converter 자체도 ABI consumer다. Source/destination generation, idempotency, partial failure와 checksum을 fixture로 검증한다. Conversion 비용이 drain/recompute보다 크거나 안전성이 불명확하면 복구 경로에 넣지 않는다. “format migration 지원”이라는 이름만으로 destructive in-place conversion을 승인하지 않는다.
+만약 상태 변환기(converter)를 쓴다면 변환기 프로그램 자체도 엄격한 ABI 소비자다. 원본·목표 세대 번호, 여러 번 실행해도 안전한 멱등성(idempotency), 부분 실패 시 복구, 체크섬 검증을 시험대로 먼저 확인한다. 변환에 드는 시간과 위험이 차라리 캐시를 비우고 다시 계산하는 것보다 크거나 안전성이 불투명하다면 비상 복구 경로에 절대 넣지 않는다. "포맷 자동 마이그레이션 지원"이라는 솔깃한 문구만 믿고 원본 데이터를 제자리에서 덮어쓰는 파괴적 변환을 승인해서는 안 된다.
 
-## 75.13 한 번의 판정과 다음 release 인계
+## 75.13 한 번의 감사 판정과 다음 배포판으로의 인계
 
-### 75.13.1 Reference/source note — 이 장이 실제로 고정한 것
+### 75.13.1 참고 및 출처 고정 노트 — 이 장이 실제로 못 박아 둔 기준점
 
-Current anchors는 vLLM `6e448d0…`, SGLang `71de97b…`, llama.cpp `bb4caa…`, Transformers `550d7b…`, NCCL `73cf112…`와 보존 wheel digest/inventory다. Old/new source claim은 immutable revision evidence가 있을 때만 semantic equivalence를 선언한다. Mutable branch, changelog 문장과 package version 문자열은 보조 맥락이다.
+이 장의 현행 분석 기준점은 vLLM `770a0d5…`, SGLang `48602b7…`, `llama.cpp` `bb4caa…`, `Transformers` `550d7b…`, NCCL `73cf112…` 고정 커밋과 보존된 실제 휠 지문·부품 대장이다. 구버전과 신버전의 소스 동작이 동등하다는 선언은 오직 바뀌지 않는 커밋 리비전 증거가 양쪽 모두 확보되었을 때만 내릴 수 있다. 수시로 변하는 `main` 브랜치, 변경 기록표의 홍보 문구, 패키지 버전 문자열은 방향을 잡는 보조 맥락으로만 쓴다.
 
-### 75.13.2 U75 판정 요약
+### 75.13.2 U75 감사 판정 요약
 
-좋은 release 감사는 changed files가 많은 보고서가 아니다. 같은 semantic anchor를 old/new owner와 state에 놓고, 그 아래 API, custom op, C++/CUDA와 stored representation 경계를 차례로 통과시킨다. Source가 의도한 capability와 wheel이 운반한 프로그램, hardware가 선택할 수 있는 path와 fixture가 확인한 의미를 서로 대신하지 않는다.
+좋은 배포판 감사는 바뀐 파일 이름을 수십 페이지 늘어놓은 두꺼운 보고서가 아니다. 똑같은 의미 기준점을 구버전과 신버전의 담당 주체·상태 위에 올려놓고, 그 아래로 공개 API, 사용자 정의 연산자, C++/CUDA 기계어, 저장·전송 데이터 표현의 다섯 경계를 차례대로 통과시키는 작업이다. 소스 코드가 의도한 기능, 휠 꾸러미가 실제로 실어 나른 기계어 프로그램, 하드웨어가 선택할 수 있는 실행 경로, 그리고 고정 시험대가 확인한 계산 의미를 서로 다른 층위로 존중하며 어느 하나로 다른 하나를 대신 때우지 않는다.
 
-U75는 import 성공 뒤 long+adapter에서만 나타난 오답을 option rename으로 닫지 않았다. Runner selection과 vendor pin, packed representation generation, graph/backend choice와 CUDA artifact lane을 분리했다. 그래서 short/plain subset은 승인할 수 있어도 long/adapter production lane과 mixed P/D는 거절 또는 보류할 수 있다.
+`U75` 감사는 모듈 `import` 성공 뒤 오직 '긴 문맥 + 어댑터' 조합에서만 나타난 첫 토큰 오답을 단순한 설정 옵션 이름 변경 탓으로 덮지 않았다. 실행기 선택 조건식과 외부 커널 고정 커밋, 압축 가중치 표현 세대, 그래프·백엔드 선택, CUDA 산출물 노선을 또렷이 갈라냈다. 그 덕분에 `짧은 문맥 / 기본` 부분집합은 안전하게 배포를 승인하면서도, 문제가 된 `긴 문맥 / 어댑터` 우회 노선과 `구버전·신버전 혼합 P/D` 노선은 정확히 거절하거나 보류할 수 있었다.
 
-Rollback도 image tag 하나가 아니다. New writer가 만든 cache, repacked weight, graph/JIT state와 metric semantics가 old consumer에게 안전한지를 판정해야 한다. 76장은 이 decision ledger를 exact artifact digest, dependency closure, signed manifest와 실행 가능한 rollback set으로 옮긴다.
+원상 복구 역시 컨테이너 이미지 태그 하나를 되돌리는 일이 아니었다. 신버전 기록기가 남긴 캐시, 재배열 가중치, 그래프·JIT 상태, 지표 규격이 돌아온 구버전 소비자에게 안전한지를 하나씩 판정해야 했다. 다음 76장에서는 여기서 완성한 판정 장부를 정확한 산출물 해시 지문, 의존성 완결 묶음, 전자 서명된 배포 명세서, 그리고 언제든 즉시 실행 가능한 복구 묶음으로 단단히 봉인할 것이다.
 
-결국 version 문자열은 사람이 붙인 분류명일 뿐, compiler flags와 vendored revision, dynamic dependency, embedded device code와 representation generation을 고정하지 않는다. 76장은 이 간극을 공급망 manifest로 봉인해 “같은 버전인데 다른 프로그램”이 다시 섞이지 않게 한다.
+결국 버전 문자열은 사람이 부르기 편하려고 붙인 분류표일 뿐, 컴파일러 플래그와 동봉된 외부 커밋, 동적 라이브러리 의존성, 내장 GPU 기계어, 데이터 표현 세대까지 고정해 주지 않는다. 76장은 바로 이 틈새를 공급망 명세서로 메워 "같은 버전인데 전혀 다른 프로그램"이 운영 서버에 다시 섞여 들지 못하게 막는다.
 
-**왜 release diff를 파일 목록으로 끝내면 안 되는가.** Python signature가 같아도 default, validation과 selected backend가 바뀌면 같은 command가 다른 kernel·memory contract를 만든다. native symbol이 남아도 struct layout, compiled SM과 CUDA runtime dependency가 달라지면 binary compatibility가 깨진다. 왜 rollback도 old image 하나보다 큰 집합인지는 model artifact, tokenizer, cache schema, connector peer와 persisted state가 같은 compatibility generation을 가져야 하기 때문이다.
+**왜 배포판 차이를 바뀐 파일 목록으로 끝내면 안 되는가.** 파이썬 함수 모양이 그대로여도 기본값, 유효성 검사, 선택되는 백엔드가 바뀌면 똑같은 실행 명령이 전혀 다른 커널·메모리 계약을 만들어 낸다. 네이티브 심벌 이름이 그대로 남아 있어도 구조체 메모리 배치, 컴파일된 목표 `SM`, CUDA 런타임 주버전 의존성이 달라지면 이진 호환 규약(ABI) 자체가 깨진다. 되돌리기 묶음이 옛 이미지 하나보다 클 수밖에 없는 까닭도 모델 가중치, 토크나이저, 캐시 규격, 연결기 상대방, 영구 저장된 상태가 모두 같은 호환성 세대 번호로 아귀가 맞아야 하기 때문이다.
 
-왜 smoke test 성공도 부족한가. 한 request의 정상 경로는 fallback, cancel과 mixed-version peer를 실행하지 않으므로 왜 production tail에서만 ABI 문제가 드러나는지 설명하지 못한다. selected binary와 negative path를 함께 검증한다.
+**왜 단순 구동 시험(smoke test) 통과만으로는 부족한가.** 짧은 요청 한 건의 평탄한 정상 경로는 우회 경로 진입, 도중 취소, 다른 버전 피어와의 통신을 단 한 번도 밟지 않으므로 운영 트래픽의 꼬리 구간에서만 터지는 ABI 사고를 설명하지 못한다. 실제로 선택된 기계어 경로와 실패·취소 경로를 반드시 함께 검증해야 한다.
 
-## 75.14 실습 — U75 completed dossier로 판정하기
+## 75.14 실습 — 완성된 `U75` 감사 서류철로 직접 판정 내리기
 
-### 75.14.1 실습 경로: first wrong value를 따라간다
+### 75.14.1 실습 경로: 처음으로 값이 틀어진 지점을 끝까지 추적한다
 
-이 절부터는 앞의 tutorial을 실행 가능한 감사 artifact로 옮긴다. 독자는 YAML과 좌표를 순서대로 암기할
-필요가 없다. 자신의 rejected/deferred lane 하나를 고르고, 그 lane의 last common boundary와 first wrong
-producer→consumer edge에 필요한 행만 채운다. 나머지 inventory는 source attachment로 보존하되 본문 판단을
-대신하지 않는다.
+이 절부터는 지금까지 익힌 감사 원리를 현장에서 바로 쓸 수 있는 판정 기록물로 옮긴다. 아래 YAML 양식과 코드 좌표를 처음부터 순서대로 외울 필요는 없다. 자신이 맡은 서비스에서 거절하거나 보류해야 할 위험 노선 하나를 고르고, 그 노선에서 구버전과 신버전이 마지막으로 같았던 경계와 처음으로 어긋난 `생산자 → 소비자` 맞물림 줄만 채워 넣으면 된다. 나머지 전체 부품 목록은 근거 첨부 파일로 보관하되 본문의 핵심 판정을 대신하게 두지 않는다.
 
-U75의 healthy/failing fixture는 tokenizer IDs와 scheduler chunk가 같다. New runner는 long+adapter에서 graph bucket과 effective backend가 달라지고 first divergence는 attention output 이전 repacked scale sample이다. Source diff는 vendor pin과 selection predicate 변화를, artifact diff는 cu129/cu130 runtime major와 code-image inventory 차이를 보여 준다. 이 증거만으로 kernel bug라고 부르지 않는다. Loader/repack producer와 native/fallback consumers의 generation mismatch를 우선한다.
+`U75`의 정상 시험대와 실패 시험대는 토크나이저가 만든 토큰 ID 열도, 스케줄러가 자른 청크 크기도 완전히 똑같다. 그런데 신버전 실행기는 '긴 문맥 + 어댑터' 조합에서 그래프 버킷과 실제 백엔드 선택이 달라지며, 처음으로 숫자가 갈라지는 지점은 어텐션 층 출력보다 한 발 앞선 **재배열된 양자화 배율(repacked scale) 표본**이다. 소스 코드 비교는 외부 커널 커밋과 선택 조건식 변화를 보여 주고, 산출물 비교는 `cu129`/`cu130` 런타임 주버전과 기계어 이미지 목록 차이를 보여 준다. 이 정황만 보고 성급히 "커널 산술 버그다!"라고 부르지 않는다. 가중치를 재배열한 로더 생산자와 이를 받아 읽는 네이티브·우회 소비자 사이의 **세대 불일치**를 최우선 원인으로 올려놓는 것이다.
 
-이틀의 시간축을 U75 evidence가 어떻게 좁아지는지 따라가 보자. Day 1 09:00에는 old/new image tag만 있었지만 10:30에는 source, wheel, companion, base image, vendor pin과 hardware lane digest가 고정됐다. 이때 cu129→cu130과 v0.26.0→v0.27.1이 서로 다른 축임을 발견해 비교를 두 pair로 나눴다. 이 denominator 수정 없이는 어떤 차이도 release source 탓인지 toolkit major 탓인지 알 수 없었다.
-
-Day 1 13:00에는 74장 option trace를 재실행했다. Raw recipe는 같았지만 runner forcing predicate와 effective graph/backend 후보가 달랐다. Parser rename은 원인이 아니었다. 15:00에는 scheduler chunk와 token IDs가 같음을 확인하는 expected ledger를 만들었고, persistent runner update와 adapter state가 first semantic divergence 후보가 됐다. 17:00에는 custom-op와 packed scale representation 표를 만들었다. Source signature가 같다는 이유로 ABI compatible라고 했던 초기 판정을 철회했다.
-
-Day 1 terminal은 원인 확정이 아니었다. `runner policy changed`, `vendor pin changed`, `long+adapter representation consumer generation unknown`이라는 세 bounded facts였다. Nightly benchmark를 돌리지 않고도 Day 2 artifact audit의 검색 범위를 effective backend closure로 줄였다. 수백 개 wheel members 가운데 wrapper가 호출할 native member와 dependency만 남겼다.
-
-Day 2 09:00에는 cu129/cu130 core extension의 runtime major와 code-object inventory가 다름을 확인했다. 이 사실은 long+adapter 오답의 충분 원인이 아니므로 toolkit lane을 분리하는 근거로만 썼다. SGLang/FlashInfer companion도 exact digest closure로 확장했다. 11:00에는 selected symbol의 SM image/JIT evidence가 비어 있어 capability expansion을 provisional로 낮췄다.
-
-Day 2 13:00부터 five-layer fixtures와 mixed matrices를 작성했다. Runtime 실행은 release gate owner에게 남겼지만 expected first checkpoint, tolerance, failure stage와 cleanup terminal을 명시했다. 15:00에는 old P/new D, new P/old D와 mixed rank/plugin이 explicit support 없음을 확인해 production rolling lane을 막았다. 17:00에는 invalidation과 cold-capacity를 포함한 rollback set을 만들었다.
+이틀(48시간) 동안 증거 공간이 어떻게 좁혀졌는지 시간순으로 따라가 보자.
+- **첫째 날 09:00:** 처음에는 구버전·신버전 컨테이너 이미지 태그만 덜렁 놓여 있었지만, **10:30**에 소스 커밋, 휠, 동반 패키지, 기반 이미지, 외부 커널 고정점, 하드웨어 노선 지문을 모두 고정했다. 바로 이 단계에서 `cu129 → cu130` 전환과 `v0.26.0 → v0.36.0` 전환이 서로 다른 두 개의 실험 축임을 알아차리고 비교 대상을 두 쌍으로 쪼갰다. 처음에 이 비교 분모를 바로잡지 않았다면 어떤 차이가 발견되더라도 배포판 코드 때문인지 CUDA 툴킷 주버전 때문인지 영영 가려낼 수 없었을 것이다.
+- **첫째 날 13:00:** 74장의 옵션 추적 절차를 양쪽에 다시 돌렸다. 입력한 원본 설정 조리법은 같았지만 실행기 강제 전환 조건식과 실제 그래프·백엔드 후보가 달라졌다. 파서 옵션 이름 변경은 원인이 아니었다. **15:00**에는 스케줄러 청크와 토큰 ID 열이 동등함을 확인하는 예상 장부를 세워 첫 의미 분기 후보를 영구 배치 상태 갱신과 어댑터 상태 쪽으로 좁혔다. **17:00**에는 사용자 정의 연산자와 압축 배율 표현 비교표를 완성하면서, 파이썬 함수 모양이 같다는 이유만으로 내렸던 초기 'ABI 호환' 가설을 공식 철회했다.
+- **첫째 날 마감 종착점:** 아직 범인을 단정하는 단계가 아니라, ① `실행기 선택 정책이 바뀌었다`, ② `외부 커널 고정 커밋이 바뀌었다`, ③ `긴 문맥 + 어댑터 데이터 표현 소비자의 세대 호환이 미확인이다`라는 세 가지 명확한 사실을 확정한 상태였다. 덕분에 밤새 무거운 전체 벤치마크를 돌리지 않고도 둘째 날 산출물 감사의 탐색 범위를 '실제 선택된 백엔드의 실행 완결 묶음'으로 확 줄일 수 있었다. 수백 개의 휠 내부 파일 가운데 래퍼가 실제로 부를 네이티브 파일과 의존성만 남긴 것이다.
+- **둘째 날 09:00:** `cu129`와 `cu130` 핵심 확장 모듈의 런타임 주버전 요구치와 기계어 객체 목록이 다름을 확인했다. 이 사실만으로는 동일 `cu129` 안의 '긴 문맥 + 어댑터' 오답을 다 설명할 수 없으므로 툴킷 노선을 분리하는 근거로만 활용하고, SGLang·FlashInfer 동반 패키지까지 정확한 지문 묶음으로 넓혔다. **11:00**에는 신규 아키텍처에서 선택된 심벌의 기계어 이미지 및 JIT 검증 증거가 비어 있음을 확인하고 신규 하드웨어 기능 확장 주장을 '임시 보류'로 낮췄다.
+- **둘째 날 13:00:** 5층 시험대 명세서와 버전 혼합 행렬을 작성했다. 실제 GPU 런타임 구동은 배포 관문 담당자에게 넘기되 예상되는 첫 점검 좌표, 허용 오차, 실패 단계, 뒷정리 완료 조건을 구체적으로 못 박았다. **15:00**에는 `구버전 P + 신버전 D`, `신버전 P + 구버전 D`, 혼합 NCCL 랭크·플러그인 조합에 명시적 호환 보증이 없음을 확인해 무중단 혼합 배치를 차단했다. **17:00**에는 캐시 무효화와 빈 캐시 재계산 용량 예산까지 포함한 원상 복구 묶음을 완성해 감사를 닫았다.
 
 ```mermaid
-gantt
-  title U75 이틀 감사 terminal
-  dateFormat X
-  axisFormat %H
-  section Day1
-  identity/denominator :0, 3
-  semantic anchor diff :3, 4
-  API/ABI/representation :7, 4
-  section Day2
-  artifact/capability :11, 4
-  fixture/mixed matrix :15, 4
-  decision/rollback :19, 3
+flowchart LR
+  D1A["1일차 오전 (3시간)<br/>신원 및 비교 분모 고정"] --> D1B["1일차 오후 (4시간)<br/>의미 기준점 변화 추적"]
+  D1B --> D1C["1일차 저녁 (4시간)<br/>API·ABI·데이터 표현 대조"]
+  D1C --> D2A["2일차 오전 (4시간)<br/>휠 산출물·기계어 목록 해부"]
+  D2A --> D2B["2일차 오후 (4시간)<br/>5층 시험대·혼합 행렬 설계"]
+  D2B --> D2C["2일차 마감 (3시간)<br/>부분집합 판정 및 복구 묶음 확정"]
 ```
 
-시간표는 각 단계가 끝나면 무조건 다음으로 간다는 뜻이 아니다. Identity가 불명확하면 semantic diff를 시작하지 않는다. Representation mismatch가 발견되면 performance fixture를 중단한다. Artifact가 selected path를 운반하지 않으면 broad capability를 거절하고 fallback subset만 본다. Stop rule이 이틀이라는 제한을 정확성 희생이 아니라 search-space 통제로 바꾼다.
+위 일정표는 시간이 다 되면 무조건 다음 칸으로 넘어가라는 뜻이 아니다. 비교 대상 신원이 흐릿하면 오후의 의미 변화 추적을 시작하지 않는다. 데이터 표현 불일치가 드러나면 성능 벤치마크 계획을 즉시 멈춘다. 휠 산출물에 선택된 경로의 기계어가 빠져 있으면 넓은 기능 확장 주장을 거절하고 우회 부분집합만 평가한다. 이 단호한 멈춤 규칙이 '이틀'이라는 짧은 시간 제약을 정확도 타협이 아니라 탐색 공간 압축 기술로 바꿔 준다.
 
-U75 first wrong value ledger에서 token IDs, scheduled chunk, checkpoint-native scale과 shard sample은 old/new가 같다. Repack inverse sample부터 adapter expert의 scale axis가 달라진다. Native new consumer의 expected axis와 new repack은 맞지만 graph fallback consumer가 old layout을 기대한다고 가정한다. 그러면 graph/backend selection change는 이 mismatch를 노출한 trigger이고, root compatibility defect는 post-repack fallback generation이다.
+`U75`의 첫 오차 추적 장부를 보면 토큰 ID 열, 스케줄러가 자른 청크, 원본 체크포인트 배율, 병렬 분할 표본까지는 구버전과 신버전이 똑같다. 그러다 **재배열 역변환 표본**에서 비로소 어댑터 전문가(expert) 가중치의 배율 축이 달라진다. 새 최적화 네이티브 소비자가 기대하는 축과 새 재배열 방식은 서로 아귀가 잘 맞지만, 그래프 우회 경로 소비자가 여전히 옛 메모리 배치를 기대하고 있었다고 해 보자. 그렇다면 그래프·백엔드 선택 규칙의 변화는 숨어 있던 불일치를 수면 위로 끌어올린 방아쇠일 뿐이고, 진짜 근본 호환성 결함은 **재배열 이후 우회 소비자의 세대 불일치**다.
 
-이 결론의 반증 조건은 명확하다. Fallback이 실제로 실행되지 않았거나 fallback consumer도 new layout을 읽는다면 post-repack 가설을 닫는다. Repack inverse가 fixture tooling 오류라면 reference를 수정한다. Native/fallback 2×2에서 only fallback이 틀리면 fallback disable 또는 dual representation으로 복구하고, 둘 다 틀리면 loader/repack을 되돌린다. Kernel tolerance를 넓히는 선택지는 없다.
+이 결론을 뒤집을 수 있는 반증 조건도 투명하다. 만약 실제로는 우회 경로가 한 번도 실행되지 않았거나 우회 소비자 역시 새 메모리 배치를 올바로 읽는 코드로 되어 있다면 '재배열 이후 세대 불일치' 가설을 즉시 닫는다. 역변환 표본 차이가 시험 도구 스크립트의 계산 실수였다면 기준 도구를 고친다. `네이티브/우회 2×2` 대조 시험에서 오직 우회 경로만 틀린다면 우회 경로를 잠그거나 이중 표현을 제공해 고치고, 둘 다 틀린다면 로더·재배열 코드를 되돌린다. 어떤 경우에도 **커널 수치 허용 오차를 넓혀 오답을 정답으로 둔갑시키는 선택지**는 존재하지 않는다.
 
-판정도 한 줄 PASS/FAIL이 아니다. Public API old client→new server는 accepted, short/plain CUDA cu129 lane은 accepted, cu130 selected path는 code-image fixture pending, long/adapter graph fallback은 rejected, mixed P/D와 mixed NCCL rank는 deferred/blocked placement다. 이 subset decision이 안전한 rollout 범위를 만든다.
+따라서 최종 판정 역시 한 줄짜리 합격/불합격이 아니다. `외부 공개 API(구버전 클라이언트 → 신버전 서버)`는 승인, `짧은 문맥 / 기본 cu129 노선`은 승인, `cu130 선택 경로`는 기계어 이미지 시험대 대기 보류, `긴 문맥 + 어댑터 그래프 우회 노선`은 거절, `혼합 P/D 및 혼합 NCCL 랭크 배치`는 보류 및 배치 차단이다. 이렇게 결함 부위만 정밀하게 도려낸 부분집합 판정이 안전한 단계적 배포 범위를 만들어 준다.
 
-### 75.14.2 decision ledger
+### 75.14.2 최종 판정 장부(decision ledger) 양식
 
 ```yaml
 identity:
   old: {source: v0.26.0 pin, wheel: cu129 digest, vendor: old FA pin}
-  new: {source: 6e448d0, wheel: v0.27.1 cu129 digest, vendor: 28e862d}
+  new: {source: 770a0d5, wheel: v0.36.0 cu129 digest, vendor: cb32b88}
 semantic_anchors:
   - concept: long-prefill+adapter effective path
     state_diff: runner forcing predicate와 graph/backend selection 변경
@@ -707,13 +697,13 @@ accepted_changes: [public schema-compatible subset, short_plain lane]
 deferred_gaps: [effective native consumer generation, P/D mixed version]
 ```
 
-이 YAML을 빈 양식처럼 복사하지 않고 evidence packet으로 완성한다. `identity.old/new`에는 source SHA뿐 아니라 source를 실제 wheel과 잇는 provenance가 필요하다. Release tag로 받은 wheel이면 release asset URL, archive digest와 build metadata를 붙인다. Local rebuild라면 source tree status, compiler, flags와 produced artifact digest를 붙인다. 어느 쪽도 source commit 하나로 binary를 대표하지 않는다.
+이 YAML 양식을 빈칸 채우기 서식처럼 기계적으로 복사하지 말고 살아 있는 증거 꾸러미로 완성해야 한다. `identity.old`와 `identity.new`에는 소스 커밋 해시뿐 아니라 그 소스가 실제 휠 파일로 구워졌음을 잇는 출처 이력이 필요하다. 배포 태그에서 내려받은 공식 휠이라면 배포 자산 URL, 압축 파일 지문, 빌드 메타데이터를 붙이고, 자체 서버에서 다시 빌드한 파일이라면 소스 트리 상태, 컴파일러, 빌드 플래그, 생성된 산출물 지문을 붙인다. 어느 쪽이든 소스 커밋 해시 하나만으로 기계어 바이너리를 대표하게 두지 않는다.
 
-`semantic_anchors`의 각 항목은 old/new symbols 배열을 가진다. VLLM runner selection처럼 old symbol 하나가 new predicate와 constructor로 분할됐다면 여러 symbol을 넣고, concept-level input/state/output을 별도로 쓴다. SGLang graph runner는 prefill/decode phase와 companion backend를, llama.cpp는 build flags→backend scheduler→CUDA op를, Transformers는 requested attention→adjusted callable→framework dependency를 anchor로 삼는다. 파일 경로가 닮았는지는 비교 기준이 아니다.
+`semantic_anchors`의 각 항목에는 구버전 심벌 배열과 신버전 심벌 배열을 나란히 적는다. vLLM 실행기 선택 로직처럼 예전 함수 하나가 조건식과 생성자 여러 개로 쪼개졌다면 관련 심벌을 모두 넣고 개념 수준의 입력·상태·출력을 별도로 적는다. SGLang 그래프 실행기는 사전 채우기/디코딩 단계와 동반 백엔드를, `llama.cpp`는 `빌드 플래그 → 백엔드 스케줄러 → CUDA 연산자`를, `Transformers`는 `요청된 어텐션 이름 → 조정된 호출 함수 → 하위 프레임워크 의존성`을 기준점으로 삼는다. 파일 경로 이름이 서로 닮았는지는 비교 기준이 아니다.
 
-Old evidence가 보존되지 않은 stack은 compatible로 채우지 않는다. Current SGLang, llama.cpp 또는 Transformers anchor만 확인됐고 old revision의 exact span/artifact가 없다면 `old_evidence_missing`이다. Current implementation을 과거에도 같았다고 역투영하지 않는다. 이 경우 production old image digest는 보존하되 source equivalence는 deferred로 두고 black-box boundary fixture와 vendor release artifact를 추가로 요구한다. 정직한 gap이 거짓 source diff보다 낫다.
+구버전 증거가 보존되지 않은 기술 스택은 어림짐작으로 '호환됨'이라 채우지 않는다. 현행 SGLang, `llama.cpp`, `Transformers` 기준점만 확인되었고 옛 리비전의 정확한 코드 범위나 보존 산출물이 남아 있지 않다면 정직하게 `구버전 증거 누락(old_evidence_missing)`이라 적는다. 오늘의 코드 구현을 보고 "옛날에도 똑같았겠지"라고 과거로 역투영하지 않는 것이다. 이 경우 운영 중인 구버전 이미지 지문은 그대로 보존하되 소스 동등성 판정은 보류로 두고, 외부 입출력 경계 시험대와 공급자 공식 배포 산출물을 추가로 요구한다. 정직하게 남겨 둔 공백이 지어낸 소스 비교보다 백배 낫다.
 
-`abi_diff`에는 다음 최소 필드가 들어간다.
+`abi_diff` 항목에는 최소한 다음 세부 필드가 들어가야 한다.
 
 ```yaml
 boundary: custom_op_or_representation
@@ -738,40 +728,50 @@ falsifier: null
 decision: evidence_gap
 ```
 
-`shape_units`가 중요한 이유는 `[tokens, heads, dim]`이라는 shape 문자열만으로 layout을 증명할 수 없기 때문이다. Token이 logical scheduled count인지 padded rows인지, stride가 elements인지 bytes인지, page table entry가 block ID인지 address/handle인지 쓴다. `ownership`은 pointer를 누가 언제까지 보존하는지, `stream_completion`은 producer buffer를 언제 재사용할 수 있는지 말한다.
+여기서 `shape_units`(모양의 단위) 칸이 특히 중요한 까닭은 `[tokens, heads, dim]`이라는 문자열만으로는 실제 메모리 배치를 증명할 수 없기 때문이다. 여기서 `tokens`가 스케줄러가 고른 논리 토큰 개수인지 그래프 버킷에 맞춰 빈칸을 채운 패딩 행 수인지, 보폭(`strides`) 숫자가 원소 개수 단위인지 바이트 단위인지, 페이지 테이블 항목이 물리 블록 번호인지 세대 핸들인지 분명히 적어야 한다. `ownership`은 메모리 포인터를 누가 언제까지 붙들고 있는지, `stream_completion`은 생산자 버퍼를 어느 동기화 신호 뒤에 재사용할 수 있는지를 못 박는다.
 
-`artifact_capability`는 source build option과 actual archive를 한 행에 놓는다. Llama.cpp CMake가 SM120a target을 조건부 추가할 수 있다는 source intent와 현재 binary에 corresponding image가 있다는 artifact fact를 구분한다. Transformers가 FlashAttention callable을 lazy import할 수 있다는 source path와 optional package가 image에 존재하고 compatible PyTorch/CUDA closure를 가진다는 fact도 분리한다. SGLang companion wheel variant와 vLLM vendor pin 역시 같은 방식이다.
+산출물 지원 능력(`artifact_capability`) 항목에는 소스 빌드 옵션과 실제 압축 파일 조사 결과를 한 줄에 나란히 놓는다. `llama.cpp`의 CMake가 `sm_120a` 목표를 조건부로 추가할 수 있다는 '소스 코드의 가능성'과 현재 우리 손에 있는 바이너리에 해당 기계어 이미지가 실제로 들어 있다는 '산출물 사실'을 엄격히 구별한다. `Transformers`가 FlashAttention 함수를 지연 불러오기할 수 있다는 소스 경로와, 실제 컨테이너 이미지 안에 선택적 패키지가 깔려 있고 호환되는 PyTorch·CUDA 완결 묶음을 갖추었다는 사실도 분리한다. SGLang 동반 휠 변종과 vLLM 외부 커널 고정점 역시 똑같은 원칙으로 다룬다.
 
-Fixture `observed`에는 PASS 한 단어 대신 first/last confirmed boundary를 쓴다. Import fixture는 loaded object와 unresolved symbol absence, first-op fixture는 selected op와 first output checkpoint, representation fixture는 producer/consumer generation, lifecycle fixture는 cleanup terminal, performance fixture는 effective path와 population을 남긴다. 실패하면 first divergent boundary와 competing hypotheses가 있어야 한다.
+시험대 관측 결과(`observed`) 칸에는 `PASS` 한 단어만 덜렁 적지 않고 **처음과 마지막으로 확인된 경계**를 적는다. 적재 시험대는 메모리에 올라온 객체와 미해결 심벌 부재를, 첫 연산자 시험대는 실제 선택된 연산자와 첫 출력 점검 값을, 데이터 표현 시험대는 생산자·소비자 세대 번호를, 수명 주기 시험대는 뒷정리 완료 종착점을, 성능 시험대는 실제 실행 경로와 모집단 분모를 남긴다. 실패했다면 처음으로 값이 갈라진 경계와 남은 경쟁 가설들이 함께 적혀 있어야 한다.
 
-판정 rationale은 changelog를 반복하지 않는다. “Backend support improved” 대신 “SM90 cu129 long/plain은 selected native image와 correctness fixture를 통과해 accepted; long+adapter fallback은 new repack generation을 old consumer가 읽어 rejected; SM100 cu130은 selected-symbol image fixture가 없어 deferred”처럼 lane과 evidence를 쓴다. 이 문장은 rollout controller가 실제 placement를 만들 수 있어야 한다.
+판정 근거(`rationale`) 문장은 변경 기록표의 홍보 문구를 따라 적지 않는다. "백엔드 지원 개선됨" 대신 이렇게 적는다. **"`SM90` `cu129` 긴 문맥/기본 노선은 선택된 전용 기계어 이미지와 정확도 시험대를 통과해 승인함. 긴 문맥 + 어댑터 우회 노선은 새 재배열 세대를 옛 소비자가 읽어 거절함. `SM100` `cu130` 노선은 선택 심벌의 기계어 이미지 시험대가 비어 있어 보류함."** 이 판정문을 읽고 배포 제어기가 어느 서버에 어떤 파드를 올리고 막을지 곧바로 배치 규칙을 만들 수 있어야 합격이다.
 
-U75의 최종 reviewer handoff는 세 파일 규모로 생각하면 쉽다. 첫째 identity와 artifact closure manifest다. 둘째 semantic/ABI anchor diff와 fixed links다. 셋째 fixture/mixed matrix/decision/rollback dossier다. Commit 목록, changelog 전문과 raw tool output은 provenance attachment로 둘 수 있지만 이 세 artifact를 대신하지 않는다.
+`U75` 감사를 마치고 동료 검토자에게 넘기는 최종 인계 꾸러미는 파일 세 개 분량으로 생각하면 명쾌하다. 첫째는 신원 및 산출물 완결 묶음 명세서, 둘째는 의미·ABI 기준점 차이 표와 고정 커밋 링크, 셋째는 시험대·혼합 행렬·판정·되돌리기 서류철이다. 수백 줄짜리 커밋 목록이나 변경 기록표 전문, 날것의 도구 출력 로그는 참고 첨부물로 곁들일 수는 있어도 이 핵심 문서 세 개를 대신할 수 없다.
 
-인계받은 사람은 15분 spot audit를 한다. Random changed file을 고르는 대신 rejected long+adapter lane의 first divergence를 선택한다. New runner selection anchor에서 effective object를 확인하고, artifact closure에서 해당 backend member를 찾고, ABI row의 new producer→fallback consumer generation을 확인한다. 세 좌표가 이어지지 않으면 decision을 승인하지 않는다.
+인계받은 검토자는 15분 표본 감사(spot audit)를 수행한다. 바뀐 파일 중 아무것이나 무작위로 찍는 대신, 거절 판정이 내려진 '긴 문맥 + 어댑터' 노선의 첫 분기점을 집어 든다. ① 신버전 실행기 선택 기준점에서 실제 생성되는 객체를 확인하고, ② 산출물 완결 묶음에서 해당 백엔드 `.so` 파일을 찾은 뒤, ③ ABI 표에서 `새 생산자 → 우회 소비자` 세대 불일치를 대조한다. 이 세 좌표가 끊김 없이 실선으로 이어지지 않으면 판정을 승인하지 않는다.
 
-Accepted subset도 같은 검사를 받는다. Short/plain이 맞았다는 fixture가 실제 production short/plain traffic의 dtype, graph mode와 GPU SM을 대표하는지 확인한다. Adapter off라고 해서 adapter package가 process에 없다는 뜻은 아니며 global registration이나 memory state에 영향을 줄 수 있다. Fixture exclusion은 state까지 명시한다.
+승인된 부분집합 역시 똑같은 매서운 눈으로 검증한다. '짧은 문맥 / 기본' 시험대가 통과했다는 기록이 실제 운영 트래픽의 자료형, 그래프 모드, GPU `SM`을 빠짐없이 대표하는지 살핀다. 요청에서 어댑터 옵션을 껐다고 해서 프로세스 메모리에 어댑터 관련 패키지가 아예 없다는 뜻은 아니며, 전역 연산자 등록이나 메모리 버퍼 상태에 여전히 영향을 줄 수 있다. 따라서 제외 조건에는 프로세스 전역 상태까지 명시해야 한다.
 
-Deferred gap에는 만료 조건을 둔다. “추후 검토”가 아니라 `owner=kernel packaging`, `required=selected symbol sm100 image inventory + first-op fixture`, `impact=cu130 SM100 placement blocked`, `deadline=rollout before wave 2`처럼 쓴다. Deadline이 지나도 evidence가 없으면 compatible로 승격되지 않고 해당 placement가 계속 막힌다.
+보류된 공백(`deferred gap`)에는 반드시 만료 시한을 못 박는다. 막연한 "추후 검토 예정"이 아니라 `담당 = 커널 패키징 팀`, `필수 증거 = 선택 심벌의 sm100 기계어 목록 + 첫 연산자 시험대 통과`, `운영 영향 = cu130 SM100 노드 배치 차단 유지`, `기한 = 2차 배포 파도 진입 전`처럼 구체적으로 적는다. 기한이 지나도록 증거가 채워지지 않으면 슬그머니 호환 완료로 승격되는 것이 아니라 해당 노드 배치 차단이 계속 유지된다.
 
-이 artifact를 만들면 release 감사가 개인의 기억에서 벗어난다. 다음 release에서 old는 이번 accepted new closure가 되고, semantic anchor와 representation generation을 그대로 denominator로 재사용한다. Line number는 다시 검증하지만 개념과 fixture question은 이어진다. 그래서 이틀의 작업이 다음 upgrade의 시작 비용을 실제로 줄인다.
+이런 감사 산출물을 한 번 제대로 만들어 두면 배포판 감사가 특정 베테랑 엔지니어 한 사람의 머릿속 기억에 매달리지 않게 된다. 다음번 새 배포판이 나오면 이번에 승인된 신버전 완결 묶음이 그대로 다음 감사의 '구버전 기준선'이 되고, 의미 기준점과 데이터 표현 세대 번호를 비교 분모로 고스란히 재사용할 수 있다. 코드 줄 번호는 새로 확인해야겠지만 핵심 개념과 시험대 질문은 그대로 이어지므로, 이번 이틀의 투자가 다음 업그레이드의 출발 비용을 눈에 띄게 줄여 준다.
 
-### 75.14.3 이틀 terminal
+### 75.14.3 이틀 감사의 최종 종착점(terminal)
 
-Day 1 종료에는 identity, semantic anchors와 ABI diff가 있어야 한다. Day 2 종료에는 artifact/capability inventory, five-layer fixture specification, mixed matrix와 decision/rollback consequence가 있어야 한다. 시간이 끝났다는 이유로 unknown을 compatible로 바꾸지 않는다. Evidence gap은 owner, bounded test와 production impact가 있으면 정식 `deferred` 판정이다.
+첫째 날 저녁 문을 닫을 때는 비교 대상 신원, 의미 기준점 차이, 층별 ABI 대조표가 손에 들려 있어야 한다. 둘째 날 저녁 문을 닫을 때는 휠 산출물·지원 능력 부품 대장, 5층 시험대 명세서, 방향별 혼합 버전 행렬, 그리고 최종 판정 및 되돌리기 파급 효과가 완성되어 있어야 한다. 약속한 이틀 시간이 다 끝났다는 이유로 아직 모르는 영역(`unknown`) 상태를 호환 완료로 둔갑시키지 않는다. 담당자와 범위가 좁혀진 시험 계획, 운영 차단 규칙이 갖춰진 근거 공백은 부끄러운 미완성이 아니라 당당하고 정식인 `보류(deferred)` 판정이다.
 
-완료 dossier를 다른 reviewer가 감사할 때는 여섯 질문을 순서대로 던진다. Old/new가 source tag가 아니라 artifact closure와 hardware lane까지 고정됐는가. Textual diff가 아니라 같은 semantic anchor의 input, mutation과 output을 비교했는가. Public, Python, custom op, C++/CUDA와 representation 경계를 분리했는가. Source capability와 packaged code image, runtime selection fixture를 서로 대신하지 않았는가. Mixed matrix가 실제 rollout 방향과 persistent state provenance를 포함하는가. Reject/defer마다 placement guard와 rollback consequence가 있는가.
+완성된 서류철을 제3의 검토자가 최종 감사할 때는 여섯 가지 질문을 순서대로 던진다.
+1. 구버전과 신버전이 단순 소스 태그가 아니라 산출물 완결 묶음과 하드웨어 노선까지 단단히 고정되었는가?
+2. 글자 줄 수 차이가 아니라 똑같은 의미 기준점의 입력·상태 변경·출력을 비교했는가?
+3. 외부 공개 API, 파이썬 내부 API, 사용자 정의 연산자, C++/CUDA 기계어, 데이터 표현의 다섯 경계를 분리했는가?
+4. 소스 코드의 가능성, 휠에 담긴 기계어 이미지, 실행 시점 선택 시험대를 서로 다른 증거로 다루고 대용하지 않았는가?
+5. 혼합 버전 행렬이 실제 무중단 배포 방향과 영구 저장 상태의 출처 세대를 빠짐없이 담고 있는가?
+6. 거절·보류 판정마다 실제 클러스터 배치 차단막과 원상 복구 조치가 연결되어 있는가?
 
-첫 질문이 실패하면 뒤 판정은 모두 보류다. 둘째가 실패하면 changelog 요약에 불과하다. 셋째가 실패하면 import PASS가 silent wrong answer를 가릴 수 있다. 넷째가 실패하면 source에 존재하지만 wheel에 없는 backend를 승인할 수 있다. 다섯째와 여섯째가 실패하면 canary는 맞아도 rolling 또는 rollback 중 깨질 수 있다.
+첫 번째 질문에서 막히면 그 뒤의 모든 판정은 즉시 보류다. 두 번째가 빠지면 변경 기록표 요약본에 지나지 않는다. 세 번째가 빠지면 모듈 `import` 성공이 조용한 오답을 가려 버린다. 네 번째가 빠지면 소스 코드에만 있고 실제 휠에는 빠진 유령 백엔드를 승인하게 된다. 다섯 번째와 여섯 번째가 빠지면 단일 카나리 시험은 통과해도 무중단 롤링 배포 도중이나 비상 되돌리기 순간에 시스템이 깨진다.
 
-판정 status도 정의한다. `accepted`는 supported lane에서 source/artifact/capability와 required fixture가 모두 닫혔다는 뜻이다. `rejected`는 명시된 incompatibility 또는 failed boundary가 있다는 뜻이다. `intentionally_deferred`는 owner, bounded evidence와 placement block이 있어 나중에 닫을 수 있다는 뜻이다. `evidence_gap`은 필요한 증거가 무엇인지조차 충분히 좁지 않은 상태다. Gap을 defer로 예쁘게 바꾸지 않는다.
+네 가지 공식 판정 상태의 뜻도 명확히 새겨 둔다.
+- `승인(accepted)`: 지원하는 운영 노선에서 소스·산출물·지원 능력과 필수 시험대가 빈틈없이 닫혔다는 뜻이다.
+- `거절(rejected)`: 확인된 비호환성이나 실패한 경계 시험대가 존재한다는 뜻이다.
+- `의도적 보류(intentionally_deferred)`: 담당자, 범위가 정해진 추가 증거, 클러스터 배치 차단막이 모두 갖춰져 있어 안전하게 막아 둔 채 나중에 닫을 수 있다는 뜻이다.
+- `근거 공백(evidence_gap)`: 당장 무엇을 더 확인해야 할지조차 충분히 좁혀지지 않은 위험 상태다. 근거 공백을 말만 예쁘게 바꾸어 보류로 포장하지 않는다.
 
-U75의 최초 incompatible edge는 최종 token이 아니다. New runner가 long+adapter에서 fallback을 선택한 뒤 new repack generation의 scale buffer를 old-layout consumer에 넘기는 producer→consumer 경계다. Scheduler와 tokenizer가 동등하고 native-new path가 맞다는 사실이 이 좌표를 좁힌다. 이 edge가 확인되면 “CUDA 13 전체가 incompatible” 또는 “새 backend가 틀렸다”라고 확대하지 않는다. 해당 fallback과 representation generation 조합만 reject하고 다른 lane은 각자 증명한다.
+`U75` 사건에서 처음으로 호환이 깨진 맞물림 경계는 최종 출력 단어가 아니었다. 신버전 실행기가 '긴 문맥 + 어댑터' 조건에서 우회 경로를 고른 뒤, 새 재배열 세대로 구운 양자화 배율 버퍼를 옛 배치를 기대하는 소비자에게 넘긴 **생산자 → 소비자 데이터 표현 경계**였다. 스케줄러와 토크나이저 출력이 완전히 똑같고 새 최적화 네이티브 경로에서는 정답이 나온다는 사실이 바로 이 좌표를 정밀하게 좁혀 주었다. 범인 경계가 이렇게 특정되면 "CUDA 13 전체가 호환 불가다"라거나 "새 백엔드 알고리즘이 틀렸다"고 과장하지 않는다. 문제가 된 우회 경로와 표현 세대 조합만 정확히 거절하고 나머지 노선은 각자의 증거로 당당히 승인한다.
 
-기능, ABI, 성능 terminal도 분리한다. 기능 terminal은 requested feature가 documented lane에서 effective object까지 선택되는가다. ABI terminal은 그 object와 producer가 dtype, layout, ownership, stream 및 stored/wire generation을 합의하는가다. Correctness terminal은 boundary fixture와 end-to-end first-value ledger가 reference를 만족하는가다. 성능 terminal은 같은 correctness/effective path끼리 budget을 만족하는가다. 기능이 보인다고 ABI와 correctness가 통과한 것이 아니고, 안전 fallback이 맞다고 intended performance가 통과한 것도 아니다.
+기능, ABI, 정확도, 성능의 네 종착점도 끝까지 분리해 기록한다. **기능 종착점**은 요청한 기능이 문서화된 노선에서 실제 실행 객체까지 선택되는가다. **ABI 종착점**은 그 객체와 생산자가 자료형·메모리 배치·소유권·스트림·저장 및 전송 세대에 합의하는가다. **정확도 종착점**은 경계 시험대와 첫 오차 추적 장부가 수학적 기준값을 만족하는가다. **성능 종착점**은 정확도가 검증된 동일한 실제 실행 경로끼리 비교해 지연 시간·메모리 예산을 만족하는가다. 메뉴판에 기능이 보인다고 해서 ABI와 정확도가 통과한 것이 아니고, 안전한 우회 경로로 정답을 맞혔다고 해서 목표했던 최적화 성능이 통과한 것도 아니다.
 
-이 사건의 rollback dossier는 new image 교체에서 끝나지 않는다. New runner가 만든 repacked weight cache와 graph/JIT namespace를 식별해 old consumer가 읽지 않도록 폐기한다. New P/D descriptor session은 drain하고, outstanding CUDA/NCCL/transfer work가 generation fence를 넘었는지 확인한다. Metric schema가 바뀌었다면 old query도 복구한다. Cache cold start와 repack/recapture가 만드는 capacity shock까지 포함해야 `resume_and_verify` terminal이 된다.
+이 사건의 원상 복구 서류철 역시 새 이미지를 내리는 데서 끝나지 않는다. 신버전 실행기가 만들어 놓은 재배열 가중치 캐시와 그래프·JIT 이름공간을 식별해 구버전 소비자가 읽지 못하도록 격리·폐기한다. 신버전 P/D 기술자 세션은 완전히 비우고, 진행 중이던 CUDA·NCCL·원격 전송 작업이 세대 차단막을 안전하게 넘었는지 확인한다. 관측 지표 규격이 바뀌었다면 옛 상황판 쿼리도 함께 복원한다. 캐시가 비워진 직후 재계산과 그래프 재갈무리가 일으키는 순간 용량 충격까지 버텨 내야 비로소 `재개 및 검증` 종착점에 닿는다.
 
-최종 승인 문장은 범위가 보이게 쓴다. “v0.27.1 cu129 SM90 short/plain과 long/plain은 source/artifact/fixture가 닫혀 accepted다. Long+adapter graph fallback은 repack consumer generation mismatch로 rejected다. Cu130 SM100은 selected-symbol image와 driver fixture가 없어 deferred이며 placement가 차단된다. Mixed P/D와 mixed NCCL ranks는 explicit compatibility가 없어 drain rollout만 허용한다.” 이 문장이 단순 `upgrade PASS`보다 실제 운영을 지킨다.
+최종 승인 문장은 누구든 적용 범위를 한눈에 읽을 수 있게 쓴다. **"`v0.36.0` `cu129` `SM90`의 짧은 문맥/기본 및 긴 문맥/기본 노선은 소스·산출물·시험대가 모두 닫혀 승인한다. 긴 문맥 + 어댑터 그래프 우회 노선은 재배열 소비자 세대 불일치로 거절한다. `cu130` `SM100` 노선은 선택 심벌 기계어 이미지와 드라이버 시험대가 비어 있어 보류하며 파드 배치를 차단한다. 구버전·신버전 혼합 P/D 및 혼합 NCCL 랭크는 명시적 호환 보증이 없으므로 기존 그룹을 비운 뒤 교체하는 배포만 허용한다."** 이 구체적인 네 문장이 막연한 `"업그레이드 검증 완료(PASS)"` 한 줄보다 실제 운영 현장을 훨씬 든든하게 지켜 준다.
 
-Reviewer가 이 결론을 반증하려면 fallback이 실행되지 않았다는 selected-path evidence, old-layout consumer가 실제로 new generation을 지원한다는 source/fixture, 또는 first divergence가 repack보다 앞선다는 checkpoint를 제시해야 한다. 셋 중 하나가 나오면 decision ledger를 다시 연다. 반대로 단순한 changelog 문장, import 성공과 평균 latency는 이 edge를 반증하지 못한다. 판정이 어떤 증거로 뒤집히는지까지 쓰는 것이 이틀 terminal의 마지막 조건이다.
+만약 검토자가 이 판정을 뒤집으려 한다면 ① 실제로는 우회 경로가 실행되지 않았다는 선택 경로 추적 증거, ② 옛 배치 소비자가 사실은 새 재배열 세대도 올바로 읽는다는 소스·시험대 증거, ③ 첫 수치 분기가 재배열보다 더 앞선 단계에서 일어났다는 점검 지점 기록 가운데 하나를 제시해야 한다. 셋 중 하나라도 확인되면 판정 장부를 다시 연다. 반대로 추상적인 변경 기록표 문구, 모듈 `import` 성공 화면, 전체 평균 지연 시간 그래프만으로는 이 판정을 뒤집을 수 없다. **내 판정이 어떤 구체적 증거 앞에서는 기꺼이 뒤집힐 수 있는지(반증 조건)**까지 적어 넣는 것, 그것이 이틀 감사를 완성하는 마지막 조건이다.

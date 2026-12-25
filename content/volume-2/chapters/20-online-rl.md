@@ -1,8 +1,13 @@
 # 20장. 온라인 RL
 
-19장의 reward·reference 계약을 behavior/current PolicyVersion과 trajectory에 결합한다. 25장은 red-team 공격·거절 품질을 rollout·sealed evaluation에 나눠 정책 update로 환류하고, 30장은 생성된 PolicyVersion을 merge·quantization·canary·rollback 계보로 넘겨 준다.
+> **이 장의 킥** — 온라인 강화학습(PPO·GRPO·DAPO·GSPO)은 손실 함수 하나짜리 트레이너가 아니라, **답변 생성기(rollout actor)·채점기(reward/verifier)·학습기(learner)·가중치 배포기(publisher)가 서로 다른 속도로 맞물려 도는 버전 달린 폐쇄 루프**다. 수식이 아무리 정확해도 17번 정책이 만든 답변을 18번 정책의 확률로 잘못 나누거나 한 프롬프트 그룹에서 일찍 끝난 짧은 답변만 먼저 학습에 밀어 넣으면 목적함수 자체가 조용히 무너진다.
+>
+> - **왜 읽는가:** 추론(reasoning)·코딩·에이전트 강화학습에서 빈번하게 터지는 구버전 롤아웃(stale rollout) 혼입, 서빙-학습 엔진 간 로그 확률 불일치, 응답 길이 폭주와 그룹 분모 왜곡을 `PolicyVersion` 원장으로 명쾌하게 통제하게 해 준다.
+> - **읽기 가이드:** **꼭 읽을 때** — vLLM/SGLang 생성 엔진과 FSDP/Megatron 학습기를 묶어 PPO·GRPO 계열 온라인 RL 파이프라인을 구축하거나 RL 훈련 붕괴를 디버깅할 때 정독한다. · **건너뛰어도 될 때** — 고정된 오프라인 선호 데이터셋으로만 모델을 정렬한다면 19장(DPO)까지만 읽고 24장(평가)이나 30장(종단 배포)으로 넘어가도 된다.
 
-온라인 RL은 하나의 trainer가 아니다. prompt queue, rollout engine, reward·value 계산, advantage, policy update, weight publication, checkpoint가 서로 다른 속도로 움직이는 폐쇄 루프다. 어느 한 함수의 수식이 맞더라도 서로 다른 시점의 상태를 조합하면 update 전체는 틀린다. 따라서 이 장의 출발점은 알고리즘 이름이 아니라 다음 한 줄의 계보다.
+19장에서 다진 보상·기준 모델(reference) 계약을 실제 답변을 뽑아내는 행동 정책(behavior `PolicyVersion`)과 현재 학습 정책(current `PolicyVersion`), 그리고 생성 궤적(trajectory)에 결합한다. 25장은 레드팀 공격과 안전 거절 품질을 롤아웃과 봉인 평가로 나누어 정책 업데이트로 되먹임하고, 30장은 여기서 태어난 새 `PolicyVersion`을 병합·양자화·카나리 배포·롤백 계보로 안전하게 이어 준다.
+
+온라인 RL을 단일 파이썬 학습 루프로 상상하면 실제 시스템에서 벌어지는 사고를 이해할 수 없다. 질문 대기열(prompt queue), 고속 추론 엔진(rollout engine), 보상·가치 채점기, 이득(advantage) 계산, 정책 가중치 업데이트, 새 가중치 전송(weight publication), 체크포인트가 각기 다른 박자로 돌아가는 하나의 순환 공장이기 때문이다. 개별 수식이 백 번 맞더라도 서로 다른 버전의 시점에 찍힌 숫자들을 한 식에 섞어 넣는 순간 업데이트 전체가 틀어진다. 따라서 이 장의 출발점은 알고리즘 유행어 암기가 아니라 아래 한 줄의 버전 계보다.
 
 ## GR-001 수직 추적: prompt lease에서 새 정책 publication까지
 
@@ -73,15 +78,15 @@ mask가 적용된 policy-gradient loss를 실제 코드의 reduction에 가깝�
 
 baseline은 기대 gradient를 바꾸지 않으면서 분산을 줄이는 장치다. 다만 advantage를 policy graph에서 분리하지 않으면 actor loss가 value·reward 계산 쪽으로 역전파된다. `detach`는 성능 최적화 옵션이 아니라 어떤 함수가 gradient를 소유하는지를 정하는 경계다.
 
-GAE는 `δ_t=r_t+γ b_t V(s_{t+1})−V(s_t)`, `A_t=δ_t+γλ b_t A_{t+1}`를 뒤에서 계산한다. `b_t`는 “tensor가 존재하는가”가 아니라 다음 상태에서 bootstrap할 수 있는가를 나타낸다. 정상 EOS, environment terminal, time-limit truncation, actor timeout과 padding은 같은 값이 아니다. padding mask 하나로 terminal 의미를 대신하면 infrastructure timeout을 나쁜 행동의 return으로 학습하거나, truncation에서 유효한 bootstrap을 잃는다. `return_t=A_t+V(s_t)`도 같은 terminal revision과 value revision에서 만들어져야 한다.
+GAE(일반화 이득 추정)는 `δ_t=r_t+γ b_t V(s_{t+1})−V(s_t)`, `A_t=δ_t+γλ b_t A_{t+1}`를 문장 끝에서부터 거꾸로 거슬러 계산한다. 여기서 `b_t`는 단순히 “다음 칸 텐서가 메모리에 있는가”가 아니라 “다음 상태에서 미래 예상 점수(`V(s_{t+1})`)를 이어받아(bootstrap) 더해도 되는가”를 뜻하는 스위치다. 모델이 스스로 말을 마친 정상 종료(`EOS`), 환경 종료, 최대 길이 제한에 걸린 강제 절단(truncation), 서버 타임아웃과 단순 빈칸(padding)은 전혀 다른 사건이다. 만약 패딩 마스크 하나로 이 모든 종료 의미를 뭉뚱그려 처리하면, 서버 타임아웃으로 중간에 끊긴 사고를 마치 모델이 나쁜 답변을 내놓은 것처럼 벌주거나 길이 제한으로 잘린 유망한 풀이가 미래 점수를 이어받을 기회를 빼앗게 된다. 가치 학습 목표인 `return_t=A_t+V(s_t)` 역시 똑같은 종료 판정 버전과 가치 모델 버전 위에서 만들어져야 한다.
 
-PPO는 `ρ_t=exp(ℓ_t^new−ℓ_t^old)`와 `s_t=min(ρ_tA_t, clip(ρ_t,1−ε,1+ε)A_t)`를 만들고 `L_PPO=−Σm_ts_t/D`를 최소화한다. negative advantage에서는 `min`의 결과와 loss의 부호가 직관과 어긋나 보이므로 양·음 advantage를 모두 손으로 검산한다. `cliprange`는 gradient norm 제한이 아니다. behavior policy에서 너무 멀어진 action이 surrogate 개선을 과장하지 못하게 목적함수의 해당 항을 평평하게 만든다. 반대로 gradient clipping은 parameter gradient의 norm을 제한한다. 두 옵션은 다른 상태를 바꾼다.
+**PPO**의 핵심 수식을 직관적으로 풀어 보자. 먼저 방금 답변을 뽑아낸 당시 정책(`old`) 대비 지금 업데이트 중인 정책(`new`)에서 그 토큰을 고를 확률이 몇 배로 변했는지 나타내는 비율 `ρ_t=exp(ℓ_t^new−ℓ_t^old)`를 구한다. 그리고 `s_t=min(ρ_tA_t, clip(ρ_t,1−ε,1+ε)A_t)`를 만들어 `L_PPO=−Σm_ts_t/D`를 최소화한다. 이 `clip(1−ε, 1+ε)` 장치는 일종의 **과속 방지 안전벨트**다. 어제의 내가 직접 겪은 경험담을 오늘의 내가 교훈으로 삼되, 이미 몇 번 업데이트를 거쳐 오늘의 내 성격(`π_new`)이 어제(`π_old`)와 너무 많이 달라졌다면(`ρ_t`가 범위를 벗어남), 옛 경험담 하나를 과신해 확률을 끝도 없이 밀어 올리거나 깎아내리지 못하도록 그 구간에서 목표 함수를 평평하게 멈춰 세우는 것이다. 주의할 점은 이득 `A_t`가 음수(나쁜 행동)일 때는 `min` 연산과 앞의 마이너스 부호가 맞물려 직관과 반대로 헷갈리기 쉬우므로 반드시 양수 이득과 음수 이득 두 경우를 종이에 직접 대입해 검산해야 한다는 점이다. 또한 `cliprange`(`ε`)는 확률 비율의 안전벨트이지 가중치 기울기 벡터의 길이를 자르는 `gradient clipping`이 아니다. 두 옵션은 이름이 비슷해도 완전히 다른 상태를 바꾼다.
 
 하나의 rollout batch를 `ppo_epochs`번 다시 쓰면 old log-prob는 그대로지만 current log-prob는 매 optimizer step 뒤 달라진다. epoch 수 증가는 단순 계산량 증가가 아니라 같은 데이터가 점점 더 off-policy가 되는 경로다. minibatch 크기를 바꾸면 update 횟수, advantage normalization 범위, global denominator와 scheduler clock까지 함께 바뀔 수 있다. KL penalty, target-KL early stop, ratio clipping은 각각 objective 항·제어 흐름·surrogate 범위를 바꾸는 별도 장치다.
 
 ### 20.1.2 GRPO·RLOO와 denominator
 
-group 상대 advantage: group을 통계 단위로 보존한다. GRPO류는 같은 `PromptID`에서 `G`개의 completion을 생성하고 group reward의 상대 위치로 advantage를 만든다. 대표적인 형태는 `A_i=(R_i−μ_g)/sqrt(σ_g²+ε)`이지만 구현마다 분산을 `G`로 나누는지 `G−1`로 나누는지, epsilon을 분산 안에 더하는지 표준편차 뒤에 더하는지, reward component를 합치기 전후 어느 지점에서 정규화하는지가 다를 수 있다. 함수 이름이 `grpo`라는 사실보다 이 네 선택을 source branch에서 확인해야 한다.
+조별 상대평가로 이득을 구할 때는 **그룹 전체를 하나의 통계 단위로 끝까지 보존**해야 한다. PPO가 별도의 무거운 가치 신경망(critic `V(s)`)을 함께 들고 학습해야 하는 부담을 덜기 위해, **GRPO(Group Relative Policy Optimization)** 계열은 똑같은 질문(`PromptID`) 하나에 대해 한꺼번에 `G`개의 답변을 뽑아 놓고 그 조 안에서의 상대 점수로 누구를 칭찬하고 누구를 꾸짖을지 정한다. 가장 흔한 식은 조 평균을 빼고 표준편차로 나눈 `A_i=(R_i−μ_g)/sqrt(σ_g²+ε)` 형태지만, 구현 코드마다 분산을 `G`로 나누는지 `G−1`로 나누는지, 작은 수 `ε`을 루트 안에 더하는지 바깥 표준편차에 더하는지, 여러 보상 항목(정답 여부·형식 점수 등)을 합치기 전에 정규화하는지 합친 뒤에 정규화하는지가 미묘하게 갈린다. 함수 이름이 `grpo`라고 안심하지 말고 이 네 가지 선택을 반드시 고정 소스 분기에서 직접 확인해야 한다.
 
 group size가 1이면 상대 비교가 정의되지 않는다. reward가 모두 같으면 분자는 0이고 분모도 0에 가까워진다. epsilon으로 NaN만 막아도 학습 신호가 생기는 것은 아니다. `zero_variance_group_count`, group size, 결손 completion의 처리와 group 재조립 revision을 남긴다. 비동기 actor에서 빠른 completion만 먼저 minibatch로 보내면 원래 group의 통계가 달라지므로 group은 queue에서도 원자적 admission 단위가 되어야 한다.
 

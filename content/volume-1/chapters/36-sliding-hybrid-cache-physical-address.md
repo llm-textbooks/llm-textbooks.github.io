@@ -1,20 +1,25 @@
 # 36장. Sliding·hybrid cache와 physical address
 
-sequence position 19가 sliding ring의 physical slot `19 mod 8=3`에 쓰인다고 하자. slot 3에는 이전 position 11이 있었다. writer가 value를 덮고 absolute-position metadata를 갱신하기 전에 reader가 slot 3을 보면 address는 유효하고 값도 finite하다. crash 대신 조용한 오답이 나온다.
+> **이 장의 킥** — 하이브리드 모델에서 '캐시'라는 한 단어는 영구 문서철(풀 어텐션 페이지), 오래된 칸을 덮어쓰는 둥근 회전판(슬라이딩 링), 한 장짜리 누적 요약본(순환 상태 슬롯)이라는 세 가지 전혀 다른 물리 주소 규칙을 동시에 가리킨다.
+>
+> - **왜 읽는가:** 짧은 프롬프트에서는 완벽하다가 창문 경계를 한 바퀴 도는 특정 토큰 위치부터 문법은 멀쩡한 채 답만 틀어지거나, 하이브리드 매니저 옵션을 껐다가 시작 단계에서 곧장 OOM이 나는 이유를 밝혀 준다.
+> - **읽기 가이드:** **꼭 읽을 때** — 슬라이딩 윈도·싱크 토큰·Mamba/SSM 순환 레이어가 섞인 최신 모델을 서빙하거나 창문 경계의 조용한 오답을 추적할 때 · **건너뛰어도 될 때** — 단일 어텐션 모델을 다루고 있어 당장 블록의 참조 횟수·축출·롤백 수명 주기부터 봐야 한다면 37장으로 넘어가도 좋다.
 
-이 장은 12 layers 모델을 따라간다. full attention 4 layers, sliding-window attention 4 layers(`W=8`), recurrent/SSM 4 layers다. length 20에서 full layers는 20 positions, sliding layers는 최근 window와 in-flight contract, recurrent layers는 token-indexed K/V 대신 sequence별 conv/state를 가진다. `12×L×KV-byte` 하나로는 세 lifetime과 address model을 모두 틀린다.
+8칸짜리 둥근 회전 화이트보드(`W=8` 슬라이딩 링 캐시)에 글자를 돌려가며 적는다고 상상해 보자. 문장의 19번째 토큰(`position 19`)은 `19 mod 8 = 3` 규칙에 따라 회전판의 `3번 칸(slot 3)`에 적힌다. 그 `3번 칸`에는 한 바퀴 전인 `11번째 토큰`이 적혀 있었다. 만약 기록자(writer)가 3번 칸의 값만 새 값으로 먼저 덮어쓰고 '이 칸의 주인은 이제 11번이 아니라 19번이다'라는 번호표(absolute-position metadata)를 미처 갈아 끼우기 전에 독자(reader)가 3번 칸을 읽어 버리면 무슨 일이 벌어질까? 메모리 주소도 정상이고 숫자도 멀쩡한 유한값(finite)이라 프로그램은 절대 죽지 않는다. 대신 아무 경고 없이 **조용한 오답**이 흘러나온다.
 
-33장은 component bytes를, 34~35장은 pages·block tables·prefix sharing을 설명했다. 이 장은 layer group마다 logical position이 어떤 physical address/state slot로 번역되고 언제 재사용되는지 닫는다. 37장의 allocation/refcount/eviction lifecycle은 깊이 침범하지 않는다.
+이 장은 성격이 전혀 다른 세 종류의 레이어가 한 몸에 섞인 12층 하이브리드 모델을 따라간다. 전체 문맥을 다 보는 **풀 어텐션(full attention) 4개 층**, 최근 8칸 창문만 보는 **슬라이딩 윈도 어텐션(sliding-window attention) 4개 층(`W=8`)**, 그리고 과거를 상태 벡터 하나에 계속 압축해 나가는 **순환(recurrent/SSM) 4개 층**이다. 문장 길이가 20일 때 풀 레이어는 20개 위치를 모두 보관하고, 슬라이딩 레이어는 최근 창문 구간과 현재 처리 중인(in-flight) 토큰만 유지하며, 순환 레이어는 토큰별 K/V 칸 대신 시퀀스당 고정된 합성곱·상태 슬롯(conv/state slot) 하나를 갱신한다. 여기에 옛날처럼 `12 × L × KV-byte`라는 단일 공식을 들이대면 세 종류의 수명 주기와 물리 주소 모델을 한꺼번에 모두 틀리게 된다.
 
-따라서 14장의 representation 수학이나 33장의 총 byte 식이 여기 다시 등장해도 재설명하려는 것이 아니다. 이 장이 소유하는 판정은 같은 logical position과 계산된 allocation이 full page, sliding ring, recurrent slot에서 서로 다른 address·overwrite·commit 규칙으로 보존되는가다.
+33장이 각 성분의 바이트 계산을, 34–35장이 페이지·블록 테이블·프리픽스 공유를 다루었다면, 이 장은 **각 레이어 그룹에서 논리 위치가 어떤 물리 주소나 상태 슬롯으로 번역되고 언제 안전하게 덮어써지는지**를 닫는다. 37장의 할당·참조 횟수·축출(eviction) 수명 주기는 미리 앞당기지 않는다.
 
-고정 source는 vLLM `v0.27.1` commit `6e448d0ea9bf3d88d898b65449ca6dc2aec170ac`, SGLang `v0.5.18` commit `71de97b264b04dcd514cf904003028aefe9775c8`, Transformers `v5.15.1` commit `550d7b3834670483a4df436541272c055dc364bf`, llama.cpp `v0.2.0` commit `bb4caa7540188872173c44d161602d9271386413`이다. runtime은 실행하지 않는다.
+따라서 14장의 표현 수학이나 33장의 바이트 합산식이 잠시 다시 얼굴을 비추더라도 원리를 되풀이하려는 것이 아니다. 이 장이 책임지는 핵심 질문은 **"똑같은 논리 위치 19번이 풀 페이지, 슬라이딩 회전 링, 순환 상태 슬롯이라는 세 가지 그릇에서 각각 어떤 주소·덮어쓰기·확정(commit) 규칙으로 보호되는가"**이다.
+
+고정 소스는 vLLM `v0.36.0` 커밋 `770a0d5eab903ce8c34f7fd24334cb190dabae94`, SGLang `v1.0.1` 커밋 `48602b700b00aab999a28a1925c8012bec4c604a`, Transformers `v5.15.1` 커밋 `550d7b3834670483a4df436541272c055dc364bf`, llama.cpp `v0.2.0` 커밋 `bb4caa7540188872173c44d161602d9271386413`이며, 런타임은 실행하지 않는다.
 
 ## 36.1 같은 cache라는 말이 세 주소 모델을 숨긴다
 
-문제는 full, sliding과 recurrent state를 layer axis만 다른 같은 tensor로 보는 순간 시작한다. full attention은 absolute position 0…19의 K/V가 향후 query에서 필요할 수 있다. sliding layer는 오래된 positions를 재사용 가능한 slots로 바꾼다. recurrent layer는 history를 state vector에 접어 넣으므로 position별 K/V 주소 자체가 없다.
+혼란은 풀 캐시, 슬라이딩 캐시, 순환 상태를 '레이어 번호만 다른 똑같은 텐서'로 여기는 순간 시작된다. 풀 어텐션은 위치 `0…19`의 모든 K/V가 미래의 어느 시점 쿼리에서든 다시 읽힐 수 있으므로 계속 덧붙여 보관한다. 슬라이딩 레이어는 창문 밖으로 밀려난 오래된 위치의 칸을 새 토큰이 덮어쓸 수 있는 재사용 슬롯으로 돌린다. 순환 레이어는 지나간 역사를 고정 크기 상태 벡터 하나에 계속 접어 넣으므로 '몇 번째 토큰의 K/V 주소'라는 개념 자체가 아예 없다.
 
-도서관 비유에서 full cache는 모든 과거 문서를 보관하고, sliding cache는 최근 서류만 남기는 회전 선반이며 recurrent state는 과거를 요약한 한 권의 장부다. 한계는 회전 선반이 단순 FIFO가 아니라 absolute position metadata와 mask contract를 필요로 하고, 요약장은 update ordering이 틀리면 되돌릴 원본 positions가 없다는 점이다.
+기록 방식에 비유하면 **풀 캐시는 첫 페이지부터 한 장도 버리지 않고 철해 두는 영구 문서철**, **슬라이딩 캐시는 최근 서류 여덟 장만 꽂아 두고 오래된 칸을 돌려 쓰는 회전 선반**, **순환 상태는 새 일이 생길 때마다 한 장짜리 요약본을 고쳐 쓰는 누적 요약장**과 같다. 다만 비유를 코드로 옮길 때는 두 가지 함정을 기억해야 한다. 회전 선반은 무조건 오래된 순서로 읽기만 하는 단순 대기열이 아니라 각 칸에 적힌 절대 위치 번호표(tag)와 마스크 계약이 꼭 맞아야 하고, 한 장짜리 요약장은 한 번 덮어쓰기 순서가 꼬이면 이전 토큰 위치를 되살릴 원본 페이지가 남아 있지 않다.
 
 주소는 pointer 하나가 아니다. request/sequence generation, layer group, logical absolute position, page/block 또는 ring slot, valid generation과 dtype/layout이 함께 identity를 만든다. 동일 slot number 3이라도 full group page 3, sliding ring slot 3과 recurrent sequence slot 3은 호환되지 않는다.
 
@@ -144,11 +149,11 @@ fault injection conceptual fixture는 sliding metadata publish 지연, recurrent
 
 ## 36.4 vLLM의 cache spec과 hybrid grouping
 
-[`vllm/v1/kv_cache_interface.py:235-353`](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/v1/kv_cache_interface.py#L235-L353)에서 FullAttentionSpec과 SlidingWindowSpec의 page-size·memory 계산을 비교한다. [`kv_cache_interface.py:559-756`](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/v1/kv_cache_interface.py#L559-L756)은 sliding MLA와 Mamba state spec/merge 조건을 잇는다.
+[`vllm/v1/kv_cache_interface.py:593-653`](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/v1/kv_cache_interface.py#L593-L653)은 물리 텐서 페이지 규격을 단일 `AttentionSpec`으로 표현하고, 논리적 슬라이딩 윈도 보존 정책은 [`ManagerConfig`(`KVCacheSpecKind.SLIDING_WINDOW`)](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/v1/kv_cache_interface.py#L156-L194)로 분리해 [`KVCacheLayerConfig`와 `MambaSpec`(`MultiComponentSpec` 하위 클래스)](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/v1/kv_cache_interface.py#L681-L798)에서 sliding MLA 및 Mamba state spec/merge 조건과 결합한다.
 
 sliding maximum은 W만이 아니라 chunked prefill in-flight tokens 때문에 커질 수 있다. config window 8을 tensor slots 8로 바로 번역하지 않고 spec method가 계산한 maximum memory와 block alignment를 사용한다.
 
-[`vllm/v1/core/kv_cache_utils.py:1144-1500`](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/v1/core/kv_cache_utils.py#L1144-L1500)과 [`kv_cache_utils.py:1501-1795`](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/v1/core/kv_cache_utils.py#L1501-L1795)에서 layer specs를 page size/pattern으로 group하고 common allocator tuple에 연결하는 경계를 본다. hybrid manager disabled path가 sliding spec을 full spec으로 승격하면 reservation이 늘 수 있다.
+[`vllm/v1/core/kv_cache_planning.py:278-634`](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/v1/core/kv_cache_planning.py#L278-L634)과 [`kv_cache_planning.py:648-939`](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/v1/core/kv_cache_planning.py#L648-L939)에서 layer specs를 page size/pattern으로 group하고 common allocator tuple에 연결하는 경계를 본다. hybrid manager disabled path가 sliding spec을 full spec으로 승격하면 reservation이 늘 수 있다.
 
 **position 19가 vLLM cache 계약을 통과한다**
 
@@ -168,7 +173,7 @@ stream 비용은 device K/V/state writes, metadata upload와 group dispatch다. 
 
 ## 36.5 SGLang·Transformers·llama.cpp의 주소 소유권
 
-SGLang은 [`swa_radix_cache.py:1-420`](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/mem_cache/swa_radix_cache.py#L1-L420)에서 full/SWA hybrid radix ownership과 sanity checks를 읽는다. SWA token-to-KV allocator의 logical position→pool slot 번역과 일반 allocator를 구분한다.
+SGLang은 Full·SWA·Mamba 구성 요소를 단일 트리로 통합한 [`UnifiedRadixCache`](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/mem_cache/unified_radix_cache.py#L283-L345)와 순수 슬라이딩 모델용 경량 클래스인 [`PureSWARadixCache`(`pure_swa_radix_cache.py:1-67`)](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/mem_cache/pure_swa_radix_cache.py#L1-L67)에서 full/SWA hybrid radix ownership과 sanity checks를 읽는다. SWA token-to-KV allocator의 logical position→pool slot 번역과 일반 allocator를 구분한다.
 
 Transformers [`cache_utils.py:1702-1801`](https://github.com/huggingface/transformers/blob/550d7b3834670483a4df436541272c055dc364bf/src/transformers/cache_utils.py#L1702-L1801)은 config layer types에서 sliding/hybrid/linear-attention layer object를 선택한다. [`cache_utils.py:1278-1379`](https://github.com/huggingface/transformers/blob/550d7b3834670483a4df436541272c055dc364bf/src/transformers/cache_utils.py#L1278-L1379)은 offload/prefetch stream ordering과 non-sliding selection을 확인한다.
 
@@ -294,7 +299,7 @@ hybrid manager disabled 뒤 OOM은 sliding spec이 full spec으로 승격돼 W=8
 
 사용자는 hybrid manager가 복잡해 보여 disable했다. traffic가 들어오기 전 cache initialization/profile에서 OOM이 난다. model length 32k, W=8인데 sliding four layers도 full 32k capacity spec으로 승격됐다면 reservation 증가가 매우 크다.
 
-startup finalized spec list를 on/off로 비교한다. layer types는 같지만 `SlidingWindowSpec→FullAttentionSpec` 변화와 maximum memory/page calculation이 first divergence다. weights와 runtime request count는 allocation 전 동일하므로 반증된다.
+startup finalized spec list를 on/off로 비교한다. layer types는 같지만 `ManagerConfig(SLIDING_WINDOW)→전체 문맥 보존(full retention)` 승격과 maximum memory/page calculation이 first divergence다. weights와 runtime request count는 allocation 전 동일하므로 반증된다.
 
 복구는 memory fraction만 낮추는 것이 아니다. hybrid manager를 다시 켜고 supported grouping/path correctness를 검증하거나, fallback의 capacity requirement를 받아 block count/concurrency를 줄인다. disable option의 semantic effect를 “optimization off”가 아니라 address/reservation model change로 문서화한다.
 
@@ -370,7 +375,7 @@ effective state record에는 requested disabled, finalized disabled, original la
 
 W=8, maximum model length 32,768이라면 sliding retained capacity가 full로 승격될 때 단순 layer-position 비율은 4,096배 방향이다. 실제 spec은 blocks, max batched tokens와 common grouping으로 달라지지만 변화 규모가 크다. weight memory가 동일해도 cache arena profiling 단계에서 OOM이 가능하다.
 
-first divergence는 flag parser가 아니다. finalized flag까지 의도대로다. spec factory/grouping branch가 `SlidingWindowSpec`을 `FullAttentionSpec`으로 바꾸는 mutation이 physical reservation 증가의 원인이다. “option이 먹지 않았다”가 아니라 option semantic을 오해한 것이다.
+first divergence는 flag parser가 아니다. finalized flag까지 의도대로다. `kv_cache_planning.py`의 spec 승격·그룹화 분기(`_promote_local_kv_cache_specs`)가 슬라이딩 층의 `ManagerConfig` 보존 범위를 전체 문맥 규격으로 승격시키는 mutation이 physical reservation 증가의 원인이다. “option이 먹지 않았다”가 아니라 option semantic을 오해한 것이다.
 
 복구 A는 hybrid manager를 다시 활성화하고 position boundary correctness와 supported model pattern을 검증하는 것이다. 복구 B는 disabled fallback을 유지하되 cache block count/memory fraction/concurrency를 줄여 full reservation을 수용한다. B는 sliding memory 절감을 포기하는 명시적 tradeoff다.
 
@@ -566,63 +571,57 @@ W=8 position 19는 이 차이를 압축한다. full layer에서는 새 absolute 
 
 ## 36.9 sliding ring을 prefill부터 decode까지 손으로 걷는다
 
-window `W=8`, sink tokens `S=2`, request generation `R7`, block abstraction 없이 token slots를 직접 보는 단순 fixture를 둔다. physical slots0~1은 sink positions0~1에 고정하고 slots2~7은 최근 6 tokens를 위한 ring이다. ring capacity `C=W-S=6`이다. position `p≥S`의 기본 slot은 `S+((p-S) mod C)`다.
+창문 크기 `W=8`, 맨 앞에 영구 고정해 두는 싱크 토큰(sink tokens) `S=2`, 요청 세대 `R7`을 두고 블록 추상화 없이 토큰 슬롯을 직접 들여다보는 단순 예제를 손으로 걸어 보자. 물리 슬롯 `0–1`은 문장 맨 앞 싱크 위치 `0–1`에 영구 고정하고, 나머지 물리 슬롯 `2–7` 여섯 칸은 최근 6개 토큰을 돌려 쓰는 회전 링으로 쓴다. 즉 회전 링의 실제 용량은 `C = W - S = 6`이다. 위치 `p ≥ S`인 토큰이 들어갈 기본 물리 슬롯 공식은 `S + ((p - S) mod C)`가 된다.
 
-prefill chunk `[0,5)`를 쓰면 positions0,1은 sink slots0,1이고 positions2,3,4는 ring slots2,3,4다. tags는 `[0,1,2,3,4,empty,empty,empty]`다. 다음 chunk `[5,10)`은 p5→slot5, p6→6, p7→7, p8→2, p9→3이다. p8은 old tag2를, p9는 old tag3을 overwrite한다.
+첫 프리필 조각 `[0,5)`를 쓰면 위치 `0, 1`은 싱크 슬롯 `0, 1`에 들어가고, 위치 `2, 3, 4`는 링 슬롯 `2, 3, 4`에 들어간다. 각 슬롯에 붙은 위치 번호표(tag)는 `[0, 1, 2, 3, 4, empty, empty, empty]`다. 이어서 다음 조각 `[5,10)`이 들어오면 `p5→slot 5`, `p6→6`, `p7→7`을 채운 뒤 한 바퀴 돌아 `p8→2`, `p9→3`을 덮어쓴다. 이때 `p8`은 옛 번호표 `2`를, `p9`는 옛 번호표 `3`을 밀어낸다.
 
-position9을 계산할 때 attention-visible keys는 sink0,1과 recent positions4~9, 모두 8개다. physical chronological order는 slots0,1 다음 ring tags4,5,6,7,8,9이며 slots4,5,6,7,2,3에 흩어진다. raw memory order0,1,2,3,4,5,6,7을 그대로 읽으면 tags0,1,8,9,4,5,6,7이 되어 시간 순서가 깨진다.
+위치 `9`에서 어텐션을 계산할 때 시야에 들어와야 하는 유효 키(visible keys)는 고정 싱크 `0, 1`과 최근 위치 `4–9`, 모두 합쳐 8개다. 이를 시간 순서(chronological order)대로 물리 슬롯 번호로 적으면 싱크 슬롯 `0, 1` 뒤에 링 번호표 `4, 5, 6, 7, 8, 9`가 있는 슬롯 `4, 5, 6, 7, 2, 3` 순서로 읽어야 한다. 만약 메모리 번호 순서(`0, 1, 2, 3, 4, 5, 6, 7`) 그대로 긁어 읽으면 번호표가 `0, 1, 8, 9, 4, 5, 6, 7`이 되어 미래 토큰이 과거 토큰보다 앞에 놓이는 시간 역전이 벌어진다.
 
-mask가 logical positions를 기준으로 올바르더라도 gathered K/V rows가 wrong order면 finite wrong answer가 난다. 반대로 gather가 맞고 mask가 physical slot index를 position으로 해석해도 틀린다. address translation, tag validation, chronological gather와 mask coordinates를 각각 검사한다.
+마스크가 논리 위치를 기준으로 올바르게 짜여 있더라도 모아 온(gathered) K/V 행의 순서가 뒤섞이면 그 즉시 유한한 오답이 나온다. 반대로 모아 온 순서는 맞는데 마스크가 물리 슬롯 번호를 논리 위치로 착각해도 틀린다. 따라서 주소 번역, 번호표 검증, 시간순 모으기, 마스크 좌표 네 가지를 각각 따로 확인해야 한다.
 
-decode p10은 slot4를 재사용하고 old tag4를 덮는다. write-before-read 위험을 본다. p10 query가 keys5~9와 sinks를 읽은 뒤 p10 K/V를 쓰는지, write를 먼저 하더라도 old p4가 window 밖이므로 안전한지 kernel contract를 확인한다. attention variant가 current token을 포함하면 p10 write가 current key로 visible해야 한다.
+디코드 단계에서 `p10`이 들어오면 슬롯 `4`를 재사용해 옛 번호표 `4`를 덮어쓴다. 이때는 읽기 전 덮어쓰기(write-before-read) 위험을 살핀다. `p10` 쿼리가 키 `5–9`와 싱크를 먼저 읽은 뒤 `p10`의 K/V를 적는지, 혹은 먼저 적더라도 밀려나는 옛 `p4`가 이미 창문 밖이라 안전한지 커널 계약을 확인한다. 현재 토큰 자신까지 어텐션에 포함하는 변형이라면 `p10` 쓰기가 현재 키로서 즉시 보여야 한다.
 
-prefill chunk가 `[8,12)`처럼 ring을 한 번에 여러 slots overwrite하면 element별 순서와 final tags를 계산한다. p8→2, p9→3, p10→4, p11→5다. 이전 chunk consumer가 slots2~5를 읽는 비동기 work를 끝냈는지 event로 fence한다. CPU가 progress를 11로 갱신했다는 사실은 device last reader 완료를 보장하지 않는다.
+프리필 조각이 `[8,12)`처럼 회전 링의 여러 칸을 한꺼번에 덮어쓸 때는 원소별 순서와 최종 번호표를 꼼꼼히 검산한다. 매핑은 `p8→2`, `p9→3`, `p10→4`, `p11→5`다. 직전 조각을 읽던 비동기 커널이 슬롯 `2–5` 읽기를 완전히 마쳤는지 반드시 이벤트로 울타리(fence)를 쳐야 한다. CPU 스케줄러가 진행 숫자를 11로 올렸다는 사실만으로는 GPU의 이전 독자가 끝났음을 보장할 수 없다.
 
 ## 36.10 sink token은 단순히 window를 늘리는 것이 아니다
 
-sink0~1은 sequence가 길어져도 유지되는 identity다. ring의 recent capacity는 W-S이므로 S를 늘리면 recent history는 줄어든다. W8에서 S0은 최근 8, S2는 sinks2+최근 6이다. “sink2를 추가했으니 총 10 tokens”가 아니다. 구현 option이 total window와 ring window 중 무엇을 뜻하는지 확인한다.
+싱크 위치 `0–1`은 문장이 아무리 길어져도 버리지 않고 붙잡아 두는 기준점이다. 전체 창문 `W` 안에서 싱크 `S`칸을 떼어 주므로 회전 링의 최근 기억 용량은 `W - S`로 줄어든다. `W=8`일 때 `S=0`이면 최근 8칸을 기억하지만, `S=2`이면 싱크 2칸과 최근 6칸을 기억한다. "싱크 2칸을 켰으니 총 10칸을 저장하겠지"라고 넘겨짚으면 안 되며, 엔진 설정값이 전체 창문 크기인지 회전 링만의 크기인지 소스에서 확인해야 한다.
 
-position19에서 S2/C6이면 slot은 `2+((19-2) mod6)=7`이다. visible recent는 14~19이고 sinks0,1이다. tags chronological은 0,1,14,15,16,17,18,19다. physical ring slots는 p14→4,15→5,16→6,17→7,18→2,19→3이라는 계산과 맞지 않는가를 다시 검산해야 한다.
+위치 `19`에서 `S=2, C=6`이면 슬롯 번호는 `2 + ((19 - 2) mod 6) = 7`이다. 시야에 남는 최근 구간은 `14–19`이고 싱크는 `0, 1`이므로 시간순 번호표는 `0, 1, 14, 15, 16, 17, 18, 19`다. 이때 각 최근 위치의 물리 링 슬롯을 직접 공식에 넣어 검산해 보자.
 
-식에 넣으면 p19→`2+(17 mod6)=7`이 아니라 `17 mod6=5`, slot7이 맞다. 위 mapping도 p14에서 `(12 mod6)=0` slot2여야 한다. 따라서 chronological physical slots는 2,3,4,5,6,7이다. 계산 중 발견한 모순을 숨기지 않고 formula에서 다시 시작한다. 이런 손검산이 source trace의 잘못된 offset을 잡는다.
+`p14`는 `2 + ((14 - 2) mod 6) = 2`, `p15→3`, `p16→4`, `p17→5`, `p18→6`, 그리고 `p19`는 `2 + (17 mod 6) = 2 + 5 = 7`이다. 따라서 시간순 물리 슬롯은 정확히 `2, 3, 4, 5, 6, 7`로 나란히 정렬된다. 어림짐작으로 슬롯을 적었다가 한 칸이라도 어긋나면 공식으로 돌아가 다시 손검산하는 습관이 소스 추적 중 미묘한 오프셋 버그를 잡아낸다.
 
-sink cache가 별 tensor이고 ring만 slots0~5를 쓰는 구현도 있다. 이 경우 combined logical index와 physical buffer/offset pair를 둔다. 하나의 integer slot로 합치면 sink buffer slot1과 ring buffer slot1을 혼동한다. address identity는 component/storage ID와 offset을 포함한다.
-
-sink tokens가 prefix sharing과 결합되면 request별 소유권도 본다. common sink K/V를 shared artifact로 참조하는지 request cache에 복사하는지, adapter/model identity가 key에 들어가는지 확인한다. request cancel이 shared sink storage를 free하지 않고 reference만 감소해야 한다.
+구현에 따라서는 싱크 캐시를 아예 별도 텐서로 분리하고 회전 링만 슬롯 `0–5`로 따로 굴리기도 한다. 이럴 때는 논리 인덱스와 `(물리 버퍼 종류, 버퍼 안 오프셋)` 쌍을 함께 기록해야지, 정수 슬롯 번호 하나로 합쳐 적으면 싱크 버퍼의 1번 칸과 회전 링의 1번 칸을 헷갈리게 된다.
 
 ## 36.11 layer별 hybrid state family와 address 표
 
-12-layer 예제를 둔다. layers0~3은 full attention,4~7은 sliding W8/S2,8~11은 recurrent state다. position19에서 full layer address는 page1/offset3(block16), stored tag19다. sliding은 ring slot7과 tag19다. recurrent는 request sequence slot5, state version19다.
+이제 12층 하이브리드 예제를 한눈에 모아 보자. 레이어 `0–3`은 풀 어텐션, `4–7`은 슬라이딩(`W=8, S=2`), `8–11`은 순환 상태(recurrent state)다. 블록 크기 16을 쓰는 풀 레이어에서 위치 `19`의 주소는 `page 1 / offset 3`(번호표 19)이다. 슬라이딩 레이어에서는 회전 링 `slot 7`(번호표 19)이고, 순환 레이어에서는 요청 전용 시퀀스 슬롯 `5`의 `state version 19`다.
 
-이 세 주소는 같은 integer19로 표현되지 않는다. full cache는 append-only logical page mapping, sliding은 overwrite 가능한 slot+absolute tag, recurrent는 fixed slot+monotonic version이다. layer factory가 layer index를 wrong family에 매핑하면 allocation도 맞고 tensor bounds도 유효한 채 의미만 틀릴 수 있다.
+보듯 똑같은 19번째 토큰이라도 세 주소는 정수 `19` 하나로 표현되지 않는다. 풀 캐시는 뒤에 계속 이어 붙이는 페이지 매핑이고, 슬라이딩은 덮어쓰기가 일어나는 `슬롯 + 절대 위치 번호표`이며, 순환 상태는 고정된 슬롯 위에서 단조 증가하는 `상태 버전`이다. 만약 레이어 팩토리가 레이어 번호를 엉뚱한 계열에 연결하면 메모리 할당도 성공하고 텐서 경계 검사도 통과한 채 내용의 의미만 망가진다.
 
-prefill `[0,16)` 뒤 full layers는 one full page, sliding layers는 sink2+recent14? 실제 W8이므로 sinks0,1과 recent10~15만 valid하다. recurrent layers는 16 steps를 접은 state version15 또는 processed-count16 convention을 갖는다. version이 last position인지 count인지 명시한다.
+프리필 `[0,16)` 직후 풀 레이어는 페이지 한 장을 꽉 채우고, 슬라이딩 레이어는 `W=8`이므로 싱크 `0, 1`과 최근 위치 `10–15`만 유효하게 남긴다. 순환 레이어는 16단계를 접어 넣은 상태 버전 15(또는 처리 개수 기준 16)를 갖는다.
 
-다음 prefill `[16,20)`에서 full은 page1 offsets0~3을 append한다. sliding은 p16→slot4,17→5,18→6,19→7을 overwrite한다. recurrent는 state를 네 번 순서대로 갱신하거나 fused scan으로 equivalent final version19를 만든다. 중간 recurrent outputs가 필요한 model이면 final state만 같다고 충분하지 않다.
-
-decode p20은 full page1/offset4, sliding p20→slot2, recurrent version20이다. planner record에는 component group, logical interval, physical destination range, old occupant/version, new generation, write event와 consumer event를 둔다. group별 commit이 다르면 request-level progress를 가장 늦은 required component acknowledgment 뒤 publish한다.
-
-hybrid state가 offload되면 address에 device tier와 buffer generation을 더한다. recurrent slot5가 CPU snapshot과 GPU live buffer를 동시에 가질 수 있다. restore 중 어느 copy가 canonical인지, running publish 전에 transfer event를 기다리는지 본다. pointer value 재사용만으로 owner를 판단하지 않는다.
+이어지는 프리필 `[16,20)`에서 풀 레이어는 `page 1`의 오프셋 `0–3`을 이어 붙이고, 슬라이딩 레이어는 `p16→slot 4`, `17→5`, `18→6`, `19→7`을 덮어쓰며, 순환 레이어는 상태를 네 번 갱신해 최종 버전 19에 도달한다.
 
 ## 36.12 logical position과 physical slot 혼동 사고
 
-관측은 W8/S2 모델에서 position18부터 특정 layer output가 reference와 갈리고 text는 문법적으로 자연스럽지만 답이 틀리는 것이다. NaN, illegal access와 OOM은 없다. W16으로 바꾸면 first bad position이 34 부근으로 이동한다. tokenizer, sampling noise보다 sliding boundary가 강한 후보가 된다.
+실제 장애 장면을 보자. `W=8, S=2` 모델에서 유독 위치 `18`부터 특정 레이어 출력이 기준값과 갈라지는데, 문법은 매끄러워 겉보기에는 그럴듯한 오답이 나온다. NaN도 메모리 침범도 OOM도 없다. 창문 크기를 `W=16`으로 키워 보니 처음으로 틀리는 위치가 `34` 부근으로 함께 밀려난다. 이 한 가지 사실만으로 토크나이저나 샘플링 노이즈가 아니라 슬라이딩 경계가 유력한 용의자로 좁혀진다.
 
-layer checkpoint는 full0~3은 reference와 같고 first sliding layer4에서 갈리며 recurrent layers는 이미 wrong input을 받는다. cache write K/V 값 자체는 position17까지 맞다. p18 write도 expected slot6에 있다. reader gather/mask branch로 범위를 줄인다.
+레이어별 중간값을 찍어 보니 풀 레이어 `0–3`은 기준값과 똑같고, 첫 슬라이딩 레이어인 `4`번 층에서 처음 갈라져 그 뒤 순환 레이어는 이미 오염된 입력을 넘겨받고 있었다. 저장된 K/V 값 자체는 위치 17까지 정확했고 `p18` 쓰기도 기대했던 `slot 6`에 제대로 들어 있었다. 그렇다면 범인은 쓰기 쪽이 아니라 읽기와 마스크 쪽이다.
 
-source trace에서 writer는 `slot=S+((p-S)%C)`를 사용하지만 reader는 `slot=p%W`를 사용했다. p18은 writer slot6, reader slot2다. slot2에는 tag14가 있어 bounds와 dtype은 유효하다. reader가 absolute tag를 검사하지 않아 stale-but-valid K/V를 읽었다. first divergence는 reader address translation이다.
+소스를 대조해 보니 기록자(writer)는 싱크를 반영한 `slot = S + ((p - S) % C)` 공식을 썼는데, 독자(reader)는 싱크 오프셋을 빼먹은 `slot = p % W` 공식을 쓰고 있었다! 위치 `18`에서 기록자는 `slot 6`에 적었지만 독자는 `18 % 8 = 2`, 즉 `slot 2`를 읽은 것이다. 마침 `slot 2`에는 이전 토큰(`tag 14`)의 유효한 숫자가 들어 있었기에 범위 오류도 자료형 오류도 나지 않았고, 독자가 번호표를 대조하지 않아 낡았지만 멀쩡해 보이는 K/V를 그대로 읽어 버렸다. 최초 분기점(first divergence)은 독자의 주소 번역 공식 한 줄이었다.
 
-왜 p18에서 처음 드러났는지는 chunk/boundary와 sink offset 때문이다. 일부 이전 positions에서는 modulo 결과가 우연히 같거나 wrong row 영향이 작았다. W 변경과 S0 fixture로 first-bad relation을 검증한다. S0에서 writer/reader formulas가 같아 bug가 사라지면 sink-offset 누락 가설이 강해진다.
+왜 하필 위치 18에서 처음 티가 났는지도 싱크 오프셋과 조각 경계를 대입하면 깔끔히 풀린다. 싱크를 끈 `S=0` 실험에서 두 공식이 모두 `p % W`로 같아지며 버그가 감쪽같이 사라진다면 '싱크 오프셋 누락' 가설이 결정적으로 입증된다.
 
-수정은 reader가 canonical address descriptor를 사용하고 slot tag가 expected absolute position인지 assert하도록 한다. chronological gather indices와 logical mask positions를 함께 생성한다. writer/reader가 formula를 각각 복제하지 않게 spec/helper를 공유하되 CUDA kernel의 실제 indexing도 동일한지 확인한다.
+수정은 독자와 기록자가 공식을 각자 복사해 쓰지 않고 하나의 정본 주소 계산기(canonical address descriptor)를 공유하게 만들고, 읽은 슬롯의 번호표가 기대한 절대 위치와 맞는지 검증(assert)을 거는 것이다.
 
-회귀는 W8/16, S0/1/2, prefill chunks1/5/8/9/16, positions boundary-1/boundary/boundary+1과 decode를 교차한다. expected slot, old/new tag, gathered chronological tags, mask와 layer output을 검증한다. full/recurrent neighbor groups가 변하지 않는지도 본다.
+회귀 시험은 `W=8/16`, `S=0/1/2`, 프리필 조각 `1/5/8/9/16`, 경계 직전·경계·경계 직후 위치와 디코드를 교차해 슬롯, 번호표, 시간순 모으기, 마스크, 레이어 출력을 모두 확인한다.
 
-rollback은 sink-enabled layout generation admission을 fence하고 active requests를 drain한다. S0/S2는 ring capacity와 address mapping이 달라 handles를 그대로 이어 쓰지 않는다. live migration이면 logical tags를 읽어 new layout chronological order로 다시 써야 하고 parity를 검증한다. 지원하지 않으면 explicit drain/restart를 택한다.
+롤백할 때는 싱크가 켜진 레이아웃 세대의 신규 입장을 막고 실행 중인 요청을 비운다(drain). `S=0`과 `S=2`는 링 용량과 주소 매핑이 다르므로 기존 핸들을 그대로 이어 쓰지 않는다.
 
 ## 36.13 그림과 source walk로 주소 계약을 고정한다
 
-독자 그림은 세 줄이면 충분하다. 첫 줄은 absolute positions, 둘째는 physical slots, 셋째는 occupant tags다. W8/S2에서 p14~19를 쓴 뒤 다음처럼 읽는다.
+독자가 머릿속에 남겨 둘 그림은 세 줄이면 충분하다. 첫 줄은 논리적인 절대 위치, 둘째 줄은 물리 슬롯 번호, 셋째 줄은 그 칸에 적힌 번호표다. `W=8, S=2`에서 위치 `14–19`까지 기록한 직후의 상태는 다음과 같다.
 
 ```text
 logical recent : 14 15 16 17 18 19
@@ -631,7 +630,7 @@ stored tags    : 14 15 16 17 18 19
 sink           : slot 0→tag 0, slot 1→tag 1
 ```
 
-p20을 쓰면 slot2 tag14가 20으로 바뀐다. visible chronological은 sinks0,1과 15~20이고 physical slots는 3,4,5,6,7,2다. raw slot order2~7은 20,15,16,17,18,19다. reader가 chronological permutation을 만들지 않으면 current p20이 recent history 맨 앞에 놓인다.
+여기에 다음 토큰 `p20`을 쓰면 `slot 2`에 있던 번호표 `14`가 `20`으로 바뀐다. 이제 시간순으로 보여야 할 유효 키는 싱크 `0, 1`과 최근 구간 `15–20`이고, 읽어 와야 할 물리 슬롯 순서는 `3, 4, 5, 6, 7, 2`다. 만약 슬롯 번호 순서(`2–7`) 그대로 읽으면 `20, 15, 16, 17, 18, 19`가 되어 방금 들어온 `p20`이 최근 기억의 맨 앞자리에 잘못 앉는다.
 
 ```text
 logical recent : 15 16 17 18 19 20
@@ -695,13 +694,13 @@ readiness는 model loaded뿐 아니라 layer factory/layout fingerprint, arena m
 
 **한 request를 prefill부터 네 decode까지 추적한다.**
 
-R7은 prompt length18이고 chunks `[0,5)`, `[5,13)`, `[13,18)`로 실행된다. 첫 chunk 뒤 ring tags0,1,2,3,4이고 recurrent version은 4다. 둘째 chunk는 p5~12를 처리해 final visible sinks0,1과 recent7~12를 남긴다. 셋째는 p13~17을 처리해 recent12~17을 남긴다.
+R7은 prompt length18이고 chunks `[0,5)`, `[5,13)`, `[13,18)`로 실행된다. 첫 chunk 뒤 ring tags0,1,2,3,4이고 recurrent version은 4다. 둘째 chunk는 p5–12를 처리해 final visible sinks0,1과 recent7–12를 남긴다. 셋째는 p13–17을 처리해 recent12–17을 남긴다.
 
 각 chunk의 plan record에는 planned interval과 previous committed prefix가 있다. chunk `[5,13)` 실행이 실패하면 scheduler progress를 13으로 publish하지 않는다. ring final tags가 일부 쓰였을 수 있으므로 generation을 폐기하거나 old snapshot에서 restore한다. recurrent state도 version4에서 12로 partial advance했으면 rollback/copy-on-write가 필요하다.
 
-prefill completion 뒤 first decode position18은 slot6, 다음 19는 7, 20은 2, 21은 3이다. visible recent sets는 각각 13~18,14~19,15~20,16~21이다. sinks0,1은 고정이다. 네 steps에서 slot/tag/gather를 표로 남기면 wrap 두 번과 raw order rotation을 모두 본다.
+prefill completion 뒤 first decode position18은 slot6, 다음 19는 7, 20은 2, 21은 3이다. visible recent sets는 각각 13–18, 14–19, 15–20, 16–21이다. sinks0,1은 고정이다. 네 steps에서 slot/tag/gather를 표로 남기면 wrap 두 번과 raw order rotation을 모두 본다.
 
-full layer addresses는 block16에서 p18 page1/offset2,19/3,20/4,21/5다. recurrent state는 versions18~21로 전진한다. request progress commit은 full append, sliding tag publish와 recurrent update가 모두 해당 step generation에서 완료된 뒤 일어난다.
+full layer addresses는 block16에서 p18 page1/offset2,19/3,20/4,21/5다. recurrent state는 versions 18–21로 전진한다. request progress commit은 full append, sliding tag publish와 recurrent update가 모두 해당 step generation에서 완료된 뒤 일어난다.
 
 decode p20에서 cancellation을 넣는다. selected output가 client에 아직 전달되지 않았고 K/V/state update가 완료됐을 수 있다. 정책이 p20 commit-before-delivery인지 abort-discard인지 정한다. 어느 쪽이든 resume/new request가 half-committed components를 읽지 않는다. output cursor와 cache progress를 같은 의미로 가정하지 않는다.
 
@@ -755,7 +754,7 @@ recurrent state에는 version convention, fused scan intermediate output, snapsh
 
 승인 조건은 W8/16, S0/1/2, chunks와 wrap, irregular layer patterns, share/isolation, cancel/reuse, offload/overlap에서 address/tag/version과 layer outputs가 reference에 맞는 것이다. global synchronization 없이 exact fences로 통과하고 resources가 유한 시간 안에 닫혀야 한다.
 
-최종 문장은 구체적으로 쓴다. “R7 p20에서 sliding writer·reader는 component ring, slot2, expected tag20과 generation G를 공유했고 chronological tags15~20 및 sink0~1, recurrent version20, full page1/offset4가 동일 commit epoch에 합류했다”처럼 재현 가능해야 한다.
+최종 문장은 구체적으로 쓴다. “R7 p20에서 sliding writer·reader는 component ring, slot2, expected tag20과 generation G를 공유했고 chronological tags 15–20 및 sink 0–1, recurrent version20, full page1/offset4가 동일 commit epoch에 합류했다”처럼 재현 가능해야 한다.
 
 이 문장을 source span과 trace에서 다시 만들 수 있으면 다음 장은 해당 physical units의 refcount/eviction을 안전하게 논의할 수 있다. 만들 수 없다면 pointer와 slot만 가진 불완전 identity이므로 먼저 이 장의 빈칸을 닫는다.
 
@@ -767,7 +766,7 @@ recurrent state에는 version convention, fused scan intermediate output, snapsh
 
 셋째 행에는 prefill chunks를 쓴다. `[0,5)`, `[5,13)`, `[13,18)`처럼 실제 intervals와 각 chunk final tags를 적는다. chunk가 capacity를 넘으면 intermediate query가 overwritten rows를 필요로 하는지 표시하고 staging/split/source predicate를 붙인다.
 
-넷째 행에는 decode p18~21의 full page/offset, sliding slot/tag/gather order와 recurrent versions를 나란히 쓴다. planned, written, acknowledged, committed timestamps/generations를 분리한다. client delivery는 별 cursor다.
+넷째 행에는 decode p18–21의 full page/offset, sliding slot/tag/gather order와 recurrent versions를 나란히 쓴다. planned, written, acknowledged, committed timestamps/generations를 분리한다. client delivery는 별 cursor다.
 
 다섯째 행에는 physical tensors를 쓴다. storage pointer generation, group/layer stride, dtype/component offsets, block table/slot mapping, tag/version arrays와 CUDA streams/events다. raw pointer는 재사용될 수 있으므로 owner generation 없이 identity로 쓰지 않는다.
 
@@ -799,9 +798,9 @@ memory dashboard는 full unique blocks, ring fixed capacity/owners, recurrent sl
 
 **최종 손검산.**
 
-W8/S2, p20을 다시 계산한다. recent capacity6, ring index `(20-2) mod6=0`, combined slot2다. overwrite되는 old tag는 14이고 write 뒤 expected tag20이다. visible chronological recent는 15~20, slots3,4,5,6,7,2다. sinks0,1을 앞에 붙여 logical key positions0,1,15,16,17,18,19,20을 만든다.
+W8/S2, p20을 다시 계산한다. recent capacity6, ring index `(20-2) mod6=0`, combined slot2다. overwrite되는 old tag는 14이고 write 뒤 expected tag20이다. visible chronological recent는 15–20, slots3,4,5,6,7,2다. sinks0,1을 앞에 붙여 logical key positions0,1,15,16,17,18,19,20을 만든다.
 
-full group은 block16에서 page1/offset4이고 recurrent group은 state version20이다. layer family mapping이 F0~3/S4~7/R8~11이면 sliding global layer4는 group-local0, recurrent layer8도 local0이다. global index를 group stride에 직접 쓰지 않는다.
+full group은 block16에서 page1/offset4이고 recurrent group은 state version20이다. layer family mapping이 F0–3/S4–7/R8–11이면 sliding global layer4는 group-local0, recurrent layer8도 local0이다. global index를 group stride에 직접 쓰지 않는다.
 
 prefill이 `[14,21)` 한 chunk였다면 p14 state가 p20 write 전에 attention consumers에 필요했는지 확인한다. final tags만 맞는다고 성공이 아니다. source branch가 chunk split6+1을 만들거나 temporary staging/ordered kernel로 intermediate semantics를 보존해야 한다.
 

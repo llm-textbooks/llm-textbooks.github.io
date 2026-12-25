@@ -1,10 +1,15 @@
 # 20장. LiteLLM routing·retry·budget가 만드는 요청의 두 번째 수명
 
-사용자는 요청 한 건을 보냈지만 gateway 뒤에서는 물리 시도가 둘이나 셋 생길 수 있다. 첫 deployment가 rate limit을 반환해 같은 model group의 다른 deployment로 retry하고, context window 오류가 나서 더 긴 model group으로 fallback할 수 있다. client는 최종 성공 하나만 받지만 비용 장부와 latency, provider request ID, streaming fragment는 모든 attempt를 기억해야 한다.
+> **이 장의 킥** — 사용자는 버튼 한 번(`1개의 논리 요청`)을 눌렀지만, LLM 게이트웨이 뒤편에서는 재시도와 폴백을 거치며 `2–3개의 물리 시도(physical attempts)`가 태어난다. 로컬 타임아웃으로 전화를 먼저 끊었다고 상대 서버의 생성과 과금이 멈추는 것이 아니며, 스트리밍 첫 글자가 고객에게 전달된 뒤의 투명한 폴백은 두 모델의 문장을 한 답변에 이어 붙이는 사고가 된다.
+>
+> - **왜 읽는가:** 표면 성공률은 `99%`로 올랐는데 재시도 폭주(`retry storm`)로 백엔드가 무너지거나, 타임아웃 직후 취소 미확인 상태에서 가예약 예산(`budget reservation`)을 성급히 풀어 주어 예산 한도를 뚫고 이중 과금이 청구되는 운영 장애를 세 장의 원장(요청 트리·마감 시한·예산 정산)으로 막아 준다.
+> - **읽기 가이드:** **꼭 읽을 때** — 다중 모델·다중 프로바이더 앞단에 `LiteLLM` 같은 게이트웨이를 두고 라우팅·재시도·폴백·타임아웃·테넌트 예산을 설계하거나 이중 청구 및 지연 증폭 원인을 추적할 때 · **건너뛰어도 될 때** — 외부 게이트웨이 없이 단일 서빙 엔진 내부로 곧장 들어가는 요청 수명이 궁금하다면 21장(`vLLM AsyncLLM`)이나 22장(`SGLang TokenizerManager`)으로 바로 넘어가도 좋다.
 
-이 층을 “OpenAI 호환 JSON을 다른 provider JSON으로 바꾸는 프록시”라고만 보면 retry storm과 이중 과금, timeout 뒤 살아 있는 downstream 요청, stream 중간 fallback 불가능, budget race를 이해할 수 없다. 반대로 gateway가 model server라고 생각하면 tokenizer·chat template·logit·KV cache 정답까지 보장한다고 오해한다. LiteLLM은 provider contract와 요청 수명을 정규화하지만 downstream model의 수학을 통일하지 않는다.
+사용자는 분명 채팅창에서 요청 한 건을 보냈다. 하지만 앞단 게이트웨이(gateway) 뒤에서는 물리적인 호출 시도가 두 번, 세 번 연달아 태어날 수 있다. 비유하자면 고객은 대표번호로 전화 한 통(`logical request`)을 걸었을 뿐인데, 콜센터 교환기가 1번 지점의 통화 중(`429 rate limit`) 신호를 받고 2번 지점으로 재연결(`retry`)했다가, 용량 초과 오류가 나자 아예 다른 전문 부서(`chat-long` 그룹)로 전화를 돌리는(`fallback`) 상황이다. 고객 화면에는 맨 마지막에 성공한 답변 하나만 깔끔하게 도착하지만, 회사의 전화 요금 장부와 전체 대기 시간, 백엔드 서버의 작업 번호, 스트리밍 조각 기록은 실패하거나 도중에 끊긴 앞선 시도들까지 빠짐없이 기억해야 한다.
 
-이 장은 LiteLLM v1.97.0, commit `ef84494d52c6708e4e9f4a54ce551a265995ad8f`를 고정점으로 삼는다. 실행 결과를 만들지 않고 source에서 request→router→deployment→provider adapter→HTTP→표준 응답/stream→usage·cost·error의 handoff를 추적한다. 옵션 이름을 나열하는 대신 각 field가 어느 state를 바꾸고 어떤 실패를 새로 만드는지 본다.
+이 게이트웨이 계층을 단순히 “OpenAI 형식 JSON을 다른 클라우드 업체 JSON으로 번역해 주는 얇은 중계기”라고만 얕잡아 보면, 재시도 폭주(`retry storm`)와 이중 과금, 타임아웃을 낸 뒤에도 뒤에서 계속 돌고 있는 유령 요청(`orphan work`), 스트리밍 첫 글자 송출 이후 폴백 불가 원칙, 동시 요청의 예산 한도 경합(`budget race`)을 절대 이해할 수 없다. 반대로 게이트웨이를 모델 서버 자체처럼 과신하면 토크나이저·챗 템플릿·로짓·`KV cache`의 의미 동등성까지 알아서 맞춰 줄 것이라 착각하게 된다. `LiteLLM`은 여러 프로바이더의 호출 규격과 요청 수명을 정교하게 조율하는 **운영 제어면**이지, 뒷단 모델들의 수학까지 통일하는 마법 상자가 아니다.
+
+이 장은 LiteLLM v1.97.0, commit `ef84494d52c6708e4e9f4a54ce551a265995ad8f`를 고정점으로 삼는다. 실행 결과를 꾸며내지 않고 정적 소스에서 `요청 → 라우터 → 배포 타깃(deployment) → 프로바이더 어댑터 → HTTP 통신 → 표준 응답/스트림 → 사용량·비용 정산·에러`로 이어지는 바통 터치를 추적하며, 옵션 하나가 어떤 상태를 바꾸고 어떤 새로운 실패 경계를 만드는지 파헤친다.
 
 ## 20.1 retry와 fallback 사건에서 one logical request와 three attempts를 복원한다
 
@@ -16,7 +21,7 @@
 
 | logical ID | attempt | 전이·deployment | 시작→관측 시각 | deadline 잔여 | token reservation | 실제·추정 usage/cost | terminal과 다음 상태 |
 |---|---:|---|---|---:|---|---|---|
-| L20 | A0 | initial route→A | 0.025s→8.025s | 약 31.98s | input/output 상한 0.02 | 429 전 일부 처리, 0~0.02 unknown | retryable 429, 2s backoff; reservation은 정산 전 유지 |
+| L20 | A0 | initial route→A | 0.025s→8.025s | 약 31.98s | input/output 상한 0.02 | 429 전 일부 처리, 0–0.02 unknown | retryable 429, 2s backoff; reservation은 정산 전 유지 |
 | L20 | B0 | same-group retry→B | 10.025s→25.025s | 약 14.98s | 추가 상한 0.03 | local read timeout, late usage 가능 | cancel requested; provider terminal 전에는 비용 0으로 닫지 않음 |
 | L20 | C0 | semantic fallback→C | 25.025s→34.025s | 약 5.98s | 성공 가능 상한과 남은 budget | 성공 usage 0.07 예시 | client response를 한 번 commit하고 A0/B0를 별도 reconcile |
 
@@ -246,7 +251,7 @@ tool side effect가 provider/model 밖에서 실행되는 agent workflow라면 r
 
 ## 20.5 budget은 admission estimate와 사후 usage reconciliation 사이의 원장이다
 
-budget check를 “현재 spend < max_budget이면 통과”로만 구현하면 concurrency에서 초과한다. spend 90, max 100일 때 예상 cost 8인 요청 두 개가 동시에 check하면 둘 다 통과해 106이 된다. reservation 또는 atomic counter, concurrency headroom이 필요하다.
+예산 제한을 단순히 “현재까지 쓴 돈(`spend`) < 한도(`max_budget`)이면 통과”라는 조건문 한 줄로 짜 놓으면 동시 요청이 몰리는 순간 반드시 한도를 뚫고 초과 지출이 일어난다. 잔액이 10달러 남은 통장에 예상 비용 8달러짜리 주문 두 건이 동시에 잔액 조회를 하면 둘 다 “10달러 남았네, 통과!”라고 판정해 합계 16달러를 결제해 버리기 때문이다. 그래서 호텔 체크인할 때 신용카드 한도를 미리 잡아 두는 **가승인(`budget reservation`)**처럼, 입장 시점에 예상 최대 비용을 원자적(`atomic`)으로 먼저 묶어 두고 나중에 실제 사용량 영수증이 도착하면 차액을 정산(`reconciliation`)하는 원장 구조가 필수다.
 
 예산 초과를 가르는 판정의 상태 owner는 다음 좌표에서 확인한다.
 

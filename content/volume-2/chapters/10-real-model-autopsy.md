@@ -1,8 +1,13 @@
 # 10장. 하나의 실제 모델을 해부한다
 
-모델 이름을 안다고 계산 그래프를 아는 것은 아니다. 같은 계열 안에서도 config default, attention backend, weight tying, expert 배치와 loss 경로가 달라질 수 있고, checkpoint shape가 맞아도 잘못된 transpose나 tokenizer 조합은 조용히 다른 함수를 만든다. 이 장의 목표는 모델 카드를 요약하는 것이 아니라 config 한 줄이 어느 module·tensor·branch를 만들고 실제 weight와 어떻게 맞물리는지 재구성하는 것이다.
+> **이 장의 킥** — 오픈소스 모델에서 가장 무서운 버그는 에러를 내며 멈추는 버그가 아니라 **텐서 가로·세로 숫자(shape)가 우연히 딱 맞아 조용히 불러와진 채 엉뚱한 함수를 계산하는 버그**다. 모델 카드·소스 코드·실제 체크포인트 텐서 세 가지를 삼각 대조해야만 모델의 진짜 배선도가 드러난다.
+>
+> - **왜 읽는가:** 새 공개 모델(Llama·Qwen·DeepSeek·Gemma·GLM)을 가져와 파인튜닝하거나 이식할 때 가중치 전치(transpose) 누락, 헤드 차원 착각, 가중치 공유 해제 같은 치명적인 착시를 첫 순전파에서 잡아낸다.
+> - **읽기 가이드:** **꼭 읽을 때** — 새 모델 아키텍처를 분석하거나 LoRA 목표 모듈·파라미터 예산·체크포인트 무결성을 직접 검산해야 할 때 정독한다. · **건너뛰어도 될 때** — 이미 검증된 모델 구조 위에서 옵티마이저와 학습률 튜닝 원리가 급하다면 11장으로 바로 넘어가도 된다.
 
-5장의 tokenizer·template와 7–9장의 block 계약을 실제 Llama·Qwen·DeepSeek·GLM·Gemma config와 module factory에 대입한다. 18장은 여기서 찾은 target module·tie·MoE 소유권을 adapter recipe로 바꾸고, 30장은 같은 model lineage를 merge·quantization·serving release까지 유지한다.
+모델의 제품명(‘Llama’, ‘Qwen’, ‘DeepSeek’)을 안다고 해서 그 안에서 실제로 돌아가는 계산 그래프까지 아는 것은 아니다. 자동차 외관이 비슷해도 보닛을 열면 배선과 기어비가 다르듯, 같은 모델 계열 안에서도 설정 기본값(config default), 어텐션 커널 분기, 입출력 가중치 공유(weight tying), 전문가(MoE) 층 배치와 손실 계산 위치가 제각각일 수 있다. 특히 가중치 행렬의 가로·세로 숫자(shape)만 딱 맞으면 행과 열이 뒤집힌(transpose) 파일이나 버전이 다른 토크나이저를 끼워도 에러 메시지 하나 없이 불러와져 조용히 엉뚱한 함수를 계산한다. 이 장의 목표는 홍보용 모델 카드를 요약하는 것이 아니라, 설정 파일(`config.json`)의 숫자 한 줄이 코드에서 어떤 부품과 텐서 모양을 찍어 내고 실제 가중치 파일과 어떻게 맞물리는지 맨손으로 분해하고 재조립해 보는 것이다.
+
+5장의 토크나이저·템플릿과 7–9장에서 배운 블록 부품 계약을 실제 Llama·Qwen·DeepSeek·GLM·Gemma 설정과 모듈 생성 코드에 직접 대입해 본다. 18장은 여기서 찾아낸 목표 모듈 이름·가중치 공유·MoE 소유권 지도를 바탕으로 LoRA 어댑터를 정확히 꽂고, 30장은 똑같은 모델 계보를 병합(merge)·양자화(quantization)·서빙 배포까지 흔들림 없이 이어 간다.
 
 ## 10.1 config를 계산 그래프와 tensor shape로 컴파일한다
 
@@ -50,7 +55,7 @@ activation 전체를 저장하는 방식은 피한다. manifest에는 tensor 통
 
 ### 모델 카드·코드·checkpoint tensor의 삼각 검증
 
-모델 카드는 의도와 공개된 hyperparameter를, 코드는 실제 branch와 shape 생성을, checkpoint는 학습된 tensor의 현실을 보여준다. 셋 중 둘이 맞는다고 셋째를 추정하지 않는다. config `vocab_size`와 embedding row 수, `n_layer`와 block key 수, tied-weight 선언과 storage/checksum, position limit와 table/mask shape를 대조한다.
+실제 모델을 검증할 때는 세 가지 문서를 한 책상에 펼쳐 놓고 삼각 측량을 해야 한다. **모델 카드(README)**는 제작자가 밝힌 설계 의도와 하이퍼파라미터 요약본이고, **모델 소스 코드**는 실제로 분기와 텐서 모양을 만들어 내는 조립 기계이며, **체크포인트 파일**은 학습이 끝나 디스크에 굳어진 숫자 덩어리의 실물이다. 가구 카탈로그 사진과 조립 설명서가 같다고 해서 배송된 상자 안 나사 개수까지 저절로 맞으리라 믿어서는 안 되듯, 셋 중 둘이 일치한다고 나머지 하나를 짐작으로 넘기지 않는다. 설정 파일의 `vocab_size`와 실제 임베딩 행 개수, `n_layer`와 저장된 블록 키 개수, 가중치 공유 선언과 실제 메모리 주소(`data_ptr`) 및 체크섬, 최대 문맥 길이와 위치 테이블·마스크 모양을 하나씩 줄자로 맞대어 대조한다.
 
 nanoGPT의 pretrained import 경로는 Hugging Face GPT-2 weight 가운데 Conv1D 표현 때문에 transpose해야 하는 suffix를 명시한다. 이름이 같다고 layout이 같은 것이 아니다. 또한 `crop_block_size`는 config만 줄이지 않고 position embedding과 causal-mask buffer를 함께 자른다. 옵션 하나가 객체·parameter·buffer를 어떻게 바꾸는지 보여주는 좋은 사례다.
 
@@ -2072,7 +2077,7 @@ source 좌표는 commit/path/symbol/body digest, paper/card는 exact URL/revisio
 
 7장은 embedding/position/norm 식, 8장은 attention lineage/kernel, 9장은 MLP/MoE/residual, 10장은 실제 class의 괄호와 state owner를 제공한다. 동일 내용을 다시 나열하지 않고 ModelRevision/ParameterID/TensorID로 왕복시킨다.
 
-11~14장은 optimizer/스케줄/저정밀, 15~17장은 분산/클러스터/checkpoint, 18장은 PEFT, 24~26장은 평가/안전/관측성, 28~30장은 golden run과 종단 fine-tuning을 소비한다. 각 링크는 무엇을 가져가고 무엇을 되돌려 확인하는지 적는다.
+11–14장은 optimizer/스케줄/저정밀, 15–17장은 분산/클러스터/checkpoint, 18장은 PEFT, 24–26장은 평가/안전/관측성, 28–30장은 golden run과 종단 fine-tuning을 소비한다. 각 링크는 무엇을 가져가고 무엇을 되돌려 확인하는지 적는다.
 
 **model autopsy 완료도를 요구사항별 증거로 감사한다**
 

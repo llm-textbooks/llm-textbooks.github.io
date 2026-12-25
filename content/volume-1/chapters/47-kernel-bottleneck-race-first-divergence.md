@@ -1,8 +1,13 @@
 # 47장. kernel 병목·race·오답을 first divergence로 진단하기
 
-“GPU utilization이 낮아서 느립니다.” 보고서는 이 문장으로 끝났지만 아무도 다음 행동을 정할 수 없었다. scheduler가 GPU에 일을 늦게 건넨 것인지, kernel grid가 GPU를 채우지 못한 것인지, warp가 memory dependency를 기다린 것인지, graph replay가 옛 metadata를 읽은 것인지가 모두 남아 있었다. utilization은 관측 window 안에서 device가 바빴다는 요약일 수 있지만 원인이 아니다.
+> **이 장의 킥** — “GPU 사용률이 낮아서 느리다”거나 “간헐적 레이스 같다”는 막연한 감상 대신, 요청 모양부터 커널 선택·메모리 주소와 세대(generation)·의존성 간선·첫 산술 체크포인트까지 9단계 원장을 나란히 놓고 **정상 실행과 실패 실행이 처음으로 갈라지는 지점(first divergence)**을 짚어 내면 어떤 커널 장애도 추측 없이 좁힐 수 있다.
+>
+> - **왜 읽는가:** Nsight Systems, Nsight Compute, Compute Sanitizer를 아무 순서로나 돌려 지표 더미에 파묻히는 시행착오를 막고, `M=65` 끝자락 메모리 침범이나 CUDA Graph의 옛 메타데이터 재사용처럼 메모리 검사기조차 조용히 넘어가는 교묘한 실무 버그를 잡아낼 수 있다.
+> - **읽기 가이드:** **꼭 읽을 때** — 커널 지연 급증, 원인 불명의 오답, 그래프 리플레이 오염, 첫 요청 지연(cold start)을 체계적으로 분해해 원인 소유자를 찾아야 할 때 · **건너뛰어도 될 때** — GPU 커널 프로파일링보다 모델 `config.json`과 체크포인트 텐서 모양이 연결되는 구조부터 이해하고 싶다면 48장으로 바로 넘어가도 좋다.
 
-이 장의 도구는 first divergence, 즉 정상 fixture와 실패 fixture가 처음 달라지는 경계를 찾는 ledger다. request shape에서 backend key, launch, address와 dependency, 첫 arithmetic checkpoint, output store와 completion까지 사건을 나열한다. 그 위에 profiler와 sanitizer가 실제로 관측할 수 있는 범위만 붙인다. 입문·운영 경로는 47.1~47.3절을, CUDA·source 경로는 47.4~47.7절을 따라가면 된다. 실제 runtime 수치를 만들지 않고 재현·관측 설계만 제시한다.
+“GPU 사용률(utilization)이 45%밖에 안 나와서 느립니다.” 장애 보고서가 이 한 문장으로 끝나면 아무도 다음에 무엇을 고쳐야 할지 결정할 수 없다. 식당 주방에 비유하면 “주방 가동률이 낮다”는 말만으로는 홀에서 주문서를 늦게 넘긴 것인지(CPU 스케줄러·그래프 선택 공백), 조리대 열 개 중 두 개만 불을 켠 것인지(작은 그리드·CTA 부족), 요리사가 재료 배달을 하염없이 기다리고 있는 것인지(메모리 의존성 정체), 아니면 어제 주문표를 그대로 보고 엉뚱한 요리를 내보낸 것인지(CUDA Graph의 오래된 메타데이터 재사용) 전혀 구별할 수 없기 때문이다. 사용률은 일정 시간 창 안에서 장치가 바빴는지 요약해 줄 뿐, 결코 원인 자체가 아니다.
+
+이 장이 손에 쥐여 주는 핵심 도구는 **첫 분기점(first divergence)** 찾기, 즉 정상 실행과 실패 실행이 처음으로 달라지는 경계를 추적하는 9단계 사건 원장(ledger)이다. 요청의 논리 모양에서 출발해 백엔드 키, 런치 구성, 메모리 주소와 세대(generation)·의존성, 첫 번째 산술 체크포인트, 출력 저장과 완료 시점까지 사건을 시간순으로 나란히 세운다. 그리고 각 빈칸 위에 프로파일러(Nsight Systems·Compute)와 메모리 검사기(Compute Sanitizer)가 실제로 증명할 수 있는 범위만 정확히 대응시킨다. 입문·운영 관점의 큰 흐름은 47.1–47.3절을, CUDA 커널과 실제 서빙 엔진 소스 경계는 47.4–47.7절을 따라가면 된다. 가상 성능 수치를 지어내지 않고 언제든 현장에서 그대로 재현할 수 있는 관측 설계만 제시한다.
 
 ## 47.1 utilization이 낮다는 보고서가 설명하지 못한 것
 
@@ -114,17 +119,17 @@ ledger에 pointer뿐 아니라 generation, logical owner와 active extent를 넣
 
 ### 47.5.1 vLLM: graph replay와 persistent address
 
-vLLM graph path는 captured graph가 읽는 buffer address identity를 보존하고 replay 전에 새 metadata 값을 채운다. source에서 `graph.replay()` 호출만 읽으면 input mutation과 completion edge를 놓친다. descriptor가 어떤 static tensor를 소유하고 active request 수·token count를 어떻게 갱신하는지 앞 caller까지 따라간다. [vLLM v0.27.1 — `vllm/v1/worker/gpu/cudagraph_utils.py:360-410` — graph descriptor replay](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/v1/worker/gpu/cudagraph_utils.py#L360-L410)
+vLLM graph path는 captured graph가 읽는 buffer address identity를 보존하고 replay 전에 새 metadata 값을 채운다. source에서 `graph.replay()` 호출만 읽으면 input mutation과 completion edge를 놓친다. descriptor가 어떤 static tensor를 소유하고 active request 수·token count를 어떻게 갱신하는지 앞 caller까지 따라간다. [vLLM v0.36.0 — `vllm/v1/worker/gpu/cudagraph_utils.py:572-622` — graph descriptor replay](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/v1/worker/gpu/cudagraph_utils.py#L572-L622)
 
 full/piecewise/eager fallback은 runtime key에 따라 달라질 수 있다. graph miss가 곧 오류는 아니지만 host launch와 memory behavior가 달라진다. selected execution mode와 fallback reason을 request shape에 묶는다. graph replay가 빠르다는 평균만으로 stale buffer correctness를 가리지 않는다.
 
-vLLM source의 persistent metadata 주석은 graph replay가 같은 buffer를 읽으므로 producer write order가 중요함을 드러낸다. [vLLM v0.27.1 — `vllm/v1/attention/backends/mla/rocm_aiter_mla_sparse.py:590-615` — replay metadata ordering contract](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/v1/attention/backends/mla/rocm_aiter_mla_sparse.py#L590-L615) CUDA 중심 책에서 ROCm backend를 성능 대상으로 다루지 않지만, application-level persistent buffer lifetime을 보여 주는 source contract로 제한해 읽는다.
+vLLM source의 persistent metadata 주석은 graph replay가 같은 buffer를 읽으므로 producer write order가 중요함을 드러낸다. [vLLM v0.36.0 — `vllm/v1/attention/backends/mla/rocm_aiter_mla_sparse.py:1187-1202` — replay metadata ordering contract](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/v1/attention/backends/mla/rocm_aiter_mla_sparse.py#L1187-L1202) CUDA 중심 책에서 ROCm backend를 성능 대상으로 다루지 않지만, application-level persistent buffer lifetime을 보여 주는 source contract로 제한해 읽는다.
 
 ### 47.5.2 SGLang: kernel API logging과 barrier source
 
-SGLang kernel API logging wrapper는 Python call의 argument/dispatch를 관측하는 경계를 제공한다. 이것은 GPU 내부 transaction이나 completion을 자동 측정하지 않는다. selected wrapper, shape와 option을 source key에 연결하는 데 쓴다. [SGLang v0.5.18 — `python/sglang/kernels/kernel_api_logging.py:1-120` — kernel API debug logging](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/kernels/kernel_api_logging.py#L1-L120)
+SGLang kernel API logging wrapper는 Python call의 argument/dispatch를 관측하는 경계를 제공한다. 이것은 GPU 내부 transaction이나 completion을 자동 측정하지 않는다. selected wrapper, shape와 option을 source key에 연결하는 데 쓴다. [SGLang v1.0.1 — `python/sglang/kernels/kernel_api_logging.py:1-120` — kernel API debug logging](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/kernels/kernel_api_logging.py#L1-L120)
 
-CuTe attention source에는 producer/consumer stage 사이 barrier가 반복된다. `cute.arch.barrier()` 존재만으로 모든 shared data가 안전하다고 결론내리지 않는다. 어떤 warp/CTA가 어떤 tile을 쓰고 누가 기다리는지, predicate로 일부 participant가 barrier를 건너뛰지 않는지 본다. [SGLang v0.5.18 — `python/sglang/kernels/ops/attention/cutedsl_kda.py:130-220` — tile load·barrier 구간](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/kernels/ops/attention/cutedsl_kda.py#L130-L220)
+CuTe attention source에는 producer/consumer stage 사이 barrier가 반복된다. `cute.arch.barrier()` 존재만으로 모든 shared data가 안전하다고 결론내리지 않는다. 어떤 warp/CTA가 어떤 tile을 쓰고 누가 기다리는지, predicate로 일부 participant가 barrier를 건너뛰지 않는지 본다. [SGLang v1.0.1 — `python/sglang/kernels/ops/attention/cutedsl_kda.py:131-221` — tile load·barrier 구간](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/kernels/ops/attention/cutedsl_kda.py#L131-L221)
 
 FlashInfer backend를 감싸는 plan/run 경로에서는 workspace와 metadata plan이 request shape로부터 만들어지고 run에서 소비된다. plan과 run 사이 input generation이 맞는지, graph capture에서 pointer가 stable한지 확인한다. Python plan 성공은 native launch success와 다르며 wrapper return은 async completion과 다르다.
 
@@ -148,7 +153,7 @@ event/copy synchronization은 backend scheduler와 tensor lifetime을 잇는다.
 
 ### 47.6.1 사건 1: `M=65`에서만 wrong answer가 났다
 
-GEMM epilogue kernel은 M=64까지 reference와 일치했지만 M=65에서 마지막 row와 다음 buffer의 첫 값이 달라졌다. M=66~68도 유사했고 128에서는 다시 정상이었다. 팀은 floating reduction 순서 차이라고 보았지만 tolerance를 크게 해도 인접 buffer sentinel이 바뀌었다.
+GEMM epilogue kernel은 M=64까지 reference와 일치했지만 M=65에서 마지막 row와 다음 buffer의 첫 값이 달라졌다. M=66–68도 유사했고 128에서는 다시 정상이었다. 팀은 floating reduction 순서 차이라고 보았지만 tolerance를 크게 해도 인접 buffer sentinel이 바뀌었다.
 
 최소 fixture는 같은 input seed와 K/N, M만 64와 65로 나눴다. 예상 invariant는 output writer가 `[0,M*N)` 범위만 수정한다는 것이다. output 뒤 64-byte canary를 두고 first corrupted byte를 기록했다. divergence는 arithmetic checkpoint가 아니라 마지막 CTA store였다.
 

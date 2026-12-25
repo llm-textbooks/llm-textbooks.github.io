@@ -1,12 +1,21 @@
 # 13장. causal attention과 mask의 좌표계
 
-12장은 projection에서 나온 Q·K·V를 head별 tensor로 복원했다. 이제 각 query row가 어떤 key row를 읽을 수 있는지 정해야 한다. 이 규칙을 틀리면 연산은 유한한 숫자를 내고 shape도 맞지만, 요청의 미래 token이나 다른 문서의 padding을 읽는다. 그래서 mask 오류는 단순 품질 결함을 넘어 격리 결함이 될 수 있다.
+> **이 장의 킥** — 실제 서빙 엔진 코드를 열면 교과서마다 그려져 있던 거대한 삼각형 마스크 행렬이 흔적도 없이 사라져 있다. 대신 “누가 누구를 읽어도 되는가”라는 규칙은 요청별 시작점(`indptr`), 흩어진 페이지 번호표(`block_table`), 마지막 페이지의 유효 칸 수(`last_page_len`)라는 **좌표 메타데이터로 쪼개져 전달**되며, `online softmax`는 거대한 점수표를 메모리에 적지 않고도 타일 단위로 최고점을 갱신하며 똑같은 확률 평균을 만들어 낸다.
+>
+> - **왜 읽는가:** 한 번에 돌린 `prefill`은 맞는데 조각내어 돌린 `chunked prefill`의 두 번째 조각부터 답이 틀어지거나, 동시 요청이 몰릴 때 남의 프롬프트 흔적이 스며드는 격리(보안) 사고, 혹은 `all-masked` 행에서 터지는 `NaN` 전염의 진짜 원인을 한 줄의 좌표 장부로 잡아낼 수 있기 때문이다.
+> - **읽기 가이드:** **꼭 읽을 때** — `FlashAttention`·`FlashInfer`·`PagedAttention` 백엔드에서 마스크 텐서 없이 어떻게 인과성·슬라이딩 윈도우·요청 격리가 유지되는지 검증하거나 청크/페이지 경계 `off-by-one` 버그를 추적할 때 · **건너뛰어도 될 때** — 어텐션 좌표계와 `online softmax` 원리가 이미 명확하고 `RoPE` 회전이나 `GQA`·`MLA` 캐시 용량 계산이 급하다면 14장으로 넘어가도 좋다.
 
-이 장은 `QK^T/√D→mask→stable softmax→PV`를 작은 숫자로 끝까지 계산한 뒤, prefill·chunked prefill·decode·paged KV에서 같은 의미가 어떻게 다른 metadata가 되는지 내려간다. 먼저 수학적 좌표를 잡고, 그 좌표가 실제 함수와 launcher에서 어느 인자로 표현되는지는 장말 소스 노트에서 고정한다.
+12장에서는 하나의 벡터에서 뽑아낸 `Q·K·V`를 헤드별 텐서로 복원했다. 이제 어텐션의 핵심 규칙인 **“현재 질문(`query row`)이 과거의 어느 기록(`key row`)까지 들여다볼 수 있는가”**를 정할 차례다. 비유하자면 추리 소설을 한 줄씩 읽으며 다음 단어를 맞히는 게임에서 아직 읽지 않은 뒷장(미래 토큰)을 미리 훔쳐보거나, 옆자리에 앉은 다른 사용자의 책 여백(`padding`이나 다른 요청의 페이지)을 섞어 읽지 못하게 가림판(`mask`)을 대는 일이다. 이 가림판 좌표가 한 칸만 밀려도 GPU 연산은 에러 없이 매끈한 숫자를 내놓고 텐서 모양도 딱 맞지만, 미래 정답이 새어 나가거나 남의 문서 정보가 섞이는 치명적인 **격리 결함**이 벌어진다.
+
+이 장은 먼저 어텐션의 4단계 공식인 `QK^T/√D → mask → stable softmax → PV`를 3×3짜리 작은 숫자로 손끝에서 끝까지 계산해 기준선을 세운다. 그다음 이 똑같은 수학 규칙이 전체 프롬프트 처리(`prefill`), 조각 처리(`chunked prefill`), 한 글자씩 이어 쓰기(`decode`), 그리고 메모리가 페이지 단위로 흩어진 `paged KV` 환경에서 어떻게 전혀 다른 모습의 정수 메타데이터(`indptr`, `block_table`, `last_page_len`)로 변신하는지 끝까지 추적한다.
 
 ## 13.1 작은 QK-softmax-PV를 끝까지 계산한다
 
-attention을 “중요한 token을 찾는다”라고만 설명하면 구현을 검사할 수 없다. 한 head의 query를 `Q[Sq,D]`, key를 `K[Sk,D]`, value를 `V[Sk,Dv]`라고 하자. raw score는 `R=QK^T`, scaled score는 `S=R/√D`, 허용하지 않는 좌표에 additive mask `M`을 더한 값은 `A=S+M`이다. 각 query row에서 `P=softmax(A)`를 계산하고 output은 `O=PV`다.
+어텐션을 “문맥에서 중요한 토큰을 찾아낸다”라고만 두루뭉술하게 기억하면 실제 커널 코드를 한 줄도 검산할 수 없다. 계산 순서는 아주 명쾌한 네 단계다. 한 헤드의 질문 행렬을 `Q[Sq,D]`, 색인 행렬을 `K[Sk,D]`, 내용물 행렬을 `V[Sk,Dv]`라고 하자.
+1. **유사도 점수 매기기(`R = QK^T`):** 각 질문 벡터와 각 색인 벡터를 내적해 얼마나 방향이 비슷한지 원시 점수표를 만든다.
+2. **눈금 진정시키기(`S = R/√D`):** 차원 수 `D`가 클수록 내적 합이 과도하게 커져 1등만 독식하는 현상을 막기 위해 `√D`로 나눈다.
+3. **금지 구역 가리기(`A = S + M`):** 볼 수 없는 미래 위치나 빈칸(`padding`) 자리에 `-∞`(마이너스 무한대)를 더해 지수 함수 통과 후 확률이 정확히 `0`이 되게 만든다.
+4. **비율대로 내용물 섞기(`P = softmax(A)`, `O = PV`):** 각 질문 줄(row)마다 점수들을 합이 `1`인 확률 가중치 `P`로 바꾼 뒤, 그 비율만큼 내용물 `V`를 섞어 최종 요약본 `O`를 뽑아낸다.
 
 작은 예제로 모든 단계를 밟자. head dimension `D=2`, query와 key 길이는 3이다.
 
@@ -64,7 +73,7 @@ scale과 softmax dtype을 구분한다. QK matmul accumulator dtype, scale multi
 
 GQA에서는 query head마다 대응하는 KV head를 정해야 한다. query heads 8, KV heads 2라면 보통 네 query head가 한 KV head를 공유한다. eager 구현은 K/V를 query head 수까지 논리적으로 repeat할 수 있고, fused backend는 mapping을 kernel 안에서 처리할 수 있다. 두 방식은 같은 output을 내야 하지만 물리 K/V read와 temporary는 다르다. 12장에서 만든 global/local head mapping을 이 장의 score head 축에 그대로 가져온다.
 
-query heads 0~3은 KV head 0, query heads 4~7은 KV head 1을 공유한다고 하자. query head `h_q`가 읽는 KV head는 `floor(h_q/4)`다. TP=2에서 rank 0이 query heads 0~3, rank 1이 4~7을 갖는다면 각 rank는 KV head 하나를 갖는다. TP=4에서 rank마다 query heads 두 개라면 KV head 0은 rank 0·1, KV head 1은 rank 2·3에 복제되어야 한다.
+query heads 0–3은 KV head 0, query heads 4–7은 KV head 1을 공유한다고 하자. query head `h_q`가 읽는 KV head는 `floor(h_q/4)`다. TP=2에서 rank 0이 query heads 0–3, rank 1이 4–7을 갖는다면 각 rank는 KV head 하나를 갖는다. TP=4에서 rank마다 query heads 두 개라면 KV head 0은 rank 0·1, KV head 1은 rank 2·3에 복제되어야 한다.
 
 eager `repeat_kv`는 K/V의 group 축을 expand한 뒤 query head 축으로 reshape할 수 있다. expand view는 storage를 복제하지 않을 수 있지만 reshape나 contiguous 요구가 copy를 만들 수 있다. fused kernel은 query head index에서 KV head index를 계산해 원본 K/V를 직접 읽을 수 있다. 결과 불변조건은 head별 raw score와 PV output이지, K tensor의 물리 head 수가 아니다.
 
@@ -115,7 +124,7 @@ prefix cache hit에서도 마지막 partial block capacity를 logical length로 
 
 두 요청을 길이 3과 1로 padding해 `[2,3]`으로 만들었다고 하자. 둘째 요청의 실제 token은 위치 0 하나이고 위치 1·2는 padding이다. causal triangle만 적용하면 query 2가 padding key 1·2 일부를 볼 수 있다. key padding mask가 필요하다. padding query row도 최종 output이나 loss에서 제거되어야 한다. embedding의 padding index와 attention mask는 별개라는 사실을 기억한다.
 
-packed prefill에서는 두 요청 token을 `[A0,A1,A2,B0]`처럼 한 축에 붙일 수 있다. causal predicate를 flattened index에 적용하면 B0가 A0~A2를 과거로 보고 읽는다. request boundary metadata가 필요하다. cumulative sequence lengths `cu_seqlens=[0,3,4]`라면 A는 `[0,3)`, B는 `[3,4)`다. 각 segment 안에서 local causal 관계를 적용하되 절대 model position은 요청별 position 규약을 따른다.
+packed prefill에서는 두 요청 token을 `[A0,A1,A2,B0]`처럼 한 축에 붙일 수 있다. causal predicate를 flattened index에 적용하면 B0가 A0–A2를 과거로 보고 읽는다. request boundary metadata가 필요하다. cumulative sequence lengths `cu_seqlens=[0,3,4]`라면 A는 `[0,3)`, B는 `[3,4)`다. 각 segment 안에서 local causal 관계를 적용하되 절대 model position은 요청별 position 규약을 따른다.
 
 Transformers의 causal mask construction은 [고정 revision `masking_utils.py:720-820`](https://github.com/huggingface/transformers/blob/550d7b3834670483a4df436541272c055dc364bf/src/transformers/masking_utils.py#L720-L820)에서 공통 mask argument와 callable을 따라간다.
 
@@ -127,9 +136,9 @@ Qwen3.5 text model은 layer 종류에 따라 mask mapping을 만든다. [Transfo
 
 ### 13.2.1 prefill·chunk·decode의 서로 다른 직사각형
 
-빈 cache에서 길이 4 prompt를 prefill하면 `Sq=Sk=4`이고 causal keep 행렬은 정사각 lower triangle이다. query 0은 key 0, query 1은 key 0·1, query 3은 key 0~3을 본다. 이 경우 local row index와 absolute position이 모두 0~3이라 그림이 단순하다.
+빈 cache에서 길이 4 prompt를 prefill하면 `Sq=Sk=4`이고 causal keep 행렬은 정사각 lower triangle이다. query 0은 key 0, query 1은 key 0·1, query 3은 key 0–3을 본다. 이 경우 local row index와 absolute position이 모두 0–3이라 그림이 단순하다.
 
-두 번째 chunk로 absolute positions 4·5를 처리한다고 하자. cache에는 positions 0~3의 K/V가 있고 current chunk가 positions 4·5의 K/V를 제공한다. `Sq=2`, `Sk=6`이다. keep matrix는 다음과 같다.
+두 번째 chunk로 absolute positions 4·5를 처리한다고 하자. cache에는 positions 0–3의 K/V가 있고 current chunk가 positions 4·5의 K/V를 제공한다. `Sq=2`, `Sk=6`이다. keep matrix는 다음과 같다.
 
 ```text
 absolute query 4: key 0 1 2 3 4 허용, key 5 금지
@@ -143,7 +152,7 @@ chunk local query index 0을 absolute position 0처럼 취급하면 첫 row가 k
 
 일반식으로 query local row `i`의 절대 위치가 `q_start+i`, key local column `j`의 절대 위치가 `k_start+j`라면 `k_start+j≤q_start+i`를 검사한다. contiguous cache에서 key start가 0일 수 있지만 sliding window에서는 왼쪽 과거가 제거되어 `k_start>0`일 수 있다. physical column 0을 position 0으로 보면 안 된다.
 
-decode에서 신규 query가 한 token이면 보통 `Sq=1`, `Sk=context_length`다. context positions 0~5 뒤 position 6을 decode한다면 한 row의 모든 key 0~6이 과거 또는 현재다. 미래 slot이 operand에 없으면 별도 causal triangle이 필요 없을 수 있다. 하지만 static cache가 capacity 128 전체를 K/V shape로 노출하면 positions 7~127의 미사용 slot을 막아야 한다.
+decode에서 신규 query가 한 token이면 보통 `Sq=1`, `Sk=context_length`다. context positions 0–5 뒤 position 6을 decode한다면 한 row의 모든 key 0–6이 과거 또는 현재다. 미래 slot이 operand에 없으면 별도 causal triangle이 필요 없을 수 있다. 하지만 static cache가 capacity 128 전체를 K/V shape로 노출하면 positions 7–127의 미사용 slot을 막아야 한다.
 
 그래서 decode에서 `is_causal=False`를 보았다고 즉시 future leak이라 결론 내리지 않는다. operand가 현재까지 K/V만 포함하면 미래 column이 없다. 반대로 static capacity나 speculative candidates가 포함되면 false가 위험하다. flag는 operand extent와 함께 판정한다.
 
@@ -151,9 +160,9 @@ decode에서 신규 query가 한 token이면 보통 `Sq=1`, `Sk=context_length`�
 
 `Sq=5`, `Sk=2`는 앞 query rows가 all-masked가 될 수 있다. API가 이 topology를 허용하는지, 허용한다면 output을 어떻게 정의하는지 확인한다. 일반 decode에서 드물어도 negative test는 alignment convention을 선명하게 드러낸다.
 
-FlashAttention 계열 API는 unequal sequence lengths에서 causal mask 정렬 규약을 명시한다. vLLM의 vendored interface는 [고정 revision `flash_attn_interface.py:187-283`](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/vllm_flash_attn/flash_attn_interface.py#L187-L283)에서 bottom-right alignment 예와 `block_table`, `seqused_k`, softmax scale을 설명한다. `Sq=2`, `Sk=5`에서 단순 upper-left triangle과 bottom-right causal alignment는 다르다.
+FlashAttention 계열 API는 unequal sequence lengths에서 causal mask 정렬 규약을 명시한다. vLLM의 vendored interface는 [고정 revision `flash_attn_interface.py:174-270`](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/vllm_flash_attn/flash_attn_interface.py#L174-L270)에서 bottom-right alignment 예와 `block_table`, `seqused_k`, softmax scale을 설명한다. `Sq=2`, `Sk=5`에서 단순 upper-left triangle과 bottom-right causal alignment는 다르다.
 
-bottom-right 정렬을 절대 좌표로 해석하면 query rows가 key sequence의 마지막 두 positions에 대응한다. query 0은 key 0~3, query 1은 key 0~4를 볼 수 있다. cached continuation에 자연스럽다. API version이 top-left 정렬을 쓴다고 가정하면 cached decode·chunk에서만 오답이 생기고 정사각 prefill test는 통과할 수 있다.
+bottom-right 정렬을 절대 좌표로 해석하면 query rows가 key sequence의 마지막 두 positions에 대응한다. query 0은 key 0–3, query 1은 key 0–4를 볼 수 있다. cached continuation에 자연스럽다. API version이 top-left 정렬을 쓴다고 가정하면 cached decode·chunk에서만 오답이 생기고 정사각 prefill test는 통과할 수 있다.
 
 ragged batch에서는 요청마다 `Sq`, `Sk`, offsets가 다르다. query 누적 시작 `qo_indptr=[0,2,3]`이면 첫 요청 query 두 개, 둘째 요청 query 한 개다. KV 누적 시작 `kv_indptr=[0,6,10]`이면 KV 길이는 각각 6과 4다. query request 1이 KV request 0 segment를 읽지 않도록 segment identity가 kernel plan에 들어간다.
 
@@ -167,7 +176,7 @@ speculative decoding에서는 continuation인데도 `Sq>1`일 수 있다. accept
 
 chunked prefill과 decode를 같은 flattened tensor에 섞을 수도 있다. 요청 A는 query positions 4·5, KV length 6이고 요청 B는 decode position 9 하나, KV length 10일 수 있다. global `Sq=3`만 보고 하나의 triangle을 만들 수 없다. request별 `q_start`, logical positions, KV length가 필요하다. continuous batching metadata가 attention correctness의 일부인 이유다.
 
-sliding window `W=4`에서 absolute query 5는 causal 과거 0~5 중 positions 2~5만 본다. current physical cache가 `[2,3,4,5]`라면 column 0의 absolute key position은 2다. query 5의 local keep row는 모두 true다. query 4가 같은 cache extent를 본다면 position 5는 미래여서 막아야 한다. 물리 cache window와 query time을 함께 본다.
+sliding window `W=4`에서 absolute query 5는 causal 과거 0–5 중 positions 2–5만 본다. current physical cache가 `[2,3,4,5]`라면 column 0의 absolute key position은 2다. query 5의 local keep row는 모두 true다. query 4가 같은 cache extent를 본다면 position 5는 미래여서 막아야 한다. 물리 cache window와 query time을 함께 본다.
 
 global/local hybrid attention에서는 layer별 predicate가 다르다. global layer는 전체 retained context를, local layer는 window 안을 본다. local layer output이 오래된 token 변화에 간접 영향을 받을 수는 있다. 이전 global layer가 그 정보를 residual에 이미 섞었기 때문이다. mask correctness test는 synthetic layer input을 직접 넣어 해당 layer의 direct attention만 격리한다.
 
@@ -177,7 +186,7 @@ prefill과 decode 동등성은 강한 invariant다. 같은 prompt를 한 번에 
 
 이제부터 page table, online softmax, launcher, coordinate ledger, ragged indptr와 배포 회귀표를 별개 workbook으로 만들지 않는다. 모두 13.1의 기대 확률을 보존하면서 `절대 query/key 위치 → request-local 길이 → page·slot → kernel row → PV 결과`를 한 장부에 기록한다. 이 장의 대표 사건은 **두 번째 chunk의 첫 query row가 이전 page의 마지막 유효 key 대신 다음 물리 slot을 읽는 wrong-row** 하나다. 뒤의 모든 수치 fixture와 source 좌표는 이 사건의 최초 divergence를 좁히거나 재발을 막는 자료로 합친다.
 
-교과서 행렬의 key column `j`는 연속 K tensor의 `j`번째 row처럼 보인다. paged KV에서는 요청의 논리 token `j`가 `block_table`을 통해 physical block과 slot으로 번역된다. block size가 4이고 요청의 block table이 `[7,2,9]`라면 logical positions 0~3은 physical block 7, 4~7은 block 2, 8~11은 block 9에 있다.
+교과서 행렬의 key column `j`는 연속 K tensor의 `j`번째 row처럼 보인다. paged KV에서는 요청의 논리 token `j`가 `block_table`을 통해 physical block과 slot으로 번역된다. 비유하자면 한 권의 노트 페이지들이 서랍장 여기저기에 4장짜리 클립 묶음(block)으로 흩어져 있어도, 목차 카드(`block_table`)에 적힌 순서대로 꺼내 읽으면 원래 페이지 순서가 완벽히 복원되는 원리다. block size가 4이고 요청의 block table이 `[7,2,9]`라면 logical positions 0–3은 physical block 7, 4–7은 block 2, 8–11은 block 9에 있다.
 
 논리 position `j`의 logical block은 `j//4`, offset은 `j%4`다. physical block은 `block_table[j//4]`다. attention score의 column 순서는 여전히 logical 0,1,2...여야 한다. physical block 번호 2,7,9 순으로 읽는 것이 아니다. kernel은 page를 gather하면서 논리 순서를 보존한다.
 
@@ -193,11 +202,11 @@ paged decode에서 query 한 row는 block table을 따라 여러 K/V tile을 읽
 - 고정 source의 batch prefill wrapper는 [FlashInfer v0.6.17 `prefill.py:650-850`](https://github.com/flashinfer-ai/flashinfer/blob/a0a6b019b9b27d49d209f85d028a1ae5a9b347d7/flashinfer/prefill.py#L650-L850), paged decode wrapper는 [`decode.py:530-760`](https://github.com/flashinfer-ai/flashinfer/blob/a0a6b019b9b27d49d209f85d028a1ae5a9b347d7/flashinfer/decode.py#L530-L760)에서 `indptr`, indices, last-page length, head counts, page layout, workspace와 plan/run 인자를 읽는다.
 - 고정 commit의 파일 배치를 확인하며 함수 이름보다 metadata 의미를 기록한다.
 
-- SGLang의 FlashInfer backend는 [고정 revision `flashinfer_backend.py:1-220`](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/layers/attention/flashinfer_backend.py#L1-L220)에서 wrapper와 workspace, metadata initialization을 찾고, [같은 파일 `:220-520`](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/layers/attention/flashinfer_backend.py#L220-L520)에서 forward/plan 분기를 잇는다.
+- SGLang의 FlashInfer backend는 [고정 revision `flashinfer_backend.py:1-257`](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/layers/attention/flashinfer_backend.py#L1-L257)에서 wrapper와 workspace, metadata initialization을 찾고, [같은 파일 `:258-652`](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/layers/attention/flashinfer_backend.py#L258-L652)에서 forward/plan 분기를 잇는다.
 - scheduler가 만든 request/token metadata가 backend의 `qo_indptr`, page indices, last-page lengths가 되는 생산 경로도 runner에서 거슬러 올라간다.
 
 - vLLM의 attention layer는 backend implementation을 위임한다.
-- [vLLM v0.27.1 `attention/layer.py:223-550`](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/model_executor/layers/attention/attention.py#L223-L550)에서 model이 넘기는 Q/K/V, scale, cache와 implementation 경계를 읽고, FlashAttention backend는 [`attention/backends/flash_attn.py:1-260`](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/v1/attention/backends/flash_attn.py#L1-L260)에서 metadata와 forward를 읽는다.
+- [vLLM v0.36.0 `attention/layer.py:248-610`](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/model_executor/layers/attention/attention.py#L248-L610)에서 model이 넘기는 Q/K/V, scale, cache와 implementation 경계를 읽고, FlashAttention backend는 [`attention/backends/flash_attn.py:526-720`](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/v1/attention/backends/flash_attn.py#L526-L720)에서 metadata와 forward를 읽는다.
 - revision에서 파일이 이동했다면 고정 tree의 실제 symbol로 좌표를 갱신해야 한다.
 
 paged metadata는 작은 int tensor라서 부차적이라고 보기 쉽다. 그러나 block index 하나가 잘못되면 다른 request의 page를 읽을 수 있고, context length 하나가 틀리면 stale slot을 확률 분모에 넣는다. value가 유한하면 NaN 없이 정보가 섞인다. page table·sequence length·slot mapping은 correctness와 격리의 핵심 입력이다.
@@ -224,7 +233,7 @@ gathered K/V부터 A 값이 보이면 allocator, table, cache commit owner다. g
 
 ## 13.4 online softmax가 수학을 보존하는 조건
 
-naive eager attention은 score `[Sq,Sk]`, masked score, probability를 HBM에 materialize할 수 있다. 긴 prefill에서는 이 행렬 크기가 sequence 길이의 제곱으로 증가한다. FlashAttention은 Q/K/V tile을 on-chip memory로 가져와 score tile을 계산하고 row별 running statistics를 갱신해 전체 score와 probability 행렬을 HBM에 쓰지 않는다.
+기본(`naive eager`) 어텐션은 점수표 `[Sq,Sk]`와 마스크된 점수표, 확률표를 모두 GPU 메인 메모리(`HBM`)에 통째로 펼쳐 적는다. 문제는 문맥 길이가 4배 길어지면 이 점수표 크기는 `4×4=16`배(제곱)로 폭발해 메모리 대역폭과 용량을 순식간에 잡아먹는다는 점이다. `FlashAttention`의 핵심 발상은 **거대한 전체 점수표를 `HBM`에 한 번도 쓰지 않는 것**이다. 대신 `Q·K·V`를 작은 조각(타일) 단위로 칩 내부 초고속 메모리(`SRAM`)에 불러와 계산하면서, 마치 전국 개표 방송에서 **지금까지의 최고 득표수(`running max`)와 환산 합계를 실시간으로 갈아치우듯(`online softmax`)** 타일마다 기존 합계의 기준점을 다시 맞춰(rescaling) 한 번에 최종 결과를 완성한다.
 
 online softmax 병합을 작은 예제로 보자. 한 query row의 scores가 두 tile `a=[1,2]`, `b=[3,0]`으로 나뉜다. 첫 tile max `m1=2`, exp sum `l1=e^-1+1≈1.3679`다. value weighted accumulator도 같은 shifted exponent로 만든다. 둘째 tile까지 global max는 `m2=3`이다. 이전 state는 `exp(m1-m2)=e^-1`을 곱해 새 기준으로 rescale한다. 새 sum은 `l=l1×e^-1 + e^(3-3)+e^(0-3)≈0.5032+1+0.0498=1.5530`이다.
 
@@ -272,13 +281,13 @@ Transformers attention adapter는 [고정 revision `integrations/sdpa_attention.
 Flash adapter는 [`integrations/flash_attention.py:1-240`](https://github.com/huggingface/transformers/blob/550d7b3834670483a4df436541272c055dc364bf/src/transformers/integrations/flash_attention.py#L1-L102)에서 unpadding, varlen, window와 callable selection을 읽는다. model source만 보고 backend layout을 추측하지 않는다.
 
 - vLLM walk는 model layer의 `Attention` construction에서 attention layer로, backend metadata와 implementation으로, vendored FlashAttention interface와 compiled extension으로 내려간다.
-- [`attention/layer.py`](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/model_executor/layers/attention/attention.py#L223-L550)는 scale, heads, cache config와 forward boundary를 소유한다.
-- [`attention/backends/flash_attn.py`](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/v1/attention/backends/flash_attn.py#L1-L300)는 prefill/decode metadata와 callable을 소유한다.
-- [`vllm_flash_attn/flash_attn_interface.py:187-417`](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/vllm_flash_attn/flash_attn_interface.py#L187-L417)는 varlen/paged arguments를 extension으로 넘긴다.
+- [`attention/layer.py`](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/model_executor/layers/attention/attention.py#L248-L610)는 scale, heads, cache config와 forward boundary를 소유한다.
+- [`attention/backends/flash_attn.py`](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/v1/attention/backends/flash_attn.py#L510-L734)는 prefill/decode metadata와 callable을 소유한다.
+- [`vllm_flash_attn/flash_attn_interface.py:187-506`](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/vllm_flash_attn/flash_attn_interface.py#L187-L506)는 varlen/paged arguments를 extension으로 넘긴다.
 
 - SGLang walk는 scheduler/runner가 만든 forward batch에서 attention backend metadata가 되는 길을 먼저 찾는다.
-- model의 attention call은 [`srt/layers/attention/base_attn_backend.py:1-180`](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/layers/attention/base_attn_backend.py#L1-L180)의 interface를 통과하고, FlashInfer implementation은 [`flashinfer_backend.py:1-520`](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/layers/attention/flashinfer_backend.py#L1-L520)에서 plan/run과 cache metadata를 잇는다.
-- backend registry는 [`attention_registry.py:1-180`](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/layers/attention/attention_registry.py#L1-L180)에서 요청 이름과 concrete class를 연결한다.
+- model의 attention call은 [`srt/layers/attention/base_attn_backend.py:196-375`](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/layers/attention/base_attn_backend.py#L196-L375)의 interface를 통과하고, FlashInfer implementation은 [`flashinfer_backend.py:1-652`](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/layers/attention/flashinfer_backend.py#L1-L652)에서 plan/run과 cache metadata를 잇는다.
+- backend registry는 [`attention_registry.py:143-312`](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/layers/attention/attention_registry.py#L143-L312)에서 요청 이름과 concrete class를 연결한다.
 
 - llama.cpp walk는 graph input mask와 KV cache mask writer부터 시작한다.
 - [`llama-graph.cpp:400-520`](https://github.com/ggml-org/llama.cpp/blob/bb4caa7540188872173c44d161602d9271386413/src/llama-graph.cpp#L400-L520)에서 causal flag와 input mask tensor가 graph에 들어가는 경계를 보고, [`llama-kv-cache.cpp:1537-1758`](https://github.com/ggml-org/llama.cpp/blob/bb4caa7540188872173c44d161602d9271386413/src/llama-kv-cache.cpp#L1537-L1758)에서 ubatch position, sequence identity, sliding window와 causal predicate가 mask data가 되는 코드를 읽는다.
@@ -355,7 +364,7 @@ backend마다 dense bool, additive float, indptr, compressed block predicate를 
 
 ## 13.7 단일 differential 장부와 14장 handoff
 
-이 장의 구현 관찰점은 Transformers v5.15.1 commit `550d7b3834670483a4df436541272c055dc364bf`, vLLM v0.27.1 commit `6e448d0ea9bf3d88d898b65449ca6dc2aec170ac`, SGLang v0.5.18 commit `71de97b264b04dcd514cf904003028aefe9775c8`, llama.cpp v0.2.0 commit `bb4caa7540188872173c44d161602d9271386413`에 고정했다. FlashAttention과 FlashInfer도 같은 방식으로 고정 source의 함수 계약을 읽었다. 아래 비교는 모델·서버·CUDA 실행 결과가 아니라 수식, source와 손계산을 연결한 정적 분석이다.
+이 장의 구현 관찰점은 Transformers v5.15.1 commit `550d7b3834670483a4df436541272c055dc364bf`, vLLM v0.36.0 commit `770a0d5eab903ce8c34f7fd24334cb190dabae94`, SGLang v1.0.1 commit `48602b700b00aab999a28a1925c8012bec4c604a`, llama.cpp v0.2.0 commit `bb4caa7540188872173c44d161602d9271386413`에 고정했다. FlashAttention과 FlashInfer도 같은 방식으로 고정 source의 함수 계약을 읽었다. 아래 비교는 모델·서버·CUDA 실행 결과가 아니라 수식, source와 손계산을 연결한 정적 분석이다.
 
 실행이 허용되는 후속 검증을 위해 workbook을 설계하되 이 장에서는 실행하지 않는다. fixture는 square prefill, unequal-length continuation, chunked prefill, single-token decode, padded batch, packed ragged batch, paged block boundary, sliding window boundary, GQA head sharing, all-masked invalid query를 포함한다.
 
@@ -405,7 +414,7 @@ backend 변경 기록은 option→requested backend→eligibility→actual calla
 
 ### 사건 기록 1: full prefill은 맞고 두 번째 chunk 첫 row만 틀린다
 
-하나의 장애를 시간순으로 끝까지 닫아 보자. 길이 10 prompt를 한 번에 처리하면 reference와 맞지만 chunks `[4,4,2]`로 처리하면 absolute position 4부터 logits가 달라진다. position 0~3까지는 양쪽 경로가 같다. 이 증상은 “FlashAttention 오차”보다 chunk boundary 좌표 가설을 먼저 세우게 한다.
+하나의 장애를 시간순으로 끝까지 닫아 보자. 길이 10 prompt를 한 번에 처리하면 reference와 맞지만 chunks `[4,4,2]`로 처리하면 absolute position 4부터 logits가 달라진다. position 0–3까지는 양쪽 경로가 같다. 이 증상은 “FlashAttention 오차”보다 chunk boundary 좌표 가설을 먼저 세우게 한다.
 
 재현 계약은 token IDs, model revision, dtype, attention backend, cache 빈 상태, chunk sizes를 고정한다. sampling 이전의 layer attention output을 비교한다. full과 chunked에서 layer 0 norm, Q/K/V projection, RoPE 적용 뒤 tensor의 position 4 row가 허용 오차 안에 같은지 본다. 여기까지 같다면 13·12장과 RoPE projection은 우선 기각된다.
 
@@ -413,7 +422,7 @@ position 4 query의 기대 절대 predicate는 keys 0,1,2,3,4 허용, 5 이후 �
 
 관찰 결과를 가정하지 않고 세 경쟁 가설을 준비한다. A는 query start가 0으로 들어가 local triangle `0`, `0..1`, `0..2`, `0..3`만 허용한다. B는 current chunk 전체를 과거로 취급해 모든 row가 `0..7`을 허용한다. C는 prefix cache commit length가 3으로 기록되어 logical key 3이 빠지고 current keys offsets도 한 칸 당겨진다.
 
-A는 semantic support bitset이 각 row에서 너무 짧아지는 것으로 드러난다. B는 첫 row에서 keys 5~7 probability가 nonzero인 것으로 드러난다. C는 block/table에서 gathered K rows의 absolute tags와 query offset이 동시에 밀린다. probability를 반환할 수 없는 fused path에서는 V를 basis 또는 digit-coded로 둔 작은 operator fixture와 LSE를 사용한다.
+A는 semantic support bitset이 각 row에서 너무 짧아지는 것으로 드러난다. B는 첫 row에서 keys 5–7 probability가 nonzero인 것으로 드러난다. C는 block/table에서 gathered K rows의 absolute tags와 query offset이 동시에 밀린다. probability를 반환할 수 없는 fused path에서는 V를 basis 또는 digit-coded로 둔 작은 operator fixture와 LSE를 사용한다.
 
 source branch는 metadata producer부터 소비자까지 잇는다. scheduler가 chunk token count와 already-computed count를 만든다. runner가 flattened query rows, cumulative query starts, sequence length와 block table을 만든다. backend plan이 이를 query/key indptr와 lengths로 바꾼다. launcher는 causal alignment와 offsets를 받는다. 어느 함수가 absolute start를 직접 넘기지 않는다면 unequal lengths와 bottom-right convention이 이를 암묵적으로 표현하는지 확인한다.
 
@@ -486,11 +495,11 @@ NaN은 finite ratio를 Q, K, raw score, masked score, row max, LSE, output 순�
 - source note의 핵심 좌표를 다시 묶는다.
 - Transformers eager는 [`modeling_qwen3_5.py:604-627`](https://github.com/huggingface/transformers/blob/550d7b3834670483a4df436541272c055dc364bf/src/transformers/models/qwen3_5/modeling_qwen3_5.py#L604-L627), mask preprocessing은 [`masking_utils.py:235-278`](https://github.com/huggingface/transformers/blob/550d7b3834670483a4df436541272c055dc364bf/src/transformers/masking_utils.py#L235-L278), SDPA adapter는 [`sdpa_attention.py:1-120`](https://github.com/huggingface/transformers/blob/550d7b3834670483a4df436541272c055dc364bf/src/transformers/integrations/sdpa_attention.py#L1-L120)이다.
 
-- vLLM의 상위 attention 경계는 [`attention/layer.py:223-550`](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/model_executor/layers/attention/attention.py#L223-L550)에서 읽는다.
-- backend 구현은 [`flash_attn.py:1-300`](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/v1/attention/backends/flash_attn.py#L1-L300)으로 이어진다.
-- bundled interface 경계는 [`flash_attn_interface.py:187-417`](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/vllm_flash_attn/flash_attn_interface.py#L187-L417)에서 확인한다.
+- vLLM의 상위 attention 경계는 [`attention/layer.py:248-610`](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/model_executor/layers/attention/attention.py#L248-L610)에서 읽는다.
+- backend 구현은 [`flash_attn.py:510-734`](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/v1/attention/backends/flash_attn.py#L510-L734)으로 이어진다.
+- bundled interface 경계는 [`flash_attn_interface.py:187-506`](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/vllm_flash_attn/flash_attn_interface.py#L187-L506)에서 확인한다.
 
-SGLang은 [`base_attn_backend.py`](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/layers/attention/base_attn_backend.py#L1-L180)와 [`flashinfer_backend.py`](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/layers/attention/flashinfer_backend.py#L1-L520)를 연결한다.
+SGLang은 [`base_attn_backend.py`](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/layers/attention/base_attn_backend.py#L196-L375)와 [`flashinfer_backend.py`](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/layers/attention/flashinfer_backend.py#L1-L652)를 연결한다.
 
 llama.cpp는 [`llama-graph.cpp:400-520`](https://github.com/ggml-org/llama.cpp/blob/bb4caa7540188872173c44d161602d9271386413/src/llama-graph.cpp#L400-L520), [`llama-kv-cache.cpp:1537-1758`](https://github.com/ggml-org/llama.cpp/blob/bb4caa7540188872173c44d161602d9271386413/src/llama-kv-cache.cpp#L1537-L1758), [`llama-graph.cpp:2520-2635`](https://github.com/ggml-org/llama.cpp/blob/bb4caa7540188872173c44d161602d9271386413/src/llama-graph.cpp#L2520-L2635)을 연결한다.
 
@@ -540,7 +549,7 @@ attention을 이해했다는 것은 삼각형 그림을 기억하는 것이 아�
 
 요청 A는 query 3, KV total 5, B는 query 1, KV 9, C는 query 2, KV 2라고 하자. packed query rows는 총 6이고 `qo_indptr=[0,3,4,6]`이다. request r의 packed query 범위는 `[qo_indptr[r],qo_indptr[r+1])`다. KV를 contiguous ragged로 저장한다면 `kv_indptr=[0,5,14,16]`이다.
 
-A의 local query row 0~2가 새 positions 2~4에 대응한다고 하자. causal support는 각각 key positions 0..2,0..3,0..4다. B의 packed row 3은 absolute query position 8이고 key 0..8을 본다. C의 rows 4~5는 positions 0,1이다. packed row index 4를 absolute position 4로 쓰면 C가 존재하지 않는 과거를 읽는다.
+A의 local query row 0–2가 새 positions 2–4에 대응한다고 하자. causal support는 각각 key positions 0..2,0..3,0..4다. B의 packed row 3은 absolute query position 8이고 key 0..8을 본다. C의 rows 4–5는 positions 0,1이다. packed row index 4를 absolute position 4로 쓰면 C가 존재하지 않는 과거를 읽는다.
 
 변환식은 `request = upper_bound(qo_indptr, packed_row)-1`, `local_q=packed_row-qo_indptr[request]`, `abs_q=query_start[request]+local_q`다. `query_start`는 보통 `kv_len - q_len`인 bottom-right causal alignment에서 유도될 수 있지만 chunk/prefix/window 정책에 따라 명시적 coordinate가 더 안전하다. source의 실제 convention을 확인한다.
 

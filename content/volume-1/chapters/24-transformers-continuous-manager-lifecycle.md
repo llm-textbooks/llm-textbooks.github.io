@@ -1,14 +1,15 @@
 # 24장. Transformers continuous batching을 서버처럼 해부하기
 
-Transformers 5.15.1에는 한 호출 안에서 생성 루프를 도는 `GenerationMixin.generate()`뿐 아니라 여러 요청을 background generation loop에서 함께 처리하는 continuous batching 구현도 있다. 둘을 “같은 generate의 빠른 모드”라고 합치면 안 된다. request queue, scheduler, paged cache, offload, CUDA Graph와 output router라는 새로운 owner가 생기기 때문이다.
+> **이 장의 킥** — 연속 배칭 매니저(`ContinuousBatchingManager`)는 `generate()`에 속도 옵션 하나를 더한 모드가 아니라, 장기 손님 명부(`RequestState`)와 매 스텝 새로 배정되는 임시 조리 좌석(`flat batch row`), 공용 사물함 열쇠(`paged block table`)를 완전히 분리해 운영하는 **내장 서빙 엔진**이다.
+>
+> - **왜 읽는가:** 중간 좌석 손님이 먼저 끝났을 때 자리를 당겨 앉히는 재조립(`batch rebuild`) 과정에서 토큰·캐시·샘플러·출력 경로가 엇갈리는 사고, 두 벌의 입출력 쟁반(`double buffering` IO pair A/B)을 교대로 돌릴 때 마지막 토큰을 흘리는 동기화 구멍, 그리고 `warmed_up=True`만 믿었다가 첫 실요청에서 CUDA Graph 캡처 지연이나 OOM을 맞는 함정을 피하기 위해 읽는다.
+> - **읽기 가이드:** **꼭 읽을 때** — `Transformers` 내장 연속 배칭의 내부 소유권(`RequestState`, `BlockManager`, `AsyncIOs`, `CUDA Graph`)을 코드 수준으로 해부하거나 23장 고전 `generate()` 래퍼에서 연속 배칭 구조로 이관할 때 · **건너뛰어도 될 때** — 프레임워크별 구현보다 정적 배칭에서 연속 배칭으로 넘어가는 보편 원리가 먼저 궁금하다면 26장으로 바로 가도 좋다.
 
-이 장의 고정 소스는 Hugging Face Transformers 5.15.1, commit `550d7b3834670483a4df436541272c055dc364bf`, Apache-2.0이다. 실험적·변경 가능성이 큰 surface는 해당 고정 revision의 사실로만 설명한다. 일반적인 production 안정성이나 이후 release의 API 호환성을 추론하지 않는다.
+Transformers `5.15.1`에는 함수 호출 한 번 안에서 생성 루프를 도는 `GenerationMixin.generate()`뿐 아니라, 백그라운드 생성 루프에서 수시로 들고 나는 여러 요청을 함께 처리하는 연속 배칭(`continuous batching`) 구현도 들어 있다. 이 둘을 "같은 `generate`의 빠른 모드"라고 뭉뚱그리면 큰 오해가 생긴다. 요청 대기열(`request queue`), 스케줄러(`scheduler`), 페이지 캐시(`paged cache`), CPU 오프로딩(`offload`), CUDA Graph, 출력 라우터(`output router`)라는 완전히 새로운 주인(`owner`)들이 등장하기 때문이다.
 
-23장에서 본 고전 `generate()`는 호출 하나가 이미 고정된 tensor batch, cache와 종료 loop를
-소유한다. 이 장의 manager는 그 loop를 빠르게 만든 옵션이 아니다. 오래 사는 background thread가
-서로 다른 시각에 들어오고 나가는 요청을 `RequestState`로 보존하고, 매 iteration에 실행 batch를
-다시 만들며, request보다 오래 사는 paged cache와 static IO buffer를 운영한다. 같은 model
-`forward`를 호출하더라도 ownership과 동시성 계약이 바뀐다.
+이 장의 고정 소스는 Hugging Face Transformers `5.15.1`, commit `550d7b3834670483a4df436541272c055dc364bf`(Apache-2.0)다. 실험적이거나 버전마다 변하기 쉬운 인터페이스는 오직 이 고정 리비전의 코드 사실로만 설명하며, 일반적인 상용 안정성이나 이후 릴리스의 호환성을 임의로 추론하지 않는다.
+
+23장에서 본 고전 `generate()`가 출발 전에 탑승객을 확정한 전세 버스라면, 이 장의 매니저는 손님이 수시로 들어오고 나가는 **회전 카운터 식당**에 가깝다. 오래 살아 움직이는 백그라운드 스레드가 서로 다른 시각에 도착한 손님들을 장기 명부(`RequestState`)에 기록해 두고, 매 스텝(`iteration`)마다 이번에 요리할 좌석표(`execution batch`)를 새로 짜며, 개별 요청보다 훨씬 오래 사는 공용 사물함(`paged cache`)과 고정 크기 조리 쟁반(`static IO buffer`)을 재사용한다. 안쪽에서 똑같은 모델 `forward`를 호출하더라도 누가 상태를 소유하고 언제 정리하는지에 대한 동시성 계약이 뿌리부터 달라진다.
 
 이 차이를 대표 요청 `R7`로 따라간다. `R7`은 11-token prompt, 최대 4개 새 token, streaming=true인 텍스트 요청이다. 처음에는 manager의 bounded input queue에 있고 cache block은 없다. processor가 이를 waiting domain으로 옮기고 scheduler가 선택하면 running request가 되어 prompt 일부 또는 전체가 static input buffer의 row를 점유한다. cache allocator가 물리 page를 붙이고 model step이 새 token을 계산한다. CPU update가 token을 `RequestState`에 commit한 뒤에야 streamer가 외부로 내보낸다. EOS 또는 length limit가 참이면 terminal output을 전달하고 scheduler와 cache allocator가 R7의 소유권을 제거한다.
 
@@ -376,7 +377,7 @@ paged 전환 자체가 CUDA Graph를 capture하는 것은 아니다. paged backe
 
 ## 24.7 async IO의 happens-before를 event 세 개로 읽는다
 
-`input_outputs.py:657-820`, `ContinuousBatchingAsyncIOs`는 두 host-device pair를 만든다. 각 pair의 host와 device static tensor는 CUDA Graph가 요구하는 주소 안정성을 유지하고, 두 벌을 번갈아 써 batch N의 compute·D2H와 batch N+1의 CPU 준비·H2D를 겹친다. 대가는 static device buffer와 graph set을 두 벌 보유하는 VRAM이다.
+비유하자면 비동기 입출력(`ContinuousBatchingAsyncIOs`)은 주방에서 **두 벌의 조리 쟁반(A와 B)을 번갈아 쓰는 2교대 방식(`double buffering`)**이다. 쟁반 A가 화구(GPU)에 들어가 조리(`compute`)되고 완성품이 카운터로 나오는(`D2H`) 동안, 조리대(CPU)에서는 놀지 않고 쟁반 B에 다음 판(`batch N+1`) 손님들의 재료를 미리 담아 화구 옆으로 옮겨 둔다(`H2D`). `input_outputs.py:657-820`의 `ContinuousBatchingAsyncIOs`가 바로 이 두 벌의 `host-device pair`를 만든다. 각 쟁반의 호스트·디바이스 고정 텐서는 CUDA Graph가 요구하는 메모리 주소 안정성을 그대로 유지하면서도 CPU 준비 시간과 GPU 계산 시간을 겹쳐 준다. 물론 그 대가로 고정 디바이스 버퍼와 그래프 세트를 두 벌씩 들고 있어야 하므로 VRAM 예약량이 늘어난다.
 
 ```text
 host pack N
@@ -990,13 +991,13 @@ source anchor는 manager admission/cancel, processor preparation/update, schedul
 
 **마지막 20분 failure drill**
 
-0~5분에는 A/B/C fixture에서 B middle completion을 강제한다. prepare descriptor의 old→new mapping과 모든 request-scoped field digest를 비교한다. token input, cache blocks, temperature/generator, output route 가운데 하나라도 다른 permutation이면 compute를 시작하기 전에 실패시킨다. assertion이 production fast path에 너무 비싸면 canary/debug mode에 둔다.
+0–5분에는 A/B/C fixture에서 B middle completion을 강제한다. prepare descriptor의 old→new mapping과 모든 request-scoped field digest를 비교한다. token input, cache blocks, temperature/generator, output route 가운데 하나라도 다른 permutation이면 compute를 시작하기 전에 실패시킨다. assertion이 production fast path에 너무 비싸면 canary/debug mode에 둔다.
 
-5~10분에는 A in-flight cancel과 block reuse 압박을 만든다. cancel terminal은 빠르게 나가도 block generation이 completion event 전 free list에 들어가지 않는지 본다. C가 capacity 때문에 잠시 waiting하는 것은 허용할 수 있지만 A late write가 C allocation과 같은 generation을 가져서는 안 된다. deferred free queue age와 count가 completion 뒤 0으로 수렴해야 한다.
+5–10분에는 A in-flight cancel과 block reuse 압박을 만든다. cancel terminal은 빠르게 나가도 block generation이 completion event 전 free list에 들어가지 않는지 본다. C가 capacity 때문에 잠시 waiting하는 것은 허용할 수 있지만 A late write가 C allocation과 같은 generation을 가져서는 안 된다. deferred free queue age와 count가 completion 뒤 0으로 수렴해야 한다.
 
-10~15분에는 C output consumer를 느리게 하고 B 정상 stream cadence를 본다. output router가 C queue put에 block되어 generation loop 전체를 세우면 request 격리가 깨진다. 설계가 의도적으로 global backpressure를 택했다면 capacity와 timeout, cancel 정책을 문서화한다. token correctness와 routing liveness를 별도 terminal로 본다.
+10–15분에는 C output consumer를 느리게 하고 B 정상 stream cadence를 본다. output router가 C queue put에 block되어 generation loop 전체를 세우면 request 격리가 깨진다. 설계가 의도적으로 global backpressure를 택했다면 capacity와 timeout, cancel 정책을 문서화한다. token correctness와 routing liveness를 별도 terminal로 본다.
 
-15~20분에는 EOS completion과 cancel race, manager shutdown을 겹친다. 허용된 하나의 finish reason과 terminal event, refcount 감소 한 번, output route close 한 번을 확인한다. stop/join 뒤 input/cancel queue의 late callback이 새 state를 만들지 않아야 한다. 이 drill은 평균 throughput benchmark가 보지 못하는 lifecycle edge를 짧게 재현한다.
+15–20분에는 EOS completion과 cancel race, manager shutdown을 겹친다. 허용된 하나의 finish reason과 terminal event, refcount 감소 한 번, output route close 한 번을 확인한다. stop/join 뒤 input/cancel queue의 late callback이 새 state를 만들지 않아야 한다. 이 drill은 평균 throughput benchmark가 보지 못하는 lifecycle edge를 짧게 재현한다.
 
 **배열과 표가 엉키지 않게 쓰는 법**
 

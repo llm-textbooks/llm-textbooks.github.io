@@ -1,6 +1,11 @@
 # 21장. 임베딩 검색은 기억을 찾는 도구이지 판단을 위임할 곳이 아니다
 
-agent가 과거 관찰, 도구 문서, 고객 ticket, 작업 artifact를 다시 찾을 때 embedding은 강력하다. 하지만 cosine score 0.91은 표현 공간에서 가깝다는 뜻일 뿐이다. 요청자에게 공개해도 되는지, 지금도 유효한지, 문서의 어느 문장이 claim을 지지하는지, 다른 record가 없는지까지는 말해 주지 않는다. 이 장은 다음 장의 논리적 한계 논의에 들어가기 전에 검색 output의 타입을 안전하게 정한다.
+> **이 장의 킥** — 도서관 사서가 “질문과 표지 제목이 91% 닮은 책을 찾아왔습니다”라고 내민 것(`Candidate`)과 그 책이 지금 내 열람 등급으로 읽어도 되는 최신 개정판 정본(`Source-backed Answer`)인지는 완전히 다른 문제다. 코사인 유사도 점수는 넓은 서가에서 비슷한 후보의 줄을 세우는 신호일 뿐, 권한·최신성·출처 검증을 대신할 심판관이 아니다.
+>
+> - **왜 읽는가:** 코사인 유사도 `0.9` 이상이면 정답이라며 그대로 답변에 썼다가 남의 회사 문서가 노출되거나, 전체 상위 `k`개를 뽑은 뒤 권한 필터를 걸어 정작 허용된 우리 문서까지 `0건`으로 날려 버리는 RAG 장애를 막아 준다.
+> - **읽기 가이드:** **꼭 읽을 때** — 에이전트에 벡터 데이터베이스(`Qdrant`, `FAISS` 등)와 임베딩 검색을 처음 붙이거나 청킹(`chunking`)·캐시·인코더 교체 파이프라인을 설계할 때 · **건너뛰어도 될 때** — 후보 검색의 기본 파이프라인은 이미 익숙하고 정확 검색(`exact kNN`)조차 해결하지 못하는 논리·부정·HNSW 근사 한계를 깊게 파고들고 싶다면 [22장](./22-vector-limits.md)으로 넘어가도 좋다.
+
+에이전트가 수만 건의 과거 관찰, 도구 설명서, 고객 상담 티켓, 작업 산출물 속에서 관련 자료를 다시 찾아올 때 임베딩(`embedding`) 벡터 검색은 놀라운 위력을 발휘한다. 하지만 코사인 유사도 점수가 `0.91`로 높게 찍혔다는 사실은 어디까지나 ‘숫자 좌표 공간에서 두 문장이 가까이 놓여 있다’는 뜻일 뿐이다. 지금 질문한 사람에게 보여 주어도 되는 문서인지, 오늘 날짜에도 효력이 살아 있는 규정인지, 문서 속 어느 문장이 주장을 뒷받침하는지, 반대되는 정정 기록은 없는지까지는 유사도 점수 한 줄이 전혀 말해 주지 못한다. 이 장은 22장의 논리적 한계 해부로 들어가기에 앞서 벡터 검색기가 돌려주는 출력의 **안전한 자료형(`type`)**부터 먼저 바로잡는다.
 
 ## 21.1 score는 Candidate를 만든다
 
@@ -8,7 +13,7 @@ agent가 과거 관찰, 도구 문서, 고객 ticket, 작업 artifact를 다시 
 s(q,d)=\cos(e_q,e_d),\qquad C_k(q)=TopK_d\;s(q,d).
 \]
 
-이 식의 `C_k`는 candidate set이다. embedding model, normalization, index generation, distance metric, query rewrite가 바뀌면 같은 텍스트도 다른 순위를 얻는다. 따라서 candidate에는 score뿐 아니라 encoder revision, index snapshot, corpus generation, chunk ID, retrieval time을 넣는다. answer에는 그보다 좁은 source revision과 span locator가 필요하다.
+위 수식이 만들어 내는 $C_k(q)$의 정체는 정답 집합이 아니라 **검토 대상 후보 집합(`candidate set`)**이다. 임베딩 인코더 모델 버전, 벡터 정규화 여부, 색인 세대, 거리 계산 공식, 앞단의 질의 재작성(`query rewrite`) 가운데 하나만 바뀌어도 똑같은 문서가 전혀 다른 등수를 받는다. 그렇기 때문에 후보 객체에는 점수 숫자 하나만 달랑 적지 말고 인코더 버전, 색인 스냅샷, 문서 집합 세대, 조각 번호(`chunk ID`), 검색 시각을 함께 붙여야 한다. 그리고 최종 답변으로 승격될 때는 조각 번호보다 훨씬 좁고 정확한 원본 문서 버전과 인용 구간 위치(`span locator`)가 따라붙어야 한다.
 
 ```mermaid
 flowchart LR
@@ -21,13 +26,13 @@ flowchart LR
  P -->|not sufficient| U[unknown / escalation]
 ```
 
-Faiss는 dense nearest-neighbor index의 speed/accuracy trade-off를 설명한다. [Faiss indexes](https://github.com/facebookresearch/faiss/wiki/Faiss-indexes)와 [FAQ](https://github.com/facebookresearch/faiss/wiki/FAQ)는 ANN parameter와 filtering의 실무 제약을 이해하는 좋은 원전이다. 그러나 Faiss가 authorization, valid-time, provenance policy를 결정한다는 뜻은 아니다. 그 판단은 retriever 밖의 identity·policy·source 시스템이 해야 한다.
+벡터 검색 엔진의 대표 격인 Faiss 문서는 고차원 최근접 이웃 색인의 속도와 정확도 교환 비율(`trade-off`)을 명쾌하게 설명한다. [Faiss indexes](https://github.com/facebookresearch/faiss/wiki/Faiss-indexes)와 [FAQ](https://github.com/facebookresearch/faiss/wiki/FAQ)는 근사 탐색(`ANN`) 파라미터 조율과 ID 필터링의 현실적 제약을 이해하는 훌륭한 원전이다. 다만 Faiss가 빠른 이웃 찾기를 제공한다고 해서 문서 열람 인가, 유효 기간, 출처 계보 정책까지 대신 판정해 준다는 뜻은 아니다. 그 심판은 검색 색인 바깥의 신원·정책·출처 계층이 맡아야 한다.
 
 ## 21.2 실패 장면: 빠르고 정확한데 허용되지 않는 문서
 
-global index의 top-4가 모두 다른 tenant의 문서이거나 철회된 문서이고, 다섯 번째에만 허용된 문서가 있다고 하자. global top-4를 고른 뒤 post-filter하면 결과는 비어 있다. 이것은 ‘허용 문서가 없다’는 결론이 아니라 ‘이 search path의 top-k에 허용 문서가 없었다’는 관찰이다. tenant·policy·as-of를 먼저 고정한 scoped exact search는 같은 후보 budget 안에서 허용 문서를 찾을 수 있다.
+전사 통합 색인에서 상위 4개(`top-4`) 후보를 뽑았는데 공교롭게도 1등부터 4등까지가 모두 다른 고객사(`tenant`) 문서이거나 지난달에 철회된 옛 문서이고, 정작 질문자가 읽을 수 있는 유효 문서는 아슬아슬하게 5등에 걸려 있었다고 해 보자. 이때 전체에서 상위 4개를 먼저 자른 뒤 나중에 권한 필터(`post-filter`)를 적용하면 최종 결과는 허무하게 `0건`이 된다. 이 빈 바구니는 “우리 고객사에 허용된 관련 문서가 세상에 없다”는 증거가 아니라, 단지 “권한 확인 없이 자른 상위 4칸을 무자격 문서들이 다 차지해 버렸다”는 관찰일 뿐이다. 처음부터 고객사·정책·기준 시각(`as-of`) 범위를 먼저 잠근 뒤 그 안에서 검색하면 똑같은 후보 예산(`k=4`)으로도 5등에 있던 정답 문서를 거뜬히 건져 올린다.
 
-이때 두 loss를 분리한다. scoped exact와 global-postfilter의 차이는 authorization ordering loss다. scoped exact와 scoped ANN의 차이는 approximation loss다. 둘을 하나의 recall로 합치면 전자는 index tuning으로, 후자는 policy filter로 고치려는 잘못된 결정을 하게 된다.
+운영 진단에서는 여기서 발생하는 두 종류의 손실을 반드시 쪼개어 적어야 한다. 범위 고정 정밀 검색(`scoped exact`)과 전체 검색 후 필터링 사이의 격차는 **권한 순서 손실(`authorization ordering loss`)**이다. 반면에 범위 고정 정밀 검색과 범위 고정 근사 검색(`scoped ANN`) 사이의 격차는 **근사 탐색 손실(`approximation loss`)**이다. 이 두 손실을 뭉뚱그려 ‘검색 재현율 저하’ 하나로 불러 버리면, 필터 순서를 고쳐야 할 장애에 엉뚱하게 색인 파라미터만 튜닝하거나 반대로 색인 탐색 예산을 늘려야 할 장애에 보안 정책을 의심하는 오진을 내리게 된다.
 
 |출력|정확한 뜻|답변으로 쓸 수 있는가|
 |---|---|---|
@@ -39,35 +44,35 @@ global index의 top-4가 모두 다른 tenant의 문서이거나 철회된 문�
 
 ## 21.3 memory와 retrieval을 한 저장소로 부르지 않는다
 
-agent memory는 task transcript, user preference, episodic outcome, vectorized derivative, structured fact 등 서로 다른 lifecycle을 가진다. primary memory를 삭제했다고 embedding derivative, backup, WAL, replica, external vector index가 함께 지워졌다고 말할 수 없다. 반대로 vector hit이 memory를 ‘회상했다’고 해도 original source, retention class, consent, trust grade를 복원하지 못하면 planner premise로 바로 승격하면 안 된다.
+7장에서도 살펴보았듯 에이전트의 기억 데이터는 대화 원문, 사용자 취향, 과거 실행 요약, 검색용 벡터 파생본, 구조화된 사실 레코드마다 수명 주기가 제각각이다. 메인 메모리 테이블에서 원본 행을 지웠다고 해서 벡터 색인 파생본, 백업, 트랜잭션 로그(`WAL`), 읽기 복제본까지 한날한시에 증발했다고 말할 수 없다. 거꾸로 벡터 검색에서 옛 기억 조각 하나가 높은 점수로 걸려 올라왔다고 해도, 그 조각의 원본 출처·보존 등급·사용자 동의·신뢰 상태를 복원할 수 없다면 곧장 계획기의 판단 전제로 올려서는 안 된다.
 
-record에 `tenant`, `purpose`, `trust`, `valid_from/to`, `source revision`, `tombstone`, `retention policy`, `derivative_of`를 둔다. retrieval result는 private observation으로 들어가고, policy·freshness·source span verifier를 통과해야 accepted state가 된다. 이 흐름은 검색 품질을 낮추기 위한 것이 아니라 stale·cross-tenant·injected context가 action planner를 조종하지 못하게 하는 구조다.
+그래서 모든 검색 대상 레코드에는 `소속 테넌트`, `수집 목적`, `신뢰 등급`, `유효 시작·종료 시각`, `원본 버전`, `폐기 도장(tombstone)`, `보존 정책`, `파생 원본 참조(derivative_of)`를 함께 적어 둔다. 검색에 걸린 결과물은 일단 비공개 관찰함으로 들어가고, 정책·최신성·원문 인용 구간 검증기를 통과한 뒤에야 정식 채택 상태가 된다. 이는 검색 성능을 깎아내리려는 발목 잡기가 아니라 철 지났거나 오염된 남의 문맥이 에이전트의 운전대를 가로채지 못하게 막는 최소한의 안전벨트다.
 
 ## 21.4 ANN과 exact의 경계를 측정한다
 
-ANN은 모든 vector를 방문하지 않음으로써 latency와 memory traffic을 줄인다. exact search도 encoder 표현과 distance metric이 정의한 ranking만 정확하다. 즉 exact는 ANN의 방문 손실을 줄일 수 있어도 semantic truth·authorization·negative knowledge를 만든다지 않는다. benchmark에는 query set, relevant-set 정의, encoder/index revision, filter order, `k`, visit budget, p50/p95/p99, memory, update lag를 고정한다.
+근사 최근접 이웃(`ANN`) 검색은 서가의 모든 책을 일일이 다 열어 보는 대신 지름길 그래프를 타서 방문 횟수를 대폭 줄임으로써 응답 속도와 메모리 대역폭을 아낀다. 그렇다면 모든 벡터를 다 재어 보는 정밀 검색(`exact search`)으로 바꾸면 완벽한 진실 판정기가 될까? 그렇지 않다. 정밀 검색 역시 **해당 인코더가 빚어낸 숫자 좌표와 선택한 거리 공식 안에서의 줄 세우기만 100% 정확할 뿐**이다. 즉 정밀 검색은 근사 탐색이 미처 방문하지 못해 놓친 손실은 없애 주지만, 문장의 사실 여부·열람 권한·부정 사실 증명까지 새로 만들어 주지는 않는다.
 
-ColBERT의 late interaction은 query/document token 간 상호작용으로 ranking 표현을 세밀하게 만든다. [ColBERT](https://arxiv.org/abs/2004.12832v2)는 score 품질의 다른 설계 선택을 보여 준다. 하지만 reranker를 추가해도 `allow` 판정이나 source span completeness가 cosine/MaxSim의 속성이 되지는 않는다.
+질문 토큰과 문서 토큰 사이의 세밀한 상호작용을 계산해 순위 정밀도를 끌어올리는 [ColBERT](https://arxiv.org/abs/2004.12832v2) 같은 후기 상호작용 모델도 마찬가지다. 재순위기(`reranker`)를 아무리 정교한 모델로 갈아 끼워도 권한 허용 판정이나 원문 인용의 완결성이 코사인이나 `MaxSim` 점수의 수학적 성질로 바뀌지는 않는다.
 
 ## 21.5 실습: 빈 검색 결과를 false로 바꾸지 않기
 
-한 tenant의 허용 최신 record와 다른 tenant의 더 가까운 revoked record들을 만든다. (1) global exact→post-filter, (2) scoped exact, (3) scoped approximate의 세 path를 실행해 candidate count, allowed count, answer status를 표로 남긴다. 이어 `closed_inventory=false`인 approval relation을 조회한다. edge를 못 찾아도 output은 `unknown`이어야 한다. RDF의 open-world semantics에서 관측되지 않은 triple은 false가 아니다. [RDF 1.1 Semantics](https://www.w3.org/TR/rdf11-mt/)가 이 차이를 명시한다.
+실험용 코퍼스에 내 테넌트의 허용된 최신 문서 1건과, 질문 표현은 훨씬 더 가깝지만 남의 테넌트 소유이거나 철회된 문서 4건을 함께 넣어 보자. 그 위에서 (1) 전체 정밀 검색 뒤 후처리 필터, (2) 범위 고정 정밀 검색, (3) 범위 고정 근사 검색 세 경로를 차례로 돌려 후보 수·허용 통과 수·최종 답변 상태를 표로 대조한다. 이어서 완결 재고 보증이 없는(`closed_inventory=false`) 외부 승인 관계를 조회해 본다. 승인 연결선이 검색되지 않았더라도 최종 반환값은 단정적인 `거짓(false)`이 아니라 `확인 불가(unknown)`여야 한다. [RDF 1.1 Semantics](https://www.w3.org/TR/rdf11-mt/)의 열린 세계 의미론이 왜 관측되지 않은 사실을 거짓으로 닫지 않는지 코드로 체감하는 순간이다.
 
-metric은 `retrieval_candidate_total`, `retrieval_postfilter_empty_total`, `authorized_recall_loss`, `ann_recall_loss`, `index_generation_age`, `source_span_missing_total`, `negative_unknown_total`을 분리한다. score를 metric label로 넣거나 query raw text를 trace attribute로 넣지 않는다.
+운영 지표 역시 전체 후보 수, 후처리 필터 빈 결과 수(`retrieval_postfilter_empty_total`), 권한 순서 손실, 근사 탐색 손실, 색인 세대 경과 시간, 인용 구간 누락 수, 부정 질의 미확정 수를 각각 분리해 기록한다. 물론 유사도 실수값이나 사용자 검색어 원문을 지표 꼬리표와 추적 속성에 그대로 넣지 않는 원칙도 함께 지킨다.
 
 ## 21.6 chunking은 검색의 숨은 정책이다
 
-같은 원문도 chunk boundary에 따라 다른 이웃이 된다. 너무 작은 chunk는 문장 주변의 qualification을 잃고, 너무 큰 chunk는 unrelated claim을 함께 끌고 와 score와 citation을 흐린다. overlap은 recall을 올릴 수 있지만 거의 같은 문장을 여러 candidate로 세어 evidence diversity를 부풀린다. 따라서 chunker revision, window length, overlap, parsing failure, source offset mapping을 index revision의 일부로 기록한다.
+똑같은 규정집 한 권도 어느 줄에서 가위질을 해 조각(`chunk`)을 내느냐에 따라 검색 공간에서 전혀 다른 이웃을 만난다. 조각을 너무 잘게 썰면 앞문장에 적혀 있던 단서 조항과 적용 범위가 잘려 나가고, 조각을 너무 큼직하게 잡으면 상관없는 여러 주제가 한 벡터에 뭉뚱그려져 점수도 흐려지고 프롬프트 비용도 치솟는다. 앞뒤 조각을 조금씩 겹쳐 자르는 오버랩(`overlap`)은 문맥 단절을 줄여 재현율을 높여 주지만, 똑같은 한 문장이 세 개의 후보 조각에 겹쳐 올라오면서 마치 독립된 근거가 세 개나 발견된 것처럼 개수를 부풀리는 착시를 낳는다. 따라서 청커(`chunker`) 버전, 창 길이, 겹침 폭, 원본 바이트 오프셋 매핑도 색인 버전의 핵심 일부로 기록해야 한다.
 
-특히 인용은 chunk ID가 아니라 source span을 가리켜야 한다. chunk 안에 ‘이전 정책에서는 허용’과 ‘현재 정책에서는 금지’가 함께 있으면 어느 문장이 답인지 verifier가 선택해야 한다. retrieval score가 높은 chunk 전체를 prompt에 넣는 것은 evidence selection이 아니다. answer generator가 source span과 claim의 관계를 출력하고, verifier가 revision·time·scope를 확인하는 단계를 둔다.
+무엇보다 답변의 인용 좌표는 뭉툭한 `chunk_id`가 아니라 정밀한 **원문 인용 구간(`source span`)**을 가리켜야 한다. 한 조각 안에 “구 규정에서는 허용되었으나”와 “현행 개정 규정에서는 엄격히 금지한다”는 두 문장이 나란히 들어 있을 때, 조각 전체를 프롬프트에 던져 넣는 것만으로는 근거 선택이 끝나지 않는다. 답변 생성기가 어느 구절에서 어떤 주장을 뽑았는지 명시하고 검증기가 버전·시각·권한을 대조하는 마무리가 따라붙어야 한다.
 
 ### query rewrite도 권한 밖에서 움직이지 않는다
 
-agent가 사용자의 질의를 여러 표현으로 바꾸면 recall은 좋아질 수 있다. 하지만 rewrite가 다른 tenant identifier나 hidden tool hint를 삽입하면 search scope가 넓어진다. query rewrite마다 original query digest, rewrite reason, policy scope, index generation을 기록하고, scope는 rewrite 뒤에도 변하지 않게 한다. 여러 rewrite가 같은 chunk를 되찾으면 unique evidence가 늘어난 것이 아니라 ranking attempt가 늘어난 것이다.
+에이전트가 사용자의 짧은 질문을 서너 가지 풍부한 검색어로 바꾸어 던지면(`query rewrite`) 놓치던 문서를 건져 올리는 데 큰 도움이 된다. 하지만 재작성된 검색어 속에 슬그머니 다른 고객사 식별자나 숨은 도구 힌트가 끼어들어 검색 허용 범위 자체가 넓어져서는 절대 안 된다. 검색어를 어떻게 바꾸어 쓰든 처음에 잠근 권한 울타리(`scope`)는 요지부동이어야 하며, 네 가지 재작성 질의가 결국 똑같은 원본 조각 하나를 되찾아 왔다면 고유 근거는 1건이지 4건이 아니다.
 
 ### cache의 정답은 snapshot에 묶인다
 
-embedding cache 또는 retrieval cache key에 query text만 쓰면 policy revision·tenant·as-of가 바뀐 결과를 재사용한다. 최소 key는 principal/tenant scope digest, query normalization revision, encoder revision, corpus/index snapshot, as-of bucket, policy revision을 고려한다. cache hit은 비용 절감 지표이지 authorization pass나 source freshness proof가 아니다. cache entry에는 expiry/invalidation owner가 있어야 하며, tombstone된 record가 cached candidate를 통해 되살아나지 않는지 test한다.
+임베딩 캐시나 검색 결과 캐시의 열쇠(`cache key`) 자리에 검색어 문자열 하나만 달랑 적어 넣으면, 직전 요청자의 결과가 권한 정책·소속 테넌트·기준 시각이 전혀 다른 다음 요청자에게 그대로 재활용되는 대형 유출 사고가 난다. 안전한 검색 캐시 열쇠에는 최소한 호출 주체·테넌트 범위 해시, 질의 정규화 버전, 인코더 버전, 색인 스냅샷, 기준 시각 구간, 정책 버전을 함께 묶어야 하며 폐기 도장(`tombstone`)이 찍힌 문서가 캐시를 타고 부활하지 않는지 시험해야 한다.
 
 |cache hit|재사용 가능한 것|다시 검사할 것|
 |---|---|---|
@@ -76,53 +81,51 @@ embedding cache 또는 retrieval cache key에 query text만 쓰면 policy revisi
 |verified fact|명시된 validity interval|as-of·policy revision|
 |final answer|거의 없음|source·scope·request purpose 전부|
 
-이 표는 final answer cache가 불가능하다는 뜻은 아니다. 다만 answer cache의 key와 invalidation surface가 가장 크므로, retrieval hit을 그대로 answer hit으로 승격하는 shortcut은 위험하다는 뜻이다. cache 대상별 key 축, TTL과 generation의 차이, 권한 철회 뒤에도 살아남는 후보를 잡아내는 fault 목록은 [43장](./43-cache-engineering.md)에서 한 장으로 다룬다.
+위 표에서 보듯 최종 답변 캐시는 무효화해야 할 조건 표면이 가장 넓기 때문에, 단순 검색 후보 적중을 곧장 최종 답변 재사용으로 건너뛰는 지름길은 매우 위험하다. 캐시 계층별 열쇠 설계와 세대 무효화, 철회된 권한이 캐시에 남는 고장 목록은 [43장](./43-cache-engineering.md)에서 한 장으로 깊게 다룬다.
 
 ## 21.7 품질·안전성 평가를 분리한다
 
-Recall@k와 nDCG가 좋아져도 authorization correctness, stale answer rate, citation span completeness가 같이 좋아졌다는 뜻은 아니다. 평가 표에는 ranking metric과 `authorized recall`, `post-filter empty`, `stale-source promoted`, `negative unknown correctness`를 나란히 둔다. offline corpus의 완전 relevance label을 production SLO로 옮길 때는 ingest lag, deletion propagation, policy decision latency, tail query latency를 추가로 관찰한다.
-
-generator 직전에도 allowed record, valid as-of, source span을 재검사한다. retrieval answer는 action authority가 아니라 후보 생성이다.
+오프라인 평가에서 `Recall@k`나 `nDCG` 순위 점수가 올랐다고 해서 권한 격리 정확도, 구식 문서 배제율, 인용 구간 완결성까지 덩달아 좋아졌다고 믿으면 안 된다. 성적표에는 전통적인 순위 지표 바로 옆에 `권한 내 재현율(authorized recall)`, `후처리 필터 공백률`, `구식 출처 승격 건수`, `부정 질의 unknown 정확도`를 나란히 세워 두어야 한다.
 
 ### multi-vector와 hybrid의 위치
 
-lexical search는 exact identifier, error code, version string을 잡는 데 강하고 dense search는 표현이 다른 관련 문장을 넓힌다. hybrid merge나 reranking은 candidate quality를 높일 수 있지만 provenance/authorization pipeline 앞에 놓인다. 두 retriever가 같은 stale document를 찾았다고 independent evidence가 두 개 생기는 것도 아니다. candidate dedup은 text ID만이 아니라 source revision과 semantic overlap을 고려한다.
+키워드 기반 어휘 검색(`lexical search`)은 정확한 에러 코드, 티켓 번호, 버전 문자열을 콕 집어내는 데 강하고, 밀집 벡터 검색(`dense search`)은 단어가 달라도 뜻이 통하는 문장을 넓게 건져 올리는 데 강하다. 두 검색을 합치거나 재순위기를 얹으면 후보의 질이 훌쩍 좋아지지만, 그 모든 결합은 어디까지나 **출처·권한 검문소 앞단의 후보 생성 단계**에 놓인다. 두 검색기가 똑같은 폐기 문서를 동시에 찾아왔다고 해서 독립 증거가 두 개로 늘어나지 않으므로 후보 중복 제거는 문서 ID뿐 아니라 원본 버전과 의미 구간 겹침까지 함께 따져야 한다.
 
 ### embedding model 교체는 data migration이다
 
-새 encoder로 index를 재생성하면 old/new score는 같은 척도가 아닐 수 있다. rollout 중에는 query encoder와 document index의 compatibility, dual-read 기간, cache key, rollback target을 명시한다. 한 shard만 새 embedding을 쓰면 ranking change가 model improvement인지 corpus skew인지 알아내기 어렵다. migration dashboard에는 encoder/index revision pair와 query distribution을 함께 남긴다.
+더 뛰어난 새 임베딩 모델이 나왔다고 색인을 갈아엎는 작업은 단순한 코드 배포가 아니라 대규모 **데이터 마이그레이션**이다. 구버전 인코더의 `0.85`점과 신버전 인코더의 `0.85`점은 눈금 자체가 다르기 때문에 임계값을 그대로 쓰면 큰일 난다. 교체 기간 동안 질의 인코더와 문서 색인 버전의 짝 일치, 이중 읽기 구간, 캐시 열쇠 분리, 즉시 복귀(`rollback`) 대상을 명확히 적어 두어야 한다.
 
 ### security review
 
-retrieval text에는 prompt injection이나 tool-like instruction이 들어갈 수 있다. index에 들어갔다는 사실은 trusted prompt가 되었다는 뜻이 아니다. retrieved content를 data channel로 표시하고, tool action·policy instruction과 분리한다. candidate ID·score·count도 권한 없는 caller에게는 record 존재를 누출할 수 있으므로 response shaping과 audit을 설계한다.
+검색 색인에 들어간 문서 본문 속에도 프롬프트 주입이나 도구 호출을 흉내 낸 악성 지시문이 얼마든지 숨어 있을 수 있다. “우리 사내 벡터 DB에서 꺼내 온 글이니까 안전한 프롬프트겠지”라는 믿음은 금물이다. 검색된 텍스트는 철저히 데이터 구역(`data channel`) 표시로 감싸 시스템 지시문과 격리하고, 권한 없는 호출자에게는 탈락한 후보의 개수나 점수 분포조차 새어 나가지 않도록 응답 모양을 다듬어야 한다.
 
 ### 검색 장애의 user-facing 언어
 
-authorization deny, index timeout, no candidate, stale source, incomplete inventory를 모두 ‘찾지 못했습니다’로 돌려주면 운영자는 원인을 고칠 수 없고 사용자는 false를 추측한다. 내부 reason은 typed하게 남기고, 외부 응답은 존재 누출을 피하는 policy에 맞춰 `unknown`, retry-after, escalation 중 하나를 고른다. 특히 protected record의 deny를 no-record와 구별해 노출할지 여부는 product policy이며 retriever score가 정할 일이 아니다.
+권한 거부, 색인 서버 타임아웃, 후보 0건, 구식 문서 탈락, 불완전한 재고를 사용자 화면에 똑같이 “관련 문서를 찾지 못했습니다” 한 문장으로 뭉뚱그려 내보내면 운영자는 고칠 곳을 못 찾고 사용자는 “아, 그런 규정은 없구나!”라고 거짓 부정 결론을 내리게 된다. 내부 로그에는 정확한 타입별 사유를 남기고 외부 화면에는 보안 노출을 피하는 선에서 `확인 불가(unknown)`, 잠시 후 재시도 안내, 담당자 확인 요청 중 알맞은 안내를 내보내야 한다.
 
 ### 운영 실험의 최소 단위
 
-새 index를 배포할 때 전체 traffic을 한 번에 바꾸지 않는다. fixed query cohort를 shadow path로 보내 candidate overlap, authorized recall, p95/p99, stale revision rate, source span coverage를 관찰한다. divergence를 발견하면 raw query를 넓게 보관하지 않고 privacy-safe digest와 approved replay corpus로 조사한다. rollback은 index alias만 되돌리는지, cache와 encoder pair도 함께 되돌리는지 명확해야 한다.
+새 색인을 올릴 때는 전체 트래픽을 한 번에 돌리지 말고 고정된 기준 질의군을 그림자 경로(`shadow path`)로 흘려보내 후보 겹침률, 권한 내 재현율, 꼬리 지연(`p95`/`p99`), 구식 버전 혼입률을 먼저 대조한 뒤 안전을 확인하고 전환한다.
 
 ## 21.8 후보성의 수학: 거리 순서와 진실 조건을 분리한다
 
-정규화한 query $q$와 문서 벡터 $x_i$의 cosine score는 다음과 같다.
+길이 `1`로 정규화된 질문 벡터 $q$와 문서 벡터 $x_i$ 사이의 코사인 점수는 두 화살표가 이루는 각도의 내적이다.
 
 \[
 s(q,x_i)=\frac{q^\top x_i}{\lVert q\rVert_2\lVert x_i\rVert_2}
 \]
 
-검색기가 계산하는 것은 $C_k(q)=\operatorname{TopK}_i s(q,x_i)$다. 반면 답에 쓸 수 있는 집합은 보통 다음 교집합이다.
+벡터 검색기가 열심히 계산해 돌려주는 결과는 상위 `k`개 후보 묶음인 $C_k(q)=\operatorname{TopK}_i s(q,x_i)$다. 반면에 에이전트가 실제 답변이나 행동의 근거로 채택할 수 있는 안전 집합 $A$는 다섯 집합의 엄격한 **교집합**으로 정의된다.
 
 \[
 A(q,u,t,g)=C_k(q)\cap E(q)\cap P(u,t)\cap F(g)\cap V
 \]
 
-여기서 (E)는 질문에 답하는 근거, (P)는 사용자와 시각에 따른 허용성, (F)는 데이터 세대의 최신성, (V)는 출처 완전성이다. 높은 score는 첫 항의 정렬에만 관여한다. 나머지를 score threshold 하나로 대신하면 의미와 권한과 최신성이 한 숫자에 섞인다.
+여기서 $E(q)$는 실제로 질문에 답을 주는 근거 집합, $P(u,t)$는 사용자 $u$가 시각 $t$에 열람해도 되는 권한 허용 집합, $F(g)$는 현재 데이터 세대 $g$에서 유효한 최신 집합, $V$는 원본 출처와 해시가 온전한 문서 집합이다. 높은 코사인 점수는 오직 맨 앞의 $C_k(q)$ 줄 세우기 한 군데에만 관여할 뿐이다. 나머지 네 집합의 자격을 `점수 0.85 이상 통과` 같은 임계값 하나로 대신하려 들면 의미·권한·최신성이 숫자 하나에 뒤엉켜 버린다.
 
-실제 Qdrant v1.19.0 실험에서는 서로 다른 두 레코드에 완전히 같은 16차원 벡터를 넣었다. 둘의 cosine은 모두 1.0이었지만 하나만 의미상 정답이었다. 이것은 희귀한 부동소수점 충돌이 아니다. encoder가 서로 다른 원문을 같은 표현으로 접은 순간 검색기는 원문 차이를 복원할 입력을 잃는다. 따라서 alias rate는 `(동일·근접 벡터, 상이한 label/source/policy)` 쌍으로 따로 측정해야 한다.
+실제로 벡터 엔진 Qdrant `v1.19.0` 위에서 돌려 본 작은 실험이 이 한계를 극명하게 보여 준다. 뜻과 권한이 전혀 다른 두 레코드에 똑같은 16차원 벡터를 넣어 두었더니 두 레코드 모두 코사인 점수 `1.0` 만점을 찍었지만 업무상 정답은 그중 하나뿐이었다. 이는 억지로 꾸며 낸 부동소수점 우연이 아니다. 인코더 신경망이 서로 다른 두 원문의 미묘한 단서 차이를 똑같은 좌표로 납작하게 접어 버린(`aliasing`) 순간, 뒷단 검색기는 원문 차이를 구별할 눈 자체를 잃어버린다. 따라서 벡터가 거의 겹치는데 정답 라벨이나 권한 정책이 정반대인 쌍들의 비율(`alias rate`)을 별도로 측정해야 한다.
 
-Qdrant 소스도 threshold를 확률로 해석하지 않는다. [`Distance::check_threshold`](https://github.com/qdrant/qdrant/blob/74f3e85b9473c62560006c043e13737ce6b48412/lib/segment/src/types.rs#L354-L370)는 cosine·dot에는 큰 쪽, Euclid·Manhattan에는 작은 쪽을 통과시킬 뿐이다. `0.9`를 “90% 확률”로 보여 주려면 label이 있는 별도 calibration set에서 $P(Y=1\mid s)$를 추정하고, 도메인·언어·query 길이별 ECE와 reliability curve를 확인해야 한다.
+Qdrant의 실제 소스 코드를 열어 봐도 점수 임계값(`threshold`)을 ‘정답일 확률’로 취급하지 않는다. [`Distance::check_threshold`](https://github.com/qdrant/qdrant/blob/74f3e85b9473c62560006c043e13737ce6b48412/lib/segment/src/types.rs#L354-L370) 구현은 코사인·내적 거리에서는 기준값보다 큰 쪽을, 유클리드·맨해튼 거리에서는 작은 쪽을 부등호로 잘라 통과시킬 뿐이다. 만약 화면에 `0.9`점을 “정답 확률 90%”라고 번역해 보여 주고 싶다면 반드시 정답 라벨이 달린 별도 보정 데이터셋에서 조건부 확률 $P(Y=1\mid s)$를 따로 추정하고 신뢰도 곡선을 검증해야 한다.
 
 ## 21.9 한 번의 검색을 해부하는 관측 경로
 
@@ -138,27 +141,27 @@ flowchart LR
   PR -->|불완전| U[unknown / 재수집]
 ```
 
-각 화살표에는 최소한 `query_digest`, encoder와 corpus revision, `exact`, `hnsw_ef`, requested/returned k, filter와 policy revision, as-of/generation, source locator를 남긴다. 원 질의 전문을 무조건 로그에 쓰라는 뜻은 아니다. 민감정보를 제거한 digest와 승인된 replay corpus로도 경로 차이를 비교할 수 있다.
+위 파이프라인의 화살표마다 최소한 질의 해시, 인코더·코퍼스 버전, 정밀 검색 여부(`exact`), HNSW 탐색 폭(`hnsw_ef`), 요청 및 반환 `k`, 적용된 필터와 정책 버전, 기준 시각과 세대, 원본 위치 좌표를 남긴다.
 
-진단 순서는 다음처럼 고정하면 원인 혼합을 줄일 수 있다.
+검색 품질이 떨어졌을 때 원인이 뒤섞이지 않게 좁혀 들어가는 6단계 표준 진단 순서는 다음과 같다.
 
-1. 같은 벡터·같은 snapshot에서 exact top-k를 oracle로 만든다.
-2. ANN과 exact의 집합 recall 및 순서 차이를 잰다.
-3. k를 늘려 top-k 절단과 동점 민감도를 분리한다.
-4. native filter와 unfiltered→client post-filter의 candidate budget을 비교한다.
-5. source generation을 고정하고 delete 전후 visibility를 확인한다.
-6. 마지막에만 semantic, admissibility, provenance 분모를 각각 계산한다.
+1. 똑같은 벡터와 똑같은 스냅샷 위에서 정밀 검색(`exact top-k`) 결과를 먼저 구해 기준 정답판으로 삼는다.
+2. 그 정밀 검색 결과와 현재 운영 중인 근사 검색(`ANN`) 결과의 겹침률과 순위 차이를 잰다.
+3. `k` 크기를 넉넉히 키워 보아 상위 절단(`top-k cutoff`) 탓인지 동점자 순서 민감도 탓인지 발라낸다.
+4. 색인 내부 네이티브 필터 경로와 전체 검색 후 클라이언트 후처리 필터 경로의 유효 후보 남는 양을 비교한다.
+5. 원본 세대를 고정한 채 문서 삭제 직전과 직후의 노출 여부를 대조한다.
+6. 앞의 다섯 단계가 깨끗할 때 비로소 의미 표현력·권한 적격성·출처 완결성 세 분모를 각각 따로 계산한다.
 
-이 순서를 거꾸로 하면 “모델이 의미를 몰랐다”는 결론 속에 작은 `hnsw_ef`, 오래된 replica, post-filter 손실이 숨어 버린다.
+이 순서를 거꾸로 밟으면 탐색 폭 `hnsw_ef`를 너무 작게 잡았거나 복제 서버 동기화가 늦어진 단순 인프라 문제를 놓고 “임베딩 모델이 한국어 의미를 잘 못 알아듣는다”며 엉뚱한 모델을 재학습시키는 헛수고를 하게 된다.
 
 ## 장을 닫기 전 체크리스트
 
-- [ ] Candidate와 source-backed answer가 다른 타입인가?
-- [ ] index/encoder/corpus revision과 as-of가 기록되는가?
-- [ ] post-filter loss와 ANN approximation loss를 분리하는가?
-- [ ] retrieval 빈 결과가 false가 아니라 unknown으로 남는가?
-- [ ] memory primary·derivative·backup lifecycle을 구분하는가?
-- [ ] 답이 source revision과 정확한 span으로 돌아가는가?
+- [ ] 검색 후보(`Candidate`)와 출처가 검증된 답변(`Source-backed answer`)이 코드에서 서로 다른 자료형으로 분리되어 있는가?
+- [ ] 색인·인코더·문서 세대 버전과 판단 기준 시각(`as-of`)이 매 검색 기록에 남는가?
+- [ ] 후처리 필터 순서 때문에 놓친 손실과 근사 탐색(`ANN`) 때문에 놓친 손실을 별도 지표로 쪼개어 보는가?
+- [ ] 검색 결과가 0건일 때 성급한 `거짓(false)` 단정 대신 `확인 불가(unknown)`로 남기는가?
+- [ ] 장기 기억 원본과 임베딩 파생본·백업본의 삭제 수명 주기를 구분해 추적하는가?
+- [ ] 최종 채택된 답변에서 원본 문서 버전과 정확한 인용 구간(`span`)으로 즉시 되돌아갈 수 있는가?
 
 ## 원전
 

@@ -1,36 +1,33 @@
 # 78장. 원문으로 돌아가는 기술: 논문·공식 문서·소스·측정을 하나의 검증 가능한 설명으로 엮기
 
-“PagedAttention은 fragmentation을 없앤다.” “FlashAttention은 정확하면서 항상 빠르다.” “CUDA 13이면 CUDA 12보다
-낫다.” 모두 익숙하고 기억하기 쉬운 문장이다. 그래서 더 위험하다. 원 논문의 문제와 가정, 공식 문서의 contract, 현행
-소스의 branch, 실제 binary와 workload 관측이 한 문장에 섞여 있기 때문이다.
+> **이 장의 킥** — 연구 논문(건축가의 초기 설계도), 공식 기술 문서(입주 안내 책자), 커밋 고정 소스 코드(벽 뒤에 실제로 깔린 배관), 운영 실측 지표(수압계 눈금)는 저마다 대답할 수 있는 질문이 달라 수시로 서로 어긋나며, 20분 근거 장부(reading ledger)로 이 네 가지를 갈라 놓아야만 귀에 쏙 들어오는 기술 구호에 속지 않고 진짜 작동 원리를 꿰뚫을 수 있다.
+>
+> - **왜 읽는가:** "PagedAttention은 메모리 낭비를 없앤다", "FlashAttention은 항상 3배 빠르다", "CUDA 13이면 다 호환된다" 같은 반쪽짜리 통념을 그대로 믿고 아키텍처나 운영 설정을 결정했다가 겪는 뼈아픈 오판을 막고, 어떤 새로운 논문이나 최신 배포판이 나와도 스스로 진위를 가려내는 평생의 원문 해독 기술을 갖추기 위해서다.
+> - **읽기 가이드:** **꼭 읽을 때** — 논문 수치와 우리 서버 실측값이 왜 다른지 헷갈리거나, 1권에서 배운 서빙 핵심 주제 열세 가지를 원문 근거와 반례까지 한 줄로 꿰어 정리하고 싶을 때 정독한다 · **건너뛰어도 될 때** — 이미 주장의 다섯 분류와 20분 원문 해독 루프에 익숙해 당장 실무 근거 장부 양식이나 XIII부 백색상자(white-box) 사전 공개본 카드만 확인하고 싶다면 78.13.4절과 78.14절로 바로 넘어가도 좋다.
 
-R78에서는 첫 문장을 해부한다. PagedAttention 논문이 줄이려는 낭비를 읽고 current vLLM의 block allocation·refcount·
-prefix reuse를 찾는다. 마지막 partial block, allocator reserve, hybrid group padding과 pinned block은 별 손실 항으로 남긴다.
-결론은 “낭비가 사라진다”가 아니라 어떤 낭비가 어떤 조건에서 줄고 무엇이 남는지를 계산·반증할 수 있는 문장이 된다.
+"PagedAttention은 메모리 단편화(fragmentation)를 없앤다." "FlashAttention은 수학적으로 정확하면서 언제나 빠르다." "CUDA 13이면 CUDA 12보다 무조건 낫다." 모두 귀에 익고 기억하기 쉬운 문장들이다. 그리고 바로 그렇기 때문에 현장에서 훨씬 더 위험하다. 원 논문이 풀려던 문제와 실험 가정, 공식 기술 문서가 약속한 공개 계약, 현행 소스 코드의 조건 분기, 실제 컴파일된 기계어 바이너리와 운영 작업 부하 관측이 단 한 문장 안에 뒤범벅되어 있기 때문이다.
 
-이 장은 참고문헌 목록이 아니다. 독자가 주장을 만날 때 질문을 자르고, 질문에 맞는 primary evidence를 고르고, exact
-anchor의 직접 지지 범위와 해석을 가르고, current implementation과 반례를 교차한 뒤 관측 공백과 다음 읽기를 남기는
-방법을 열두 경로로 연습한다.
+오래된 건물의 누수를 점검하러 간 설비 엔지니어를 떠올려 보자. 건축가가 처음 그린 개념 설계도(연구 논문), 분양 사무소가 나눠 준 입주 안내 책자(공식 문서), 오늘 벽 안쪽에 실제로 시공되어 돌아가는 배관과 밸브(커밋이 고정된 소스 코드와 바이너리), 그리고 지금 수도꼭지에 대고 읽은 수압계 눈금(운영 실측값)은 저마다 보여 주는 진실의 층위가 다르다. 초기 설계도에 "물 낭비 없는 순환 구조"라고 적혀 있다고 해서 오늘 우리 건물 3층 배관 이음새에서 물이 새지 않는다는 증거가 될 수는 없다.
 
-5장은 책 전체에 적용할 증거 종류와 claim 범위의 문법을 소유했다. 이 장은 그 문법을 전제로 PagedAttention·FlashAttention·CUDA와 serving stack의 실제 주장에 적용해, 충돌·공백·반증과 edition terminal까지 닫는 근거 ledger를 소유한다. 그러므로 5장의 독법을 다시 소개하는 것이 아니라 어려운 원문 판정으로 완주한다.
+이 장의 대표 실습인 `R78`에서는 맨 첫 번째 문장을 직접 수술대 위에 올려 해부한다. PagedAttention 원 논문이 줄이려 했던 낭비의 정체를 읽고, 현행 vLLM 소스 코드에서 블록 할당·참조 횟수(`refcount`)·접두사 재사용 코드를 찾아 연결한다. 동시에 마지막 반쯤 찬 꼬리 블록(partial block), 할당기 예비 예약분, 하이브리드 어텐션 그룹 패딩, 잠겨서 회수되지 못하는 고정(pinned) 블록은 사라지지 않고 남는 별도의 손실 항으로 분리해 둔다. 그러면 막연했던 "낭비가 사라진다"는 구호는 어떤 낭비가 어떤 조건에서 얼마나 줄고 무엇이 여전히 남는지를 손으로 계산하고 실측으로 반증할 수 있는 단단한 공학 문장으로 바뀐다.
 
-## 78.1 질문에서 올바른 evidence까지 가는 튜토리얼
+따라서 이 장은 책 끝머리에 붙이는 평범한 참고문헌 목록이 아니다. 독자가 그럴듯한 기술 주장을 만났을 때 큰 질문을 작은 하위 질문들로 자르고, 질문마다 대답할 자격이 있는 1차 근거(primary evidence)를 고르며, 정확한 원문 위치(exact anchor)가 직접 뒷받침하는 범위와 우리의 해석을 가르고, 현행 코드 구현 및 반례를 교차 대조한 뒤 관측 공백과 다음에 읽을 좌표를 남기는 방법을 열세 갈래 핵심 경로로 연습한다.
 
-본문 튜토리얼은 질문 하나를 문서 계약·논문 설계 명제·고정 소스 상태 전이·실행 관측으로 분해하고, 각 하위 질문에 답할 수 있는 evidence만 선택한다. 먼저 질문과 반증 조건을 쓰고, exact anchor와 version을 고르고, bounded claim을 작성하고, 다른 evidence class와 교차한 뒤 unknown을 남긴다. 78.3~78.13의 route는 이 절차를 주제별로 찾는 참고표이며, 78.14의 전체 ledger는 튜토리얼 본문과 분리된 제출 양식이다.
+앞선 5장은 책 전체에 적용할 증거 종류와 주장 범위의 기본 문법을 다루었다. 1권의 마지막을 매듭짓는 이 장은 그 문법을 바탕으로 PagedAttention·FlashAttention·CUDA와 실제 서빙 기술 스택의 주장에 그대로 적용해, 근거 사이의 충돌·공백·반증 조건과 판본 관리 종착점까지 끝까지 닫는 **원문 판정 장부(reading ledger)**를 완성한다.
 
-### 78.1.1 한 출처가 모든 질문에 답하지 않는다
+## 78.1 큰 질문에서 올바른 근거까지 찾아가는 입문 훈련
 
-Pinned source는 특정 revision의 producer·predicate·mutation·consumer를 증명하는 데 강하다. 논문은 algorithm과 설계
-의도, 수학·실험 조건에 강하다. 공식 문서는 API·hardware의 public contract를 설명한다. Deployment metric은 고정 artifact,
-config, topology와 fixture에서 실제 path와 결과를 말한다. 어느 하나가 “상위 근거”라서 다른 층을 대신하지 않는다.
+본문 훈련은 거창한 질문 하나를 ① 공식 문서 계약, ② 논문 설계 명제, ③ 고정 소스 상태 전이, ④ 실행 관측의 네 조각으로 분해하고 각 하위 질문에 실제로 답할 수 있는 근거만 골라 짝짓는 과정이다. 먼저 질문과 반증 조건을 적고 → 버전이 고정된 정확한 원문 위치를 고르고 → 과장 없이 범위가 제한된 주장을 작성한 뒤 → 다른 등급의 근거와 교차 검증하고 → 아직 모르는 영역을 공백으로 남긴다. 뒤이은 78.3–78.13절의 경로들은 이 절차를 서빙 주제별로 펼쳐 놓은 참고표이며, 78.14절의 전체 장부는 본문과 분리된 실무 제출 양식이다.
 
-### 78.1.2 직접 지지와 derived explanation을 분리한다
+### 78.1.1 단 하나의 출처가 모든 질문에 답하지 못한다
 
-원문이 말한 문장은 `supports`에 좁게 적는다. 여러 근거와 계산을 결합한 설명은 assumption, steps, result와 falsifier를
-가진 derivation으로 둔다. “논문에 따르면” 뒤에 저자가 쓰지 않은 production guarantee를 붙이지 않는다. Source branch를
-보고 역사적 의도를 추측하면 inference라고 표시한다.
+네 가지 근거는 저마다 강점을 발휘하는 질문이 다르다. 커밋이 고정된 소스 코드(pinned source)는 특정 리비전의 생산자·판별 조건식·상태 변경·소비자를 증명하는 데 가장 강하다. 연구 논문은 알고리즘과 설계 의도, 수학적 불변식, 통제된 실험 조건을 밝히는 데 강하다. 공식 기술 문서는 API와 하드웨어가 외부 사용자에게 약속하는 공개 계약을 설명한다. 운영 실측 지표는 고정된 바이너리 산출물, 설정, 토폴로지, 시험 입력 위에서 실제로 선택된 경로와 결과를 말해 준다. 어느 하나가 다른 셋보다 계급이 높은 '상위 근거'라서 다른 층위를 대신해 줄 수 있는 것이 아니다.
 
-### 78.1.3 ledger 한 행의 합격 기준
+### 78.1.2 원문의 직접 지지와 유도된 설명을 분리한다
+
+원문에 실제로 적혀 있는 진술만 `직접 뒷받침함(supports)` 칸에 좁게 적는다. 반면 여러 근거와 수식 계산을 결합해 이끌어 낸 설명은 가정(assumptions), 계산 단계, 결과, 반증 조건을 갖춘 `유도된 설명(derivation)` 칸에 따로 둔다. "논문에 따르면"이라는 말 뒤에 정작 저자가 약속한 적 없는 운영 서버 성능 보증을 덧붙이지 않으며, 현행 소스 코드 분기만 보고 과거 개발자의 역사적 의도를 짐작할 때는 반드시 `추론(inference)`이라고 표시한다.
+
+### 78.1.3 장부 한 행의 합격 기준
 
 ```yaml
 claim: null
@@ -45,856 +42,380 @@ unresolved_gap: null
 next_reading: []
 ```
 
-URL과 요약 한 줄만 있으면 불합격이다. 적용 revision, 직접 지지 범위, 반례와 다음 관측이 있어야 한다.
+인터넷 URL 하나와 한 줄 요약만 적혀 있으면 불합격이다. 적용되는 정확한 리비전, 원문이 직접 뒷받침하는 범위, 현장의 반례, 다음 관측 탐침이 모두 갖춰져 있어야 한다.
 
-R78의 첫 행을 실제로 채우면 차이가 보인다. Claim은 “PagedAttention은 KV를 fixed-size block으로 관리해 contiguous
-reservation에서 생기는 특정 낭비와 sharing 비용을 줄인다”다. Algorithm evidence는 arXiv v1의 method와 block table,
-implementation evidence는 vLLM v0.27.1 block pool·manager다. Applies-to에는 paper experiment와 source revision을 따로
-쓴다. Paper 수치를 현재 vLLM 성능으로 복사하지 않는다.
+`R78`의 첫 행을 실제로 채워 보면 차이가 또렷해진다. 다듬어진 주장은 "PagedAttention은 KV 캐시를 고정 크기 블록으로 쪼개 관리해, 요청마다 연속된 최대 공간을 미리 잡아 둘 때 생기던 특정 예약 낭비와 접두사 공유 비용을 줄인다"다. 알고리즘 근거는 arXiv `v1` 논문의 방법론 절과 블록 테이블 구조이고, 현행 구현 근거는 vLLM `v0.36.0`의 블록 풀과 KV 캐시 관리자다. 적용 범위(`applies_to`)에는 논문 실험 환경과 현행 소스 리비전을 따로 적으며, 논문에 실린 옛 실험 수치를 오늘 vLLM의 성능으로 복사해 쓰지 않는다.
 
-`supports`에는 fixed-size block mapping과 sharing 설계를 적는다. `does not support`에는 모든 fragmentation 제거, current
-allocator efficiency와 production latency guarantee를 적는다. Derivation은 tail waste 식과 workload length distribution을
-필요로 한다. Counterexample은 short sequences, hybrid group padding, prefix pins와 delayed free다. Falsifier는 physical-
-logical gap이 ledger의 모든 항을 합친 예측 범위 밖인 경우다.
+`직접 뒷받침함` 칸에는 고정 크기 블록 매핑과 공유 설계를 적고, `뒷받침하지 않음(does_not_support)` 칸에는 세상의 모든 단편화 제거, 현행 할당기의 절대 효율, 우리 운영 서버의 지연 시간 보장을 적는다. 유도 계산에는 꼬리 블록 낭비 수식과 실제 작업 부하의 시퀀스 길이 분포가 필요하다. 반례는 아주 짧은 시퀀스 다발, 하이브리드 어텐션 그룹 패딩, 공유 접두사 고정 잠금, 취소 뒤 지연 반납이다. 반증 조건은 실측한 물리 용량과 논리 사용량의 격차가 장부에 적은 모든 손실 항 합계의 예측 범위 밖으로 벗어나는 경우다.
 
-이 한 행은 출처를 많이 모아서 강한 것이 아니다. 서로 다른 질문의 evidence가 정확한 칸에 있기 때문에 강하다. 논문은
-block design을, source는 current mutation을, 계산은 tail 상한을, deployment observation은 실제 distribution과 pin lifetime을
-담당한다. 관측하지 않은 production efficiency는 gap으로 남긴다.
+이 한 행이 단단한 이유는 참고문헌을 수십 개 모아서가 아니라 서로 다른 질문의 근거가 저마다 정확한 제자리에 놓여 있기 때문이다. 논문은 블록 설계 발상을, 소스는 현행 상태 변경을, 수식 계산은 꼬리 낭비 상한을, 운영 관측은 실제 길이 분포와 잠금 수명을 담당하며, 아직 재어 보지 않은 운영 효율은 정직하게 공백으로 남는다.
 
-Evidence grade는 질문마다 다시 정한다. “v0.27.1이 free block을 어떤 container에 넣는가?”에는 source span이 직접
-evidence다. “왜 paging abstraction을 택했는가?”에는 논문 method와 discussion이 적합하다. “우리 H100 fleet에서 OOM이
-줄었는가?”에는 동일 artifact/config/workload의 deployment experiment가 필요하다. 논문이 유명하다는 사실은 세 번째
-질문의 missing observation을 채우지 않는다.
+증거 등급은 질문이 바뀔 때마다 새로 매긴다. "`v0.36.0`이 반환된 빈 블록을 어떤 자료구조에 넣는가?"에는 소스 코드 줄 구간이 직접 증거다. "왜 운영체제 페이징 추상화를 채택했는가?"에는 논문의 방법론과 논의 절이 제격이다. "우리 H100 서버군에서 메모리 부족(OOM)이 실제로 줄었는가?"에는 똑같은 산출물·설정·작업 부하로 수행한 운영 실험이 필요하다. 논문이 아무리 유명한 고전이라도 세 번째 질문의 비어 있는 실측값을 대신 채워 주지는 못한다.
 
-Ledger reviewer는 행을 역방향으로 읽는다. Result에서 assumption과 calculation을 거쳐 exact anchors로 돌아가고, 각 anchor가
-해당 edge를 직접 지지하는지 묻는다. Anchor가 repository root나 abstract뿐이면 더 내려간다. Source symbol이 renamed돼도
-state invariant가 같은지 확인한다. 그래도 edge가 남으면 unresolved gap과 다음 읽기의 구체적 symbol/section/probe를 적는다.
+장부 검토자는 완성된 행을 결론에서 거꾸로 읽어 올라간다. 결과에서 가정과 계산을 거쳐 정확한 원문 위치로 돌아가며 각 원문이 해당 연결 마디를 직접 지지하는지 묻는다. 링크가 저장소 첫 화면이나 논문 초록만 가리키고 있으면 본문 깊숙이 더 내려가게 하고, 소스 심벌 이름이 바뀌었더라도 상태 불변식이 유지되는지 확인한 뒤, 여전히 빈틈이 남으면 미해결 공백과 다음에 읽을 구체적 심벌·절·탐침을 적게 한다.
 
-## 78.2 질문을 자르고 exact anchor를 선택한다
+## 78.2 모호한 질문을 자르고 정확한 원문 좌표를 선택한다
 
-### 78.2.1 “빠르다”를 shape·baseline·hardware로 분해한다
+### 78.2.1 "빠르다"는 말을 텐서 모양·비교 기준선·하드웨어로 분해한다
 
-어느 algorithm variant인지, Q/K/V와 batch/sequence shape, dtype, exactness/tolerance, memory hierarchy와 baseline을 묻는다.
-Paper benchmark의 GPU·software·workload를 기록한다. 현재 serving 성능은 측정하지 않았다면 수치를 만들어 쓰지 않고 재현
-fixture와 필요한 metric을 제시한다.
+속도 주장을 만나면 어느 알고리즘 변종인지, `Q/K/V`와 배치·시퀀스 모양은 무엇인지, 자료형과 허용 오차는 어떠한지, 어떤 메모리 계층과 기준선(baseline) 위에서 재었는지 먼저 묻는다. 논문 벤치마크의 GPU·소프트웨어 버전·작업 부하를 기록하고, 현재 우리 서빙 성능을 직접 재지 않았다면 숫자를 지어내 쓰지 않고 재현 시험대와 수집할 지표를 제시한다.
 
-예를 들어 “FlashAttention이 3배 빠르다”는 문장은 최소 여섯 주장으로 갈린다. 어떤 paper revision과 algorithm variant인지,
-forward인가 decode인가, Q/KV length와 head dimension은 무엇인지, dtype와 causal mask는 무엇인지, 어느 GPU와 baseline
-kernel인지, 측정 단위가 kernel time·model step·TTFT 중 무엇인지다. 여섯 칸 중 하나가 없으면 current service tuning에
-적용할 수 없다.
+예를 들어 **"FlashAttention이 3배 빠르다"**는 짧은 문장은 최소 여섯 개의 하위 주장으로 갈라진다. ① 어느 논문 판본과 알고리즘 변종인가, ② 학습 순전파인가 서빙 디코딩인가, ③ 질의(`Q`)와 키/값(`KV`) 길이 및 헤드 차원은 얼마인가, ④ 자료형과 인과 마스크 조건은 무엇인가, ⑤ 어느 GPU 위에서 어떤 기준선 커널과 비교했는가, ⑥ 측정 단위가 단일 커널 시간·모델 한 걸음·전체 첫 토큰 지연(`TTFT`) 중 무엇인가다. 여섯 칸 가운데 하나라도 빠져 있으면 현재 서비스 튜닝에 그대로 가져다 쓸 수 없다.
 
-“CUDA 13이 빠르다”도 compiler code generation, library version, new architecture target, driver/JIT, framework selector와
-실제 operator로 나눈다. Toolkit을 바꾸면서 PyTorch·FlashInfer wheel과 driver까지 바뀌면 treatment가 하나가 아니다.
-공식 release note는 feature availability를 말할 수 있지만 selected current kernel과 workload performance는 source/artifact
-inventory와 experiment가 필요하다.
+**"CUDA 13이 더 빠르다"**는 말 역시 컴파일러 코드 생성, 내장 라이브러리 버전, 새 아키텍처 목표 명령어, 호스트 드라이버·JIT, 프레임워크 선택기, 실제 선택된 연산자로 나눈다. 툴킷을 올리면서 PyTorch·FlashInfer 휠과 드라이버까지 한꺼번에 바뀌었다면 처치 변인(treatment)이 하나가 아니다. 공식 릴리스 노트는 새 기능의 존재를 알려 줄 수 있지만, 우리 요청에서 실제로 선택된 커널과 성능은 산출물 부품 대장과 대조 실험이 있어야 증명된다.
 
-“P/D가 좋다”는 TTFT와 ITL interference, GPU pool utilization, KV transfer time, queue delay, reliability와 cost를 나눈다.
-Throughput이 늘고 TTFT tail이 악화할 수 있으므로 objective를 먼저 정한다. Paper goodput definition과 service SLO가 같은지,
-request length distribution과 topology가 비교 가능한지 적는다. 그렇지 않으면 idea evidence로만 사용한다.
+**"사전 채우기·디코딩 분리(P/D)가 좋다"**는 주장도 `TTFT`와 토큰 간 지연(`ITL`) 간섭, GPU 풀 활용률, KV 네트워크 전송 시간, 대기열 지연, 장애 복원력, 장비 비용으로 쪼갠다. 전체 처리량은 늘어나면서 정작 `TTFT` 꼬리는 나빠질 수도 있으므로 목표 함수를 먼저 못 박아야 한다. 논문의 유효 처리량(`goodput`) 정의와 우리 서비스 수준 목표(SLO)가 같은지, 시퀀스 길이 분포와 네트워크 토폴로지가 비교 가능한지 적고, 조건이 다르다면 '설계 발상 근거' 등급으로만 사용한다.
 
-### 78.2.2 abstract보다 equation·algorithm·experiment setup을 읽는다
+### 78.2.2 논문 초록보다 수식·알고리즘·실험 설정 절을 읽는다
 
-Abstract는 문제와 기여를 찾는 지도다. 주장을 쓰려면 method equation, algorithm, memory/communication model과 experiment
-setup으로 내려간다. Figure는 axis, unit, normalization과 denominator를 적는다. Official guide는 version과 section,
-prerequisite와 normative wording을 확인한다.
+초록(abstract)은 논문이 다루는 문제와 핵심 기여를 훑어보는 약도일 뿐이다. 기술 주장의 근거로 삼으려면 본문의 방법론 수식, 알고리즘 의사코드, 메모리·통신 복잡도 모델, 실험 환경 설정으로 내려가야 한다. 도표(Figure)는 가로세로 축, 단위, 정규화 기준, 분모를 함께 적고, 공식 기술 가이드는 문서 버전과 절 번호, 전제 조건, 강제 규범 문구를 확인한다.
 
-Equation을 옮길 때 symbol dictionary를 만든다. Paper의 `N`, `B`, page와 current source의 token budget, block, batch가 같은
-단위인지 확인한다. 같은 글자 B가 batch size와 block size를 번갈아 뜻할 수 있다. Dimension과 unit을 붙이면 잘못된 곱셈이
-드러난다. Derived 계산에는 rounding, alignment와 denominator를 명시한다.
+논문 수식을 코드로 옮길 때는 반드시 **기호 번역 사전**을 만든다. 논문의 `N`, `B`, `page`와 현행 소스의 토큰 예산, 블록, 배치가 똑같은 단위인지 확인하는 것이다. 똑같은 알파벳 `B`가 한 절에서는 배치 크기를 뜻하다가 다음 식에서는 블록 크기를 뜻하기도 한다. 차원과 단위를 옆에 붙여 두면 엉뚱한 두 항을 곱하는 실수가 금세 드러나며, 유도 계산에는 올림·내림 반올림 규칙과 정렬 패딩, 분모를 명시한다.
 
-Figure 읽기는 가장 빠른 과대 일반화 지점이다. Speedup axis가 log인지, throughput이 accepted output token인지 total
-processed token인지, latency percentile population이 무엇인지 본다. Error bar와 warmup, failure request 제외 여부도
-기록한다. Plot에서 눈대중으로 읽은 값은 approximate라고 표시하고 primary table/raw data가 있으면 그것을 우선한다.
+그래프 눈금 읽기는 과대 일반화가 가장 쉽게 일어나는 함정이다. 속도 향상 배율 축이 로그 눈금인지, 처리량 분자가 최종 수락된 출력 토큰인지 중간 폐기분까지 합친 총 처리 토큰인지, 지연 시간 백분위수 모집단이 무엇인지 살핀다. 오차 막대와 예열(warmup) 제외 구간, 실패·타임아웃 요청 제외 여부도 기록한다. 그림에서 눈대중으로 읽은 숫자는 반드시 `어림값`이라고 표시하고 본문 수치 표나 원시 데이터가 있으면 그것을 우선한다.
 
-Official documentation은 descriptive와 normative wording을 가른다. “can”, “may”, “requires”의 의미와 prerequisite를
-보존한다. Compatibility table에서 family가 supported여도 application이 newer driver feature나 PTX를 요구하면 별 restriction이
-있다. Landing page의 “latest”는 edition이 바뀌므로 release archive나 evidence cutoff와 읽은 section을 ledger에 둔다.
+공식 기술 문서는 일반 서술과 강제 규범 문구(`"할 수 있다(can/may)"` 대 `"요구한다(requires)"`)의 차이와 전제 조건을 그대로 보존한다. 호환성 표에서 주버전 계열이 지원됨으로 적혀 있어도 애플리케이션이 최신 드라이버 기능이나 최신 `PTX`를 요구하면 별도 제약이 걸린다. 특히 주소에 `/latest/`가 붙은 첫 화면은 판본이 수시로 바뀌므로 버전이 고정된 아카이브 주소나 확인 기준일, 읽은 절 제목을 장부에 함께 박아 둔다.
 
-### 78.2.3 source는 definition보다 mutation chain을 anchor한다
+### 78.2.3 소스 코드는 변수 선언문보다 '상태 변경 사슬'을 기준점으로 잡는다
 
-Config field 선언만으로 runtime behavior를 말하지 않는다. Producer가 값을 만들고 selector가 predicate를 평가하며 state나
-object가 바뀌고 downstream consumer가 읽는 최소 span을 잇는다. 전체 함수를 복제하지 않고 branch와 mutation을 포함한
-짧은 코드 좌표를 한국어로 해설한다.
+설정 필드 선언 한 줄만 찍어 놓고 런타임 동작을 단정하지 않는다. 생산자가 값을 만들고 선택기가 조건식을 평가하며 상태나 객체가 바뀌고 하위 소비자가 이를 읽는 최소 코드 구간을 한 줄로 잇는다. 수백 줄짜리 함수 전체를 본문에 베껴 붙이는 대신 핵심 분기와 상태 변경이 담긴 정확한 줄 좌표를 걸고 그 논리를 자연스러운 우리말로 풀어 해설한다.
 
-소스를 읽을 때에는 최소 세 anchor가 필요할 때가 많다. Input field를 canonical state로 만드는 producer, eligibility/selection
-predicate와 object/state mutation, runtime consumer 또는 metric producer다. Field name `backend`를 50곳 수집하는 것보다
-이 세 edge가 낫다. Logging-only read는 implementation evidence로 분류하되 behavior mutation 증거로 세지 않는다.
+소스를 읽을 때는 대개 최소 세 개의 기준점이 한 조를 이룬다. ① 입력 필드를 표준 내부 상태로 만드는 생산자, ② 지원 자격을 따져 갈래를 고르는 조건식과 객체·상태 변경, ③ 실제 런타임 소비자 또는 지표 기록기다. 저장소 전체에서 `backend`라는 변수 이름을 50군데 검색해 모으는 것보다 이 세 마디를 실선으로 잇는 편이 훨씬 정확하다(단순히 로그만 한 줄 출력하는 읽기 지점은 동작 변경 증거로 세지 않는다).
 
-Dynamic dispatch는 source만으로 actual path를 완전히 증명하지 못한다. Registry와 selector가 후보를 보여 주고 request
-shape·device predicate가 branch를 고른다. Source fact는 “조건 P에서 class C를 반환한다”까지다. Deployment claim은 actual
-inputs, selected class/operator와 binary symbol 관측이 필요하다. 이 경계를 ledger의 unresolved gap으로 명시한다.
+동적 분기(dynamic dispatch) 구조에서는 정적 소스 코드만으로 실제 실행 경로를 끝까지 증명할 수 없다. 등록부와 선택기는 가능한 후보들을 보여 주고 실제 요청 모양과 장치 조건식이 실행 순간에 갈래를 고르기 때문이다. 따라서 소스 코드가 증명하는 사실은 `"조건 P가 참이면 클래스 C를 반환한다"`까지이며, 운영 주장은 실제 입력과 선택된 클래스·연산자·기계어 심벌 관측이 더해져야 닫힌다.
 
-짧은 코드 인용은 branch의 논리를 보존해야 한다. Assignment 한 줄만 떼어 내면 surrounding guard와 fallback을 잃는다.
-반대로 helper 전체를 복제하면 독자가 핵심 mutation을 찾지 못하고 release diff에도 취약하다. Exact revision URL과 line
-span, predicate의 입력·결과·lifetime을 한국어로 풀고 원문은 링크에서 읽게 한다.
+현장에서 원문 해독이 실패하는 열 가지 반복 패턴을 경계하자. 첫째, 검색 요약 조각만 답처럼 읽고 원문을 열지 않아 부정어나 버전 제약을 놓친다. 둘째, `README` 머리기사의 홍보 문구를 엄밀한 공개 계약으로 읽는다. 셋째, 단위 테스트 함수 이름만 보고 운영 노선 전체가 검증되었다고 착각한다. 넷째, 코드 함수 이름이 논문 용어(`paged`, `flash`, `continuous`, `expert`)와 같다는 이유만으로 단위와 불변식까지 논문과 완전히 같을 것이라 가정한다. 다섯째, 오래된 코드 주석을 바로 아래 실제 조건식 코드보다 더 강한 진실로 믿는다(주석과 코드가 어긋나면 코드가 현재 동작이고 주석은 버전 공백이다).
 
-읽기 실패에는 반복되는 모양이 있다. 첫째, search snippet이 답처럼 보여 원문을 열지 않는다. Snippet은 문맥과 negation,
-version을 자를 수 있으므로 discovery에만 쓴다. 둘째, README headline을 public contract로 읽는다. README는 quick start와
-marketing scope가 섞일 수 있어 API/spec/source prerequisite로 내려간다. 셋째, test 이름을 implementation fact로 읽는다.
-Test fixture가 production lane을 덮는지와 assertion이 무엇인지 확인한다.
+여섯째, 논문 벤치마크 표에서 가장 배율이 큰 숫자 하나만 발췌해 온다. 일곱째, 공식 호환성 표의 계열 통과 한 칸을 애플리케이션 전체 통과로 부풀린다. 여덟째, 코드에 지표 이름이 정의되어 있으니 실제 사건도 빠짐없이 수집되고 있다고 믿는다. 아홉째, 꼬리 페이지·빈 타일·요청 취소·혼합 어댑터·네트워크 단절을 드문 예외라며 버린다(24시간 연속 서빙에서는 매일 반복되는 정상 상태 공간의 일부다). 열째, 우리 시스템의 미확인 공백을 이름이 비슷한 타사 시스템 논문으로 메운다.
 
-넷째, function name이 paper term과 같아 동일 algorithm이라 가정한다. `paged`, `flash`, `continuous`, `expert`는 단위와
-invariant가 다를 수 있다. Paper symbol dictionary와 source state dictionary를 따로 만든 뒤 producer/consumer relation으로
-crosswalk한다. 다섯째, source comment를 current behavior보다 강한 truth로 읽는다. Comment는 의도 evidence가 될 수 있지만
-code predicate/mutation과 어긋나면 versioned gap이다.
+이 열 가지 실패를 바로잡는 **20분 원문 판독 루프**는 짧고 단단하다. **0–3분**에 검증할 질문과 주장의 종류를 정한다. **3–7분**에 버전이 고정된 1차 원문 좌표를 찾아 `직접 뒷받침함`과 `뒷받침하지 않음`을 나란히 적는다. **7–12분**에 현행 고정 커밋 소스에서 `생산자 → 상태 변경 → 소비자` 사슬을 찾는다. **12–16분**에 현장 반례와 반증 조건을 만든다. **16–20분**에 미해결 공백과 다음에 읽을 정확한 심벌·문서 절·탐침을 남기고 멈춘다. 성급히 답을 내려는 요령이 아니라 끝없는 인터넷 검색을 범위가 닫힌 공학 과제로 바꾸는 절차다.
 
-여섯째, benchmark에서 가장 큰 speedup만 가져온다. Baseline, shape, hardware와 percentile population이 독자 workload와
-다르면 idea illustration로 낮춘다. 일곱째, official compatibility 표의 pass cell을 application pass로 확대한다. Feature,
-symbol, PTX/JIT와 artifact coverage를 추가한다. 여덟째, metric이 있으니 event가 관측됐다고 생각한다. Producer enablement,
-sampling/export/query를 잇는다.
+여기서 `뒷받침하지 않음(does_not_support)` 칸은 부정적인 겉치레가 아니다. CUDA 공식 가이드 행에는 '현재 우리 휠의 내장 아키텍처 포함 여부'를, 논문 행에는 '오늘 운영 서버의 실제 속도'를, 정적 소스 행에는 '실제 배포 환경의 선택 결과'를, 지표 규격 행에는 '사건의 실제 발생 여부'를 미리 적어 넣어 한 출처가 모든 질문을 삼켜 버리는 과장을 막는다.
 
-아홉째, 반례를 edge case라며 버린다. Tail page, empty tile, cancellation, mixed adapter와 partition은 continuous service에서
-반복되는 상태다. Frequency와 impact를 관측하되 correctness invariant는 드물다는 이유로 생략하지 않는다. 열째, gap을
-유사 논문으로 채운다. 다른 system의 failure semantics가 current connector 증거가 될 수 없다.
-
-이 실패를 고치는 20분 reading loop는 짧다. 0~3분에 질문과 claim kind를 정한다. 3~7분에 versioned primary anchor와
-supports/does-not-support를 쓴다. 7~12분에 current producer→mutation→consumer를 찾는다. 12~16분에 counterexample와
-falsifier를 만든다. 16~20분에 unresolved gap과 다음 exact reading/probe를 남긴다. 답을 서둘러 내는 절차가 아니라 무한
-검색을 bounded evidence task로 바꾸는 절차다.
-
-`does-not-support` 칸은 부정적 장식이 아니다. CUDA guide row에는 current wheel coverage, paper row에는 current
-performance, source row에는 actual deployment selection, metric spec row에는 event occurrence를 넣는다. 이 칸을 먼저
-채우면 한 출처가 모든 질문을 삼키지 않는다.
-
-Derivation reviewer는 숫자를 독립 계산한다. Unit conversion, decimal/binary bytes, per-layer/per-model, one-way/round-trip,
-logical/physical token과 percentile denominator를 확인한다. 16 GiB를 100 Gb/s로 나누는 계산에서 GiB와 GB를 섞으면 1.28과
-1.37초 차이가 생긴다. Convention을 적으면 둘 다 검토 가능하다.
-
-소스 검토자는는 fixed revision·line span과 branch를, paper reviewer는 arXiv vN·conference version·equation/setup을,
-deployment reviewer는 artifact digest·config·topology·workload와 clock을 본다. 한 사람이 세 역할을 수행해도 서로 다른
-질문으로 review한다.
+수식 유도 검토자는 모든 숫자를 독립적으로 다시 두드려 본다. 단위 환산, 십진 바이트(`GB`) 대 이진 바이트(`GiB`), 단일 층 대 모델 전체 층, 편도 대 왕복, 논리 토큰 대 물리 패딩 토큰, 백분위수 분모를 확인한다. `16 GiB`를 `100 Gb/s` 회선으로 나누는 계산 하나에서도 `GiB`와 `GB`를 섞어 쓰면 `1.28초`와 `1.37초`의 차이가 벌어진다. 어떤 단위 규칙을 썼는지 적어 두면 누구나 똑같이 검토할 수 있다. 이처럼 소스 검토자는 고정 리비전·줄 구간·분기를, 논문 검토자는 `arXiv vN`·학회 판본·수식/설정을, 운영 검토자는 산출물 지문·설정·토폴로지·작업 부하·시계를 본다.
 
 ```mermaid
 flowchart LR
-  Q[reader question] --> K{claim kind}
-  K --> P[paper equation/setup]
-  K --> D[official versioned contract]
-  K --> S[pinned mutation chain]
-  K --> O[fixed deployment observation]
-  P --> L[limits+falsifier]
+  Q["독자의 검증 질문"] --> K{"주장의 종류 분류"}
+  K --> P["논문: 수식 및 실험 설정"]
+  K --> D["공식 문서: 버전별 공개 계약"]
+  K --> S["고정 소스: 상태 변경 사슬"]
+  K --> O["운영 실측: 고정 산출물 관측"]
+  P --> L["적용 한계 + 반증 조건 확정"]
   D --> L
   S --> L
   O --> L
 ```
 
-## 78.3 참고 route 1·2: Transformer tensor와 tokenization ABI
+## 78.3 참고 경로 1·2: 트랜스포머 텐서 경로와 토큰화 이진 규약
 
-### 78.3.1 residual·attention·MLP에서 serving tensor path로
+### 78.3.1 잔차·어텐션·MLP 원식에서 실제 서빙 텐서 경로로
 
-[Attention Is All You Need v7](https://arxiv.org/abs/1706.03762v7)에서 scaled dot-product attention의 식
-`softmax(QKᵀ/√d_k)V`와 multi-head composition을 읽는다. 이 식은 current cache paging, fused kernel이나 continuous
-batching을 말하지 않는다. 현행 implementation에서는 model layer의 Q/K/V projection, RoPE, attention call, residual과 MLP,
-final norm·lm_head로 좌표를 옮긴다.
+[Attention Is All You Need v7](https://arxiv.org/abs/1706.03762v7) 원 논문에서 스케일드 닷프로덕트 어텐션 수식 `softmax(QK^T / sqrt(d_k))V`와 다중 헤드 결합을 읽는다. 이 고전 수식은 오늘날의 페이지 단위 캐시 관리, 융합 커널, 연속 배칭에 대해서는 아무 말도 하지 않으므로 현행 구현을 볼 때는 구체 모델 층의 `Q/K/V` 투영, 회전 위치 인코딩(`RoPE`), 어텐션 호출, 잔차 덧셈과 `MLP`, 최종 정규화 및 `lm_head`로 좌표를 옮긴다.
 
-Serving 반례는 같은 식을 구현해도 cache layout, GQA head mapping, quant scale와 graph padding이 달라질 수 있다는 점이다.
-첫 wrong value를 찾을 때 `[token,row,head,dim]` 단위와 layer boundary를 기록한다. 논문 식은 수학 invariant를, pinned source는
-tensor producer/consumer를, runtime probe는 actual dtype·stride와 값을 담당한다.
+서빙 현장의 반례는 똑같은 수학식을 구현하더라도 캐시 메모리 배치, 그룹 질의 어텐션(`GQA`) 헤드 매핑, 양자화 배율, 쿠다 그래프 패딩이 저마다 달라질 수 있다는 점이다. 따라서 첫 오차 값을 찾을 때는 `[token, row, head, dim]` 단위와 층 경계를 함께 기록한다. 논문 수식은 수학적 불변식을, 고정 소스는 텐서 생산자·소비자를, 런타임 탐침은 실제 자료형·보폭·수치를 담당한다.
 
-식의 dimension을 먼저 복원한다. Hidden input `X`가 `[T,H]`, projection 뒤 Q가 `[T,Nq,D]`, K/V가 `[T,Nkv,D]`일 수 있다.
-GQA에서는 `Nq != Nkv`다. Paper의 multi-head 설명만 보고 K/V head가 Q와 같다고 가정하면 cache bytes와 kernel mapping을
-틀린다. Position encoding과 mask는 원 attention 식 밖의 current model-specific input일 수 있다.
+먼저 수식의 텐서 차원을 현행 모델 기준으로 복원한다. 은닉 입력 `X`가 `[T, H]`일 때 투영 뒤 질의 `Q`는 `[T, Nq, D]`, 키·값 `K/V`는 `[T, Nkv, D]`가 될 수 있으며 `GQA`에서는 `Nq != Nkv`다. 원 논문의 표준 다중 헤드 설명만 떠올려 `K/V` 헤드 수가 `Q`와 같다고 가정하면 캐시 용량 산수와 커널 매핑이 모두 틀린다. 또한 사전/사후 정규화 구조, 게이트 `MLP`(`gate/up/down`), 전문가 혼합 층 순서 역시 모델마다 다르므로 원 트랜스포머 논문이 특정 Gemma나 Qwen 모델의 층 실행 순서를 직접 증명한다고 적지 않는다.
 
-Residual path도 한 문장으로 끝내지 않는다. Pre/post norm architecture, attention output projection, residual add, MLP gate/up/down과
-mixture layer가 순서를 바꾼다. Model config/technical report와 pinned source에서 actual layer를 읽는다. Generic Transformer
-paper는 특정 Gemma/Qwen implementation order를 직접 증명하지 않는다.
+더 나아가 서빙 입력이 반듯한 연속 직육면체라는 가정도 깨진다. 스케줄러가 여러 시퀀스의 논리 토큰들을 한 줄로 이어 붙인 패킹 행(`[T, H]`)으로 만들고 위치 번호, 슬롯·페이지 테이블, 요청 메타데이터를 따로 넘기며, 쿠다 그래프 버킷 모드에서는 실제 유효 행 수보다 고정 버퍼 크기가 더 크다. 따라서 논문의 배치 축과 실행기의 납작해진 토큰 행을 반드시 교차 번역해야 하며, `"트랜스포머 모델이니까 다 똑같겠지"`라는 말로 실제 텐서 모양·TP 분할·멀티모달 접두사·어댑터/양자화 래퍼·패딩 차이를 덮어 버리지 않는다.
 
-Serving input은 contiguous `[T,H]`라는 가정도 깨질 수 있다. Scheduler가 여러 sequence의 logical tokens를 packed rows로
-만들고 positions, slot/page table과 request metadata를 따로 전달한다. CUDA graph bucket이면 valid rows보다 static buffer가
-크다. Paper batch axis와 flattened runner row를 crosswalk해야 한다.
+### 78.3.2 임베딩·잔차 흐름·어휘 로짓의 직관 경계와 용량 하한
 
-Falsifier는 predicted shape/dtype/order와 runtime layer input이 다른 경우다. Model-specific architecture, TP shard,
-multimodal prefix, adapter/quant wrapper와 graph padding을 분기한다. “Transformer니까”라는 설명으로 actual tensor를 덮지
-않는다.
+토큰 임베딩은 정수 ID를 은닉 벡터로 매핑하고 층별 변환을 지나 마지막 `lm_head`가 어휘집 로짓을 만든다. 흔히 쓰는 "모델이 고차원 공간에서 생각한다"는 표현은 직관적 비유일 뿐, 기계적 실체는 선형 투영과 비선형 활성화, 잔차 덧셈, 정규화, 층별 상태의 연쇄다. 로짓 `z_i`는 아직 확률이 아닌 정규화 전 점수이며, 소프트맥스 확률 `exp(z_i) / sum_j exp(z_j)`를 구할 때 수치 안정성을 위해 최대 로짓을 빼 주어도 결과 확률은 수학적으로 동일하다.
 
-### 78.3.2 embedding·residual stream·logits의 직관 경계
+어휘집 크기가 `150,000`이고 `FP32` 로짓을 만들면 한 행은 약 `600,000`바이트(`600 KB`)다. 배치가 `128`행이면 로짓 텐서 하나만 약 **`73.2 MiB`**이고 로그 확률 계산이나 `top-k`·문법 마스크가 추가 버퍼를 더 만들 수 있다. 이 숫자는 텐서 모양에서 곧장 유도한 산술 하한일 뿐 할당기 오버헤드나 커널 융합을 반영한 실측 피크 메모리가 아니며, 만약 구현체가 TP 분할 어휘를 유지한 채 분산 `top-k`만 수행하거나 필요한 마지막 위치 로짓만 실체화한다면 실제 메모리는 이보다 작아진다(이것이 반증 조건이다).
 
-Token embedding은 ID를 hidden vector로 매핑하고 layer transformation을 지나 lm_head가 vocab logits를 만든다. “모델이
-공간에서 생각한다”는 표현은 비유다. Linear projection과 nonlinearity, residual addition, normalization과 layer별 state를
-구분한다. Logit `z_i`의 softmax 확률은 `exp(z_i)/Σ_j exp(z_j)`이며 안정 계산은 최대 logit을 빼도 확률이 같다.
+온도 `tau`는 대개 `z / tau`에 작용해 `tau < 1`이면 점수 격차를 벌리고 `tau > 1`이면 평탄하게 만들며, `top-k`/`top-p`와 문법 마스크가 소프트맥스 전후 어느 순서로 적용되는지, 마스킹된 자리에 `-inf`를 넣는지 자료형 최솟값을 넣는지에 따라 모든 후보가 가려진 행의 수치 안정성이 달라진다. 또한 임베딩 공간에서 두 벡터의 코사인 유사도가 높다는 사실만으로 인과 메커니즘이라 단정하지 않고 상관관계 탐침인지 개입 실험인지 구분한다.
 
-Vocabulary 150,000, FP32 logits 한 row는 약 600,000 byte다. Batch 128이면 약 73.2 MiB이고 logprob/top-k·grammar mask가
-추가 buffer를 만들 수 있다. 이 계산은 tensor shape에서 나온 하한이며 allocator/fusion을 포함한 peak 측정이 아니다.
-Falsifier는 implementation이 sharded vocab 또는 selected logits만 materialize하는 경우다.
+### 78.3.3 토크나이저와 대화 템플릿은 외부 API 의미의 일부다
 
-Logit은 정규화 전 score이지 확률이 아니다. Temperature τ는 보통 `z/τ`에 적용돼 τ<1이면 차이를 키우고 τ>1이면
-평탄화한다. Top-k/top-p와 grammar mask는 softmax 전후 어느 순서로 소비되는지 implementation을 읽는다. Masked logit에
-`-∞` 또는 dtype minimum을 쓰는 차이는 all-masked row와 수치 안정성에 영향을 준다.
+토큰화 알고리즘 논문만으로는 실제 API 입력 정규화를 증명할 수 없다. `Transformers` `v5.15.1`의 [대화 템플릿 적용 경로](https://github.com/huggingface/transformers/blob/550d7b3834670483a4df436541272c055dc364bf/src/transformers/tokenization_utils_base.py#L1600-L1715)에서 메시지·도구 템플릿 렌더링과 토큰화, 특수 토큰 처리 규칙을 확인하고 서빙 입구가 어떤 인자를 넘기는지 끝까지 이어 본다.
 
-Tensor-parallel vocab이면 rank가 shard logits를 만들고 sampling/logprob를 위해 collective 또는 distributed top-k를 수행할
-수 있다. 600 KB×batch 계산은 full vocab row의 예일 뿐이다. Rank-local shape, padded vocab, requested logprobs와 grammar
-allowed set을 ledger에 둔다. Does-not-support는 actual peak와 network bytes다.
-
-Embedding geometry에서 cosine proximity나 linear direction을 causal mechanism이라고 단정하지 않는다. Representation은
-layer, context와 model revision에 따라 달라진다. Probe가 correlation인지 intervention인지 구분한다. Serving debug에서는
-동일 request의 first-divergent tensor 좌표를 잡는 용도로 쓴다.
-
-### 78.3.3 tokenizer와 chat template는 API 의미의 일부다
-
-Tokenizer paper나 algorithm만으로 actual API normalization을 증명하지 않는다. Transformers v5.15.1의
-[chat template application 경로](https://github.com/huggingface/transformers/blob/550d7b3834670483a4df436541272c055dc364bf/src/transformers/tokenization_utils_base.py#L1600-L1715)에서
-message/tool template, tokenize와 special-token handling을 확인하고 serving entrypoint가 어떤 kwargs를 전달하는지 잇는다.
-
-같은 visible text라도 tokenizer revision, normalization, BOS/EOS와 template가 다르면 token IDs와 cache key가 달라진다.
-Correctness reference에는 raw messages, resolved template digest, tokenizer files/revision, rendered text와 IDs를 보존한다.
-Gap은 current deployment artifact에서 실제 template가 무엇인지 관측하지 않은 상태다.
-
-Tokenizer ABI ledger는 Unicode normalization, pre-tokenizer, vocabulary/merges, added tokens, special-token policy와 decoder를
-가진다. Template ledger는 message roles/content schema, tools, generation prompt, BOS/EOS와 tokenize flag를 가진다. API가
-rendered prompt를 받는 lane과 messages를 render하는 lane을 분리한다.
-
-같은 visible text라도 leading space, Unicode normalization과 special token insertion으로 IDs가 달라질 수 있다. Cache reuse와
-P/D transfer key가 token IDs 외 model/template/adapter provenance를 포함하는지 본다. Cross-tenant cache에서 provenance가
-빠지면 correctness/security gap이다.
-
-Round-trip `decode(encode(x)) == x`가 항상 correctness criterion은 아니다. Normalization과 special tokens 때문에 의도적으로
-달라질 수 있다. Reference는 exact rendered input→IDs와 API contract다. Streaming decoder는 incomplete UTF-8/token pieces와
-cleanup state를 가진다.
-
-질문은 “messages가 어느 exact text와 IDs로 runner에 들어갔는가?”다. Request ID로 normalization, template selection,
-tokenizer revision와 runner rows를 잇는다. Source는 possible path, deployment trace는 actual path를 증명한다.
+사람 눈에 보이는 글자가 똑같아도 토크나이저 리비전, 앞머리 공백과 유니코드 정규화, `BOS`/`EOS` 정책, 대화 템플릿이 다르면 최종 토큰 ID 열과 접두사 캐시 열쇠가 달라진다. 따라서 정확도 기준선에는 원본 메시지, 확정된 템플릿 지문, 토크나이저 파일 리비전, 렌더링된 문자열, 정수 토큰 ID 열을 모두 보존하고, 이미 렌더링된 문자열을 받는 API 노선과 메시지 배열을 받아 서버가 렌더링하는 노선을 분리한다. 다중 고객 공유 캐시나 P/D 전송 열쇠에 토큰 ID 외에 모델·템플릿·어댑터 출처 지문이 빠져 있으면 정합성·보안 공백이 생기며, 정규화와 특수 토큰 때문에 왕복 변환 `decode(encode(x)) == x`가 항상 같지 않을 수 있으므로 기준은 언제나 `정확한 렌더링 입력 → 정수 ID 열`과 스트리밍 UTF-8 조각 조립 계약이어야 한다.
 
 ```mermaid
 flowchart LR
-  M[messages+tools] --> T[resolved template]
-  T --> R[rendered text]
-  R --> N[tokenizer normalization]
-  N --> I[token IDs+special tokens]
-  I --> E[embedding rows]
-  P[template/tokenizer provenance] --> T
+  M["원본 메시지 + 도구 정의"] --> T["확정된 대화 템플릿"]
+  T --> R["렌더링된 문자열"]
+  R --> N["토크나이저 유니코드 정규화"]
+  N --> I["정수 토큰 ID 열 + 특수 토큰"]
+  I --> E["모델 임베딩 입력 행"]
+  P["템플릿·토크나이저 출처 지문"] --> T
   P --> N
-  I --> C[cache/runner identity]
+  I --> C["접두사 캐시 열쇠 / 실행기 신원"]
 ```
 
-## 78.4 참고 route 3: PagedAttention과 fragmentation
+## 78.4 참고 경로 3: PagedAttention과 메모리 단편화(`R78`)
 
-### 78.4.1 논문의 primary claim을 좁힌다
+### 78.4.1 원 논문의 1차 주장을 정확히 좁힌다
 
-[Efficient Memory Management for Large Language Model Serving with PagedAttention v1](https://arxiv.org/abs/2309.06180v1)의
-problem formulation, block table과 copy-on-write sharing, experiment setup을 읽는다. OS paging 비유는 이해에 유용하지만
-GPU KV allocator가 virtual memory와 동일하다는 뜻은 아니다. 논문이 비교한 baseline과 workload를 production 전체로
-확대하지 않는다.
+[Efficient Memory Management for Large Language Model Serving with PagedAttention v1](https://arxiv.org/abs/2309.06180v1) 논문에서 문제 설정, 블록 테이블과 쓰기 시 복사(copy-on-write) 공유, 실험 설정을 직접 읽는다. 운영체제 가상 메모리 페이징 비유는 직관 이해에 유익하지만 GPU KV 블록 할당기가 하드웨어 가상 메모리와 완전히 동일하다는 뜻은 아니며, 논문이 비교한 기준선과 특정 작업 부하 결과를 오늘날 모든 운영 서버 전체로 무작정 확대하지 않는다.
 
-### 78.4.2 current vLLM block manager와 교차한다
+### 78.4.2 현행 vLLM 블록 관리자와 교차 검증한다
 
-현행 vLLM v0.27.1의 [KV cache manager allocation 경로](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/v1/core/kv_cache_manager.py#L130-L245)와
-[block pool의 free/hash/refcount 경계](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/v1/core/block_pool.py#L20-L145)를 읽는다.
-논문의 block abstraction과 source의 object/state를 이름으로 1:1 등치하지 않고 allocation, hash, refcount와 free invariant를
-대조한다.
+현행 vLLM `v0.36.0`의 [KV 캐시 관리자 할당 경로](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/v1/core/kv_cache_manager.py#L144-L279)와 [블록 풀의 해제·해시·참조 횟수 경계](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/v1/core/block_pool.py#L23-L109)를 읽는다. 논문의 블록 추상화와 소스 코드의 객체·상태를 이름만 보고 일대일로 등치하지 않고 실제 할당, 해시 등록, 참조 횟수 증감, 반납 불변식을 꼼꼼히 대조한다.
 
-### 78.4.3 “fragmentation 제거”를 손실 항으로 반증한다
+### 78.4.3 "단편화 완전 제거" 구호를 손실 항 수식으로 반증한다
 
-Block size B, sequence length L의 tail waste는 `ceil(L/B)B-L`, 비율은 이를 allocated tokens로 나눈 값이다. B=16,
-L=4,097이면 마지막 block에서 15 token slot이 남지만 비율은 약 0.365%다. 짧은 L=17이면 15/32, 46.875%다. Workload
-분포가 없는 “거의 완벽”은 검증할 수 없다.
+블록 크기 `B`, 시퀀스 길이 `L`에서 마지막 블록에 빈칸으로 남는 꼬리 낭비(tail waste)는 `ceil(L / B) * B - L`이고, 낭비 비율은 이를 할당된 총 슬롯 수로 나눈 값이다. `B = 16`, `L = 4,097`이면 마지막 블록에 `15`슬롯이 남지만 비율은 약 `0.365%`다. 반면 짧은 `L = 17` 요청이면 할당된 `32`슬롯 중 `15`슬롯이 남아 낭비 비율이 **`46.875%`**에 이른다. 실제 작업 부하의 길이 분포 없이 "낭비가 거의 0에 가깝다"는 말은 검증할 수 없다.
 
-Allocator reserve, hybrid group padding, prefix pinning, delayed free와 external cache owner를 별 항으로 둔다. Falsifier는
-logical used tokens와 physical capacity 차이가 tail 이론보다 큰데 metadata·reserve·pin으로 설명되지 않는 경우다. R78
-결론은 paging이 특정 external fragmentation과 sharing 비용을 줄이지만 모든 memory waste를 제거하지 않는다는 것이다.
+나아가 전체 물리 KV 용량을 `C`, 확정된 논리 토큰 사용량을 `U`라 할 때 관측 가능한 격차 `C - U`를 싸잡아 단편화라 부르지 않고 **`R(스케줄러 미래 예약분) + T(꼬리 블록 빈칸) + G(하이브리드 어텐션 그룹 패딩) + P(접두사 공유·취소 지연으로 잠겨 재사용 불가한 블록) + M(할당기 메타데이터·정렬 반올림) + unknown(미해명 격차)`**으로 분해한다. 각 항은 담당 코드 주체도 완화 처방도 다르다.
 
-손실 ledger를 실제 식으로 확장한다. Physical KV capacity를 C, committed logical tokens를 U, reserved but not yet committed를
-R, tail slack을 T, group/layout padding을 G, pinned-but-not-reusable를 P, allocator metadata/rounding을 M이라 하자. 관측 가능한
-gap `C-U`를 무조건 fragmentation이라 부르지 않고 `R+T+G+P+M+unknown`으로 분해한다. 각 항은 다른 owner와 mitigation을
-가진다.
+구체적인 숫자로 보면 블록 크기 `16`에서 길이 `17`짜리 짧은 요청 `1,000`개가 동시에 살아 있으면 꼬리 빈칸은 요청당 `15`슬롯씩 총 `15,000`슬롯이다. 토큰당 전 층 KV가 `128 KiB`라면 꼬리 빈칸만 약 **`1.831 GiB`**에 달한다(길이 `4,097` 요청 `1,000`개도 꼬리 슬롯 절대 개수는 같지만 전체 논리 KV가 훨씬 커 비율만 작아질 뿐이다). 평균 길이 숫자 하나만 식에 넣으면 올림 함수(`ceil`)의 비선형성을 놓치므로 반드시 길이 히스토그램에서 직접 합산해야 한다. 또한 접두사 공유가 켜지면 여러 요청의 논리 토큰 합과 고유 물리 블록 토큰 수가 달라지며, 참조 횟수가 `0`이 되기 전이나 취소 정리가 늦어지는 동안에는 블록이 해제되지 않아 논문의 정상 상태 모델과 다른 꼬리가 생긴다. 따라서 `R78`의 다듬어진 결론은 블록 크기·길이 히스토그램·블록 풀 스냅샷·스케줄러 예약량을 결합해 예측 격차와 실측 격차를 대조하고 설명되지 않는 오차가 남을 때 첫 누락 주체를 찾는 실전 운영 절차로 귀결된다.
 
-Tail T는 sequence lengths와 block size에서 계산한다. Reserve R은 scheduler admission과 future token policy, P는 prefix/external
-cache refcount와 cancellation cleanup, G는 hybrid attention group specs에서 찾는다. M은 allocator layout과 measured bytes가
-필요하다. 모든 항을 source만으로 실제 수치화할 수 없으므로 object count와 expected formula를 만들고 deployment snapshot에서
-채운다.
+## 78.5 참고 경로 4: FlashAttention과 FlashInfer의 `plan`/`run` 계약
 
-예를 들어 block size 16, length 17 요청 1,000개를 동시에 유지하면 tail은 요청당 15 slots, 총 15,000 token slots다.
-Token당 모든 layer KV가 128 KiB라면 약 1.831 GiB다. 반면 length 4,097 요청 1,000개도 같은 tail slot 수지만 logical KV가
-훨씬 커 비율은 작다. 평균 length만으로 tail ratio를 예측하면 nonlinear `ceil`을 놓친다. Length histogram에서 직접 합산한다.
+### 78.5.1 입출력 인지(IO-aware) 정확 어텐션이 주장하는 범위
 
-Prefix sharing은 U의 정의도 바꾼다. 여러 request가 같은 physical block을 참조하면 request-logical token 합과 unique physical
-token을 구분한다. Sharing savings와 pinned lifetime cost를 같은 denominator로 비교하지 않는다. Reference count가 0이 되기
-전에는 free가 아니며 cancel/abort가 늦으면 paper의 steady-state memory model과 다른 tail이 생긴다.
+[FlashAttention v2](https://arxiv.org/abs/2205.14135v2) 논문은 어텐션의 입출력(`IO`) 복잡도와 온칩 타일링, 온라인 소프트맥스(online softmax)를 다룬다. 여기서 논문이 말하는 '정확함(exact)'이란 희소 근사(approximation)를 쓰지 않아 수학적으로 기준 어텐션 식과 같은 계산을 의도한다는 뜻이지, 모든 부동소수점 자료형(`FP16`/`BF16`)과 덧셈 순서에서 마지막 1비트까지 똑같다(bitwise identical)는 뜻이 아니다. 또한 논문 실험 장비와 텐서 모양에서의 속도 향상 배율을 오늘날 모든 서빙의 무조건적 보증으로 쓰지도 않는다.
 
-R78의 corrected claim은 reader action으로 끝난다. Block size와 length histogram에서 T를 계산하고, block pool snapshot에서
-C/free/refcount를 수집하며, scheduler reserve와 cache owner를 join한다. 예측 gap과 실제 gap이 다르면 unknown을 숨기지 않고
-first missing owner를 찾는다. 이 절차가 “fragmentation 제거”라는 headline보다 운영에 유용하다.
+온라인 소프트맥스에서 타일마다 현재까지의 최댓값 `m`과 정규화 분모 합 `l`을 갱신하는 원리를 직접 유도해 본다. 다음 타일에서 더 큰 새 최댓값 `m'`이 나타나면 이전 누적합은 `l * exp(m - m')`을 곱해 비율을 다시 맞춘다. 만약 이 대수적 불변식이 깨지면 타일을 훑는 순서에 따라 결과가 달라진다. 빈 타일·꼬리 타일, 인과 및 슬라이딩 윈도 마스크, 그리고 모든 열이 마스킹되어 가려진 행을 반드시 반례로 챙긴다.
 
-## 78.5 참고 route 4: FlashAttention과 FlashInfer plan/run
+1차 주장을 읽을 때 **연산 횟수(`FLOPs`) 감소**와 **`HBM` 메모리 입출력 감소**를 절대 혼동하지 않는다. FlashAttention은 밀집 어텐션의 행렬 곱셈 횟수를 마법처럼 없애는 알고리즘이 아니라, 칩 내부 고속 메모리(`SRAM`) 타일링과 역전파 재계산을 통해 느린 외부 `HBM`에 거대한 중간 행렬을 썼다 읽는 왕복 트래픽을 줄이는 입출력 인지 알고리즘이다. 시퀀스 길이, `SRAM` 용량, 블록 크기 선택이 복잡도 수식에 직접 들어가며, "전체 점수 행렬을 실체화하지 않는다"는 말과 "프로세스 전체의 피크 메모리가 언제나 가장 낮다"는 말 역시 같은 뜻이 아니다.
 
-### 78.5.1 IO-aware exact attention이 주장하는 것
+정확도 장부에는 기준 수식 정의, 자료형, 허용 오차를 나란히 둔다. 온라인 소프트맥스 대수는 무한 정밀도 실수 연산에서는 완전히 동치지만 `FP16`/`BF16`/`FP32` 누산 정밀도, 타일 합산 순서, 융합 마스크 처리 방식에 따라 반올림 오차가 조금씩 달라질 수 있다. 최종 뽑힌 단어만 비교하면 1등과 2등 로짓 점수가 종이 한 장 차이로 붙어 있던 박빙(`near-tie`) 구간의 분기를 놓치므로 층 출력 오차, 상위 `top-k` 로짓, 최종 선택 토큰을 단계별로 나누어 본다.
 
-[FlashAttention v2](https://arxiv.org/abs/2205.14135v2)은 attention의 IO complexity와 tiling, online softmax를 다룬다. Exact는
-reference와 수학적으로 같은 attention을 의도한다는 뜻이지 모든 dtype·reduction order에서 bitwise identical이라는 뜻이
-아니다. Paper hardware와 shape의 speedup을 current serving 보장으로 쓰지 않는다.
+`뒷받침하지 않음` 칸에는 페이지 단위 KV 매핑 정합성, 쿠다 그래프 재생 안전성, 임의의 희소 마스크를 적어 넣는다. 논문 알고리즘이 아무리 옳아도 서빙 실행기가 잘못된 페이지 번호나 시퀀스 길이를 넘겨주면 엉뚱한 값이 나오고, 지원되지 않는 헤드 차원이나 자료형에서 프레임워크가 느린 기본 경로로 우회해 버리면 논문의 속도 향상과는 아무 상관이 없어진다. 현행 백엔드 선택기·`plan`/`run`·실제 연산자 증거가 꼭 필요한 이유다.
 
-Online softmax에서 tile별 running max `m`과 normalizer `l`을 갱신하는 이유를 유도한다. 새 max가 `m'`이면 이전 합은
-`l·exp(m-m')`로 rescale된다. 이 invariant가 깨지면 tile 순서에 따라 결과가 달라진다. Empty/tail tile, causal/window mask와
-all-masked row를 반례로 둔다.
+### 78.5.2 FlashInfer는 `plan`(계획 수립)과 `run`(실행)의 상태 계약을 가진다
 
-Primary claim을 읽을 때 FLOP 감소와 HBM IO 감소를 혼동하지 않는다. FlashAttention은 dense attention FLOP를 마법처럼
-없애는 주장이 아니라 on-chip tiling과 recomputation으로 HBM intermediate traffic을 줄이는 IO-aware algorithm이다.
-Sequence length, SRAM size와 block choices가 complexity expression에 들어간다. Full score matrix를 materialize하지 않는다는
-말과 전체 process peak가 반드시 낮다는 말도 다르다.
+FlashInfer 고정 소스의 [페이지 디코드 래퍼 `plan` 경로](https://github.com/flashinfer-ai/flashinfer/blob/a0a6b019b9b27d49d209f85d028a1ae5a9b347d7/flashinfer/decode.py#L1239-L1515)와 [`run` 실행 경로](https://github.com/flashinfer-ai/flashinfer/blob/a0a6b019b9b27d49d209f85d028a1ae5a9b347d7/flashinfer/decode.py#L1766-L1830)를 분리해 읽는다. 페이지 테이블 배열, 임시 작업 공간, 자료형·헤드 모양, 백엔드 선택이 `plan`과 `run` 사이를 잇는 계약이다.
 
-Exactness ledger에는 reference definition, dtype와 tolerance를 둔다. Online softmax algebra는 exact real arithmetic에서
-같지만 FP16/BF16/FP32 accumulation, reduction order와 fused mask에서 rounding이 달라질 수 있다. Token output만 비교하면
-near-tie logits divergence를 놓친다. Layer output error, logits top-k와 selected token을 단계별로 본다.
+논문의 타일 추상화를 래퍼의 페이지나 서빙 엔진의 블록과 같은 단위로 섞어 부르지 않는다. 계획 수립 세대와 실제 요청 메타데이터가 어긋나면 알고리즘 수식이 완벽해도 엉뚱한 페이지를 읽을 수 있으며, 반증 조건은 기대한 커널 심벌이 정확히 선택되었는데도 `plan` 입력이나 작업 공간 세대가 현재 요청과 다를 때다.
 
-Does-not-support에는 paged KV correctness, graph replay safety와 arbitrary sparse mask를 적는다. Paper method가 옳아도 serving
-metadata가 wrong page/length를 주면 잘못된 값을 낸다. Unsupported head dimension이나 dtype에서 framework가 fallback하면
-paper speedup과 무관하다. Current selector·plan/run·operator evidence가 필요한 이유다.
+`plan` 장부에는 페이지 색인 포인터(`indptr`/`indices`)와 마지막 페이지 유효 길이, 배치 크기, `Q/KV` 헤드 수, 헤드 차원, 페이지 크기, 자료형, 위치 인코딩 모드, 작업 공간 소유자를 적는다. `run` 장부에는 실제 질의·KV 텐서 모양, 배율, 쿠다 스트림, 계획된 핸들러 세대, 출력 버퍼를 적는다. 똑같은 파이썬 래퍼 인스턴스를 재사용했다는 사실보다 `plan`에 들어간 입력이 지금 달리는 요청과 일치하는지가 핵심이며, 배치 빈칸 당기기(compaction)와 슬롯 재사용이 일어날 때는 `요청 ID → 행·페이지 매핑 세대`까지 함께 맞춰야 한다.
 
-### 78.5.2 FlashInfer는 plan과 run의 state contract를 가진다
+이 소스 코드 구간은 `plan` 메서드가 어떤 유효성 검사와 디스패치 모듈을 준비하고 `run`이 무엇을 소비하는지를 직접 뒷받침한다. 하지만 소스 코드만으로는 배포된 휠 꾸러미 안에 똑같은 컴파일된 커널이 들어 있는지, 혹은 오늘 들어온 요청이 실제로 이 래퍼를 선택했는지는 증명하지 못하므로 휠 부품 대장과 런타임 연산자 추적을 공백으로 남긴다.
 
-FlashInfer 고정 source의 [paged decode wrapper plan](https://github.com/flashinfer-ai/flashinfer/blob/a0a6b019b9b27d49d209f85d028a1ae5a9b347d7/flashinfer/decode.py#L1239-L1515)과
-[run 경로](https://github.com/flashinfer-ai/flashinfer/blob/a0a6b019b9b27d49d209f85d028a1ae5a9b347d7/flashinfer/decode.py#L1766-L1830)를
-분리해 읽는다. Page tables, workspace, dtype·head shape와 backend choice가 plan/run 사이의 contract다.
+서빙 현장의 단골 반례는 쿠다 그래프 갈무리 이후 페이지 테이블 버퍼를 제자리(in-place)에서 갱신하는데 유효 구간 바깥이나 꼬리 행에 지난번 요청의 값이 남아 있는 상황이다. 그래프와 계획 열쇠는 같아 보여 그대로 재생되지만 실제로는 남의 페이지를 읽어 오답을 낸다. 이때 첫 수치 탐침은 어텐션 메타데이터 → 모아 온 `K/V` 표본 → 어텐션 출력을 순서대로 대조해, 막연한 '부동소수점 반올림 오차' 탓을 하기 전에 데이터 표현의 최신성부터 반증한다.
 
-Paper의 tile abstraction을 wrapper page나 serving block과 같은 단위로 부르지 않는다. Plan generation과 request metadata가
-어긋나면 algorithm은 옳아도 wrong page를 읽을 수 있다. Falsifier는 selected kernel은 expected지만 plan inputs 또는
-workspace generation이 request와 다를 때다.
+### 78.5.3 바이트 유도로 "빠르다"는 말의 경계를 제한한다
 
-Plan ledger에는 indptr/indices/last-page length, batch, Q/KV heads, head dimension, page size, dtype, positional mode와 workspace
-owner를 넣는다. Run ledger에는 query/KV tensor shape, scale, stream, planned handler generation과 output을 넣는다. 같은 Python
-wrapper object를 썼다는 사실보다 plan inputs가 current request와 같은지가 중요하다. Batch compaction과 slot reuse가 있으면
-request ID→row/page mapping generation도 필요하다.
+배치와 헤드 차원을 빼고 단일 헤드만 보아도 질의 길이 `Q`, 키·값 길이 `K`에서 어텐션 점수 행렬을 메모리에 그대로 다 펼치려면 `Q × K`개의 원소가 필요하다. `Q = 4,096`, `K = 4,096`, `FP16`(2바이트)이면 행렬 하나가 곧장 **`32 MiB`**다. 타일링 알고리즘은 이 `32 MiB` 전체 점수 행렬 실체화를 피하게 해 주지만 `Q/K/V` 읽기와 최종 출력 쓰기, 누적 통계량·작업 공간 입출력은 여전히 남으므로 실제 전송 바이트는 커널과 캐시 배치 위에서 실측해야 한다.
 
-소스 범위는 plan method가 checks와 dispatch module을 만들고 run이 무엇을 소비하는지 직접 지지한다. 그러나 source만으로
-deployed wheel이 같은 compiled kernel을 포함하거나 실제 request가 이 wrapper를 택했다는 사실은 증명하지 않는다.
-Wheel/native inventory와 runtime operator trace가 gap이다. 이 장에서는 실행하지 않으므로 expected signature만 둔다.
+서빙에서는 디코딩(`Q = 1`)과 사전 채우기(`Q >> 1`), 페이지/연속 메모리, `GQA`, 양자화 KV가 모두 서로 다른 실행 노선이다. `"FlashAttention 켜짐"`이라는 옵션 문자열보다 실제 선택된 메서드, 계획 열쇠, 작업 공간, 연산자 시그니처를 기록해야 한다.
 
-Serving counterexample은 CUDA graph capture 뒤 page table buffer가 in-place 갱신되는데 valid region 또는 tail row가 stale인
-경우다. Plan key는 같아 보여 replay되지만 wrong page를 읽을 수 있다. First-value probe는 attention metadata, gathered K/V와
-attention output을 순서대로 비교한다. “수치 오차”라고 부르기 전에 representation freshness를 반증한다.
+`HBM` 바이트 유도 역시 **이상적 이론 하한**과 **실제 발생 트래픽**을 가른다. `Q/K/V`를 딱 한 번씩만 읽고 출력을 한 번 쓴다는 이상적 하한 위로 캐시 미스 재읽기, 페이지 테이블 간접 참조, 배율·마스크 읽기, 작업 공간 입출력이 더해진다. 프로파일러 측정이 없다면 소스에서 텐서 크기로 차수(order)만 유도할 뿐 실제 전송 바이트를 단정하지 않으며, 측정된 트래픽이 전체 점수 행렬 기준선과 비슷하거나 다른 연산자가 돌고 있다면 즉시 반증된다.
 
-### 78.5.3 byte derivation으로 빠르다는 말을 제한한다
+디코딩(`Q = 1`)에서는 점수 한 줄 크기보다 누적된 거대한 `K/V` 캐시를 스트리밍해 읽는 대역폭이 병목을 지배하는 반면, 사전 채우기(`Q = K = 4,096`)에서는 `32 MiB` 점수 행렬 회피 효과가 극명하게 드러난다. 두 노선을 평균 지연 시간 하나로 합치면 진짜 이득 구간이 가려진다. 여기에 `GQA`는 `KV` 헤드 수를 줄여 바이트와 매핑을 바꾸고, 양자화 KV는 전송 바이트를 줄이는 대신 역양자화 배율과 지원 커널 조건식을 덧붙인다. 따라서 완성된 주장은 `"산출물과 조건식 P를 만족한 사전 채우기 집단이 메서드 M을 선택하면 전체 점수 행렬 생성을 피하는 입출력 인지 경로가 기대된다"`까지이며, 구체적 배율 숫자는 다음 실측 과제로 남긴다.
 
-Attention score matrix를 명시적으로 materialize하면 batch/head를 제외해도 query Q, KV length K에서 Q×K elements가
-필요하다. Q=4,096, K=4,096, FP16이면 한 matrix가 32 MiB다. Tiled algorithm은 full score materialization을 피하지만 Q/K/V와
-output, running stats·workspace IO는 남는다. 실제 bytes는 kernel과 cache/layout에서 측정해야 한다.
+## 78.6 참고 경로 5: 연속 배칭과 스케줄러 공평성
 
-Serving에서는 decode Q=1과 prefill Q≫1, paged/nonpaged, GQA와 quantized KV가 다른 lane이다. “FlashAttention on”이라는
-option보다 selected method, plan key, workspace와 operator signature를 기록한다.
+### 78.6.1 반복 걸음 단위 스케줄링(iteration-level scheduling)의 설계 명제
 
-HBM byte derivation도 lower bound와 realized traffic을 가른다. Q/K/V를 한 번 읽고 output을 한 번 쓴다는 이상적 하한에
-cache miss, reread, page-table gather, scale, mask와 workspace를 더한다. Source에서 tensor size를 계산해 expected order만
-만들고 profiler가 없으면 실제 bytes를 주장하지 않는다. Falsifier는 measured traffic이 full-score baseline과 비슷하거나
-selected operator가 다른 경우다.
+[Orca](https://www.usenix.org/conference/osdi22/presentation/yu) 논문은 반복 걸음 단위 스케줄링과 선택적 배칭을 제시한다. 논문이 실험한 요청·모델·하드웨어와 스케줄링 목표를 정확히 읽고, 현행 서빙 엔진의 스케줄러가 이름만 비슷하다고 똑같은 정책일 것이라 등치하지 않는다(현행 vLLM은 미계산 토큰 차이와 토큰 예산, 요청 상태들을 소비한다).
 
-Decode Q=1에서는 score 한 row보다 K/V streaming이 지배한다. Prefill Q=K=4096에서는 score materialization 회피가 크게
-보인다. 두 lane을 평균 latency로 합치면 benefit을 가린다. GQA는 KV heads가 Q heads보다 적어 K/V bytes와 mapping이
-바뀌고, quantized KV는 bytes를 줄이지만 dequant scale와 supported-kernel predicate를 추가한다.
+핵심 배경 직관은 요청 전체가 끝날 때까지 고정 배치로 묶어 기다리는 대신 매 반복 걸음 경계마다 실행 대열을 다시 짜면 새로 도착한 요청과 먼저 끝난 시퀀스를 즉시 반영할 수 있다는 것이다. 하지만 이 직관 하나가 임의 선점, 우선순위 공평성, 청크 사전 채우기를 저절로 보장하지는 않는다. 구현 교차 비교는 이름이 아니라 '매 걸음 실행 가능 상태에서 작업 조각을 골라 모델 배치를 짠다'는 불변식을 찾되, 현행 캐시 상태·추측 디코딩 토큰·구조화 출력 확장은 별도의 소스 기반 주장으로 분리하고 다중 고객·혼합 어댑터 환경의 공평성과 SLO는 `뒷받침하지 않음`에 둔다.
 
-Completed claim은 “artifact와 predicate P를 만족한 prefill cohort가 method M을 선택하면 full score materialization을 피하는
-IO-aware path를 기대한다”다. Does-not-support는 current speedup 수치다. Next reading은 operator trace, HBM traffic, logits
-tolerance와 fallback reason이다.
+### 78.6.2 현행 대기열 상태 변경 코드로 내려간다
 
-## 78.6 참고 route 5: continuous batching과 scheduler fairness
+vLLM `v0.36.0`의 [스케줄 루프와 토큰 예산](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/v1/core/sched/scheduler.py#L802-L944)과 SGLang `v1.0.1`의 [`ScheduleBatch` 상태](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/managers/schedule_batch.py#L516-L619)를 큐 변수 선언이 아니라 선택·상태 변경·출력 생성 구간에서 읽는다. 우선순위, 청크 분할, 선점, 어댑터·문법 호환성은 원 논문 추상화 위에 덧붙은 실전 서빙 조건식이다.
 
-### 78.6.1 iteration-level scheduling의 design claim
+소스를 따라갈 때는 요청이 어떤 조건에서 선택·보류·선점되는지, 남은 토큰과 예산이 어떻게 깎이고 출력에 어떤 메타데이터가 실리는지, 캐시 할당 실패와 외부 연결기 대기가 실행 가능 상태를 어떻게 바꾸는지 살핀다. 두 스택의 비슷한 변수 이름을 같은 정책으로 치부하지 않고 입력 조건식·선택 집합·토큰 상태 변경·실행기 모양이라는 의미 좌표로 비교한다. 특히 `"연속 배칭이므로 기아(starvation)가 절대 없다"`는 과장된 주장은 제한된 부하에서도 우선순위·큰 작업 크기·선점 비용 때문에 특정 집단의 대기 나이가 끝없이 치솟고 서비스 점유율이 `0`으로 수렴하는 반증 조건으로 기각한다.
 
-[Orca](https://www.usenix.org/conference/osdi22/presentation/yu)은 iteration-level scheduling과 selective batching을
-설명한다. 논문의 request/model/hardware와 scheduling objective를 읽고 current scheduler가 같은 policy라고 이름만으로
-등치하지 않는다. 현행 vLLM은 computed-token 차이, budget과 request states를 소비한다.
+### 78.6.3 처리량과 공평성의 반례
 
-Background intuition은 요청 전체를 끝까지 고정 batch로 묶는 대신 iteration 경계에서 다시 구성하면 새 요청과 완료 sequence를
-반영할 수 있다는 것이다. 이 직관이 arbitrary preemption, priority fairness와 chunked prefill을 보장하지 않는다. Paper의
-scheduling unit, selective batching 조건과 evaluated model을 exact section에서 읽는다.
+토큰 예산을 크게 잡으면 GPU 활용률은 올라가도 한 걸음의 사전 채우기가 길어져 대화형 디코딩의 `ITL` 꼬리를 해칠 수 있다. 공평성 역시 단순 요청 건수가 아니라 토큰 작업량, 대기 나이, 고객 서비스 등급으로 따져야 하며 대기열 수식에서도 `TTFT`(반입 대기 + 스케줄링 대기 + 사전 채우기 연산/전송 + 첫 전달)와 `ITL`(걸음 대기 + 배치 실행 + 샘플링 + 전달)을 평균 서비스 시간 하나로 뭉개지 않는다.
 
-Implementation crosswalk는 이름 대신 invariant를 찾는다. Iteration마다 runnable state에서 work를 고르고 model execution
-batch를 만든다는 invariant는 유지될 수 있다. 하지만 current request/cache state, speculative tokens와 structured output은
-paper abstraction을 확장한다. 확장은 별 source-backed claim이다.
+예컨대 토큰 예산 `8,192`에서 `12,288` 토큰 사전 채우기와 `200`개의 디코딩 토큰이 경합할 때와, 예산을 `16,384`로 키웠을 때 청크 분할과 디코딩 보호량이 정책마다 갈리고 한 걸음 소요 시간이 늘어나 디코딩 `ITL`이 나빠질 수 있다. 프롬프트·출력 길이, 도착 시각, 우선순위, 캐시 적중, 어댑터·문법, P/D 역할을 통제한 동일 적체 실험 전에는 성급한 결론 대신 배정 토큰 분포·걸음 소요 시간·집단별 대기 나이를 기대 신호로 적어 둔다.
 
-Does-not-support에는 current queue fairness와 SLO를 둔다. Paper plot은 mixed tenant·adapter workload에 직접 적용되지 않는다.
-현재 branch와 fixed deployment observation이 필요하다.
+## 78.7 참고 경로 6: 사전 채우기·디코딩 분리(P/D)와 전송 프로토콜
 
-### 78.6.2 current queue mutation으로 내려간다
+### 78.7.1 분리의 이익은 전송 비용과 함께 손익분기점을 계산한다
 
-vLLM v0.27.1의 [schedule loop와 token budget](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/v1/core/sched/scheduler.py#L439-L540), SGLang v0.5.18의 [ScheduleBatch state](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/managers/schedule_batch.py#L2002-L2090)를 queue 선언이 아니라 selection·mutation·output에서 읽는다.
+[DistServe v3](https://arxiv.org/abs/2401.09670v3)와 [Mooncake v4](https://arxiv.org/abs/2407.00079v4) 논문에서 작업 부하·모델, 유효 처리량(`goodput`)/SLO, 하드웨어 토폴로지를 읽는다. 사전 채우기와 디코딩 간섭을 줄였다고 전송이 공짜가 되는 것은 아니며, 단일 서버 대비 절약한 간섭 이득 `ΔI`와 새로 붙는 추가 비용 `T_setup + T_queue + S / B_eff + T_commit`을 저울질해 절약 이득이 추가 비용과 장애 위험을 넘어야 손익분기점이 성립한다(`B_eff`는 회선 표기 속도가 아니라 경합·토폴로지·프로토콜을 반영한 실효 대역폭이며 부분 재사용이나 압축이 있으면 `S` 정의도 달라진다).
 
-Priority, chunking, preemption과 adapter/grammar compatibility는 논문 abstraction에 추가된 serving predicate다.
+KV 페이로드를 층당 토큰당 `128 KiB`, `32`개 층, 접두사 `4,096` 토큰으로 정의하면 총량은 `16 GiB`다(단위 정의에 이미 전 층 합계가 포함됐으면 층 수를 두 번 곱하지 않는다). `16 GiB`를 `100 Gb/s`, 즉 `12.5 GB/s`로 보내는 십진 직렬화 이론 하한은 약 **`1.37초`**이고 `400 Gb/s`에서도 약 **`0.34초`**이며 준비·확정 지연은 `0`이 아니다. 접두사가 `512` 토큰이면 전송량은 `1/8`로 줄지만 대신 고정 비용 비중이 커진다. 논문은 자원 분리 아키텍처와 평가 조건을 뒷받침할 뿐 현행 연결기 프로토콜이나 임의 네트워크 단절, 모든 작업 부하의 손익분기점까지 자동 보증하지 않는다.
 
-소스를 따라갈 때는 waiting/running container 선언에서 멈추지 않는다. Request가 어떤 condition에서 selected, deferred 또는
-preempted되고 remaining/computed tokens와 budget이 어떻게 변하며 output에 어떤 count·metadata가 들어가는지 본다. Cache
-allocation 실패와 connector wait도 runnable state를 바꿀 수 있다.
+### 78.7.2 현행 연결기에서 반입 확정(commit) 경계를 찾는다
 
-두 stack의 비슷한 field 이름을 같은 policy로 등치하지 않는다. Unit, default, chunking과 decode reserve가 다를 수 있다.
-Cross-stack 비교는 input predicate, selected request set, per-request token mutation과 runner shape라는 의미 좌표로 한다.
+소스 코드 지도의 연결기 팩토리, 스케줄러 요청 메타데이터, 워커 송수신과 반입 확정을 한 줄로 잇는다. Mooncake·LMCache·NIXL의 메모리 등록, 전송 제출, 완료, 공개·확정, 해제를 `"전송"` 한 단어로 합치지 않는다. 스케줄러가 원격 블록을 기대하는 시점, 수신 측 버퍼 할당·등록, 바이트 도착 완료, 층·페이지 유효성 검증, 캐시 공개와 실행 가능 상태 전이를 각각 분리해 읽는다. LMCache는 조회 길이·층 준비도·고정/해제를, Mooncake는 세그먼트 등록·배치 전송·메타데이터 통지·회수를, NIXL은 기술자와 전송 능력을 각자의 고유 좌표로 보며 서버 시작 로그만으로 실제 원격 KV 사용을 단정하지 않는다.
 
-Bad claim은 “continuous batching이므로 starvation이 없다”다. Iteration 재선택은 fairness의 필요조건일 수 있지만 priority,
-work size와 preemption cost에 따라 cohort가 굶을 수 있다. Falsifier는 bounded workload에서 queue age가 계속 증가하고
-service share가 0에 가까워지는 경우다.
+### 78.7.3 네트워크 단절과 뒤늦은 도착이 논문 범위를 넘는 곳
 
-### 78.6.3 throughput과 fairness의 반례
-
-큰 token budget이 GPU utilization을 높여도 긴 prefill step이 decode ITL tail을 악화할 수 있다. Fairness는 request 수가
-아니라 token work, queue age와 tenant/service class로 볼 수 있다. Fixture는 long-prefill과 interactive decode cohort,
-prefix hit·adapter·grammar를 고정한다. Runtime 관측 전에는 성능 결론 대신 scheduled-token distribution과 falsifier를 쓴다.
-
-Queueing derivation은 service time을 평균 하나로 접지 않는다. TTFT는 admission wait, scheduling wait, prefill compute/transfer와
-first-token delivery의 합이다. ITL은 step queue, batch execution, sampling과 delivery를 포함한다. Scheduler가 batch를 바꾸면
-queue와 service 항이 함께 변한다.
-
-Budget 8,192에서 12,288-token prefill과 200 decode tokens가 경쟁하면 chunk와 decode reserve가 policy에 따라 갈린다. Budget
-16,384에서 더 많이 처리해도 step time이 늘어 decode ITL이 악화할 수 있다. Expected signature는 scheduled token
-distribution, step duration과 cohort queue age다. Actual effect는 동일 backlog experiment가 필요하다.
-
-Fairness ledger에는 prompt/output length, arrival, priority, cache hit, adapter/grammar와 P/D role을 둔다. Falsifier는 throughput
-차이가 workload composition 통제 뒤 사라지는 경우다. Gap은 runtime measurement이고 다음 reading은 metric producer와
-experiment dossier다.
-
-## 78.7 참고 route 6: P/D disaggregation과 transfer protocol
-
-### 78.7.1 분리의 이익은 transfer cost와 함께 계산한다
-
-[DistServe v3](https://arxiv.org/abs/2401.09670v3)와 [Mooncake v4](https://arxiv.org/abs/2407.00079v4)의 workload/model, goodput/SLO와
-hardware topology를 읽는다. Prefill/decode interference 감소는 transfer가 공짜라는 뜻이 아니다. KV bytes, effective
-bandwidth, setup·queue·commit latency를 break-even에 넣는다.
-
-KV payload를 layer당 token당 128 KiB, 32 layers, prefix 4,096 tokens로 정의하면 16 GiB다. 100 Gb/s의 decimal 이론 하한은
-약 1.37초지만 protocol, topology와 contention이 더해진다. 단위 정의에 layer가 이미 포함됐으면 다시 곱하지 않는다.
-
-Paper supports에는 prefill/decode 자원 분리와 evaluated scheduling/transfer architecture를 둔다. Does-not-support에는 current
-connector protocol, arbitrary partition과 모든 workload의 break-even을 둔다. 같은 “disaggregation”이라도 direct transfer,
-cache store와 routing policy는 다르다.
-
-Break-even은 monolithic interference 절감 `ΔI`와 추가 비용 `Tsetup+Tqueue+S/B_eff+Tcommit`을 비교한다. Saved benefit이
-추가 비용과 failure risk를 넘어야 한다. `B_eff`는 link rate가 아니라 contention·topology·protocol을 포함한 bandwidth다.
-Partial reuse나 compression이 있으면 S 정의가 달라진다.
-
-16 GiB를 100 Gb/s, 즉 12.5 GB/s로 보내는 단순 하한은 약 1.37초다. GiB/GB를 같은 체계로 환산하면 값이 달라지므로 unit을
-적는다. 400 Gb/s에서도 약 0.34초이며 setup·commit이 0은 아니다. Prefix가 512 tokens면 S는 1/8이지만 fixed cost 비중은
-커진다.
-
-### 78.7.2 current connector에서 commit boundary를 찾는다
-
-소스 atlas의 connector factory, scheduler request metadata, worker send/receive와 import commit을 잇는다. Mooncake·LMCache·
-NIXL의 register, submit, completion, publish/commit과 release를 같은 “전송”으로 합치지 않는다. P/D role option과 endpoint가
-있다는 사실은 request가 imported KV를 사용했다는 증거가 아니다.
-
-Crosswalk에는 ownership을 넣는다. Scheduler가 remote blocks를 기대하는 시점, destination allocation/register, transfer
-completion, layer/page validation, cache publish와 runnable transition을 분리한다. Submit 반환, local event, peer observation과
-protocol commit이 같은 completion인지 source contract를 읽는다.
-
-LMCache는 lookup length, layer readiness, pin/unpin과 cleanup을, Mooncake는 segment registration, batch transfer,
-metadata notification과 revoke/reuse를 별 좌표로 본다. NIXL도 descriptor와 transport capability를 확인한다. 함수명을 다른
-프로젝트에 강제로 매핑하지 않는다.
-
-Implementation evidence는 current revision behavior에 강하지만 deployed connector selection은 runtime observation이 필요하다.
-Imported blocks, transfer bytes/duration, first decode와 commit generation을 request로 join한다. Startup log로 gap을 메우지
-않는다.
-
-### 78.7.3 network partition과 late completion이 논문 범위를 넘는 곳
-
-Single-run benchmark는 timeout 뒤 descriptor reuse, cancellation과 late writer, mixed version protocol을 모두 평가하지 않을
-수 있다. Serving counterexample은 prefill producer가 page를 회수한 뒤 늦은 transfer가 같은 address에 쓰는 경우다.
-Generation/lease와 commit guard, abort cleanup이 필요하다. Gap은 실제 deployment topology와 failure injection 관측이 없다.
-
-Failure ledger에는 lost request, duplicate delivery, timeout, cancel과 restart를 둔다. Payload가 remote memory에 완료됐지만
-publish가 실패한 경우와 descriptor는 보였지만 payload가 partial인 경우는 recovery가 다르다. Idempotency key,
-checksum/generation과 free condition을 source에서 찾는다.
-
-Address A가 generation g1/R1 소유였다가 timeout 후 g2/R2에 재사용됐다면 늦은 g1 writer를 거부해야 한다. Pointer equality는
-object identity가 아니다. Paper가 failure-free experiment를 했다면 이 semantics를 지지한다고 쓰지 않는다.
-
-Digging question은 “처음 양쪽이 다르게 아는 state는 어디인가?”다. Role별 descriptor published, payload completed,
-validated, committed와 released를 matrix에 둔다. 이 장에서는 expected transition과 probe만 제시한다.
+단발성 벤치마크는 타임아웃 뒤 기술자 재사용, 취소와 뒤늦은 쓰기, 구버전·신버전 혼합 프로토콜을 다 평가하지 않을 수 있다. 원격 메모리에 바이트는 다 도착했는데 공개 통지가 실패한 경우와 기술자는 보였는데 바이트가 반만 들어온 경우는 복구 절차가 전혀 다르므로 멱등성 열쇠, 체크섬·세대 번호, 해제 조건을 소스에서 찾아야 한다. 특히 주소 `A`가 세대 `g1/R1` 소유였다가 타임아웃 뒤 `g2/R2`에 재할당되었을 때 뒤늦은 `g1` 기록기를 거부하는 세대 가드가 필수이며(포인터 주소 일치는 객체 신원 일치가 아니다), 역할별로 `기술자 공개 · 페이로드 완료 · 검증 · 확정 · 해제` 행렬을 세워 양쪽이 처음으로 다르게 아는 상태를 추적한다.
 
 ```mermaid
 flowchart LR
-  P[prefill compute] --> X[export descriptor]
-  X --> T[transfer submit/completion]
-  T --> I[decode import]
-  I --> C[validation+commit]
-  C --> D[first decode]
-  F[timeout/cancel] --> G[generation guard+cleanup]
+  P["P 서버: 사전 채우기 연산"] --> X["전송 기술자 내보내기"]
+  X --> T["바이트 전송 제출 및 도착"]
+  T --> I["D 서버: 수신 반입"]
+  I --> C["세대·체크섬 검증 및 공개 확정"]
+  C --> D["첫 디코딩 걸음 실행"]
+  F["타임아웃 / 요청 취소 발생"] --> G["세대 차단막 가동 + 자원 정리"]
   G --> C
 ```
 
-## 78.8 참고 route 7: quantization과 packing·kernel ABI
+## 78.8 참고 경로 7: 양자화와 패킹·커널 이진 규약
 
-### 78.8.1 GPTQ·AWQ가 최적화하는 대상을 가른다
+### 78.8.1 GPTQ와 AWQ가 최적화하는 대상을 가른다
 
-[GPTQ v2](https://arxiv.org/abs/2210.17323v2)은 post-training weight quantization의 근사 문제와 layer-wise procedure를,
-[AWQ v6](https://arxiv.org/abs/2306.00978v6)은 activation-aware salient weights와 scaling을 다룬다. Paper의 accuracy benchmark,
-model과 bit/group 조건을 기록한다. “4-bit” 하나로 calibration, packing, compute dtype과 kernel을 합치지 않는다.
+[GPTQ v2](https://arxiv.org/abs/2210.17323v2)는 사후 학습 가중치 양자화의 근사 최적화 문제와 층별 보정 절차를 다루고, [AWQ v6](https://arxiv.org/abs/2306.00978v6)은 입력 활성값 크기를 관측해 중요한 가중치 채널을 찾고 배율 스케일링을 적용하는 방법을 다룬다. 논문의 정확도 벤치마크, 대상 모델, 비트 폭과 그룹 크기 조건을 기록하며 `"4비트"`라는 한 단어로 보정(calibration), 비트 패킹, 연산 자료형, 실행 커널을 한데 합치지 않는다.
 
-GPTQ route의 primary claim은 approximate second-order information을 이용해 quantization error를 보정하는 layer-wise method다.
-AWQ route는 activation 관측으로 salient weight channel을 찾고 scaling을 사용한다. 두 paper의 objective와 calibration data,
-weight-only 조건을 구분한다. AWQ라는 file format이나 kernel 이름이 paper method 전체를 보장하지 않는다.
+GPTQ 경로의 1차 주장은 근사 2차 미분(헤시안) 정보를 이용해 양자화 오차를 보상하는 층별 기법이고, AWQ 경로는 활성값 관측으로 핵심 가중치 채널을 보호하며 채널별 스케일링을 활용하는 기법이다. 두 논문의 목적함수와 보정 데이터셋, 가중치 전용(weight-only) 전제 조건을 명확히 가른다. 파일 확장자나 커널 이름에 `'AWQ'`라는 글자가 붙어 있다고 해서 원 논문 기법 전체의 품질이 자동 보증되지는 않는다.
 
-Does-not-support에는 current serialization layout, loader compatibility, KV quantization과 arbitrary task accuracy를 둔다.
-Paper table의 perplexity/zero-shot result를 다른 model revision·template/domain에 그대로 쓰지 않는다. Quantized checkpoint가
-어떤 converter와 config로 생성됐는지는 build provenance가 필요하다.
+`뒷받침하지 않음` 칸에는 현행 직렬화 메모리 배치, 로더 호환성, KV 캐시 양자화, 임의 도메인 과제의 정확도를 적어 둔다. 논문 표에 실린 퍼플렉시티나 제로샷 점수를 다른 모델 리비전이나 대화 템플릿·전문 도메인에 그대로 복사해 쓰지 않으며, 양자화 체크포인트가 어느 변환기와 설정으로 구워졌는지는 빌드 출처 이력으로 별도 확인해야 한다.
 
-Serving reader 질문은 “이 checkpoint가 paper method인가?”보다 구체적이다. Config의 method/group/zero-point, packed tensor와
-scale shape, excluded layer, compute/activation/KV dtype, layer method object와 phase별 operator를 잇는다. 어느 edge가 없으면
-claim 범위를 그 앞에서 멈춘다.
+따라서 서빙 엔지니어의 질문은 막연히 `"이 체크포인트가 논문 기법인가?"`보다 훨씬 더 구체적이다. 설정 파일의 방식·그룹 크기·영점(`zero-point`), 압축 텐서와 배율 모양, 양자화 제외 층, 연산·활성값·KV 자료형, 층별 양자화 메서드 객체, 실행 단계별 커널 연산자를 한 줄로 잇고, 어느 마디 하나라도 빠져 있으면 주장 범위를 바로 그 앞 단계에서 멈춘다.
 
-### 78.8.2 loader method와 runtime operator를 교차한다
+### 78.8.2 로더 메서드와 런타임 연산자를 교차 검증한다
 
-Transformers의 [BitsAndBytes module replacement](https://github.com/huggingface/transformers/blob/550d7b3834670483a4df436541272c055dc364bf/src/transformers/integrations/bitsandbytes.py#L165-L220)과
-vLLM attention의 [quant method·scale 구성](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/model_executor/layers/attention/attention.py#L150-L225)을 읽는다.
-Weight quantization, activation과 KV cache quantization은 별 claim이다.
+`Transformers`의 [BitsAndBytes 모듈 교체 경로](https://github.com/huggingface/transformers/blob/550d7b3834670483a4df436541272c055dc364bf/src/transformers/integrations/bitsandbytes.py#L165-L220)와 vLLM 어텐션의 [양자화 방식·배율 구성 경로](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/model_executor/layers/attention/attention.py#L183-L258)를 각각 읽는다. 가중치 양자화, 활성값 양자화, KV 캐시 양자화는 모두 별개의 독립된 주장이다.
 
-Transformers span은 quantization config가 module replacement constructor의 compute dtype, quant type와 storage를 바꾸는 것을
-직접 지지한다. vLLM span은 attention layer가 cache quant method와 scale state를 만드는 범위를 지지한다. 둘을 합쳐
-“BitsAndBytes가 vLLM KV를 quantize한다”고 쓰면 evidence graph가 끊긴다.
+앞의 `Transformers` 코드 구간은 양자화 설정이 모듈 교체 생성자의 연산 자료형·양자화 타입·저장소를 바꾸는 범위를 직접 뒷받침하고, 뒤의 vLLM 구간은 어텐션 층이 KV 캐시 양자화 메서드와 배율 상태를 만드는 범위를 뒷받침한다. 이 둘을 어설프게 섞어 `"BitsAndBytes가 vLLM의 KV 캐시를 양자화한다"`고 적으면 근거 그래프가 단번에 끊어진다.
 
-Loader ledger는 checkpoint tensor name/shape, packed representation, scale/zero-point와 module parameter를 비교한다. Runtime
-ledger는 input M/K/N, activation dtype, SM/build capability, selected quant operator와 fallback을 기록한다. Loader 성공은
-specialized GEMM 실행 증거가 아니다.
+로더 장부는 체크포인트 텐서 이름과 모양, 압축 표현, 배율·영점과 실제 모듈 파라미터를 대조하고, 런타임 장부는 입력 행렬 크기(`M/K/N`), 활성값 자료형, `SM` 및 빌드 지원 능력, 실제 선택된 양자화 연산자와 우회 경로를 기록한다. 가중치 적재에 성공했다는 사실은 전용 양자화 `GEMM` 커널이 실제로 돌았다는 증거가 아니다.
 
-Quantization과 adapter/grammar interaction도 반례다. LoRA merge 또는 dynamic adapter가 base packed weight와 별 precision path를
-쓸 수 있고 grammar mask는 quantized model logits의 near-tie를 token difference로 확대할 수 있다. Correctness fixture는
-logits/top-k와 constrained accepted token을 본다.
+양자화와 어댑터·문법 제약 사이의 상호작용 또한 빼놓을 수 없는 현장 반례다. LoRA 결합이나 동적 어댑터가 기본 압축 가중치와 다른 정밀도 경로를 탈 수 있고, 문법 마스크는 양자화 모델 로짓의 미세한 박빙 순위 차이를 전혀 다른 토큰 채택으로 증폭시킬 수 있으므로 정확도 시험대는 상위 `top-k` 로짓과 제약 조건 아래 수락된 토큰을 함께 본다.
 
-### 78.8.3 4-bit 용량 하한과 fallback 반례
+### 78.8.3 4비트 용량 하한과 우회 반례
 
-8B weights의 raw 4-bit 하한은 4 GB다. 64 weights당 FP16 scale 하나면 단순 scale payload는 250 MB이고 같은 크기 zero point가
-붙으면 500 MB다. 실제 group axis, excluded layer와 allocator를 source에서 합산해야 한다. Packed weight가 load됐어도 M/K/N,
-SM·dtype guard에서 dequantize fallback할 수 있다. Operator signature 전에는 speedup을 주장하지 않는다.
+십진수 `80억(8B)` 가중치의 패딩 없는 순수 4비트 원시 저장 하한은 **`4 GB`**다. 가중치 `64`개당 `FP16`(2바이트) 배율 하나가 붙으면 단순 배율 용량은 `250 MB`이고 똑같은 크기의 영점이 붙으면 부가 메타데이터만 **`500 MB`**가 된다. 실제 용량은 층별 그룹 축, 제외 층, 할당기 예약분을 소스에서 직접 합산해야 하며, 압축 가중치가 적재되었더라도 `M/K/N` 모양이나 `SM`·자료형 가드에서 실시간 역양자화 우회 경로로 빠질 수 있으므로 연산자 시그니처 확인 전에는 속도 향상을 주장하지 않는다.
 
-용량 derivation의 assumption을 더 적는다. 8B는 decimal parameters이고 4-bit payload 4 GB는 metadata와 padding이 없는
-하한이다. FP16 scale 250 MB와 zero point 250 MB를 더하면 4.5 GB지만 group axis가 layer별로 다르고 embedding/lm_head가
-FP16이면 더 커진다. TP shard alignment와 allocator reserve도 actual peak에 붙는다.
+용량 유도식의 전제 조건도 분명히 적는다. `8B`는 십진 파라미터 개수이고 `4 GB`는 메타데이터와 정렬 패딩이 없는 원시 하한이다. 배율 `250 MB`와 영점 `250 MB`를 더하면 `4.5 GB`가 되지만 `FP16` 그대로 남겨 둔 임베딩과 `lm_head` 층, TP 분할 정렬과 할당기 예비 공간이 붙으면 실제 피크 메모리는 이보다 훨씬 커진다.
 
-Performance 반례는 small-M decode다. Large-M prefill에서는 quantized GEMM이 효율적이어도 decode GEMV가 dequantization이나
-launch overhead에 묶일 수 있다. Backend가 unsupported shape에서 higher-precision fallback하면 memory savings와 compute path가
-엇갈린다. Phase별 operator와 latency cohort를 분리한다.
+성능의 대표 반례는 배치 행 수 `M`이 작은 디코딩 단계다. `M`이 큰 사전 채우기에서는 양자화 `GEMM`이 매우 효율적이더라도, 디코딩 `GEMV`는 실시간 역양자화나 커널 런치 오버헤드에 발목이 잡힐 수 있고 미지원 모양에서 상위 정밀도로 우회하면 메모리 절감과 연산 속도가 서로 엇갈린다. 따라서 사전 채우기와 디코딩 단계의 연산자와 지연 시간 집단을 철저히 분리하고, 압축·배율 부품 대장이 기대 규격과 다르거나 조건을 다 만족하는데도 전용 연산자가 선택되지 않는 경우를 반증 조건으로 삼는다.
 
-Falsifier는 packed/scale inventory가 expected scheme과 다르거나, expected guard를 만족하는데 specialized operator가 선택되지
-않는 경우다. Next reading은 converter source, loader method, platform support predicate와 profiler operator다. 이 장은 actual
-accuracy/speed를 측정하지 않았으므로 결과 수치를 주장하지 않는다.
+## 78.9 참고 경로 8: 전문가 혼합(MoE)·병렬화와 토폴로지 불균형
 
-## 78.9 참고 route 8: MoE·병렬화와 topology·imbalance
+### 78.9.1 전문가 희소성과 실제 네트워크 통신을 분리한다
 
-### 78.9.1 expert sparsity와 실제 communication을 분리한다
+[Switch Transformers v3](https://arxiv.org/abs/2101.03961v3) 논문에서 라우팅, 전문가 용량(capacity), 보조 손실 함수를 읽되 학습 목적함수는 2권 다리로 남겨 둔다. 서빙 현장에서는 `토큰 → 전문가 배정`, 지역·원격 소유권, `All-to-All` 분배·결합 통신, 부하 불균형이 핵심이다. 토큰당 활성화되는 파라미터 수가 작다는 말은 결코 네트워크 통신량이 작다는 뜻이 아니다.
 
-[Switch Transformers v3](https://arxiv.org/abs/2101.03961v3)의 routing, capacity와 auxiliary loss를 읽되 training objective는 2권
-bridge로 남긴다. Serving에서는 token→expert assignment, local/remote ownership, all-to-all dispatch/combine와 load imbalance가
-핵심이다. Activated parameter 수가 작다는 말은 communication이 작다는 뜻이 아니다.
+논문이 직접 뒷받침하는 것은 희소 전문가 활성화와 라우팅·용량 설계다. 반면 오늘 우리 서빙 엔진의 전문가 배치, `All-to-All` 통신 구현, 이기종 서버 토폴로지, 요청 간 공평성은 `뒷받침하지 않음`에 둔다. 특히 학습 시점의 균형 보조 손실이 실시간 서빙 배치 한 걸음의 순간 쏠림까지 없애 준다고 적어서는 안 되며 반드시 실제 체크포인트 라우팅 거동과 런타임 토큰 분포를 관측해야 한다.
 
-Paper의 primary claim에는 sparse expert activation과 routing/capacity design이 있다. Does-not-support에는 current serving의
-expert placement, all-to-all implementation, heterogeneous topology와 request fairness를 둔다. Training auxiliary loss가
-serving batch의 순간 imbalance를 없앤다고 쓰지 않는다. Model checkpoint routing behavior와 runtime token distribution을
-관측해야 한다.
+구현 교차 비교는 `라우터 로짓 및 top-k 선택 → 토큰 순서 치환(permutation) → 전문가 소유 랭크 매핑 → 분배(dispatch) 집합 통신 → 지역 전문가 연산 → 결합(combine) 통신 → 원래 순서 역치환`의 일곱 마디를 잇는다. 전문가 병렬(`EP`) 통신 그룹을 텐서·데이터 병렬 그룹과 구분하고, 용량 초과로 버려진(dropped) 토큰이나 패딩·공유 전문가(shared expert)가 있다면 별도 상태로 기록한다.
 
-Implementation crosswalk는 router logits/top-k, token permutation, expert owner mapping, dispatch collective, local expert
-compute, combine과 inverse permutation이다. Expert parallel group과 tensor/data parallel group을 구분한다. Dropped token,
-capacity padding과 shared expert가 있으면 별 state로 둔다.
+서빙 현장의 단골 반례는 긴 평균으로는 균형이 잘 잡힌 모델도 실시간 배치가 작거나 특정 도메인 질문이 몰리면 한 전문가로 토큰이 집중된다는 점이다. 게다가 쿠다 그래프 갈무리가 최악의 최대 용량 기준으로 고정 패딩을 채워 넣으면 실제 희소성과 동떨어진 메모리·연산 비용이 생기며, 어댑터가 특정 전문가 가중치를 바꿀 때는 배치 결합 호환성도 달라진다.
 
-Serving counterexample은 평균적으로 balanced한 model도 batch가 작거나 domain이 치우치면 한 expert에 몰릴 수 있다는 점이다.
-Graph capture는 max capacity로 padding해 실제 activation sparsity와 다른 memory/compute를 만들 수 있다. Adapter가 expert
-weight/path를 바꾸면 batch compatibility도 달라진다.
+### 78.9.2 바이트 하한과 최악 랭크 불균형을 계산한다
 
-### 78.9.2 bytes와 imbalance를 계산한다
+토큰 `M`개, 은닉 차원 `H`, 원소 바이트 `e`를 `All-to-All`로 보냈다가 계산 결과를 받아 온다면 라우팅 메타데이터를 뺀 단순 페이로드 왕복 하한은 `2 * M * H * e`다. `M = 4,096`, `H = 8,192`, `FP16`(2바이트)이면 **`128 MiB`**다. 만약 가장 많이 몰린 전문가 부하가 평균의 **`1.8배`**라면 한 걸음의 임계 경로는 평균 바이트만으로는 절대 예측할 수 없으며 패딩·폐기·우회 정책을 함께 넣어야 한다.
 
-M tokens, hidden H, element bytes e를 all-to-all로 보내고 돌아온다면 routing metadata를 제외한 단순 payload 왕복 하한은
-`2MHe`다. M=4,096, H=8,192, FP16이면 128 MiB다. Expert max load가 평균의 1.8배면 step critical path는 평균 bytes만으로
-예측할 수 없다. Padding/drop/overflow policy를 포함한다.
+`128 MiB` 하한은 모든 토큰이 랭크 경계를 한 번 건너갔다 돌아온다는 단순 모델이다. 같은 GPU 안에 있는 지역 전문가 토큰은 네트워크를 안 건널 수 있는 반면 메타데이터·정렬 패딩·다단계 계층 전송은 바이트를 늘리며, 실효 대역폭 `B_eff`로 `T_comm >= bytes / B_eff`를 구하더라도 연산과 통신 중첩(overlap)이 켜져 있으면 한 걸음 전체 시간은 단순 덧셈이 아니다.
 
-128 MiB 하한은 모든 token이 rank 경계를 한 번 건너고 돌아온다는 단순 모델이다. Local expert token은 network를 건너지
-않을 수 있고 metadata, alignment와 multiple stages는 bytes를 늘린다. Effective link bandwidth와 topology contention을
-넣어 `Tcomm ≥ bytes/B_eff`로 계산하되 overlap이 있으면 step critical path는 단순 합이 아니다.
+전문가 불균형 지표는 `최대/평균 비율`, 변동 계수, 토큰이 `0`개인 놀고 있는 전문가 수를 함께 본다. 평균 부하가 `M / E`여도 최댓값이 `1.8배`면 가장 늦게 끝나는 랭크가 동기화 장벽을 지배하고, 용량 계수(`capacity factor`)가 넘친 토큰을 버리거나 우회시키면 속도와 답변 품질 사이의 맞교환이 일어난다. 실측된 `All-to-All` 바이트가 라우팅 배정표로 계산한 범위와 어긋나면 숨은 압축, 다른 분할 축, 중복 전송, 혹은 지표 단위 착오를 먼저 의심해 이 바이트 장부부터 닫는다.
 
-Expert imbalance metric은 max/mean, coefficient of variation과 zero-token expert를 함께 본다. Mean load가 M/E여도 max가
-1.8배면 slowest rank가 barrier를 지배할 수 있다. Capacity factor가 초과 token을 drop 또는 reroute하면 latency와
-correctness/quality trade-off가 생긴다. Source의 overflow policy를 읽는다.
+### 78.9.3 NCCL 호출과 토폴로지를 현행 소스에 붙인다
 
-Falsifier는 observed all-to-all bytes가 routing assignments로 계산한 range와 맞지 않는 경우다. Hidden compression,
-different sharding, duplicate dispatch 또는 metric unit을 의심한다. Paper speedup과 current topology를 비교하기 전에 이
-byte ledger를 닫는다.
+집합 통신 API 호출 한 줄은 전송 완료가 아니다. 현행 NCCL 고정 소스와 공식 가이드에서 스트림 투입, 채널·프록시·전송 경로, RAS 오류 관측을 `랭크 × 순번`으로 읽고 `EP/TP/DP` 그룹 소속과 NVLink/NVSwitch/NIC/NUMA 배치를 운영 자산 대장에 연결한다. 동질적인 단일 클러스터 논문 결과를 이기종 서버군의 보증으로 부풀리지 않는다.
 
-### 78.9.3 NCCL 호출과 topology를 current source에 붙인다
+코드의 NCCL 호출 지점만 봐서는 선택된 링·트리 구조와 채널 수, 전송 계층을 알 수 없으며, 특히 커스텀 점대점(`P2P`) 스케줄로 짠 `All-to-All`에 `AllReduce` 논문 식을 잘못 들이대지 않는다. `"H100 8장 서버"`라는 말은 토폴로지 설명이 아니며 일부 피어 링크 성능이 떨어지거나 CPU 소켓을 가로지르면 똑같은 모델·이미지에서도 `B_eff`와 선택 알고리즘이 달라진다. 따라서 현장 탐색 질문은 `"첫 불균형은 라우터 배정 토큰 수인가, 분배 대기열인가, 전송 진행도인가, 전문가 연산 시간인가?"`로 쪼개어 랭크별 행렬로 대조한다.
 
-Collective API 호출은 transport completion이 아니다. NCCL 고정 source의 enqueue, channel/proxy/transport와 RAS error
-observation을 rank×sequence로 읽는다. EP/TP/DP group membership, NVLink/NVSwitch/NIC와 NUMA를 deployment inventory에
-연결한다. Paper의 homogeneous topology 결과를 heterogeneous fleet guarantee로 확대하지 않는다.
+## 78.10 참고 경로 9·10: CUDA 실행 모델과 12.x/13.x 운영 배치
 
-NCCL call site만 찾으면 collective type과 communicator는 알 수 있지만 selected ring/tree, channel, transport와 completion은
-모른다. Current NCCL source와 official guide에서 enqueue/proxy ownership을 읽고 trace에서 rank, sequence, bytes와 transport를
-관측한다. All-to-all이 custom P2P schedule이면 AllReduce paper/metric을 적용하지 않는다.
+### 78.10.1 격자·워프·메모리 계층을 커널 소스와 잇는다
 
-Topology ledger에는 rank→GPU UUID/BDF/NUMA, NVLink/NVSwitch path, NIC와 process binding을 둔다. “H100 8장”은 topology
-설명이 아니다. 일부 peer link가 degraded되거나 cross-socket이면 same model/image에서도 B_eff와 algorithm choice가 달라진다.
+[CUDA C++ 프로그래밍 가이드 13.0 아카이브](https://docs.nvidia.com/cuda/archive/13.0.0/cuda-c-programming-guide/index.html)의 버전 고정 실행 모델에서 격자·블록·스레드, 워프, 메모리 공간, 동기화 계약을 읽는다. 하드웨어 캐시 라인과 섹터는 공간 지역성과 메모리 거래를 다루는 기본 단위지만 모든 메모리 접근이 똑같은 적중률을 낸다는 뜻이 아니므로 병합(`coalescing`), 주소 정렬, 보폭, 작업 집합 크기, GPU 아키텍처를 함께 살핀다.
 
-Practical digging question은 “첫 imbalance는 router token count인가, dispatch queue인가, transport progress인가, expert compute
-time인가?”다. 각 stage의 per-rank count/time을 matrix로 둔다. Runtime probe가 없으면 source에서 producer와 metric location만
-고정하고 원인을 단정하지 않는다.
+커널 소스에서는 격자·블록 차원, 공유 메모리 크기, 스트림, 작업 공간, 런치 조건식을 기록하며 호스트 투입 반환이 장치 연산 완료가 아님을 분명히 해 비동기 오류 관측과 후속 동기화까지 잇는다. 공식 문서는 하드웨어 가능 계약을, 소스는 런치 구성을, 프로파일러 실측은 실제 점유율·메모리 거래 횟수·소요 시간을 각각 담당한다.
 
-## 78.10 참고 route 9·10: CUDA model과 12.x/13.x deployment
+메모리 계층의 기본 직관은 코어에 가까운 작은 고속 저장소가 시공간 지역성을 활용해 지연과 대역폭 압박을 덜어 준다는 것이다. 인접 스레드가 연속 주소를 읽으면 거래를 하나로 합칠 가능성이 커지지만, 보폭이 워프 폭을 넘어가면 여러 거래로 쪼개지고 연속 주소라도 정렬·벡터 폭·캐시 우회 명령어가 결과를 바꾼다. 공유 메모리 타일링 역시 뱅크 충돌과 레지스터·점유율 비용을 동반하므로 `"병합 접근이면 무조건 빠르다"`는 말은 필요조건의 일부일 뿐이며 실측 없이 캐시 적중률 숫자를 지어내지 않는다.
 
-### 78.10.1 grid·warp·memory hierarchy를 kernel source와 잇는다
+### 78.10.2 CUDA 12.x와 13.x를 기능 조건식으로 읽는다
 
-[CUDA C++ Programming Guide 13.0 archive](https://docs.nvidia.com/cuda/archive/13.0.0/cuda-c-programming-guide/index.html)의
-versioned execution model에서 grid/block/thread, warp, memory spaces와 synchronization contract를
-읽는다. Cache line은 hardware가 spatial locality와 transaction을 다루는 단위지만 모든 access가 같은 cache hit behavior를
-갖는다는 뜻이 아니다. Coalescing, alignment, stride, working set과 architecture를 본다.
+엔비디아 공식 [부버전 호환성 문서](https://docs.nvidia.com/deploy/cuda-compatibility/minor-version-compatibility.html)는 CUDA 12.x 최소 드라이버 `525`, 13.x 최소 드라이버 `580`의 계열 범위를 제시하지만 기능 제한, `PTX` 버전, 목표 아키텍처 조건을 반드시 같은 장부 행에 함께 읽어 넣어야 한다. 툴킷 버전 딱지 하나만으로는 현재 우리 휠의 `cubin`/`PTX` 목표나 실제 선택 커널을 증명할 수 없다.
 
-Kernel source에서는 grid/block, shared memory, stream, workspace와 launch predicate를 기록한다. Host enqueue 반환은 device
-completion이 아니다. Error observation과 dependent consumer/synchronization까지 잇는다. 공식 문서는 가능 contract,
-source는 launch 구성, measurement는 실제 occupancy·transactions와 time을 담당한다.
+공식 호환성 표가 직접 뒷받침하는 것은 툴킷 주버전 계열과 최소 드라이버 범위뿐이며 모든 신규 드라이버 기능·`PTX` 명령어·서드파티 C++ ABI까지 보증하지 않으므로 `"드라이버 535가 깔려 있으니 CUDA 12는 전부 통과"`라는 문장을 거부한다. 컴파일러가 새 `SM` 목표를 지원해도 배포 휠이 그 목표로 빌드되지 않았을 수 있고, 휠에 `PTX`가 들어 있어도 호스트 JIT 컴파일러가 해당 명령어 버전을 못 읽을 수 있으며, 둘 다 통과해도 프레임워크 선택기가 다른 백엔드를 고를 수 있다. 허용 범위 안인데도 `cudaErrorCallRequiresNewerDriver`, 심벌 누락, `PTX` JIT 실패, 우회 전환이 뜨면 툴킷 버전 문자열 대신 요구 기능·적재된 드라이버 라이브러리·내장 목표 아키텍처에서 첫 분기점을 찾는다.
 
-Cache hierarchy 직관은 가까운 작은 저장소가 temporal/spatial locality를 이용해 latency와 bandwidth pressure를 줄인다는
-것이다. Cache line/sector는 transfer와 tag의 하드웨어 단위이므로 인접 thread가 연속 주소를 읽으면 transaction을 합칠
-가능성이 커진다. 그러나 exact line size·policy와 hit behavior는 architecture/guide에 고정해야 한다.
+### 78.10.3 휠·전용 `cubin`·`PTX`·드라이버 JIT의 네 증거
 
-Stride가 element size의 warp 폭보다 커지면 thread addresses가 여러 transaction으로 퍼질 수 있다. 반대로 contiguous라도
-alignment와 vector width, cache bypass/load instruction이 결과를 바꾼다. Shared-memory tiling은 reuse를 명시하지만 bank
-conflict와 occupancy cost가 있다. “coalesced면 빠르다”는 필요조건 일부일 뿐이다.
+빌드 명세서에서 ① 휠 압축본·구성원 지문과 태그, ② ELF 의존성과 내장 `cubin` 목표 `SM`, ③ `PTX` 명령어 버전과 섹션, ④ 적재된 JIT 컴파일러·드라이버와 캐시 열쇠·출력 산출물을 한 사슬로 연결한다. 네 증거는 제작 주체도 검증 도구도 서로 다르므로 한 줄에 뭉뚱그리지 않으며 도구가 바이너리 섹션을 해독하지 못하면 '목표 없음'이 아니라 `미확인`으로 처리한다.
 
-Kernel ledger는 logical tensor index→pointer/stride, block/thread mapping, shared-memory tile, synchronization, register pressure와
-launch dimensions을 잇는다. Source에서 기대 transaction을 유도하고 profiler에서 requested/actual sectors, hit rate와
-stall을 관측한다. Measurement 없이 cache hit 수치를 만들지 않는다.
-
-### 78.10.2 CUDA 12.x와 13.x를 feature predicate로 읽는다
-
-NVIDIA [minor-version compatibility](https://docs.nvidia.com/deploy/cuda-compatibility/minor-version-compatibility.html)는 CUDA
-12.x 최소 driver 525, 13.x 580의 family 범위를 제시하지만 feature 제한, PTX와 target architecture 조건을 함께 읽어야 한다.
-Toolkit label만으로 current wheel의 cubin/PTX target이나 selected kernel을 증명하지 않는다.
-
-Official table directly supports하는 것은 toolkit family와 minimum driver compatibility 범위다. Does-not-support는 모든 새
-feature, PTX ISA와 third-party library ABI다. Minor compatibility 문서가 명시하는 limited feature, PTX와 target architecture
-조건을 같은 ledger row에 넣는다. “driver 535니까 CUDA 12 전부 OK”라는 문장을 거부한다.
-
-CUDA 12.x→13.x diff는 release notes/API, compiler target/code artifact와 application selection으로 나눈다. Compiler가 새 SM
-target을 지원해도 wheel이 그 target으로 build되지 않았을 수 있다. Wheel이 PTX를 포함해도 host JIT compiler가 해당 ISA를
-지원하지 않을 수 있다. 모두 통과해도 framework selector가 다른 backend를 고를 수 있다.
-
-Falsifier는 allowed compatibility predicate인데 runtime `cudaErrorCallRequiresNewerDriver`, missing symbol, PTX JIT failure 또는
-fallback이 나타나는 경우다. 그때 toolkit version 문자열이 아니라 required feature/symbol, loaded driver library와 embedded
-code target에서 first divergence를 찾는다.
-
-### 78.10.3 wheel·cubin·PTX·JIT의 네 증거
-
-Build manifest에서 wheel digest와 native members, embedded cubin/target, PTX ISA와 JIT compiler/driver path를 연결한다.
-Forward compatibility package는 별 library resolution과 supported device predicate를 갖는다. Same image라도 host driver/JIT
-cache가 다르면 path가 갈릴 수 있다. 이 장은 runtime을 실행하지 않으므로 expected predicate와 수집할 mapping/operator를
-제시한다.
-
-네 증거를 한 행에 뭉치지 않는다. Wheel evidence는 archive/member digest와 Python/ABI/platform tag, native evidence는 ELF
-dependency와 cubin target, PTX evidence는 ISA와 embedded section, JIT evidence는 loaded compiler/driver, cache key와 output
-artifact다. 각각 producer와 verification tool이 다르다. Tool이 section을 읽지 못하면 target absent가 아니라 unknown이다.
-
-Fleet lane SM80 40%, SM90 60%이고 payload가 SM90 cubin과 PTX를 가졌다면 native coverage는 60%다. 나머지 40%는 PTX/JIT
-predicate가 pass해야 supported다. PTX를 policy상 금지하거나 driver가 ISA를 못 읽으면 그 lane은 unsupported/fallback이다.
-GPU 종류 둘을 “지원”한다고 세지 않고 traffic-weighted disposition을 둔다.
-
-JIT cache는 source/template, toolkit/compiler, flags, target SM, framework/backend revision을 key material로 가져야 한다. Same
-filename hit가 expected artifact라는 뜻은 아니다. Sidecar material/output digest와 loaded artifact를 비교한다. Release가
-공유 writable namespace에서 stale entry를 읽으면 image digest가 같아도 path가 갈린다.
-
-현재 vLLM·SGLang wheel이 어느 target을 포함하는지는 build manifest/native inventory의 질문이다. Source에 CUDA 13 branch가
-있다는 사실과 release wheel coverage는 다르다. llama.cpp도 build flags와 ggml-cuda code target, runtime backend assignment를
-잇는다. Transformers core는 framework/backend가 소유한 compiled path 경계를 명시한다.
-
-Completed row는 versioned CUDA public contract, fixed wheel/native artifact, loaded driver/device predicate와 selected operator를
-가진다. Gap은 runtime을 실행하지 않아 actual mapping을 관측하지 않았다는 것이다. Next action은 admission inventory와
-representative shape의 operator trace다.
+운영 서버군이 `SM80` 40%, `SM90` 60%인데 산출물이 `SM90` 전용 `cubin`과 `PTX`를 품고 있다면 전용 기계어 직접 실행 보장률은 60%이고 나머지 40%는 `PTX`/JIT 조건식이 통과해야만 지원된다(`PTX` JIT를 정책상 금지했거나 드라이버가 버전을 못 읽으면 그 40% 노선은 미지원 또는 우회다). 단순히 "두 GPU 종류 지원"이라 세지 않고 트래픽 가중 처분을 두며, JIT 캐시 열쇠에 소스·툴킷·플래그·`SM`·프레임워크 리비전을 모두 넣고 부속 지문을 대조해 공유 볼륨의 철 지난 재사용을 막는다. 또한 vLLM·SGLang 휠 포함 범위, `llama.cpp` 빌드 플래그와 `ggml-cuda` 목표, `Transformers`의 하위 프레임워크 위임 경계를 각각 구분해 적는다.
 
 ```mermaid
 flowchart LR
-  W[wheel/native bytes] --> C{target cubin?}
-  C -->|yes| N[native code path]
-  C -->|no| P{PTX present+supported?}
-  P -->|yes| J[driver JIT]
-  P -->|no| F[fallback/reject]
-  D[driver/device predicate] --> N
+  W["휠 및 네이티브 .so 바이트"] --> C{"현재 GPU SM용 전용 cubin이 있는가?"}
+  C -->|예| N["전용 기계어 직접 실행 경로"]
+  C -->|아니오| P{"내장 PTX 존재 + 드라이버가 지원하는가?"}
+  P -->|예| J["호스트 드라이버 JIT 번역 경로"]
+  P -->|아니오| F["우회 경로 전환 또는 실행 거절"]
+  D["호스트 드라이버 및 장치 조건식"] --> N
   D --> J
 ```
 
-## 78.11 참고 route 11: NCCL contract와 hang investigation
+## 78.11 참고 경로 11: NCCL 계약과 교착(hang) 수사
 
-### 78.11.1 collective의 수학과 protocol completion을 가른다
+### 78.11.1 집합 통신의 수학과 프로토콜 완료 단계를 가른다
 
-AllReduce 결과 정의와 API enqueue, device start, local completion, peer observation과 application commit은 별 단계다.
-[NCCL 2.30.7 collective operation contract](https://docs.nvidia.com/deeplearning/nccl/archives/nccl_2307/user-guide/docs/usage/collectives.html)와
-group/async error contract를 읽고, current source의 operation sequence와 proxy
-progress를 붙인다. 한 rank의 return은 모든 peer의 같은 sequence 완료를 뜻하지 않을 수 있다.
+`AllReduce` 결과의 수학적 정의와 실제 런타임의 ① API 큐 투입(submitted), ② 장치 시작(device started), ③ 지역 완료(local completed), ④ 상대 피어 관측(peer observed), ⑤ 프로토콜 확정(protocol committed), ⑥ 애플리케이션 소비는 모두 별개의 단계다. [NCCL 2.30.7 집합 통신 계약 문서](https://docs.nvidia.com/deeplearning/nccl/archives/nccl_2307/user-guide/docs/usage/collectives.html)와 그룹·비동기 오류 계약을 읽고 현행 소스의 통신 순번과 프록시 진행 상태를 이어 붙인다.
 
-AllReduce 수학은 rank input을 reduction하고 결과를 모든 rank에 제공한다. 이 정의는 implementation이 ring/tree 중 무엇을
-고르고 몇 channel로 chunking하는지 말하지 않는다. API enqueue success는 arguments/order가 local queue에 들어갔다는
-증거일 수 있지만 peer가 같은 collective를 enqueue했거나 transport가 완료됐다는 증거는 아니다.
+`AllReduce` 수학은 모든 랭크 입력을 합산해 나눠 준다고만 말할 뿐 링·트리 중 무엇을 고르고 몇 개 채널로 쪼개는지 말하지 않는다. 한 랭크에서 호스트 투입 함수가 성공 반환되었다는 사실은 지역 큐에 인자가 들어갔다는 증거일 뿐 상대 피어가 같은 통신을 투입했다거나 전송이 끝났다는 증거가 아니다. 또한 KV 전송이 내부적으로 NCCL 원시 연산을 빌려 쓰더라도 캐시 공개와 기술자 확정은 상위 프로토콜의 몫이므로 집합 통신 완료와 토큰 준비 완료를 합치지 않으며, 막연한 `"NCCL 호출에서 멈춤"` 대신 여섯 완료 어휘 중 어디서 멈췄는지 명시한다.
 
-Ledger의 completion vocabulary를 고정한다. Submitted, device started, local completed, peer observed, protocol committed와
-application-consumed를 별 state로 둔다. Official API/async error contract와 source의 event/proxy progress가 어느 edge를
-지지하는지 적는다. “NCCL call에서 멈춤”은 어느 edge인지 없어서 반증 불가능하다.
+### 78.11.2 토폴로지와 알고리즘 선택 범위
 
-Does-not-support에는 host return 이후 모든 failure 부재, heterogeneous rank의 같은 timing과 P/D application commit을 둔다.
-KV transfer가 NCCL primitive를 사용해도 cache publish/descriptor commit은 상위 protocol이다. Collective completion과 token
-readiness를 합치지 않는다.
+링·트리, 프로토콜, 채널 선택은 메시지 크기·토폴로지·빌드 및 런타임 능력에 좌우된다. 공식 튜닝 가이드의 환경 변수와 휴리스틱 설명은 조작 가능한 표면을 보여 줄 뿐 실제 선택 채널과 전송 계층은 토폴로지 탐색과 런타임 추적으로 관측해야 하며, 서버에 NVLink가 있다거나 시작 시점에 토폴로지 로그 한 장이 찍혔다는 사실만으로 모든 요청의 집합 통신 경로를 단정하지 않는다.
 
-### 78.11.2 topology와 algorithm 선택 범위
+랭크 장부에는 통신기 세대, 랭크 번호, 호출 순번, 원소 수·자료형·연산 종류, 스트림, 바이트 수를 적고 토폴로지 장부에는 GPU 고유 번호·PCIe/NUMA·피어 링크·네트워크 카드·프로세스 코어 바인딩과 호스트 마운트 네트워크 플러그인 지문을 붙여, 3번 랭크 하나만 플러그인 적재에 실패해 소켓으로 우회하면서 전체 꼬리 지연을 늘리는 반례를 평균 대역폭이나 0번 랭크 단독 로그에 속지 않고 잡아낸다.
 
-Ring/tree, protocol과 channel selection은 message size, rank/topology와 build/runtime capability에 좌우된다. 공식 tuning 설명은
-가능성과 heuristic을 말하고 actual selected path는 trace/source state가 필요하다. NVLink가 있다는 사실만으로 모든 traffic이
-그 경로를 사용한다고 쓰지 않는다.
+### 78.11.3 첫 미완료 구간으로 사건을 닫는다
 
-Official tuning guide의 algorithm/protocol 환경 변수와 heuristics는 가능한 control surface다. Actual selected channel/ring과
-transport는 topology discovery, message size, build/runtime capability와 override 결과를 관측해야 한다. Startup topology
-print가 request별 collective path 전체를 보장하지 않는다.
+`랭크 × 순번` 행렬에 투입·장치 시작·지역 완료·피어 관측·프로토콜 확정을 채워 넣으면 교착 수사는 막연한 `"NCCL 문제"`가 아니라 **처음으로 불완전하게 멈춘 마디의 담당 주체**를 찾는 선명한 작업이 된다. 예컨대 `42번 순번`이 0–2번 랭크는 지역 완료인데 3번 랭크만 장치 시작 미관측이면 첫 미완료 마디는 `3번 랭크 호스트 투입 → 장치 시작`이고, 장치 시작은 있는데 상대 수신이 없으면 전송·프록시 축이며, 모든 전송이 끝났는데 상위 로직이 기다리면 스트림 의존성이나 상위 확정 계층이다.
 
-Rank ledger에는 communicator ID/generation, rank, collective sequence, count/dtype/op/root, stream과 bytes를 둔다. Topology에는
-GPU UUID/BDF/NUMA, peer link, NIC와 process affinity가 있다. 동일 image/NCCL version에서도 host-mounted network plugin이
-다르면 path가 갈린다. Supply-chain closure를 rank dimension에 붙인다.
+통신 중단(abort) 역시 끝이 아니다. 새 통신기를 띄우기 전에 옛 프록시 스레드와 CUDA 작업·전송 완료가 은퇴한 세대에 쓰지 못하는지, 랭크마다 구버전·신버전 통신기가 섞이지 않는지 확인하고 멤버십·토폴로지/플러그인·성능 카나리까지 갱신해야 재합류가 닫힌다(의심 랭크보다 더 앞선 순번에서 이미 멈춰 있었거나 시계 오차·계측 누락이 있었던 경우를 반증 조건에 넣는다).
 
-Counterexample은 rank 3만 plugin load에 실패해 socket fallback하고 전체 collective tail이 늘어나는 경우다. 평균 bandwidth나
-rank 0 trace는 first divergence를 숨긴다. Per-rank proxy/transport progress와 selected interface를 비교한다.
+## 78.12 참고 경로 12: Prometheus·OpenTelemetry 장애 관측 증거
 
-### 78.11.3 first incomplete edge로 사건을 닫는다
+### 78.12.1 지표 자료형과 집계 분모를 원 규격에서 읽는다
 
-Rank×sequence matrix에 submitted, device started, local completed, peer observed와 protocol committed를 둔다. Hang은 “NCCL
-문제”가 아니라 처음 불완전한 edge의 owner를 찾는 일이다. Abort 뒤 late proxy/transport writer, communicator generation과
-rejoin cleanup을 본다. Runtime evidence가 없으면 source contract와 필요한 probe만 남긴다.
+[Prometheus 3.14 계측 모델 규격](https://github.com/prometheus/docs/blob/6ee5b68a4660d0b4e7999c9ae8ddb025ca400aef/docs/instrumenting/writing_clientlibs.md#L54-L140)과 [OpenTelemetry 규격 1.60 메트릭 데이터 모델](https://github.com/open-telemetry/opentelemetry-specification/blob/29ae8c7710d2ea52e21a5ff81fb1cd657bcd3306/specification/metrics/data-model.md#L349-L470)에서 카운터·게이지·히스토그램 의미와 추적 문맥·집계 규칙을 버전 고정 규격으로 읽는다. 지표 이름이 같아도 기록 단위와 모집단이 다르면 절대 직접 비교하지 않는다.
 
-Matrix에서 seq 42가 rank0~2 local complete, rank3 device-start 미관측이라면 first incomplete edge는 rank3 enqueue→device
-start다. Rank3 device start는 있지만 peer receive가 없으면 transport/proxy 축이다. 모든 transport가 끝났는데 application이
-기다리면 stream dependency 또는 상위 commit을 본다. “network 문제”라는 큰 이름보다 owner가 좁다.
+카운터는 프로세스 수명 동안 단조 누적되지만 재시작 초기화와 수집 누락 구간이 있으므로 변화율(`rate`) 쿼리가 초기화를 올바로 처리해야 하며 프로세스 세대를 모르면 재배포를 트래픽 감소로 오판하기 쉽다. 게이지는 현재 순간 상태를 나타내지만 다중 프로세스 워커에서 죽은 워커의 낡은 값과 합산·최댓값·최신값 집계 모드가 뜻을 바꾼다. 누적 히스토그램의 분위수 추정은 쿼리 시간 창과 버킷 해상도에 좌우되므로 두 스택의 `TTFT p99`를 비교하려면 모집단, 초 단위, 버킷 규격, 거절·취소 요청 포함 여부를 똑같이 맞춰야 한다.
 
-Abort는 terminal이 아니다. Communicator를 새로 만들기 전에 old proxy thread, CUDA work와 transport completion이 retired
-generation에 write하지 못하는지 확인한다. Rank마다 old/new communicator가 섞이면 sequence가 다시 어긋난다. Rejoin은
-membership, topology/plugin과 performance canary까지 갱신한다.
+라벨 가짓수(카디널리티) 역시 지표 설계의 핵심이다. `모델 10종 × 워커 8개 × 백엔드 3종 × 단계 2종 × 상태 5종`이면 최대 `2,400`개 시계열이지만, 여기에 고유 요청 ID를 라벨로 넣는 순간 요청 1만 건에서 단순 상한이 **`2,400만`** 개로 불어난다. 따라서 범위가 닫힌 집단만 지표 라벨에 두고 개별 요청 신원은 표본 예시(exemplar)와 추적 속성으로 보낸다.
 
-Falsifier는 suspected rank/edge가 정상인데 더 앞선 sequence나 다른 rank에서 progress가 멈춘 경우다. Clock uncertainty와
-missing telemetry도 고려한다. Gap은 runtime probe 부재이며 next action은 rank×sequence evidence packet이다.
+### 78.12.2 현행 기록기와 요청 타임라인을 교차한다
 
-## 78.12 참고 route 12: Prometheus·OpenTelemetry incident evidence
+SGLang의 [문법·캐시 관련 지표 기록기](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/observability/metrics_collector.py#L978-L1026)와 vLLM의 [OTLP 내보내기 초기화 경로](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/tracing/otel.py#L57-L88)를 읽는다. 기록기 코드 존재, 샘플링 통과, 수집 서버 수락, 상황판 쿼리를 네 단계로 분리해야 한다.
 
-### 78.12.1 metric type과 denominator를 원 규격에서 읽는다
+SGLang 구간은 문법 컴파일·캐시 적중·중단·타임아웃을 별도 지표로 기록함을 직접 뒷받침하지만, 이 카운터가 올라갔다고 해서 샘플링 직전 로짓에 문법 마스크가 수학적으로 무결하게 적용되었다는 증거는 되지 못한다. vLLM OTLP 구간 역시 엔드포인트에서 내보내기 처리기를 조립하는 범위를 뒷받침할 뿐 실제 수집 서버 저장까지 보장하지는 않으므로 추적 화면에 스팬이 안 보인다는 사실만으로 코드 분기가 실행되지 않았다고 적지 않는다. 메트릭(비율), 추적(인과 표본), 로그(수명·실패 사건)는 시계와 샘플링이 서로 다르므로 요청·걸음·프로세스 세대로 결합한다.
 
-[Prometheus 3.14 instrumentation model](https://github.com/prometheus/docs/blob/6ee5b68a4660d0b4e7999c9ae8ddb025ca400aef/docs/instrumenting/writing_clientlibs.md#L54-L140)과 [OpenTelemetry Specification 1.60 metric data model](https://github.com/open-telemetry/opentelemetry-specification/blob/29ae8c7710d2ea52e21a5ff81fb1cd657bcd3306/specification/metrics/data-model.md#L349-L470)의 counter, gauge, histogram semantics와 metric/trace context·aggregation을 versioned specification에서 읽는다.
+### 78.12.3 신호 누락(missing signal)을 정상 상태로 오독하지 않는다
 
-Counter reset, multiprocess gauge staleness, histogram bucket과 label cardinality를 고려한다. Metric 이름이 같아도 producer unit과 population이 다르면 비교하지 않는다.
-
-Counter는 process lifetime 동안 누적되는 monotonic observation을 기대하지만 restart reset과 scrape gap이 있다. Rate query는
-reset을 처리해야 하고 process generation을 모르면 rollout을 traffic 감소로 오해할 수 있다. Gauge는 현재 상태를 표현하지만
-multiprocess stale worker와 aggregation mode가 sum/max/most-recent 의미를 바꾼다.
-
-Classic histogram은 cumulative buckets, count와 sum을 가진다. Quantile은 query window와 bucket resolution에 의존한다.
-Client summary quantile은 aggregation이 제한될 수 있다. TTFT p99를 stack 간 비교하려면 producer population, seconds unit,
-bucket/schema와 rejected/cancelled request 포함 여부가 같아야 한다.
-
-Label cardinality는 metric semantics의 일부다. Model 10×worker 8×backend 3×phase 2×status 5면 최대 2,400 series다. Request
-ID를 label로 넣으면 1만 requests에서 단순 상한 2,400만이다. Bounded cohort를 metric label로, request identity는 exemplar/
-trace attribute로 보낸다.
-
-### 78.12.2 current producer와 request timeline을 교차한다
-
-SGLang의 [grammar·cache 관련 metric producer](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/observability/metrics_collector.py#L1420-L1444)와
-vLLM의 [OTLP exporter 초기화](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/tracing/otel.py#L62-L90)를
-읽는다. Producer 존재, sampling, export acceptance와 dashboard query를 분리한다.
-
-SGLang span은 grammar compilation/cache hit/abort/timeout을 서로 다른 metric으로 기록한다. 이것은 producer semantics를 직접
-지지하지만 grammar mask가 sampling에 올바르게 적용됐다는 증거는 아니다. Sampling 직전 logits mutation과 accepted token
-correctness가 필요하다. Metric cache hit도 denominator와 request join을 확인한다.
-
-vLLM OTLP span은 endpoint에서 exporter/processor를 구성하는 범위를 지지한다. Endpoint parsed와 backend ingest는 다르다.
-Sampler decision, context propagation, processor queue/drop, export attempt와 collector acceptance를 잇는다. UI에서 span이
-안 보인다는 사실만으로 code path가 실행되지 않았다고 쓰지 않는다.
-
-Timeline은 arrival, admission, scheduled, model start/end, token accepted와 delivered를 request/step/process generation으로
-join한다. Metric은 fleet rate, trace는 causal sample, log는 lifecycle/failure event에 적합하다. 서로 clock과 sampling이 달라
-direct timestamp equality를 가정하지 않는다.
-
-### 78.12.3 missing signal을 정상 상태로 해석하지 않는다
-
-Trace가 없으면 event가 없었던 것이 아니라 sampling, context propagation, queue drop 또는 export failure일 수 있다. Cache
-hit 0도 feature off와 enabled miss-only workload가 다르다. Incident evidence packet은 request/step/process generation,
-metric unit, log clocks와 trace links를 가진다.
-
-Missingness decision tree를 둔다. Producer가 생성됐는가, 해당 branch에서 record call이 실행됐는가, sampler/aggregation이
-보존했는가, exporter가 성공했는가, backend가 ingest/index했는가, query가 올바른 scope인가를 순서대로 본다. 첫 missing
-edge가 observation gap의 owner다.
-
-Counterexample은 fallback counter 0인데 operator trace에는 fallback이 있는 경우다. Counter가 batch가 아닌 request만 세거나
-producer가 특정 backend wrapper에만 있을 수 있다. 반대로 counter 증가와 latency 회귀가 함께 보여도 동일 cohort join이
-없으면 인과가 아니다.
-
-Completed evidence packet은 claim, exact producer source, unit/population, query, process generation, trace/log sample,
-counterexample와 missingness status를 가진다. Observability specification은 signal model을, source는 producer를, deployment
-record는 실제 event를 담당한다.
+추적이 없거나 적중 카운터가 `0`일 때는 사건이 안 일어난 것이 아니라 기능이 꺼져 있거나 샘플링·큐 폐기·전송 실패일 수 있다. ① 기록기가 생성됐는가 → ② 해당 분기에서 기록 호출이 돌았는가 → ③ 샘플러·집계기가 보존했는가 → ④ 내보내기가 성공했는가 → ⑤ 백엔드가 저장·색인했는가 → ⑥ 쿼리 범위가 맞는가를 차례로 짚어 첫 단절 주체를 찾는다. 우회 카운터는 `0`인데 연산자 추적에는 우회가 찍히는 반례(배치 대신 요청만 세거나 특정 래퍼에만 기록기가 있는 경우)와 동일 집단 결합이 빠진 가짜 상관을 걸러 내야 비로소 관측 증거 꾸러미가 완성된다.
 
 ```mermaid
 flowchart TD
-  E[event/state] --> P[producer]
-  P --> S[sampling/aggregation]
-  S --> X[export]
-  X --> B[backend ingest/query]
-  P --> G[gap: disabled]
-  S --> H[gap: sampled/dropped]
-  X --> J[gap: export failure]
+  E["실제 발생한 사건 / 상태 변화"] --> P["코드 내 지표·추적 기록기"]
+  P --> S["샘플링 및 메모리 집계"]
+  S --> X["네트워크 내보내기(export)"]
+  X --> B["수집 서버 저장 및 상황판 쿼리"]
+  P --> G["관측 공백 1: 기능 비활성화 또는 분기 누락"]
+  S --> H["관측 공백 2: 샘플링 탈락 또는 큐 넘침 폐기"]
+  X --> J["관측 공백 3: 전송 실패 및 수집 서버 거부"]
 ```
 
-## 78.13 참고 route 13: J-space·embedding 직관과 다음 권의 경계
+## 78.13 참고 경로 13: 내부 표현 기하(`J-space`) 직관과 다음 권의 경계
 
-### 78.13.1 interpretability 용어를 universal mechanism으로 만들지 않는다
+### 78.13.1 해석 가능성 용어를 모든 모델의 보편 메커니즘으로 만들지 않는다
 
-Representation geometry와 Anthropic 계열 interpretability 연구는 residual activation을 탐색하는 직관을 제공한다. 정확한
-paper/essay의 용어, model과 intervention 범위를 고정한다. “J-space”나 feature를 모든 architecture가 내부적으로 같은
-방식으로 사용한다고 일반화하지 않는다.
+표현 기하와 Anthropic 계열 해석 가능성 연구는 잔차 활성값을 탐색하는 직관을 제공한다. 읽은 자료의 제목·날짜·모델·기법과 정확한 절을 장부에 고정하고 `'J-space'`가 원저자의 정의인지 독자의 별칭인지 확인해 용어를 섞지 않는다. 특정 희소 오토인코더(SAE) 특징이나 귀속 그래프·개입 결과는 실험한 체크포인트와 데이터셋 범위를 가지므로 다른 아키텍처로 옮기려면 재검증이 필요하다.
 
-어떤 Anthropic 자료를 읽었는지 title/date/model/method와 exact section을 ledger에 고정한다. “J-space”가 저자 정의인지
-독자의 별칭인지 확인하고 용어를 섞지 않는다. 특정 sparse autoencoder feature, attribution graph 또는 intervention result는
-그 model/checkpoint와 dataset 범위를 가진다. 다른 architecture로 옮기려면 재검증이 필요하다.
+`직접 뒷받침함`에는 내부 표현에서 반복 가능한 방향·특징을 분석하는 기법과 관측 결과를 두고, `뒷받침하지 않음`에는 모델의 주관적 의식·사고, 모든 토큰의 단일 의미 좌표, 스케줄러·커널 선택 원인을 둔다. 서빙 디버깅과 맞닿는 이유는 거창한 인과 이론 때문이 아니라 동일 프롬프트·설정에서 두 백엔드의 층 출력이 갈릴 때 잔차·어텐션·`MLP` 경계 탐침으로 첫 분기 좌표를 좁혀 주는 관측 도구가 되기 때문이며, 프롬프트 조사 하나만 바뀌어도 특징 활성이 달라지거나 다른 층·모델에서 재현되지 않는 반례를 반영해 적용 범위를 엄격히 좁힌다.
 
-Supports에는 representation에서 반복 가능한 direction/feature를 분석하는 method와 관측 결과를 둔다. Does-not-support에는
-모델의 주관적 사고, 모든 token의 하나의 의미 좌표, scheduler/kernel 선택 원인을 둔다. 비유는 intuition 문단에 표시하고
-mechanism 문단에서 tensor operation과 probe로 돌아온다.
+### 78.13.2 코드 좌표와 관측 탐침을 붙인다
 
-Serving과 연결되는 이유는 causal theory를 제공해서가 아니라 관측 coordinate를 제공하기 때문이다. 동일 prompt/config에서
-두 backend의 layer output이 갈릴 때 residual/attention/MLP boundary probe가 first divergence를 좁힌다. Feature 해석은
-그 divergence의 의미를 탐색할 수 있지만 stale page나 wrong mask라는 systems cause를 대신하지 않는다.
+토큰 임베딩 출력, 층 잔차, 어텐션·`MLP` 출력, 최종 정규화, 로짓에서 탐침 좌표를 잡되 관찰자 효과와 저장 비용을 반드시 고려한다. 전 층 활성값을 전체 정밀도로 다 저장하면 메모리와 지연 시간이 튀고 쿠다 그래프와 커널 융합이 깨지므로 선택된 층·토큰·헤드의 좁은 조각만 뜨고 기준 경로와 평가 경로에 똑같은 계측을 걸거나 측정 노선과 운영 노선을 분리한다.
 
-Counterexample은 prompt wording 하나로 feature activation이 달라지거나 다른 layer/model에서 direction이 재현되지 않는
-경우다. Universal claim을 낮추고 applies-to를 해당 model/layer/dataset으로 좁힌다. Next reading은 exact method paper와
-reproduction code, model source coordinate다.
+또한 선형 탐침 정확도는 정보가 해독 가능하다는 상관 증거일 뿐 모델이 실제 연산에 그 방향을 썼다는 증명이 아니며, 활성값 패칭은 인과 개입이지만 분포 밖 상태와 비선형 후속 효과를 낳을 수 있고 특징 귀속은 기법 가정과 잔차 오차를 가지므로 주장의 종류를 명시한다. 구체 모델 리비전과 파이프라인·텐서 병렬 분할 및 양자화 역변환 경계를 고정한 채 전체 텐서 원본 대신 해시·통계량·작은 표본 조각과 재현 절차를 남긴다.
 
-### 78.13.2 code coordinate와 observable probe를 붙인다
+### 78.13.3 2권·3권으로 이어지는 연결 다리 행
 
-Token embedding output, layer residual, attention/MLP output, final norm와 logits에서 probe 좌표를 정한다. Linear probe,
-activation patching과 feature attribution은 서로 다른 causal strength를 가진다. Serving engine의 scheduler/backend fact를
-interpretability result로 증명하지 않는다. 이 배경은 hidden/logit tensor가 왜 debugging coordinate인지 설명하는 데 쓴다.
+가중치 최적화 목적함수·옵티마이저·분산 학습·체크포인트 생성은 **2권**으로, 도구·메모리 프로토콜·오케스트레이션·다중 에이전트 평가는 **3권**으로 넘긴다. 이는 미완성 메모가 아니라 1권 주장과 외부 미확인 근거·다음 권 질문을 정밀하게 잇는 다리다. `"AWQ 배율이 왜 이 값인가?"`에서 직렬화 배율·로더·커널 ABI는 1권이 닫고 보정 데이터셋과 학습 정당성은 2권으로 잇되, 서빙 안전에 직결되는 체크포인트 출처 체크섬은 2권을 기다리지 않고 1권 산출물 사실로 즉시 보존한다. `"도구 호출 문법과 다중 에이전트 프로토콜이 지연과 정확도에 무엇을 더하는가?"` 역시 서빙 내부 문법 컴파일·마스킹·샘플링은 1권이 닫고 도구 상태와 평가는 API 규격 및 추적 문맥을 접점 삼아 3권으로 넘긴다.
 
-Probe는 observer effect와 storage cost를 가진다. 모든 layer activation을 full precision으로 저장하면 memory/latency와 graph
-compatibility가 바뀔 수 있다. Selected layer/token/head와 bounded tensor slice를 사용하고 reference/evaluated path에 같은
-instrumentation을 적용한다. Probe가 optimized fusion을 깨면 measurement lane과 production lane을 분리한다.
-
-Linear probe accuracy는 정보가 decodable하다는 evidence이지 model이 그 direction을 실제 computation에 사용했다는 proof가
-아니다. Activation patching은 intervention이지만 off-distribution state와 nonlinear downstream effect를 고려한다. Attribution은
-method assumptions과 completeness/error를 가진다. Claim kind를 명시한다.
-
-Code coordinate는 architecture마다 다시 찾는다. Embedding, decoder layer, final norm/lm_head와 logits processor 순서를 pinned
-source에서 찾는다. TP/PP에서는 shard와 collective 전후, quantization에서는 scale/dequant boundary를 둔다. Generic “layer 20”은
-pipeline rank와 model revision이 없으면 재현되지 않는다.
-
-Practical artifact는 `{request, model revision, layer/symbol, tensor logical shape/shard, token rows, dtype, intervention, metric,
-result, falsifier}`다. Tensor 전체 원본을 책에 싣지 않고 hash/statistics와 필요한 작은 slice, 재현 procedure를 둔다.
-
-### 78.13.3 2권·3권 bridge row
-
-Weight optimization objective, optimizer, distributed training와 checkpoint creation은 2권으로 넘긴다. Serving의 quantized
-loader claim이 calibration/training evidence를 필요로 하면 exact bridge를 둔다. Tool/memory protocol, orchestration과
-multi-agent evaluation은 3권이다. 단순 TODO가 아니라 1권 claim, missing evidence와 다음 권의 질문을 연결한다.
-
-Training bridge 예시는 “AWQ scale이 왜 이 값인가?”다. 1권은 serialized scale, loader와 kernel ABI를 닫는다. Calibration
-dataset, objective와 optimization procedure의 정당성은 2권이다. Bridge row에는 checkpoint/converter subject, missing
-training provenance와 serving impact를 둔다. 1권에서 accuracy를 뇌피셜로 채우지 않는다.
-
-Agent bridge 예시는 “tool call grammar와 multi-agent protocol이 latency/correctness에 무엇을 추가하는가?”다. 1권은 grammar
-compile/mask/sampling과 serving admission을 닫는다. Tool state, memory ownership, orchestration/evaluation은 3권이다. API
-schema와 trace context가 두 권의 접점이다.
-
-Bridge는 scope escape가 아니다. Current claim 검증에 꼭 필요한 evidence가 다른 권의 method를 요구하면 missing field와
-impact를 명시한다. Serving safety에 필요한 checkpoint provenance는 2권을 기다리지 않고 artifact fact로 보존하되 training
-mechanism 설명을 미리 확장하지 않는다.
-
-| 1권 claim | missing evidence | 다음 권 질문 | 1권 disposition |
+| 1권의 서빙 주장 | 1권 범위 밖의 미확인 근거 | 다음 권에서 닫을 핵심 질문 | 1권에서의 정직한 처분 |
 |---|---|---|---|
-| quant scale loader/ABI | calibration objective/data | 2권: scale 생성과 검증 | artifact fact만 승인 |
-| checkpoint shard load | optimizer/checkpoint protocol | 2권: creation consistency | loader checksum 검증 |
-| grammar masking latency | agent tool state/eval | 3권: orchestration correctness | serving mask path 승인 |
-| P/D request routing | multi-agent memory ownership | 3권: protocol composition | transport boundary만 승인 |
+| 양자화 배율 로더 및 커널 ABI | 보정 데이터셋과 학습 최적화 목적함수 | **2권:** 배율은 어떻게 생성·검증되는가 | 직렬화된 산출물 사실과 ABI만 승인 |
+| 체크포인트 병렬 분할 적재 | 분산 옵티마이저 및 체크포인트 저장 규약 | **2권:** 저장 시점 정합성은 어떻게 보장하는가 | 로더 매핑 및 체크섬 검증까지만 승인 |
+| 문법 마스킹 적용 지연 시간 | 에이전트 도구 상태 및 다단계 평가 | **3권:** 도구 호출 오케스트레이션 정확도는 어떠한가 | 서빙 엔진 내부 마스크·샘플링 경로만 승인 |
+| P/D 분리 요청 라우팅 | 다중 에이전트 장기 대화 메모리 소유권 | **3권:** 상위 프로토콜과 어떻게 합성되는가 | KV 전송 및 반입 확정 경계까지만 승인 |
 
-### 78.13.4 두 사전 공개본의 카드: 서버 안의 활성값을 읽고 고치기
+### 78.13.4 두 사전 공개본의 원문 판정 카드: 서버 안의 활성값을 읽고 고치기
 
 1권 XIII부와 2권 XI부는 두 논문에 크게 기댄다. 둘 다 동료 심사를 거치지 않은 사전 공개본이고, 저자는 이 책의 저자와 같은 사람이다. 이런 원전일수록 카드를 먼저 채운다. 저자가 가깝다는 사실은 주장을 약하게도 강하게도 만들지 않지만, 독자가 알아야 할 이해관계다. 두 논문이 서로를 인용하는 것도 독립된 재현이 아니다. 세 엔진 비교는 두 논문에 모두 실렸지만 **한 번의 측정**이다.
 
-첫째 카드는 [Jung, How Inference Changes LLMs from Black Box to White Box v1](https://arxiv.org/abs/2612.33896v1)이다. 이하 서빙 논문이라 부른다.
+첫째 카드는 [Jung, How Inference Changes LLMs from Black Box to White Box v1](https://arxiv.org/abs/2612.33896v1)이다. 이하 **서빙 논문**이라 부른다.
 
 ```yaml
 source: "arXiv:2612.33896v1 (2026-12-21), CC BY 4.0"
@@ -907,7 +428,7 @@ supports:
   - {anchor: "§2.2 명제 1", kind: 증명, claim: 정규직교 기저로 지우면 그 성분이 0이고 수직 성분은 그 출구에서 그대로다}
   - {anchor: "§4.2", kind: 측정, claim: SGLang 모든 수준과 vLLM off·probe에서 프로필 없는 요청이 비트 동일하다}
   - {anchor: "§4.1 표 5", kind: 측정, claim: 같은 가중치라면 방향과 개념 관계가 엔진 사이에서 옮겨진다}
-  - {anchor: "§4.3 표 6", kind: 측정, claim: 녹화 안의 연산이 즉시 실행의 hook보다 한 요청에서 6.7~7.5배 빠르다}
+  - {anchor: "§4.3 표 6", kind: 측정, claim: 녹화 안의 연산이 즉시 실행의 hook보다 한 요청에서 6.7–7.5배 빠르다}
 does_not_support:
   - 다른 모델, tensor parallel, 메모리 압박으로 밀려난 요청에서의 동등성
   - 채널 하나의 주소가 엔진이나 판을 넘어 유지된다는 말
@@ -924,7 +445,7 @@ falsifiers:
 next_reading: [79장 자리와 식, 80장 녹화, 84장 인수]
 ```
 
-둘째 카드는 [Jung, Shared Maps, Thin Veneers, and Pinpoint Switches v1](https://arxiv.org/abs/2612.33897v1)이다. 이하 기하 논문이라 부른다.
+둘째 카드는 [Jung, Shared Maps, Thin Veneers, and Pinpoint Switches v1](https://arxiv.org/abs/2612.33897v1)이다. 이하 **기하 논문**이라 부른다.
 
 ```yaml
 source: "arXiv:2612.33897v1 (2026-12-21), CC BY 4.0"
@@ -932,11 +453,11 @@ question: 훈련이 모델 안에 남긴 구조에서 무엇이 모델 사이에
 applies_to:
   relations: {models: 10, laboratories: 5, concepts: 30}
   single_channel: {family: Gemma-4, runs: 11, pairs_per_run: 472}
-  behavior: {samples: "N=6~9인 시험이 여럿이다(§8.3)"}
+  behavior: {samples: "N=6–9인 시험이 여럿이다(§8.3)"}
 supports:
-  - {anchor: "§2.3~2.6 명제 1~5", kind: 증명, claim: 적힌 가정 아래의 대수. Lean 검증도 이 범위다}
+  - {anchor: "§2.3–2.6 명제 1–5", kind: 증명, claim: 적힌 가정 아래의 대수. Lean 검증도 이 범위다}
   - {anchor: "§3.2 표 2", kind: 측정, claim: "단어가 같은 문장 쌍을 가지 출구 탐침은 180/216, 출력 확률은 123/216 갈랐다"}
-  - {anchor: "§4.1 표 4", kind: 측정, claim: 개념의 관계가 연구소 사이에서 닮는다. 외부 임베더와 훈련하지 않은 망을 뺀 부분상관 0.516~0.823(6개 모델 14쌍)}
+  - {anchor: "§4.1 표 4", kind: 측정, claim: 개념의 관계가 연구소 사이에서 닮는다. 외부 임베더와 훈련하지 않은 망을 뺀 부분상관 0.516–0.823(6개 모델 14쌍)}
   - {anchor: "§5.4 표 9", kind: 개입, claim: 점수 상위 채널이 활동을 맞춘 무작위 채널을 11회 중 한 번도 앞서지 못했다}
 does_not_support:
   - 다른 모델에 조향 벡터, 채널 번호, KV를 그대로 옮길 수 있다는 말
@@ -956,25 +477,25 @@ next_reading: [2권 31장 탐침, 2권 32장 기하, 2권 34장 경계]
 
 | 만날 법한 문장 | 처분 | 까닭 |
 |---|---|---|
-| 수동 감시는 출력을 바꾸지 않는다 | accept-with-scope | 대수와 비트 비교가 함께 있다. vLLM `steer` 수준은 빠진다 |
-| 세 엔진은 동등하다 | subclaim마다 따로 | 항목마다 비교 상대와 등급이 다르다. [84장](84-cross-engine-equivalence-lab.md)의 표로 간다 |
-| 점수 1위 뉴런이 그 개념의 스위치다 | reject | 11회 대조에서 지지되지 않았다 |
-| 관계가 닮았으니 조향 벡터도 옮길 수 있다 | reject | 같은 폭의 두 모델에서 관계 유사도는 0.8656인데 좌표의 cosine은 0.0024였다(기하 논문 표 5) |
-| 우리 트래픽에서 판정이 0.5%도 어긋나지 않는다 | observation-needed | 576건 중 0건은 prompt 24개에서 나온 수다 |
+| 수동 감시는 출력을 바꾸지 않는다 | `accept-with-scope` | 대수와 비트 비교가 함께 있다. vLLM `steer` 수준은 빠진다 |
+| 세 엔진은 동등하다 | `subclaim마다 따로` | 항목마다 비교 상대와 등급이 다르다. [84장](84-cross-engine-equivalence-lab.md)의 표로 간다 |
+| 점수 1위 뉴런이 그 개념의 스위치다 | `reject` | 11회 대조에서 지지되지 않았다 |
+| 관계가 닮았으니 조향 벡터도 옮길 수 있다 | `reject` | 같은 폭의 두 모델에서 관계 유사도는 `0.8656`인데 좌표의 코사인은 `0.0024`였다(기하 논문 표 5) |
+| 우리 트래픽에서 판정이 0.5%도 어긋나지 않는다 | `observation-needed` | `576건 중 0건`은 프롬프트 24개에서 나온 수다 |
 
 불일치를 적은 줄은 논문을 깎아내리려는 것이 아니다. 본문, 부속 기록, 코드가 서로 다르게 말할 때 어느 것을 따랐는지 남겨야 다음 판이 나왔을 때 무엇을 다시 볼지 알 수 있다. 새 판이 이 줄들을 고치면 카드의 `source`를 올리고 `unresolved_gap`에서 지운다.
 
-## 78.14 Reference: 본문과 분리된 전체 reading ledger
+## 78.14 실무 참고 도감: 본문과 분리된 전체 원문 판정 장부
 
-### 78.14.1 독자가 마지막으로 닫을 한 경로
+### 78.14.1 독자가 마지막으로 닫을 단 하나의 경로
 
-이 장의 마지막 실습은 빈 ledger를 처음부터 모두 채우는 일이 아니다. 자신의 증상 하나를 골라 `claim → primary source → current implementation coordinate → counterexample → evidence gap`을 한 행으로 닫는다. 완성된 한 행이 열두 route의 빈 이름보다 낫다.
+이 장의 마지막 실습은 수십 줄짜리 빈 장부를 처음부터 끝까지 모두 채우는 고된 문서 작업이 아니다. 지금 자신이 겪고 있는 증상 딱 하나를 골라 `주장 → 1차 원문 근거 → 현행 소스 구현 좌표 → 현장 반례 → 남은 근거 공백`을 단 한 행으로 끝까지 닫아 보는 것이다. 빈틈없이 완성된 한 행이 제목만 적어 놓은 열두 줄보다 훨씬 낫다.
 
-예를 들어 long-context TTFT를 골랐다면 claim은 “어느 구간이 느려졌는지 source producer와 관측 timestamp를 같은 요청으로 연결해야 한다”다. Primary anchor는 scheduler·runner·backend selector의 고정 좌표고, current coordinate는 현재 revision의 queue mutation, scheduled work, runner shape와 completion owner다. Counterexample은 startup backend 문자열만으로 request별 실제 경로를 확정하는 것이다. effective selector event가 없다면 그 항목을 evidence gap으로 남긴다.
+예를 들어 긴 문맥 `TTFT` 지연을 골랐다면 주장은 "어느 구간이 느려졌는지 코드 속 타임스탬프 생산자와 관측 시각을 동일한 요청으로 연결해야 원인을 확정할 수 있다"가 된다. 1차 기준점은 스케줄러·실행기·백엔드 선택기의 고정 좌표이고, 현행 좌표는 현재 리비전의 대기열 상태 변경·배정 작업량·실행기 모양·완료 담당 주체다. 반례는 서버 시작 때 찍힌 백엔드 문자열만으로 요청별 실제 경로를 단정하는 것이며, 요청별 선택 이벤트가 꺼져 있다면 바로 그 지점을 근거 공백으로 남긴다.
 
-이 행을 읽는 순서는 단순하다. 먼저 claim의 적용 범위를 읽고, 다음으로 primary anchor와 current coordinate가 같은 주어를 증명하는지 본다. Counterexample이 현재 결론을 깨는지 확인한 뒤, 아직 판정할 수 없는 것만 gap으로 넘긴다. 이것으로 독자용 결말은 닫힌다. 아래는 같은 작업을 반복하는 사람을 위한 reference·관리 양식이다.
+이 한 행을 읽는 순서도 단순하다. 먼저 주장의 적용 범위를 읽고, 1차 원문과 현행 코드 좌표가 똑같은 주어를 증명하는지 확인한 뒤, 현장 반례가 결론을 깨는지 점검하고 아직 판정할 수 없는 것만 공백으로 넘긴다. 이것으로 독자용 결말은 깔끔히 닫히며, 아래는 같은 작업을 반복하는 실무자를 위한 표준 관리 양식이다.
 
-### 78.14.2 Reference 양식과 제출 artifact
+### 78.14.2 표준 양식과 제출 산출물
 
 ```yaml
 scope: {book_volume: 1, source_revisions: {}, evidence_cutoff: null}
@@ -987,78 +508,45 @@ bridges: {training_volume: [], agent_volume: []}
 edition_notes: {korean: [], english: []}
 ```
 
-`claims`는 prose paragraph가 아니라 앞서 본 최소 ledger rows다. `reading_routes`는 route 이름과 bibliography가 아니라 독자
-질문, primary anchors, current coordinates, counterexample와 completed/gap status를 가진다. `counterexample_index`는 page
-tail, stale slot, mixed adapter, network partition처럼 여러 claim을 가로지르는 boundary에서 해당 rows로 링크한다.
+`claims`는 줄글 문단이 아니라 앞서 살펴본 최소 장부 행들의 배열이다. `reading_routes`는 경로 이름과 서지 목록만 적는 칸이 아니라 독자 질문, 1차 기준점, 현행 좌표, 반례, 완료·공백 상태를 모두 담으며, `counterexample_index`는 꼬리 페이지·철 지난 슬롯·혼합 어댑터·네트워크 단절처럼 여러 주장을 동시에 가로지르는 경계에서 해당 행들로 연결해 준다.
 
-Evidence gap은 막연한 “추가 연구 필요”가 아니다. Missing exact artifact coverage, selector observation, failure injection 또는
-paper scope를 쓰고 왜 production decision에 영향을 주는지 설명한다. Next action에는 owner, source symbol/document section,
-fixture와 expected/falsifying observation을 둔다.
+`evidence_gaps`는 막연한 `"추가 연구 필요"`가 아니다. 빠진 정확한 산출물 포함 범위, 선택기 실행 관측, 장애 주입 시험, 혹은 논문 실험 범위의 한계를 구체적으로 적고 왜 운영 의사결정에 영향을 주는지 설명한다. 이어서 다음 행동(`next_action`)에는 담당자, 코드 심벌·문서 절, 고정 시험대, 기대하거나 반증할 관측 신호를 못 박는다.
 
-### 78.14.3 저자·판본 관리 reference
+### 78.14.3 저자 및 다국어 판본 관리 노트
 
-Edition notes는 번역 사전이 아니다. 한국어판에서 처음 병기할 원어, 번역하면 의미가 좁아지는 normative term과 equation
-symbol을 적는다. 영문판은 같은 evidence row를 사용하되 한국어 문장을 직역하지 않고 독립 prose로 쓴다. Claim scope와
-anchors는 두 판에서 같아야 한다.
+`edition_notes`는 단순 번역 단어장이 아니다. 한국어판에서 첫 등장 때 원어를 괄호로 병기할 용어, 우리말 단어 하나로 옮기면 서로 다른 상태 전이가 합쳐져 뜻이 좁아지는 규범 용어(`commit`, `completion`, `admission`, `effective` 등), 수식 기호를 기록한다. 영문판은 똑같은 근거 행을 사용하되 한국어 어순과 비유를 어색하게 직역하지 않고 독립된 자연스러운 영문 산문으로 작성하며, 두 판본의 주장 범위와 원문 기준점·결론 강도가 한 치도 달라지지 않게 장부 행을 잣대로 교차 검토한다.
 
-### 78.14.4 독자 route 검토 reference
+### 78.14.4 독자 경로 검토 참고표와 네 스택 교차 요약
 
-Reader artifact review는 열두 route를 행으로 둔다. 각 행에 primary/official exact anchor 최소 하나, four-stack coordinate,
-serving counterexample, falsifier와 gap이 있는지 확인한다. Equation/byte derivation은 assumption과 unit이 있어야 한다. Empty
-칸을 bibliography 수로 가리지 않는다.
+독자 제출물 검토는 열두 경로를 행으로 펼쳐 각 행에 최소 하나 이상의 1차/공식 원문 기준점, 네 스택 코드 좌표, 서빙 반례, 반증 조건, 공백이 있는지 확인한다. 수식과 바이트 유도에는 반드시 가정과 단위가 적혀 있어야 하며 비어 있는 논리 칸을 참고문헌 개수로 가리지 않는다.
 
-Four-stack crosswalk는 “모든 stack에 같은 기능이 있다”는 표가 아니다. 같은 독자 질문이 각 stack의 어느 ownership
-boundary에서 멈추는지를 보여 준다.
+네 스택 교차 대조표는 `"네 스택 모두에 똑같은 기능이 다 있다"`는 억지 대칭표가 아니라, **똑같은 독자 질문이 각 스택의 어느 소유권 경계에서 멈추는지**를 보여 준다.
 
-Route 1의 vLLM·SGLang은 runner가 token rows와 attention metadata를 model layer에 전달하는 좌표, llama.cpp는 ggml graph
-builder가 embedding→attention→MLP node를 만드는 좌표, Transformers는 model `forward`와 attention callable 좌표다. Generic
-paper equation을 model-specific config/shape 확인 없이 붙이지 않는다.
+경로 1에서 vLLM·SGLang은 실행기가 토큰 행과 어텐션 메타데이터를 모델 층에 전달하는 좌표, `llama.cpp`는 `ggml` 그래프 조립기가 `임베딩 → 어텐션 → MLP` 노드를 만드는 좌표, `Transformers`는 모델 `forward`와 어텐션 호출 함수 좌표다. 일반 논문 수식을 모델별 설정·모양 확인 없이 그대로 갖다 붙이지 않는다.
 
-Route 2에서 vLLM·SGLang은 API/tokenizer manager normalization과 worker handoff, llama.cpp는 common/chat template와 tokenization,
-Transformers는 `apply_chat_template`가 좌표다. Raw token IDs를 받는 entrypoint에서는 template owner가 바깥이다. 네 stack이
-항상 같은 template를 적용한다고 쓰지 않는다.
+경로 2에서 vLLM·SGLang은 API·토크나이저 관리자 정규화와 워커 전달, `llama.cpp`는 공통 채팅 템플릿과 토큰화, `Transformers`는 `apply_chat_template`이 좌표다. 이미 정수 토큰 ID를 받는 입구에서는 템플릿 담당 주체가 서버 바깥에 있으며, 네 스택이 언제나 똑같은 템플릿을 적용한다고 적지 않는다.
 
-Route 3은 vLLM block pool/manager, SGLang radix/prefix cache와 token pool, llama.cpp KV cache cell/sequence, Transformers
-generation Cache 경계다. Fixed blocks, radix, cells와 dynamic/static Cache를 모두 PagedAttention implementation이라 부르지
-않는다. Unit과 lifetime invariant를 비교한다.
+경로 3은 vLLM 블록 풀·관리자, SGLang 기수 트리·접두사 캐시와 토큰 풀, `llama.cpp` KV 셀·시퀀스, `Transformers` 생성 `Cache` 경계다. 고정 블록, 기수 트리, 셀, 동적·정적 `Cache`를 모두 싸잡아 PagedAttention 구현이라 부르지 않고 주소 단위와 수명 불변식을 비교한다.
 
-Route 4에서 vLLM·SGLang은 attention selector와 FlashInfer metadata/plan call, llama.cpp는 `ggml_flash_attn_ext` graph choice,
-Transformers는 attention implementation dispatch와 mask interface다. Same “flash” label이라도 phase, paged state와 ownership이
-다르다. Operator evidence가 없으면 framework boundary에서 멈춘다.
+경로 4에서 vLLM·SGLang은 어텐션 선택기와 FlashInfer 메타데이터·`plan` 호출, `llama.cpp`는 `ggml_flash_attn_ext` 그래프 선택, `Transformers`는 어텐션 구현체 분기와 마스크 인터페이스다. 똑같은 `"flash"` 딱지라도 실행 단계, 페이지 상태, 소유 주체가 다르며 연산자 실행 증거가 없으면 프레임워크 경계에서 멈춘다.
 
-Route 5의 vLLM·SGLang은 continuous scheduler state를 소유한다. llama.cpp batch/ubatch split은 multi-request continuous queue와
-같지 않고 Transformers core `generate`도 service scheduler를 기본 소유하지 않는다. “네 stack 모두 continuous batching”이라는
-대칭 표 대신 absence/outer owner를 쓴다.
+경로 5에서 vLLM·SGLang은 연속 스케줄러 상태를 직접 소유한다. 반면 `llama.cpp`의 `batch`/`ubatch` 분할은 다중 요청 연속 대기열과 같지 않고 `Transformers` 코어 `generate` 역시 서비스 스케줄러를 기본 소유하지 않으므로 `"네 스택 모두 연속 배칭"`이라는 거짓 대칭 대신 부재·외부 소유자를 있는 그대로 적는다.
 
-Route 6에서 vLLM·SGLang은 connector metadata와 scheduler/worker commit을 갖지만 backend별로 경로가 갈린다. llama.cpp와
-Transformers core에 동등한 P/D protocol이 없으면 external orchestration boundary다. Cache object를 transfer commit 증거로
-세지 않는다.
+경로 6에서 vLLM·SGLang은 연결기 메타데이터와 스케줄러·워커 확정을 갖지만 백엔드별로 경로가 갈리며, `llama.cpp`와 `Transformers` 코어에 동등한 내장 P/D 프로토콜이 없으면 외부 오케스트레이션 경계로 표시하고 지역 캐시 객체를 전송 확정 증거로 세지 않는다.
 
-Route 7은 vLLM quant layer method/kernel, SGLang loader/backend, llama.cpp GGUF type과 ggml operator, Transformers quantizer/
-module replacement가 좌표다. `Q4`, `AWQ`, `GPTQ`, `NF4`를 같은 packing/calibration으로 취급하지 않는다. Format→loader→
-operator chain을 따로 닫는다.
+경로 7은 vLLM 양자화 층 메서드·커널, SGLang 로더·백엔드, `llama.cpp` `GGUF` 타입과 `ggml` 연산자, `Transformers` 양자화 모듈 교체가 좌표다. `Q4`, `AWQ`, `GPTQ`, `NF4`를 같은 패킹·보정으로 취급하지 않고 `포맷 → 로더 → 연산자` 사슬을 각각 따로 닫는다.
 
-Route 8에서 vLLM·SGLang은 router, expert group과 dispatch collective, llama.cpp는 ggml MoE graph/expert tensor,
-Transformers는 model forward/reference boundary다. Production EP scheduler/NCCL path가 없는 coordinate는 reference 또는 outer
-owner라고 쓴다. Same architecture와 same distributed capability는 다르다.
+경로 8에서 vLLM·SGLang은 라우터·전문가 그룹·분배 집합 통신, `llama.cpp`는 `ggml` MoE 그래프·전문가 텐서, `Transformers`는 모델 `forward` 참조 경계다. 운영용 전문가 병렬(`EP`) 스케줄러·NCCL 경로가 없는 곳은 참조 구현 또는 외부 소유자라 적으며 모델 구조가 같다는 말과 분산 서빙 능력이 같다는 말을 구별한다.
 
-Route 9·10은 vLLM·SGLang extension/selector, llama.cpp ggml-cuda launch, Transformers의 PyTorch/extension ownership boundary를
-잇는다. Python version이 같아도 native payload, toolkit target과 host driver는 다를 수 있다. Kernel을 직접 소유하지 않는
-source에는 lower framework evidence가 필요하다.
+경로 9·10은 vLLM·SGLang 확장 모듈과 선택기, `llama.cpp` `ggml-cuda` 런치, `Transformers`의 PyTorch·확장 모듈 소유권 경계를 잇는다. 파이썬 버전이 같아도 네이티브 부품과 목표 `SM`·호스트 드라이버는 다를 수 있으며 커널을 직접 소유하지 않는 소스는 하위 프레임워크 증거를 별도로 요구한다.
 
-Route 11에서 vLLM·SGLang collective call과 request phase를 NCCL에 연결한다. llama.cpp와 Transformers는 build/external
-process-group에 따라 owner가 다르다. NCCL sequence와 application commit을 잇는 upper owner를 표시하고 없는 path를 이름
-유사성으로 채우지 않는다.
+경로 11에서 vLLM·SGLang 집합 통신 호출과 요청 단계를 NCCL에 잇고, `llama.cpp`와 `Transformers`는 빌드 옵션과 외부 프로세스 그룹에 따라 달라지는 소유자를 적는다. NCCL 호출 순번과 애플리케이션 확정을 잇는 상위 주체를 표시하고 없는 경로를 이름 유사성으로 지어내 채우지 않는다.
 
-Route 12에서 vLLM·SGLang은 service metric/trace producer, llama.cpp는 timing/log와 external exporter 경계, Transformers는
-generation output과 external instrumentation 경계다. 내장 Prometheus producer가 없다고 관측 불가가 아니며 outer collector
-contract를 적는다. Producer semantics가 다른 metric을 같은 query로 비교하지 않는다.
+경로 12에서 vLLM·SGLang은 내장 서비스 메트릭·추적 기록기, `llama.cpp`는 구간 타이밍·로그와 외부 내보내기 경계, `Transformers`는 생성 출력과 외부 계측 경계다. 내장 Prometheus 기록기가 없다고 관측 불가가 아니므로 바깥 수집기 계약을 적고 기록 의미가 다른 지표를 한 쿼리로 합산 비교하지 않는다.
 
-Crosswalk 제출 형식은 `{question, stack, producer, mutation/contract, consumer, observable, absence_or_outer_owner,
-exact_source}`다. Route마다 네 행을 채우되 억지 대칭을 금지한다. Direct implementation, wrapper, external owner와 unsupported를
-구분하면 독자는 어느 repository와 dependency를 더 파야 하는지 안다.
+교차 검토 제출 형식은 `{question, stack, producer, mutation/contract, consumer, observable, absence_or_outer_owner, exact_source}`다. 경로마다 네 행을 채우되 억지 대칭을 금하고 직접 구현·래퍼·외부 소유·미지원을 나누면 어느 저장소와 의존성을 더 파야 할지 명쾌해진다.
 
-R78 완성 행은 다음처럼 읽힌다.
+`R78`의 완성 행은 다음처럼 읽힌다.
 
 ```yaml
 claim: fixed-size KV blocks reduce contiguous per-request reservation waste,
@@ -1066,7 +554,7 @@ claim: fixed-size KV blocks reduce contiguous per-request reservation waste,
 claim_kind: algorithm_plus_implementation_derivation
 applies_to:
   paper: arXiv:2309.06180v1
-  project_revision: vLLM@6e448d0e
+  project_revision: vLLM@770a0d5e
 primary_evidence:
   - {anchor: paper method/block table, supports: block mapping and sharing design}
 implementation_evidence:
@@ -1081,256 +569,71 @@ unresolved_gap: deployed allocator/pin snapshot not observed
 next_reading: [scheduler reservation owner, cache metrics producer, fixed workload observation]
 ```
 
-이 행의 중요한 점은 current 성능 수치가 없다는 사실을 숨기지 않는 것이다. Paper와 source, derivation만으로 production
-efficiency를 선언하지 않는다. 대신 관측하면 claim이 강해지거나 거짓이 될 exact fields를 준다. 독자는 자신의 artifact에서
-block size, length histogram, pool/refcount와 owner lifetime을 채운다.
+이 행의 진가는 현재 성능 수치가 없다는 사실을 숨기지 않는 데 있다. 논문과 소스, 유도식만으로 운영 효율을 선언하는 대신 무엇을 측정하면 주장이 강해지거나 거짓으로 판명될지 정확한 필드를 쥐여 준다. FlashAttention 행, P/D 행, 양자화 행, NCCL 행 역시 똑같은 틀 위에서 각 경로 고유의 가장 위험한 과장(일반 아키텍처의 모델별 확대, 렌더링 텍스트/ID 괴리, 낭비 항 누락, 논문 알고리즘과 실제 커널 혼동, 공평성 보장 환상, 무결점 전송 가정, 비트 폭 지름길, 희소성과 통신량 혼동, 호환성 딱지 맹신, 투입=완료 착각, 신호 누락=정상 착시)을 정밀하게 가로막는다.
 
-FlashAttention 행은 같은 양식을 복사하되 고유 경계를 가져야 한다. Primary supports는 IO-aware tiling/online softmax,
-implementation evidence는 FlashInfer plan/run, derivation은 score materialization과 HBM lower bound, counterexample은 paged
-metadata/graph stale state와 unsupported shape다. P/D 행은 transfer break-even과 commit failure, quant 행은 packed layout과
-operator fallback, NCCL 행은 rank×sequence completion을 가진다.
+출판 인용 원칙도 이 장부 규칙에 속한다. 긴 초록이나 표, 수백 줄 함수 전체를 그대로 베껴 싣지 않고 꼭 필요한 수식·짧은 분기·도표 사실을 우리말 해설과 엄격히 구분한다. 그림 라이선스가 불분명하면 원본 이미지를 복사하지 않고 작동 원리와 소스 기반 관계로 새 도표를 그리되, 원 데이터의 수치를 옮겨 적을 때는 인용 출처와 축·실험 조건을 분명히 달고 개념 흐름도가 실험 측정 결과인 척 꾸미지 않는다. 한국어판에서는 첫 등장에 원어를 병기한 뒤 자연스러운 우리말을 이어 가고(`commit`, `completion`, `admission`, `effective`처럼 번역어 하나가 여러 상태를 합칠 때는 원어와 담당 주체를 함께 병기), 영문판과 결론 강도가 어긋나지 않게 장부 행으로 맞춘다.
 
-즉 열두 route는 같은 template에 이름만 바꾼 목록이 아니다. 각 route의 first dangerous overclaim과 falsifier가 다르다.
-Transformer는 generic architecture의 model-specific 확대, tokenizer는 rendered text/ID ABI, paging은 낭비 항 누락,
-FlashAttention은 paper algorithm과 actual kernel 혼동, scheduler는 fairness 보장, P/D는 failure-free transfer, quant는 bit-width
-shortcut, MoE는 sparsity와 communication 혼동, CUDA는 compatibility label, NCCL은 enqueue=completion, observability는
-missing signal=normal이라는 오류를 막는다.
+### 78.14.5 새 리비전에서 무엇을 복사하지 않을 것인가
 
-출판 인용도 ledger에 속한다. 긴 abstract, table이나 함수 전체를 복제하지 않고 필요한 equation/짧은 branch/figure fact를
-paraphrase와 구분한다. Equation symbol과 fact는 정확한 anchor를 주고, 저자의 prose를 직접 인용하면 짧게 제한한다. Figure
-license/permission이 불명확하면 원본 이미지를 복사하지 않고 원리와 source-backed relation으로 새 diagram을 그린다.
+새 버전이 나왔을 때 예전 `applies_to`를 그대로 복사해 쓰지 않는다. 먼저 75장의 의미 기준점 비교로 옵션 기본값과 소비자, 스케줄러 상태, 캐시 표현, 백엔드 선택기, 지표 기록기가 이사했는지 확인한다. 이어서 76장의 배포 휠·네이티브·이미지와 서버군 조건식을 갱신하고 77장의 소스 코드 지도 좌표를 재생성한 뒤에야 원 논문의 설계 주장을 새 소스와 다시 잇는다.
 
-새 diagram에는 “재작성”이라는 의미가 있어도 원 데이터 figure의 수치를 그대로 옮기면 citation과 axis/setup을 붙인다.
-Conceptual flow는 논문 figure와 동일한 experimental result인 척하지 않는다. Code excerpt는 predicate와 mutation을 이해할
-최소 span만 보여 주고 exact revision link로 전체 context를 제공한다.
+논문 자체의 적용 범위는 소스 커밋처럼 매 배포마다 폐기할 필요가 없지만 현행 코드와의 연결 고리는 매번 새로 검증해야 한다. 알고리즘 불변식이 그대로여도 래퍼와 우회 경로, 메모리 배치가 달라질 수 있고 반대로 함수 이름이 바뀌어도 상태 전이 불변식은 그대로일 수 있기 때문이다. 또한 `/latest/` 공식 문서는 기준일 이후 내용이 바뀔 수 있으므로 당시 읽은 버전 아카이브와 절·확인 날짜를 남기고, `arXiv` 역시 번호만 적지 않고 실제로 읽은 `vN` 판본과 학회 출판본 차이까지 명시한다(검색 요약이나 2차 블로그 글은 원문을 찾아가는 발자국일 뿐 최종 근거가 아니다).
 
-한국어에서는 원어를 첫 등장에 병기한 뒤 자연스러운 용어를 유지한다. `commit`, `completion`, `admission`, `effective`처럼
-번역 하나가 여러 state를 합치면 원어와 owner를 병기한다. 영어판은 한국어의 어순과 비유를 직역하지 않되 evidence scope,
-equation과 falsifier를 공유한다. 두 판의 결론 strength가 달라지지 않게 ledger row를 기준으로 검토한다.
+리비전 이전 기록물은 아래처럼 주장 단위 표로 관리한다.
 
-### 78.14.5 새 revision에서 무엇을 복사하지 않을 것인가
-
-Applies-to를 그대로 복사하지 않는다. Semantic diff, deployed binary identity와 regenerated source atlas를 먼저 갱신한다.
-논문의 design invariant가 여전히 유효한지와 implementation consumer가 이동했는지를 분리한다. Floating latest URL과 과거
-benchmark를 새 release의 증거로 재사용하지 않는다.
-
-새 source revision에서는 먼저 75장의 semantic anchors를 old/new에서 비교한다. Option default/consumer, scheduler state,
-cache representation, backend selector와 metric producer가 이동했는지 본다. 76장의 deployed wheel/native/image와 fleet
-predicate를 갱신하고 77장의 atlas 좌표를 regenerate한다. 그 뒤 paper design claim을 새 source와 다시 연결한다.
-
-Paper applies-to는 source revision처럼 매 release 폐기할 필요는 없지만 implementation relation은 새로 검증한다. Algorithm
-invariant가 유지돼도 wrapper, fallback과 data layout이 달라질 수 있다. 반대로 symbol 이름이 바뀌어도 mutation invariant는
-같을 수 있다. Text diff보다 claim→state transition을 비교한다.
-
-Official “latest” 문서는 evidence cutoff 이후 바뀔 수 있다. 읽은 version/archive와 section, retrieval date를 record하고,
-새 edition에서 normative wording 또는 compatibility table이 바뀌면 affected claims를 표시한다. 과거 deployment decision은
-당시 evidence를 보존하고 current policy는 새 evidence로 별 generation을 만든다.
-
-ArXiv도 `abs/id`만 두지 않고 읽은 vN을 고정한다. Conference version과 arXiv revision의 method/figure가 다르면 어느 것을
-인용했는지 적는다. DOI/proceedings와 supplementary artifact도 relation을 둔다. Search snippet과 secondary blog는 primary
-source discovery trail이지 final support가 아니다.
-
-Revision migration artifact는 claim 단위 table이다.
-
-| claim | old evidence | new evidence | invariant | action |
+| 검증 주장 항목 | 구버전 근거 | 신버전 확인 근거 | 핵심 불변식 유지 여부 | 필수 후속 조치 |
 |---|---|---|---|---|
-| scheduler token mutation | old source span | new producer/consumer | same/changed/unknown | fixture 갱신 |
-| KV block lifetime | pool/refcount/free | new manager objects | same/changed/unknown | loss ledger 재계산 |
-| attention method | selector+plan/run | new backend graph | same/changed/unknown | operator probe |
-| CUDA coverage | wheel/native/fleet | new binary/driver | same/changed/unknown | lane admission |
-| metric semantics | producer+spec | new producer/schema | same/changed/unknown | query 갱신 |
+| 스케줄러 토큰 상태 변경 | 구버전 소스 구간 | 새 생산자·소비자 구간 | `동일 / 변경 / 미확인` | 경계 시험대 갱신 |
+| KV 블록 수명 주기 | 기존 블록 풀·참조 횟수 | 새 관리자 객체 전이 | `동일 / 변경 / 미확인` | 6항 손실 장부 재계산 |
+| 어텐션 연산 경로 | 선택기 + `plan`/`run` | 새 백엔드·그래프 분기 | `동일 / 변경 / 미확인` | 실제 연산자 추적 탐침 |
+| CUDA 기계어 지원 범위 | 기존 휠·네이티브·서버군 | 새 바이너리·드라이버 | `동일 / 변경 / 미확인` | 노선별 반입 심사 재실행 |
+| 관측 지표 의미 규격 | 기존 기록기 + 규격 | 새 기록기·라벨 규격 | `동일 / 변경 / 미확인` | 상황판 집계 쿼리 갱신 |
 
-`same`은 function name이 같다는 뜻이 아니라 predicate, mutation, lifetime과 observable invariant가 같다는 뜻이다. `changed`는
-documentation만으로 판정하지 않고 source와 artifact relation을 본다. `unknown`은 owner와 next reading이 있어야 한다.
-Old deployment observation을 new revision 행에 복사하지 않는다.
+여기서 `동일`은 함수 이름이 같다는 뜻이 아니라 조건식·상태 변경·수명 주기·관측 불변식이 모두 같다는 뜻이며, 옛날 운영 실측값을 새 리비전 행에 복사하지 않는다. 온라인 소프트맥스나 블록 테이블처럼 오래 버티는 배경과 배포마다 바뀌는 커널·할당기를 분리해 두었기에 변하는 경계만 재감사할 수 있으며, 최신 호환성 표를 과거 결정에 소급 적용하지 않고 보안 정오표(errata)처럼 과거 해석을 바꾸는 정보만 대체 관계(`supersedes`)로 기록한다. 소스 지도(좌표 제공), 원문 장부(직접 지지 검토), 배포 명세서(바이트 봉인), 런타임 관측(실제 경로 확인) 네 산출물의 역할을 하나로 섞지 않고, 동료 인계서에는 `선택기가 FlashInfer 클래스를 반환하는 소스 확인 완료; 배포 휠 cubin 목표와 요청별 연산자 미확인`처럼 마지막 검증 마디와 첫 미확인 마디를 나란히 적어 넘긴다.
 
-Paper design claim은 다른 cadence로 갱신된다. Online softmax invariant나 block-table abstraction은 source release마다
-바뀌지 않을 수 있지만 selected kernel, page metadata와 allocator policy는 바뀐다. Ledger가 둘을 분리했기 때문에 stable
-background를 보존하면서 volatile edge만 재감사할 수 있다.
+독자가 다음번 솔깃한 기술 헤드라인을 만났을 때 적용할 의사결정 절차를 한 사건으로 끝까지 연습해 보자. 새 논문과 릴리스 노트가 `"추측 디코딩(speculative decoding)으로 추론 지연 시간을 절반으로 줄인다"`고 외친다고 가정하자.
+- **첫째 결정은 인용 여부가 아니라 주장 분할이다.** 알고리즘은 초안 제안과 목표 모델 검증·수락 수식이고, 구현은 초안 모델 소유권·배정 토큰·KV 상태 변경·기각 시 되감기이며, 성능은 요청 길이 분포·평균 수락률·추가 연산 비용·`TTFT`/`ITL`이다.
+- **1차 원문 판독**에서는 논문 판본, 수락 알고리즘, 평가된 초안·목표 모델 쌍, 하드웨어, 배치 크기, 지연 시간 정의를 고정한다. 현행 vLLM·SGLang 옵션이나 `llama.cpp` 구현, `Transformers` 보조 생성(`assisted generation`)의 동일 동작과 운영 `2배` 보장은 `뒷받침하지 않음`에 넣고 초록의 `"최대(up to)"` 수치를 확정 제목으로 삼지 않는다.
+- **네 스택 지도 탐색과 기대 비용 유도**에서는 초안 생산자·검증 소비자·수락/기각 상태 변경·캐시 되감기·출력 확정을 찾는다. 초안이 한 걸음에 `k`개 토큰을 제안해 평균 `a`개가 수락되고 초안 비용이 `C_d`, 목표 검증 비용이 `C_v(k)`, 기준 단일 토큰 비용이 `C_t`라면 단순 유효 토큰당 비용은 `(C_d + C_v(k)) / a`다. 이 값이 `C_t`보다 작아야 연산 관점 이익 후보가 되며 대기열·메모리·런치·배치 상호작용은 별도 항이다. `a = 0`에 가까워지거나 집단별 수락률이 요동치면 절반 단축 구호는 즉시 무너진다.
+- **반례·반증·공백 기록**에서는 문법 제약이 제안을 가로막는 요청, 어댑터 비호환, 긴 문맥에서 초안 KV가 본체 용량을 깎아 먹는 경우, 제안 길이마다 쿠다 그래프 열쇠가 갈리는 경우를 반례로 둔다. 기각된 꼬리 토큰을 되감은 뒤 KV·위치·문법 상태가 기준선과 다르거나 토큰 분포 계약이 깨지면 정확도 반증이고, 경로가 실제 선택됐는데 동일 집단 유효 비용이나 SLO가 나아지지 않으면 성능 반증이다. 미해결 공백은 `현행 휠의 초안 커널 포함 범위와 운영 수락률 분포 미관측`처럼 적고 타사 논문의 벤치마크 숫자로 이 공백을 메우지 않는다.
 
-Official 문서도 retroactive truth로 쓰지 않는다. Current CUDA compatibility 표를 과거 deployment decision에 덮어쓰지
-않는다. Evidence cutoff 당시 archive와 policy generation을 보존하고 current edition은 new decision에 사용한다. Security
-errata처럼 과거 해석을 바꾸는 정보는 supersedes relation과 impact를 기록한다.
+열두 경로의 완료 종착점을 빠르게 감사하는 기준도 한눈에 들어온다. 경로 1(논문 식↔모델 층 순서 및 첫 분기 탐침), 경로 2(메시지↔렌더링 텍스트·ID·실행기 행 및 출처), 경로 3(물리-논리 격차의 6항 분해), 경로 4(온라인 소프트맥스 불변식·`plan`/`run` 세대·선택 연산자·허용 오차), 경로 5(설계 주장과 현행 상태 변경 분리 및 공평성 반증), 경로 6(전송 손익분기점·기술자 소유권·확정/중단 세대), 경로 7(양자화 목적함수·변환 패킹·로더·단계별 연산자), 경로 8(라우터 배정→`All-to-All` 바이트·불균형·토폴로지 임계 경로), 경로 9(공식 실행 계약·커널 소스·실측 또는 공백), 경로 10(CUDA 계열 표·휠/`cubin`/`PTX`/JIT·서버군 조건식), 경로 11(집합 통신 수학 대 `랭크 × 순번` 첫 미완료 경계 및 재합류), 경로 12(신호 규격·기록기·샘플링/내보내기 누락 트리·타임라인)가 각자의 종착점이다.
 
-소스 atlas가 regenerated됐다고 claim이 자동 accepted되는 것도 아니다. Atlas는 좌표를 제공하고 ledger는 그 좌표가
-claim을 직접 지지하는지 검토한다. Binary manifest는 deployment bytes를, runtime observation은 actual path를 검증한다.
-네 artifact의 역할을 합치지 않는다.
+우리가 유도한 모든 계산은 ① 입력이 어디서 왔는가, ② 차원과 단위가 맞는가, ③ 하한·상한·점추정 중 무엇인가, ④ 무시한 어떤 항이 결론을 뒤집는가의 네 질문을 통과한다. P/D의 `1.37초`(대기·준비·확정을 뺀 직렬화 하한), FlashAttention `32 MiB`(단일 점수 행렬 하나), MoE `128 MiB`(지역 전문가를 뺀 단순 왕복), 4비트 `4 GB`(원시 저장 하한) 옆에 붙은 바로 이 단서 한 줄이 계산을 정직하게 지키며, 반증 조건 역시 `"상황마다 다르다"`가 아니라 `선택 연산자가 M이 아님`, `격차가 설명 항 바깥`, `3번 랭크 장치 시작 미관측`, `증명서 대상이 배포 지문과 다름`처럼 직접 관측 가능한 비교식으로 적는다.
 
-독자 handoff에는 마지막 verified edge와 first unknown edge가 있다. `selector가 FlashInfer class를 반환하는 source 확인;
-deployed wheel cubin target과 request operator 미확인`처럼 쓴다. 다음 독자는 registry 전체가 아니라 wheel inventory와
-operator trace에서 시작한다.
-
-시간이 부족해도 scope를 줄여 정직하게 끝낼 수 있다. “FlashAttention이 빠르다”를 미완으로 두고 “paper v2는 조건 C에서
-IO-aware exact attention algorithm을 제시한다”만 accept할 수 있다. Current performance는 gap이다. 좁은 accepted claim은
-넓은 뇌피셜보다 다음 작업에 유용하다.
-
-독자가 다음 headline을 만났을 때 적용할 decision workflow를 한 사건으로 연습하자. 새 논문과 release note가 “speculative
-decoding으로 latency를 절반으로 줄인다”고 말한다고 가정한다. 첫 결정은 인용 여부가 아니라 claim split이다. Algorithm은
-draft proposal과 target verification, acceptance rule이다. Implementation은 draft model ownership, scheduled tokens, KV/cache
-mutation과 rejection rollback이다. Performance는 request distribution, acceptance rate, extra compute와 TTFT/ITL이다.
-
-Primary reading에서는 paper revision, acceptance equation/algorithm, evaluated target/draft pair, hardware, batch와 latency
-definition을 고정한다. Direct supports는 해당 setup의 method/result다. Does-not-support는 current vLLM·SGLang option,
-llama.cpp implementation, Transformers assisted generation의 동일 semantics와 production 2× guarantee다. Abstract의
-“up to” 수치를 제목 문장으로 만들지 않는다.
-
-Four-stack source atlas에서 draft proposal producer, target verify consumer, accepted/rejected token mutation, cache rollback과
-output commit을 찾는다. Stack마다 multi-token verification, tree proposal 또는 assisted generation이 다를 수 있다. 동일한
-`speculative` 이름보다 state invariant를 비교한다. Pinned source에 branch가 있어도 deployed artifact와 selected request path는
-gap이다.
-
-Derived explanation은 기대 비용을 쓴다. Draft가 한 iteration에 k tokens를 제안하고 평균 accepted a, draft cost `C_d`, target
-verification cost `C_v(k)`, baseline target token cost `C_t`라면 단순 유효 token당 비용은 `(C_d+C_v(k))/a`다. 이 값이
-`C_t`보다 작아야 compute 관점 이익 후보가 된다. Queueing, memory, launch와 batch interaction은 별 항이다. `a=0` 또는
-acceptance가 workload cohort마다 다르면 headline speedup이 깨진다.
-
-Counterexample에는 grammar가 proposal을 제한하는 요청, adapter가 draft/target compatibility를 깨는 경우, long context에서
-draft KV memory가 capacity를 줄이는 경우, CUDA graph key가 proposal length마다 갈리는 경우를 둔다. Correctness falsifier는
-rejected suffix 뒤 KV/position/grammar state가 baseline과 다르거나 selected token distribution contract가 어긋나는 경우다.
-Performance falsifier는 treatment path가 실제 선택됐는데 matched cohort의 effective token cost나 SLO가 개선되지 않는 경우다.
-
-Unresolved gap은 `current wheel의 draft kernel coverage와 production acceptance distribution 미관측`처럼 쓴다. Next reading은
-option consumer, scheduler output, verify operator, rollback source span과 lane별 acceptance/latency metric이다. Gap을 다른
-speculative paper의 benchmark로 채우지 않는다. 이 decision workflow가 열두 route 밖의 새 주장에도 그대로 적용된다.
-
-완성 여부를 빠르게 감사하려면 route별 terminal을 읽는다. Route 1은 paper equation과 actual model layer/tensor order가
-연결되고 first-divergent probe가 있을 때 닫힌다. Route 2는 messages에서 rendered text·IDs·runner rows와 provenance가
-합류할 때 닫힌다. Route 3은 physical-logical gap을 tail/reserve/padding/pin/metadata와 unknown으로 분해할 때 닫힌다.
-
-Route 4는 online-softmax invariant, plan/run generation, selected operator와 tolerance가 이어질 때 닫힌다. Route 5는 design
-claim을 current mutation과 구분하고 queue work/fairness falsifier를 둘 때 닫힌다. Route 6은 transfer bytes/break-even,
-descriptor ownership과 commit/abort generation이 있을 때 닫힌다. 이 세 route에서 “빠르다”는 관측 전 terminal이 아니다.
-
-Route 7은 quant objective, converter/packing, loader와 phase operator가 합류할 때 닫힌다. Route 8은 router assignment에서
-all-to-all bytes, imbalance와 topology critical path가 이어질 때 닫힌다. Route 9는 official execution/memory contract,
-kernel source와 measured-or-gap hardware behavior를 구분할 때 닫힌다.
-
-Route 10은 CUDA family table, wheel/cubin/PTX/JIT와 fleet predicate가 합류할 때 닫힌다. Route 11은 collective math와
-rank×sequence first-incomplete edge, abort/rejoin을 분리할 때 닫힌다. Route 12는 signal specification, producer,
-sampling/export/query missingness와 timeline을 이을 때 닫힌다. Gap이 있으면 accepted subclaim과 observation-needed를 나눈다.
-
-Derived calculation은 네 질문을 통과한다. Input이 source/config/fixture 중 어디서 왔는가, dimension/unit이 맞는가, lower
-bound·upper bound·point estimate 중 무엇인가, 어떤 ignored term이 result를 뒤집는가다. Tail slots, score matrix, KV transfer와
-MoE bytes 네 계산 모두 이 annotation을 가진다.
-
-P/D의 1.37초는 16 GiB와 100 Gb/s line rate의 serialization lower bound이며 queue/setup/commit을 무시했다. FlashAttention
-32 MiB는 4096² FP16 score matrix 하나이지 total HBM traffic이 아니다. MoE 128 MiB는 simplified round-trip payload이고
-local expert/metadata를 무시했다. 4-bit 4 GB는 raw storage 하한이다. 숫자 옆의 이 문장이 계산을 정직하게 만든다.
-
-Falsifier는 관측 가능해야 한다. “상황에 따라 다르다”가 아니라 `selected operator가 M이 아님`, `gap이 explained terms 밖`,
-`rank3 device-start 미관측`, `statement subject가 deployed digest와 다름`처럼 field와 비교를 쓴다. 실행하지 않는 현재 단계는
-producer/source 좌표와 expected observation을 둔다.
-
-소스·문서·논문과 measurement가 충돌하면 서열로 하나를 버리지 않는다. 먼저 서로 같은 claim, version, artifact,
-hardware와 unit을 말하는지 확인한다. Paper design과 source implementation이 다르면 current behavior에는 source, historical
-intent에는 paper가 적합하다. Official contract와 measurement가 다르면 artifact/feature prerequisite, observation 오류 또는
-contract violation을 분기한다.
-
-Scope narrowing은 충돌 회피가 아니다. `CUDA 13 compatible`을 `driver 580+ family 조건 후보`, `FlashAttention faster`를
-`paper setup의 IO-aware method`, `PagedAttention eliminates fragmentation`을 `fixed-block mapping이 특정 reservation waste를
-줄임`으로 좁힌다. 각 문장은 직접 근거가 지지하는 범위까지만 accept하고 나머지는 gap/falsifier로 보존한다.
-
-Publication handoff에는 독자가 볼 claim과 source note가 함께 간다. 본문은 자연스러운 intuition→mechanism→counterexample→
-digging flow를 유지하고 exact anchors는 문장 가까이에 둔다. 긴 quote와 함수 복제는 피하고 derivation의 assumption/unit을
-본문에서 숨기지 않는다. 편집 과정의 내부 자료 구조를 독자 설명으로 노출하지 않는다.
-
-Unresolved gap은 중요도와 decision impact를 가진다. Kernel coverage 미확인은 해당 GPU lane admission을 막고 current
-speedup 미측정은 performance claim만 observation-needed로 남길 수 있다. Failure semantics 미확인은 correctness/rollback
-승인을 막는다. Gap count보다 어느 subclaim과 decision을 가리는지가 우선이다.
-
-마지막 decision은 `accept`, `accept-with-scope`, `derived-only`, `observation-needed`, `reject` 다섯 disposition 중 하나다.
-Algorithm과 source fact는 accept할 수 있어도 production speedup은 observation-needed일 수 있다. Assumption이 명시된 byte/
-latency 계산은 derived-only다. Exact anchor가 claim을 지지하지 않으면 reject하고 discovery link만 남긴다. 한 headline의
-서로 다른 subclaim이 다른 disposition을 갖는 것이 정상이다.
-
-Reviewer handoff packet에는 claim split, accepted rows, rejected overclaim, first unresolved edge, fixed artifact/fixture와
-expected/falsifying observations를 넣는다. 다음 사람은 논문 제목을 다시 검색하지 않고 미확인 edge에서 시작한다. 새 source
-revision이 나오면 semantic invariant와 deployed identity를 갱신해 같은 workflow를 반복한다.
+소스·문서·논문·측정이 서로 충돌하면 권위 서열로 하나를 버리지 않고 똑같은 주장·버전·산출물·하드웨어·단위를 말하는지부터 대조한 뒤 현재 동작에는 소스를, 초기 의도에는 논문을, 전제 조건·측정 오류·계약 위반 분기에는 공식 문서와 실측을 배치하고 **적용 범위 좁히기(scope narrowing)**로 각각의 진실을 지킨다. 그렇게 모든 하위 주장은 **`accept`(승인), `accept-with-scope`(범위 한정 승인), `derived-only`(가정 기반 유도치), `observation-needed`(실측 필요), `reject`(과장 거절)** 다섯 처분 가운데 하나로 판정되어 다음 검토자에게 깔끔히 인계된다.
 
 ```mermaid
 flowchart TD
-  H[new headline] --> S[split claim kinds]
-  S --> P[versioned primary anchor]
-  S --> C[pinned consumer/mutation]
-  P --> D[derivation+assumptions]
-  C --> F[counterexample+falsifier]
-  D --> X{evidence sufficient?}
+  H["새로운 기술 구호 / 헤드라인 등장"] --> S["주장의 종류별로 하위 주장 쪼개기"]
+  S --> P["버전이 고정된 1차 원문 좌표 확인"]
+  S --> C["고정 커밋 소스의 상태 변경·소비자 확인"]
+  P --> D["명시된 가정 아래 수식·바이트 유도"]
+  C --> F["현장 반례 및 관측 가능한 반증 조건 작성"]
+  D --> X{"현재 확보된 근거가 충분한가?"}
   F --> X
-  X -->|yes| A[accept with scope]
-  X -->|runtime gap| O[observation needed]
-  X -->|unsupported| R[reject overclaim]
-  O --> N[next exact probe]
+  X -->|예| A["적용 범위를 명시해 승인(accept-with-scope)"]
+  X -->|런타임 실측 비어 있음| O["실측 필요(observation-needed)로 보류"]
+  X -->|원문이 뒷받침하지 않음| R["과장된 주장 거절(reject)"]
+  O --> N["다음에 실행할 정확한 실측 탐침 지정"]
 ```
 
-### 78.14.6 회고: 좋은 설명은 근거의 경계를 보여 준다
+### 78.14.6 회고: 좋은 기술 설명은 언제나 근거의 경계선을 보여 준다
 
-좋은 기술 설명은 자신 있게 많은 사실을 말하는 글이 아니다. 어떤 문장이 논문 equation, 공식 contract, pinned mutation,
-derived calculation 또는 deployment observation에서 왔는지 독자가 구별할 수 있는 글이다. 직접 지지 범위를 넘어설 때
-assumption과 falsifier를 보여 주고, evidence가 없으면 구체적 gap으로 남긴다.
+좋은 기술 설명은 자신만만한 목소리로 많은 사실을 늘어놓는 글이 아니다. 지금 읽는 문장이 논문 수식, 공식 계약, 고정 소스 상태 변경, 가정 기반 계산, 운영 관측 가운데 어디서 왔는지 독자가 구별할 수 있는 글이다. 직접 지지 범위를 넘어설 때 가정과 반증 조건을 내보이고, 증거가 없으면 구체적 공백으로 남긴다.
 
-R78의 PagedAttention 문장은 이제 좁아졌다. Block-table과 sharing이 줄이는 낭비가 있고 tail, reserve, hybrid padding,
-pinning과 runtime lifetime이 남는다. 좁아진 문장은 약해진 설명이 아니다. 독자가 계산하고 source에서 찾고 production에서
-반증할 수 있게 된 강한 설명이다.
+`R78`의 PagedAttention 문장은 이제 훨씬 좁고 단단해졌다. 블록 테이블과 공유가 줄여 주는 예약 낭비가 있고 꼬리 빈칸, 미래 예약, 하이브리드 패딩, 고정 잠금, 런타임 반납 수명이 남는다. 좁아진 문장은 약해진 설명이 아니라 독자가 직접 계산하고 소스에서 찾고 운영에서 반증할 수 있게 된 진짜 강한 설명이다.
 
-열두 경로를 지나며 같은 읽기 습관을 다른 문제에 적용했다. Transformer equation은 model-specific layer 순서를 대신하지
-않았고 tokenizer algorithm은 actual template/ID를 대신하지 않았다. Paging paper는 current allocator lifetime을,
-FlashAttention method는 plan/run generation을, Orca design은 fairness를, P/D paper는 commit/failure semantics를 자동으로
-보장하지 않았다.
+열세 경로를 지나며 똑같은 읽기 습관을 서로 다른 문제에 적용했다. 트랜스포머 수식은 모델별 층 순서를 대신하지 않았고 토크나이저 알고리즘은 대화 템플릿과 실제 ID 열을 대신하지 않았다. 페이징 논문은 현행 할당기 수명을, FlashAttention 기법은 `plan`/`run` 세대를, Orca 설계는 공평성을, P/D 논문은 확정·장애 의미를 자동으로 보장하지 않았다. 양자화 논문과 `"4비트"` 이름표 사이에는 변환기와 패킹 텐서·배율·커널 가드가 있었고, MoE 희소성과 `All-to-All` 바이트 사이에는 라우팅 분포와 토폴로지가 있었으며, CUDA·NCCL 가이드는 공개 가능성과 전제 조건을 주었지만 실제 휠/`cubin`/`PTX`/JIT와 `랭크 × 순번` 완료 경계가 필요했고, 메트릭 기록기와 수집 서버 색인도 별개 마디였다.
 
-Quantization paper와 “4-bit” label 사이에는 converter, packed tensor, scale와 kernel guard가 있었다. MoE sparsity와 all-to-all
-bytes 사이에는 routing distribution과 topology가 있었다. CUDA programming/compatibility guide는 public possibility와
-prerequisite를 제공했지만 wheel/cubin/PTX/JIT와 selected operator가 필요했다. NCCL collective definition과 application commit,
-metric producer와 backend ingest도 별 edge였다.
+이 분리가 기술 이야기를 메마르게 만드는 것은 결코 아니다. 오히려 비유는 첫 직관을 열어 주고 수식과 상태 전이가 정확한 울타리를 세우며 현장 사건 시험대가 손으로 확인할 길을 내어 주므로, 근거 표시는 글 바깥의 장식이 아니라 이야기 자체의 인과 골격이 된다. 반증 조건을 먼저 적어 두면 검색 결과를 내 입맛에 맞게 꿰맞추지 않게 되고, 미확인을 구체적 공백으로 적어 두면 다음 동료가 저장소 첫 화면부터 다시 헤매지 않는다. 정적 감사로 남긴 기대 신호 위에 독자가 자신의 운영 서버에서 실측한 관측값을 보태면 논문·소스 주장과 나란히 한 행에 합류하되 각기 다른 근거 등급으로 또렷이 살아남는다.
 
-이 분리가 설명을 드라이하게 만드는 것은 아니다. 오히려 독자는 왜 그런 설계를 택했는지, 어디서 이득이 생기고 어떤
-boundary에서 깨지는지를 따라갈 수 있다. 비유는 첫 직관을 주고 equation과 state transition이 한계를 세우며 실제 incident
-fixture가 손으로 확인할 길을 준다. 근거 표시는 글 바깥의 장식이 아니라 이야기의 인과 구조다.
+마지막 검토 질문은 언제나 단 네 마디면 충분하다. **"이 문장에서 무엇이 직접 관측됐고, 무엇이 원문 계약이며, 무엇이 내 계산인가? 그리고 어떤 조건에서 틀릴 수 있는가?"** 이 네 질문에 답할 수 있으면 글은 최신 유행 헤드라인보다 훨씬 오래간다. 소스 리비전이 바뀌어도 설계 불변식과 첫 분기점을 다시 이을 수 있고 새 논문이 나와도 현행 구현을 과장하지 않는다.
 
-좋은 digging은 답을 많이 외우는 능력이 아니다. 큰 문장을 source fact, contract, algorithm, derivation과 observation으로
-자르고 각 edge의 owner를 찾는 능력이다. Falsifier를 먼저 쓰면 search result를 결론에 맞추지 않게 된다. Unknown을 구체적
-gap으로 쓰면 다음 독자가 repository root부터 다시 읽지 않는다.
+`R78`은 기존 서빙 엔진을 해독하는 긴 길의 끝이면서 독자 스스로 파고드는 새 길의 출발점이다. 바로 이어지는 **XIII부**는 이 방법을 새 논문 두 편과 공개 도구 하나에 그대로 적용해 본다. 이 원문 장부를 손에 쥐고 vLLM·SGLang·`llama.cpp`·`Transformers`의 새 배포판과 CUDA/NCCL 문서, 신작 서빙 논문을 읽으면 무엇을 믿어도 되는지뿐 아니라 무엇을 직접 더 파야 하는지가 한눈에 보인다.
 
-정적 감사의 한계도 남는다. 이 장은 model/server/CUDA runtime을 실행하지 않았으므로 current kernel speed, fleet
-compatibility와 deployment metric을 관측했다고 주장하지 않는다. 대신 exact artifact, fixture, metric unit과 expected/
-falsifying signature를 제공한다. 독자가 실제 환경에서 채운 observation은 source/paper claim과 같은 행에 합류하지만 서로
-다른 evidence kind로 남는다.
+책을 덮은 뒤 해 볼 첫 실습은 아주 작아도 좋다. 운영 상황판에서 뜻이 아리송한 지표 하나를 골라 기록기 소스, 공식 자료형 의미, 프로세스 세대, 쿼리 분모를 이어 보자. 두 번째 실습으로는 실행 옵션 하나를 골라 도움말 문구에서 멈추지 말고 정규화 주체·상태 변경·실제 연산자까지 내려가 보자. 세 번째 실습으로는 신작 논문의 속도 향상 그래프 하나를 골라 우리 서비스와 다른 실험 차원을 표로 갈라 보자. 이 세 가지 작은 훈련이 문서의 옳고 그름을 넘어 '어느 질문에는 충분하고 어느 질문에는 부족하며 부족한 마디를 어디서 채울지 아는 힘'을 길러 준다.
 
-마지막 검토 질문은 간단하다. “이 문장에서 무엇이 직접 관측됐고, 무엇이 원문 contract이며, 무엇이 내 계산인가? 어떤
-조건에서 틀릴 수 있는가?” 네 질문에 답할 수 있으면 글은 최신 headline보다 오래간다. Source revision이 바뀌어도 design
-invariant와 first divergence를 다시 연결할 수 있고, 새로운 논문이 나와도 current implementation을 과장하지 않는다.
+출판 완성의 세 종착점—독자 종착점(직관·정확한 메커니즘·반례·탐색 질문 완비), 근거 종착점(고정 버전·직접 지지·가정/반증·공백 완비), 판본 종착점(자연스러운 우리말과 동등한 근거 강도의 독립 산문 완비)—가운데 하나라도 비어 있으면 참고문헌 수나 쪽수를 늘리는 대신 빠진 상태 전이나 반례를 보강한다. 충분히 깊이 있는 책의 가치는 독자가 어느 경로를 골라 끝까지 내려가도 인과 사슬이 끊기지 않는 데 있다.
 
-R78은 기존 엔진을 읽는 긴 길의 끝이면서 독자의 시작이다. 이어지는 XIII부는 이 방법을 새 논문 두 편과 공개 도구 하나에 그대로 써 본다. 이 ledger를 가지고 vLLM·SGLang·llama.cpp·Transformers의 새 release, CUDA/NCCL
-문서와 새로운 serving paper를 읽으면 무엇을 믿어도 되는지뿐 아니라 무엇을 직접 더 파야 하는지가 보인다. 그것이 이
-책이 남겨야 할 실용적 능력이다.
-
-책을 덮은 뒤 첫 실습은 작아도 된다. 운영 dashboard에서 이해되지 않는 metric 하나를 고르고 producer source, official
-metric semantics, applies-to process generation과 query denominator를 잇는다. 그 metric이 가리킨다고 믿었던 state와 실제
-producer가 다르면 corrected claim을 쓰고, 같다면 missingness와 next causal edge를 찾는다. 결과 수치보다 ledger 한 행을
-완성하는 것이 목표다.
-
-두 번째 실습은 option 하나다. Help text를 출발점으로 삼되 normalized/effective owner, consumer mutation과 operator/
-observation까지 내려간다. 설계 이유를 설명하는 primary paper나 공식 contract를 찾고 does-not-support를 쓴다. Source fact와
-historical intent가 다르면 충돌이 아니라 서로 다른 claim으로 나눈다. Runtime selection을 보지 않았다면 gap이다.
-
-세 번째 실습은 새 논문의 benchmark headline이다. Workload·hardware·baseline과 axis를 고정하고 자신의 service fixture와
-다른 차원을 표로 만든다. 같은 차원만 reproduction 후보로 남기고 나머지는 scope limit로 둔다. Current stack source에서
-design invariant와 extra predicate/fallback을 찾는다. 측정 전에는 expected signature만 승인한다.
-
-이 세 실습은 독자가 문제를 스스로 찾는 능력을 만든다. 문서가 맞는지 틀린지 판정하는 데서 끝나지 않고 어떤 질문에는
-맞고 어떤 질문에는 부족한지, 부족한 edge를 어느 source·artifact·probe에서 채울지를 안다. 그래서 release와 hardware가
-바뀌어도 처음부터 다시 배우지 않는다.
-
-마지막 publication terminal은 세 가지다. Reader terminal은 각 route가 intuition, exact mechanism, counterexample와 practical
-digging question을 가져 불친절한 catalog가 아닌 상태다. Evidence terminal은 fixed version/anchor, direct support,
-assumption/falsifier와 gap이 있는 상태다. Edition terminal은 한국어가 자연스럽고 영문판이 같은 evidence strength를 독립
-prose로 전달할 수 있는 상태다.
-
-한 terminal이라도 비면 참고문헌 수와 페이지를 늘리지 않는다. Missing route를 다시 읽고 state transition이나 반례를
-보강한다. 분량은 설명의 결과이지 evidence 부족을 가리는 목표가 아니다. 충분히 긴 책의 가치는 독자가 필요한 경로를
-골라 깊이 내려가도 인과 chain이 끊기지 않는 데 있다.
-
-원문으로 돌아간다는 말은 권위에 복종한다는 뜻이 아니다. 원문이 실제로 말한 범위를 존중하고 current source와 관측으로
-검증하며, 반례에서 설명을 더 정확하게 만드는 태도다. 그 태도가 뇌피셜을 막고 동시에 기술 이야기를 살아 있게 한다.
-
-독자는 다음 source-digging에서도 가장 좁게 검증된 claim을 출발점으로 삼아, 마지막 확인 edge와 첫 gap에서 ledger를 이어
-쓴다. 이것이 근거를 축적하면서도 과장을 축적하지 않는 재현 가능한 종료 조건이다.
+원문으로 돌아간다는 말은 권위에 복종한다는 뜻이 아니다. 원문이 실제로 말한 범위를 존중하고 현행 소스와 관측으로 검증하며, 날카로운 반례 앞에서 설명을 한층 더 정확하게 다듬는 태도다. 다음번 원문 해독에서도 가장 좁게 검증된 주장을 출발점 삼아 마지막 확인 마디와 첫 공백에서 장부를 이어 쓰는 것—이것이 과장을 쌓지 않으면서 근거를 축적하는 재현 가능한 종착점이다.

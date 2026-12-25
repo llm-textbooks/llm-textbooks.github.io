@@ -1,12 +1,17 @@
 # 25장. llama.cpp 서버의 slot과 task: 요청 한 건이 살아서 돌아오는 전 과정
 
-밤 11시, 단일 GPU에 올린 `llama-server`가 이상해졌다. GPU 사용률은 간헐적으로만 치솟고 `/health`는 정상인데, 새 채팅 요청은 첫 글자를 받기까지 오래 기다린다. 어떤 연결은 취소했는데도 한동안 계산이 계속되는 것처럼 보인다. 운영자는 `--parallel 8`을 주었으니 여덟 요청이 항상 동시에 전진할 것이라고 생각한다. 로그의 `slot 3`을 GPU 스트림 번호로 이해하고, slot이 비었는데 요청이 기다리는 현상을 KV 메모리 부족으로 단정한다. 세 해석은 모두 위험하다.
+> **이 장의 킥** — `llama-server`의 `--parallel 8`은 GPU에서 커널 여덟 개를 동시에 돌리는 스레드 수가 아니라, 손님이 앉아 프롬프트·샘플러·KV 시퀀스를 유지하는 **8개의 고정 상담 창구(`server_slot`)**다 — 주문서(`server_task`)는 대기표를 뽑아 빈 창구에 앉고, 주방(`update_slots`와 `llama_decode`)은 여러 창구의 토큰 조각을 한 쟁반(`server_batch`)에 모아 한꺼번에 처리한다.
+>
+> - **왜 읽는가:** 빈 창구(`idle slot`)에 직전 손님의 프롬프트 캐시가 남아 있다는 사실을 놓쳐 어댑터(LoRA) 변경 뒤 오답이 섞이는 사고, `n=4` 요청 하나가 창구 네 개를 독점해 뒤 요청이 `deferred` 큐에서 굶는 현상, 컨텍스트 시프트(`context shift`)나 취소(`abort`) 직후 세대 번호(`generation`) 없이 창구를 재사용해 앞 손님의 늦은 토큰이 뒤 손님 응답에 끼어드는 장애를 막기 위해 읽는다.
+> - **읽기 가이드:** **꼭 읽을 때** — `llama.cpp` 서버의 `--parallel`, `--ctx-size`, `--batch-size`, `cache_prompt`, `context shift` 옵션을 튜닝하거나 취소·스트리밍 멈춤을 디버깅할 때 · **건너뛰어도 될 때** — 파이썬 기반 서빙 엔진(`vLLM`·`SGLang`)만 운영하며 연속 배칭과 토큰 예산의 일반 원리가 급하다면 26–28장으로 바로 넘어가도 좋다.
 
-이 장은 이런 밤에 소스 코드를 어디서부터 읽어야 하는지를 설명한다. 출발점은 REST API 목록이 아니라 요청 한 건의 수명이다. HTTP 핸들러가 JSON을 해석하고 `server_task`를 만든다. task는 `server_queue`에 들어간다. 주 루프가 task를 받아 사용 가능한 `server_slot`에 결합하거나 deferred 큐로 보낸다. `update_slots()`는 여러 slot의 프롬프트와 다음 토큰 작업을 한 모델 배치로 조립한다. 결과는 `server_response`로 돌아가고, HTTP 쪽의 `server_response_reader`가 스트림 조각이나 최종 응답으로 변환한다. 연결이 끊기면 reader의 정리가 취소 task를 게시하고, 서버는 대기 큐와 실행 slot을 서로 다른 방법으로 청소한다.
+밤 11시, 단일 GPU에 올린 `llama-server`가 이상해졌다. GPU 사용률은 간헐적으로만 치솟고 `/health`는 정상인데, 새 채팅 요청은 첫 글자를 받기까지 한참을 기다린다. 어떤 연결은 분명히 취소했는데도 한동안 계산이 계속되는 것처럼 보인다. 운영자는 `--parallel 8`을 주었으니 여덟 요청이 항상 동시에 전진할 것이라고 기대하고, 로그에 찍힌 `slot 3`을 GPU 스트림 번호로 읽으며, 빈 슬롯이 보이는데 요청이 대기하는 현상을 무조건 KV 메모리 부족으로 단정한다. 현장에서 자주 보는 이 세 가지 해석은 모두 위험한 오진이다.
 
-여기서 slot은 “HTTP 연결 하나”, “OS 작업 스레드 하나”, “CUDA 스트림 하나”, “독립 모델 하나”가 아니다. 현재 요청의 프롬프트 상태, sampler, 생성 문자열, 중지 조건, 통계, KV sequence 식별자를 묶어 두는 서버 실행 자리다. 반대로 task는 큐를 건너 slot으로 이동하는 작업 명세다. 모델의 실제 forward는 여러 slot의 토큰을 합친 `server_batch`와 llama.cpp context가 수행한다. 이 세 객체를 분리해 읽어야 동시성, 캐시 재사용, 취소, 스트리밍의 원인을 정확히 찾을 수 있다.
+이 장은 이런 밤에 소스 코드를 어디서부터 읽어야 하는지를 안내한다. 출발점은 REST API 목록이 아니라 **요청 한 건이 서버 안에서 모습을 바꾸며 이동하는 수명 주기**다. 은행 창구에 비유해 보자. 손님이 창구 입구(HTTP 핸들러)에 신청서(JSON)를 내면 직원이 이를 표준 업무 전표(`server_task`)로 바꿔 접수함(`server_queue`)에 넣는다. 메인 루프는 전표를 꺼내 지금 비어 있는 고정 상담 창구(`server_slot`)에 배정하거나, 빈 창구가 없으면 보류 대기석(`deferred` 큐)으로 잠시 미룬다. 이어 `update_slots()`가 여러 상담 창구에서 진행 중인 프롬프트 조각과 다음 토큰 일감을 하나의 큰 조리 쟁반(`server_batch`)에 모아 모델에 한꺼번에 밀어 넣는다. 계산 결과는 우편함 격인 `server_response`로 돌아가고, HTTP 쪽에서 기다리던 `server_response_reader`가 이를 스트림 조각이나 최종 응답으로 조립해 손님에게 건넨다. 만약 손님이 중간에 자리를 뜨면(연결 종료) `reader`의 자동 뒷정리(`RAII`)가 취소 전표를 접수하고, 서버는 아직 대기석에 있는 전표와 이미 상담 창구에 앉은 작업을 서로 다른 방법으로 청소한다.
 
-이 장의 근거는 llama.cpp 커밋 `bb4caa7540188872173c44d161602d9271386413`으로 고정한다. 이후 코드가 달라졌다면 함수 이름이 아니라 여기서 제시하는 소유권 질문을 다시 적용해야 한다. 누가 요청을 소유하는가, 누가 실행 자리를 소유하는가, 누가 결과를 기다리는가, 어느 상태 전이가 다음 계산을 허용하는가가 핵심이다.
+따라서 `slot`은 "HTTP 연결 하나", "OS 작업 스레드 하나", "CUDA 스트림 하나", "독립된 모델 사본 하나" 중 어느 것도 아니다. 현재 손님의 프롬프트 상태, 샘플러(`sampler`), 생성 중인 문자열, 정지 조건, 통계, KV 시퀀스 번호를 한자리에 묶어 두는 **서버의 재사용 가능한 실행 좌석**이다. 반대로 `task`는 큐를 건너 빈 좌석으로 이동하는 **일회용 작업 명세서**다. 모델의 실제 순전파(`forward`)는 여러 좌석의 토큰을 한데 합친 `server_batch`와 `llama.cpp` 컨텍스트가 수행한다. 이 세 객체를 또렷이 갈라 읽어야 동시성 병목, 캐시 재사용, 취소 지연, 스트리밍 끊김의 진짜 원인을 단번에 집어낼 수 있다.
+
+이 장의 모든 코드 근거는 `llama.cpp` 커밋 `bb4caa7540188872173c44d161602d9271386413`으로 고정한다. 이후 버전에서 함수 이름이 바뀌더라도 여기서 세우는 소유권 질문은 그대로 유효하다. 지금 누가 요청을 쥐고 있는가, 누가 실행 좌석을 점유하는가, 누가 결과를 기다리는가, 그리고 어느 상태 전이가 다음 계산을 허락하는가가 핵심이다.
 
 ## 25.1 먼저 세 객체를 갈라 놓는다: HTTP 요청, task, slot
 
@@ -480,7 +485,7 @@ slot을 CUDA stream으로 생각하면 첫 단추부터 틀린다. slot은 HTTP 
 
 ### slot 0과 slot 1의 세 decode 원장
 
-server batch capacity가 6 token, slot 0의 prompt A가 5 token, slot 1의 prompt B가 3 token이라고 하자. 첫 update에서 fairness와 chunking policy가 A 네 token, B 두 token을 batch에 넣는다고 가정한다. 각 row에는 token ID뿐 아니라 logical position과 sequence ID, logits output flag가 필요하다. flat batch row 0~3은 A sequence, row 4~5는 B sequence다.
+server batch capacity가 6 token, slot 0의 prompt A가 5 token, slot 1의 prompt B가 3 token이라고 하자. 첫 update에서 fairness와 chunking policy가 A 네 token, B 두 token을 batch에 넣는다고 가정한다. 각 row에는 token ID뿐 아니라 logical position과 sequence ID, logits output flag가 필요하다. flat batch row 0–3은 A sequence, row 4–5는 B sequence다.
 
 `llama_decode()`는 이 six-token batch를 model graph로 실행한다. A와 B는 아직 prompt가 남았으므로 sampling하지 않고 progress를 각각 4와 2로 갱신한다. 다음 update는 A 마지막 prompt token과 B 마지막 prompt token을 넣는다. 두 row에서 다음-token logits가 필요한지 output flag를 설정한다. decode 뒤 slot별 logits row index를 정확히 연결해 sampler가 A distribution을 B에 쓰지 않게 한다.
 
@@ -616,7 +621,7 @@ prefix lookup 자체도 비용이 있다. token vector 비교와 KV sequence man
 
 full conversation token index를 `g`, resident KV index를 `r`, model position을 `p`라 하자. shift 전에는 우연히 `g=r=p`일 수 있다. keep prefix와 recent tail을 재배치하면 r은 compact되지만 p는 backend operation이 정한 delta를 반영한다. output history index g는 사용자 conversation 기록을 위해 계속 증가할 수 있다.
 
-n_ctx 16 예에서 global indices 0~3 keep, 10~15 recent를 남긴다면 resident rows는 `[0,1,2,3,10,11,12,13,14,15]` 열 개다. cache operation이 recent positions에서 6을 빼면 model positions는 `[0,1,2,3,4,5,6,7,8,9]`가 된다. 다음 token은 p=10에 쓴다. 어떤 model/strategy가 이 shift를 허용하는지 확인한다.
+n_ctx 16 예에서 global indices 0–3 keep, 10–15 recent를 남긴다면 resident rows는 `[0,1,2,3,10,11,12,13,14,15]` 열 개다. cache operation이 recent positions에서 6을 빼면 model positions는 `[0,1,2,3,4,5,6,7,8,9]`가 된다. 다음 token은 p=10에 쓴다. 어떤 model/strategy가 이 shift를 허용하는지 확인한다.
 
 stop matcher와 response text는 discarded context token을 사용자 출력에서 삭제하지 않는다. sampler repetition history가 full generated tokens를 보존한다면 g를 읽고, resident-only policy면 별도 window를 읽는다. 한 `n_past` 필드로 세 좌표를 모두 설명하지 않는다.
 

@@ -1,6 +1,11 @@
 # 10장. residual stream을 따라가는 첫 forward
 
-첫 forward를 이해하려면 module 이름보다 한 tensor를 붙잡아야 한다. token embedding에서 시작한 hidden tensor는 각 decoder layer에서 normalization, attention, MLP를 거치면서도 residual stream이라는 주된 운반 경로를 유지한다. 이 경로의 shape는 대체로 `[token_rows, hidden_size]`지만, 값과 dtype, device, request ownership은 연산마다 달라질 수 있다.
+> **이 장의 킥** — 트랜스포머의 수십 개 층은 원본 벡터를 매번 새 값으로 갈아 치우는 계단이 아니라, 중심 컨베이어 벨트(`residual stream`) 위로 원본을 그대로 흘려보내면서 옆 작업대에서 정규화·어텐션·MLP로 계산한 ‘수정분(update)’만 차례차례 덧붙이는 조립 라인이다.
+>
+> - **왜 읽는가:** 코드에서 온통 똑같은 `hidden_states`라는 변수 이름과 `[T, D]` 모양에 속아 정규화된 가지와 원본 잔차를 헷갈리거나, 인플레이스 덮어쓰기(alias)·텐서 병렬 부분합·CUDA Graph 훅 누락 때문에 디버깅이 미궁에 빠지는 일을 막아 준다.
+> - **읽기 가이드:** **꼭 읽을 때** — 모델 `forward` 전체의 척추를 한눈에 잡고, 두 서빙 엔진의 출력이 어느 층의 어느 덧셈 전후에서 처음 갈라지는지 이분 탐색으로 추적하고 싶을 때 · **건너뛰어도 될 때** — 잔차 덧셈과 pre-norm 블록 흐름을 이미 꿰고 있고 RMSNorm 수치 안정성이나 병합 선형 투영의 내부 메모리 배치부터 보고 싶다면 11장으로 바로 가도 좋다.
+
+첫 forward를 이해하려면 수많은 클래스와 모듈 이름에 휘둘리지 말고 중심을 관통하는 텐서 하나를 단단히 붙잡아야 한다. 공장을 가로지르는 중심 컨베이어 벨트를 떠올려 보자. 토큰 임베딩에서 출발한 은닉 상태(hidden tensor)는 각 디코더 층을 지날 때마다 옆 작업대로 잠시 복사되어 정규화(normalization), 어텐션(attention), MLP 계산을 거치지만, 벨트 위를 흐르는 본류인 **잔차 흐름(residual stream)**은 끊기지 않고 끝까지 이어진다. 옆 작업대에서 계산한 결과는 원본을 통째로 덮어쓰는 것이 아니라 벨트 위의 원본에 ‘변화량’으로 더해진다. 이 중심 텐서의 겉모양은 대체로 `[토큰 행 수, 은닉 차원 크기]`로 일정해 보이지만, 그 안에 담긴 값과 데이터 타입(dtype), 소속 장치, 그리고 어느 요청의 몇 번째 토큰인지 가리키는 소유권은 연산 단계마다 시시각각 달라진다.
 
 9장은 input ID와 position이 첫 layer 입력이 되는 경계를 만들었다. 이 장은 그 tensor를 받아 한 pre-norm decoder layer와 전체 layer list를 통과시킨다. attention score와 mask kernel의 세부는 13장, rotary coordinate는 14장에 맡긴다. 마지막 hidden은 16장의 LM head로 넘긴다. 여기서는 “어느 tensor가 누구의 residual인가”를 잃지 않는 것이 목표다.
 
@@ -151,7 +156,7 @@ shape ledger에는 네 종류의 축을 혼합하지 않는다. `T=37`은 이번
 
 각 연산에 storage, compute, accumulation, output dtype을 적는 이유는 오차가 나타난 위치를 좁히기 위해서다. BF16 residual이 RMS 계산을 위해 FP32로 cast되고, normalized output은 다시 input dtype으로 내려올 수 있다. quantized linear의 weight는 packed INT4이지만 scale과 zero point, activation, accumulator, output dtype은 서로 다르다. attention score는 FP32 안정화가 개입할 수 있고 최종 update는 residual dtype으로 되돌아온다.
 
-두 서버의 layer output이 처음 달라졌다고 해서 그 layer의 수학이 틀렸다는 뜻은 아니다. 한쪽 embedding이 BF16, 다른 쪽이 FP16이면 첫 layer 입구부터 미세한 차이가 있고 깊이를 거치며 증폭될 수 있다. 반대로 layer 0~17 checksum은 허용 오차 안인데 layer 18의 post-norm부터 NaN이라면 layer 18 norm 입력의 magnitude, variance reduction dtype, epsilon, fused residual 경계를 우선 조사한다. `allclose` 하나로 끝내지 말고 최대 절대 오차, 상대 오차, cosine, non-finite 위치, top-k logit 순위 보존을 목적에 맞게 선택한다.
+두 서버의 layer output이 처음 달라졌다고 해서 그 layer의 수학이 틀렸다는 뜻은 아니다. 한쪽 embedding이 BF16, 다른 쪽이 FP16이면 첫 layer 입구부터 미세한 차이가 있고 깊이를 거치며 증폭될 수 있다. 반대로 layer 0–17 checksum은 허용 오차 안인데 layer 18의 post-norm부터 NaN이라면 layer 18 norm 입력의 magnitude, variance reduction dtype, epsilon, fused residual 경계를 우선 조사한다. `allclose` 하나로 끝내지 말고 최대 절대 오차, 상대 오차, cosine, non-finite 위치, top-k logit 순위 보존을 목적에 맞게 선택한다.
 
 ### 이 예가 설명하지 못하는 것
 
@@ -207,15 +212,15 @@ Transformers는 serving oracle로 유용하지만 자동으로 절대 oracle이 
 
 **vLLM은 residual과 pipeline ownership을 명시한다**
 
-vLLM의 Qwen3 구현에서 [decoder layer 정의](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/model_executor/models/qwen3.py#L173-L263)는 attention과 MLP 경로를 serving용 parallel layer로 구성한다.
+vLLM의 Qwen3 구현에서 [decoder layer 정의](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/model_executor/models/qwen3.py#L231-L315)는 attention과 MLP 경로를 serving용 parallel layer로 구성한다.
 
-[Qwen3 model wrapper](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/model_executor/models/qwen3.py#L264-L270)와 [causal LM wrapper](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/model_executor/models/qwen3.py#L271-L343)는 embedding/model/logits 경계를 잇는다.
+[Qwen3 model wrapper](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/model_executor/models/qwen3.py#L328-L332)와 [causal LM wrapper](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/model_executor/models/qwen3.py#L428-L508)는 embedding/model/logits 경계를 잇는다.
 
-실제 공통 layer loop와 PP 처리는 상속한 Qwen2 경로의 [model class](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/model_executor/models/qwen2.py#L322-L440)까지 내려가 읽어야 한다.
+실제 공통 layer loop와 PP 처리는 같은 파일의 [`Qwen3Model`](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/model_executor/models/qwen3.py#L316-L427)까지 내려가 읽어야 한다(`v0.36.0`에서 옛 `qwen2.py`는 퇴역해 `registry.py`에서 `TransformersForCausalLM` 백엔드로 통합되었고, 서빙 전용 네이티브 layer loop는 `qwen3.py`와 `llama.py`가 직접 소유한다).
 
-Qwen3.5는 단순히 Qwen3 파일의 이름만 바꾼 모델이 아니다. vLLM의 [Qwen3.5 decoder layer](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/model_executor/models/qwen3_5.py#L118-L214)는 hybrid layer 구성을 상속·변형하고, [model](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/model_executor/models/qwen3_5.py#L215-L285)과
+Qwen3.5는 단순히 Qwen3 파일의 이름만 바꾼 모델이 아니다. vLLM의 [Qwen3.5 decoder layer](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/model_executor/models/qwen3_5.py#L122-L217)는 hybrid layer 구성을 상속·변형하고, [model](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/model_executor/models/qwen3_5.py#L218-L297)과
 
-[causal LM base](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/model_executor/models/qwen3_5.py#L286-L421)가 pipeline과 logits 경계를 제공한다. 여기서 이 장이 가져갈 것은 residual spine이며, recurrent state의 세부는 15장으로 넘긴다.
+[causal LM base](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/model_executor/models/qwen3_5.py#L300-L450)가 pipeline과 logits 경계를 제공한다. 여기서 이 장이 가져갈 것은 residual spine이며, recurrent state의 세부는 15장으로 넘긴다.
 
 vLLM decoder layer API가 `hidden_states`와 별도 `residual`을 주고받는다면 이를 단순한 코딩 취향으로 읽지 않는다. fused RMSNorm이 add와 normalization을 묶을 때 skip tensor의 storage를 재사용하고 다음 residual을 별도 반환할 수 있다. 첫 layer에서는 residual이 `None`이고 이후에는 두 tensor 계약이 유지되는 경로도 있다. 변수 두 개가 수학의 residual 두 개를 뜻한다고 단정하지 말고, 각 함수 반환값이 pre-add 값인지 post-add 값인지 source와 작은 static trace로 확인한다.
 
@@ -223,13 +228,13 @@ pipeline stage가 embedding을 소유하지 않으면 intermediate tensor를 입
 
 **SGLang도 runner와 model의 책임을 분리한다**
 
-SGLang의 serving model은 request batch metadata를 받아 model-specific forward로 보낸다. Qwen3의 [decoder layer](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/models/qwen3.py#L310-L434), [model](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/models/qwen3.py#L435-L451),
+SGLang의 serving model은 request batch metadata를 받아 model-specific forward로 보낸다. Qwen3의 [decoder layer](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/models/qwen3.py#L517-L610), [model](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/models/qwen3.py#L722-L734),
 
-[causal LM wrapper](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/models/qwen3.py#L452-L560)를 의미 좌표로 읽는다. 실제 line은 고정 revision에서 다시 검산해야 하며, class 이름만 현재 branch 검색 결과로 대체해서는 안 된다.
+[causal LM wrapper](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/models/qwen3.py#L775-L872)를 의미 좌표로 읽는다. 실제 line은 고정 revision에서 다시 검산해야 하며, class 이름만 현재 branch 검색 결과로 대체해서는 안 된다.
 
-hybrid Qwen 경로는 [linear decoder layer](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/models/qwen3_next.py#L507-L597), [attention decoder layer](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/models/qwen3_next.py#L598-L730), [model
+hybrid Qwen 경로는 [linear decoder layer](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/models/qwen3_next.py#L637-L728), [attention decoder layer](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/models/qwen3_next.py#L731-L851), [model
 
-loop](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/models/qwen3_next.py#L881-L989), [LM wrapper](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/models/qwen3_next.py#L990-L1080)를 함께 본다. layer type branch를 빼고 attention layer만 checkpoint하면 첫 divergence가 다른 family에 있어도 놓친다.
+loop](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/models/qwen3_next.py#L1065-L1170), [LM wrapper](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/models/qwen3_next.py#L1183-L1273)를 함께 본다. layer type branch를 빼고 attention layer만 checkpoint하면 첫 divergence가 다른 family에 있어도 놓친다.
 
 runner가 만든 `forward_batch` 또는 attention metadata는 model input의 일부다. token IDs가 같아도 positions, cache location, extend/decode mode가 다르면 같은 forward 계약이 아니다. SGLang과 vLLM을 비교할 때 내부 object 이름을 억지로 맞추지 말고 logical fields를 맞춘다. `(request incarnation, logical position, layer, token row, cache length, selected backend)`가 비교 key다.
 
@@ -263,7 +268,7 @@ layer checkpoint를 rank별 배열 순서로 비교하지 말고 global token in
 
 ### pipeline parallel은 residual을 네트워크 메시지로 만든다
 
-PP=2에서 layer 0~15를 stage 0, 16~31을 stage 1이 소유한다고 하자. stage 0은 embedding과 앞 layer를 실행한 뒤 `X16`을 보낸다. stage 1은 이 tensor를 자신의 `inputs_embeds`와 같은 의미로 받아 layer 16을 시작한다. final norm과 LM head는 마지막 stage에만 있을 수 있다. 첫 stage가 아닌 model forward에서 token IDs를 무시하거나 intermediate container를 요구하는 이유다.
+PP=2에서 layer 0–15를 stage 0, 16–31을 stage 1이 소유한다고 하자. stage 0은 embedding과 앞 layer를 실행한 뒤 `X16`을 보낸다. stage 1은 이 tensor를 자신의 `inputs_embeds`와 같은 의미로 받아 layer 16을 시작한다. final norm과 LM head는 마지막 stage에만 있을 수 있다. 첫 stage가 아닌 model forward에서 token IDs를 무시하거나 intermediate container를 요구하는 이유다.
 
 메시지에는 적어도 microbatch, scheduler step, virtual engine 또는 pipeline slot, shape, dtype가 합의되어야 한다. 통신은 성공했지만 이전 microbatch tensor를 잘못 소비하면 shape는 맞고 결과만 간헐적으로 틀릴 수 있다. P2P send가 비동기라면 producer buffer를 너무 일찍 재사용하는 alias bug도 가능하다. send enqueue 시점이 아니라 통신 completion 이후에 storage lifetime이 끝나는지 확인한다.
 
@@ -271,7 +276,7 @@ PP bubble은 residual 계산식의 문제가 아니지만 latency를 해석할 �
 
 ### in-place는 변수 재할당과 다르다
 
-Python에서 `hidden_states = hidden_states + update`는 새 tensor를 만들 가능성이 높고, `hidden_states += update` 또는 fused op는 storage를 수정할 수 있다. 그러나 compiler와 graph optimizer, custom op가 내부 buffer를 재사용하므로 surface syntax만으로 alias를 확정할 수 없다. storage pointer, view base, stride, version counter 또는 framework의 alias contract를 본다.
+새 종이를 꺼내 계산 결과를 옮겨 적는 것과, 원래 적혀 있던 칠판 숫자를 지우고 그 자리에 바로 새 숫자를 덮어쓰는(**in-place**) 것은 전혀 다르다. Python 코드에서 `hidden_states = hidden_states + update`는 대개 새 메모리 공간(새 종이)을 만들지만, `hidden_states += update`나 덧셈을 합친 융합 커널(fused op)은 원래 메모리 공간(칠판)을 그 자리에서 직접 고쳐 쓸 수 있다. 게다가 컴파일러와 그래프 최적화기, 커스텀 연산자는 겉보기 문법과 다르게 내부 버퍼를 재사용하기도 하므로 코드 모양만 보고 두 변수가 같은 메모리를 가리키는지(**storage alias**, 메모리 별칭) 단정할 수 없다. 실제 데이터 포인터, 뷰(view)의 기준 주소, 보폭(stride), 버전 카운터 또는 프레임워크의 별칭 계약을 직접 확인해야 한다.
 
 in-place residual add가 유리한 이유는 `[T,D]` buffer allocation과 memory traffic을 줄일 수 있기 때문이다. 위험은 skip path가 아직 필요하거나 다른 consumer가 같은 storage를 참조하는 상황이다. output hidden states tuple, hook, pipeline send, speculative branch가 오래된 X를 필요로 하면 덮어쓰기가 semantic bug나 관측 오염을 만든다. graph capture는 고정 address를 선호하지만 request incarnation 사이 값 격리를 더 엄격히 요구한다.
 
@@ -293,7 +298,7 @@ LoRA adapter는 base projection에 low-rank update를 더한다. adapter가 QKV,
 
 비교 전에 model artifact hash, config, tokenizer revision, chat template 결과 token IDs, position IDs, attention mask 의미, dtype, quantization, adapter, attention backend 요청과 실제 선택, TP/PP 크기를 기록한다. prefill과 decode를 별도 fixture로 만든다. prefill fixture는 짧고 사람이 token position을 확인할 수 있는 prompt를 쓰고, decode fixture는 고정된 past tokens와 다음 input token을 사용한다.
 
-랜덤 sampling을 끄는 것만으로 충분하지 않다. 모델 입력이 같아야 한다. 서버가 BOS를 자동 추가했거나 padding side가 다르고 cache position이 어긋나면 model layer를 비교할 이유가 없다. 6~9장의 input contract가 일치한 뒤 이 장으로 들어온다. multimodal이면 placeholder와 embedding splice 위치도 포함하지만, 첫 dense text fixture를 먼저 통과시킨다.
+랜덤 sampling을 끄는 것만으로 충분하지 않다. 모델 입력이 같아야 한다. 서버가 BOS를 자동 추가했거나 padding side가 다르고 cache position이 어긋나면 model layer를 비교할 이유가 없다. 6–9장의 input contract가 일치한 뒤 이 장으로 들어온다. multimodal이면 placeholder와 embedding splice 위치도 포함하지만, 첫 dense text fixture를 먼저 통과시킨다.
 
 checkpoint schema는 다음처럼 둔다.
 
@@ -310,7 +315,7 @@ semantic point는 최소 `embedding.output`, 각 layer의 `input.residual`, `att
 
 ### coarse-to-fine 이분 탐색
 
-32 layer 모델이라면 embedding, layer 7, 15, 23, 31, final hidden부터 비교한다. layer 15는 맞고 23이 다르면 16~23 중간을 비교한다. 최초 layer를 찾으면 그 입력이 같은지 확인하고 두 residual branch로 나눈다. attention update부터 다르면 norm/QKV/position/cache/backend를, attention까지 맞고 MLP update부터 다르면 norm/gate/up/activation/down/adapter를 조사한다.
+32 layer 모델이라면 embedding, layer 7, 15, 23, 31, final hidden부터 비교한다. layer 15는 맞고 23이 다르면 16–23 중간을 비교한다. 최초 layer를 찾으면 그 입력이 같은지 확인하고 두 residual branch로 나눈다. attention update부터 다르면 norm/QKV/position/cache/backend를, attention까지 맞고 MLP update부터 다르면 norm/gate/up/activation/down/adapter를 조사한다.
 
 입력 residual은 같지만 norm output이 다르면 epsilon, weight convention, compute dtype, fused residual ordering을 본다. norm은 같지만 QKV가 다르면 weight load/shard/quant scale/adapter를 본다. QKV는 맞지만 attention update가 다르면 position, mask, cache, backend numeric을 본다. attention update complete는 같은데 post-attention residual이 다르면 partial collective 또는 add/alias를 본다. MLP update complete는 같은데 layer output이 다르면 두 번째 add와 residual source를 본다.
 
@@ -352,9 +357,9 @@ layer](https://github.com/huggingface/transformers/blob/550d7b3834670483a4df4365
 
 Gemma3의 [layer loop](https://github.com/huggingface/transformers/blob/550d7b3834670483a4df436541272c055dc364bf/src/transformers/models/gemma3/modeling_gemma3.py#L600-L665)와 [layer body](https://github.com/huggingface/transformers/blob/550d7b3834670483a4df436541272c055dc364bf/src/transformers/models/gemma3/modeling_gemma3.py#L386-L445)를 대조해 공통 spine과 변형을 나눈다.
 
-serving 경로에서는 vLLM Qwen3의 [layer](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/model_executor/models/qwen3.py#L173-L263), Qwen2 공통 [model loop](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/model_executor/models/qwen2.py#L322-L440), Qwen3.5의 [hybrid model](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/model_executor/models/qwen3_5.py#L215-L285)을 본다.
+serving 경로에서는 vLLM Qwen3의 [layer](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/model_executor/models/qwen3.py#L231-L315), [`Qwen3Model` loop](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/model_executor/models/qwen3.py#L316-L427), Qwen3.5의 [hybrid model](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/model_executor/models/qwen3_5.py#L218-L297)을 본다.
 
-SGLang에서는 Qwen3 [layer](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/models/qwen3.py#L310-L434), Qwen3Next [attention layer](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/models/qwen3_next.py#L598-L730), [model loop](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/models/qwen3_next.py#L881-L989)을 대응시킨다.
+SGLang에서는 Qwen3 [layer](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/models/qwen3.py#L517-L610), Qwen3Next [attention layer](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/models/qwen3_next.py#L731-L851), [model loop](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/models/qwen3_next.py#L1065-L1170)을 대응시킨다.
 
 llama.cpp는 [graph builder](https://github.com/ggml-org/llama.cpp/blob/bb4caa7540188872173c44d161602d9271386413/src/llama-model.cpp#L2461-L2550)에서 architecture graph로 내려간다.
 
@@ -390,7 +395,7 @@ down projection 또는 expert combine 뒤 global-complete update
 
 **2단계: 101-row mixed batch로 shape·owner·bytes 열을 채운다**
 
-다음 workload를 가정한다. request A는 64-token prefill chunk, B는 32-token prefill chunk, C~G 다섯 request는 decode token 하나씩이다. physical query row는 101개다. hidden width는 4096, query head 32, KV head 8, head dimension 128, TP=2다. A와 B는 서로 다른 request이고 decode 다섯 개의 context length는 20, 100, 1000, 4096, 8192다.
+다음 workload를 가정한다. request A는 64-token prefill chunk, B는 32-token prefill chunk, C–G 다섯 request는 decode token 하나씩이다. physical query row는 101개다. hidden width는 4096, query head 32, KV head 8, head dimension 128, TP=2다. A와 B는 서로 다른 request이고 decode 다섯 개의 context length는 20, 100, 1000, 4096, 8192다.
 
 먼저 embedding/residual의 logical shape를 `[101,4096]`로 적는다. TP residual이 replicated라고 가정하면 rank마다 같은 logical shape를 가진다. Q는 global `[101,32,128]`, rank local `[101,16,128]`이다. K/V가 head shard라면 global `[101,8,128]`, local `[101,4,128]`이다. 단, 구현이 KV head를 TP rank에 replicate하는 경우 local shape가 달라질 수 있으므로 source를 확인하지 않은 가정에는 `가설` 표시를 붙인다.
 
@@ -452,7 +457,7 @@ source의 각 residual add 주변에서 input tensor, norm output, branch update
 
 **7단계: prefill의 `X1`에서 첫 decode의 `X0`까지 잇는다**
 
-prompt token이 `[t0,t1,t2,t3]`이고 prefill이 네 row를 한 번에 처리했다고 하자. sampling에 쓰는 hidden은 보통 마지막 유효 position t3의 final hidden이다. LM head와 sampler가 다음 token t4를 선택하면 다음 decode step의 input ID는 t4다. embedding lookup이 t4 row를 만들고 position은 다음 logical 위치를 가리킨다. cache는 t0~t3의 layer별 K/V를 이미 보유해야 한다.
+prompt token이 `[t0,t1,t2,t3]`이고 prefill이 네 row를 한 번에 처리했다고 하자. sampling에 쓰는 hidden은 보통 마지막 유효 position t3의 final hidden이다. LM head와 sampler가 다음 token t4를 선택하면 다음 decode step의 input ID는 t4다. embedding lookup이 t4 row를 만들고 position은 다음 logical 위치를 가리킨다. cache는 t0–t3의 layer별 K/V를 이미 보유해야 한다.
 
 같은 transaction의 handoff 행에는 `prefill.final_hidden(request,pos=3)`, `prefill.logits`, `selected_token=t4`,
 `decode.embedding(t4,pos=4)`, `cache.logical_length_before_decode=4`를 둔다. 구현에 따라 cache write와 length commit

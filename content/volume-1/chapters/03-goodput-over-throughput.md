@@ -1,14 +1,19 @@
 # 3장. 처리량보다 goodput을 묻는 이유
 
-두 서버가 같은 GPU에서 초당 10,000 token을 계산했다고 하자. 첫 서버는 대부분의 요청을
-지연 목표 안에 끝냈다. 둘째 서버는 큰 batch로 GPU를 계속 채웠지만 queue가 길어져 일부
-사용자가 응답 전에 떠났고, 취소된 요청의 in-flight token도 한동안 계산했다. raw throughput만
-보면 두 서버는 같다. 사용자에게 제때 전달된 유효한 결과를 보면 전혀 다른 시스템이다.
+> **이 장의 킥** — GPU가 초당 수만 토큰을 맹렬히 계산해 대시보드의 처리량(`tokens/s`)이 치솟아도, 취소 뒤 헛돌거나 재시도로 중복 계산되거나 마감 시간(SLO)을 넘겨 도착한 토큰을 걷어 내면 실제 사용자에게 제때 전달된 유효 작업량(goodput)은 오히려 추락하고 있을 수 있다.
+>
+> - **왜 읽는가:** 과부하 구간에서 원시 처리량 정점만 믿고 서버 용량을 잡았다가 재시도 폭풍과 타임아웃 연쇄에 빠지는 함정을 막고, 부하 시험의 착시(coordinated omission)까지 걸러 내는 실전 성능 승인 장부를 제공하기 때문이다.
+> - **읽기 가이드:** **꼭 읽을 때** — 서빙 서버의 적정 동시성·용량 한계를 산정하거나 A/B 벤치마크로 배포 승인 기준을 설계해야 할 때 · **건너뛰어도 될 때** — 이미 SLO 기반 goodput 회계를 운영 중이고 프리필·디코드가 GPU 연산기와 메모리 대역폭을 어떻게 다르게 쓰는지 물리 비용부터 파고들고 싶다면 4장으로 넘어가도 좋다.
 
-이 장은 “throughput은 나쁘고 goodput은 좋다”는 구호를 만들지 않는다. throughput은 hardware와
-kernel 효율을 이해하는 데 반드시 필요하다. 문제는 분자에 무엇을 넣었는지 밝히지 않은 채
-그 숫자를 서비스의 성공으로 사용하는 데 있다. 계산된 token, accepted token, streamed token,
-완료 request와 SLO를 만족한 request를 각각 세어 보면 최적화가 어디서 일을 버리는지 보인다.
+두 서버가 똑같은 GPU에서 초당 10,000개의 토큰을 계산했다고 해 보자. 첫 번째 서버는 대부분의 요청을
+약속한 응답 시간 안에 깔끔하게 끝냈다. 반면 두 번째 서버는 큰 묶음(batch)으로 GPU를 쉴 새 없이 돌렸지만, 대기 줄이 너무 길어져 일부
+사용자가 답을 받기 전에 창을 닫고 떠났고, 이미 취소된 요청의 남은 토큰까지 한동안 헛되이 계산했다. 빵집 오븐이 1시간에 빵 1,000개를 구웠더라도 그중 200개는 까맣게 타 버렸고 150개는 손님이 기다리다 돌아간 뒤에야 나왔다면, 오븐의 총 생산량(**raw throughput**, 원시 처리량)은 시간당 1,000개여도 손님 손에 제때 건넨 유효한 빵(**goodput**, 유효 처리량)은 650개뿐이다. 마찬가지로 총 계산량만
+보면 두 서버는 똑같아 보이지만, 사용자에게 제때 전달된 유효한 결과를 기준으로 보면 전혀 다른 시스템이다.
+
+이 장은 “처리량(throughput)은 나쁘고 유효 처리량(goodput)만 좋다”는 식의 단순한 구호를 만들지 않는다. 원시 처리량은 하드웨어와
+커널의 순수 계산 효율을 파악하는 데 꼭 필요한 지표다. 진짜 문제는 나눗셈의 분자(윗부분)에 무엇을 넣었는지 밝히지 않은 채
+그 숫자를 곧바로 서비스의 성공 성적표로 착각하는 데 있다. GPU가 계산한 토큰, 검증을 통과해 채택된 토큰, 화면으로 전송된 토큰,
+완료된 요청, 그리고 약속한 응답 시간(SLO)까지 만족한 요청을 단계별로 나누어 세어 보면 최적화가 어느 지점에서 애쓴 계산을 버리고 있는지 한눈에 드러난다.
 
 ```mermaid
 flowchart LR
@@ -74,9 +79,9 @@ G_{req}=\frac{\sum_i \mathbf{1}[\mathrm{success}_i \land
 \mathrm{ITLtail}_i\le S^{itl}_{c(i)}]}{T}
 \]
 
-`c(i)`는 요청의 workload class이고 `T`는 관측 시간이다. 긴 문서와 짧은 대화에 서로 다른
-TTFT SLO를 적용할 수 있다. streaming이 아닌 작업에는 ITL 조건이 없을 수 있다. 성공했지만
-SLO를 넘긴 요청은 완료량에는 들어가도 이 goodput 분자에는 들어가지 않는다.
+`c(i)`는 요청 `i`가 속한 작업 유형(workload class)이고 `T`는 전체 관측 시간이다. 수식에 등장하는 $\mathbf{1}[\dots]$ 기호는 대괄호 안의 조건이 모두 참일 때만 `1`을 더하고, 하나라도 어기면 `0`으로 세는 스위치(지시 함수)다. 즉 정상 성공(`success`)이면서 첫 토큰 지연(TTFT)과 토큰 간 꼬리 지연(`ITLtail`)이 모두 해당 유형의 약속 시간 이하인 요청만 1건으로 인정해 합산한다는 뜻이다. 이렇게 적으면 긴 문서 요약과 짧은 일상 대화에 서로 다른
+TTFT 목표치를 적용할 수 있고, 스트리밍이 아닌 일괄 작업에는 ITL 조건을 뺄 수도 있다. 끝까지 답을 만들었더라도
+약속 시간을 넘긴 요청은 단순 완료 건수에는 들어가지만 이 goodput 분자에서는 냉정하게 빠진다.
 
 token 단위 goodput도 정의할 수 있다.
 
@@ -174,29 +179,23 @@ quantization과 kernel은 peak tokens/s가 아니라 정확성 조건과 workloa
 
 ### raw throughput과 네 goodput을 같은 표에 놓는다
 
-하나의 숫자로 모든 목적을 합치지 않는다. request goodput은 계약을 만족한 logical completions/s, token goodput은 그 요청의 useful output tokens/s다. deadline goodput은 latency 조건을, correctness goodput은 output invariant를 적용한다. cost-adjusted goodput은 useful completion 또는 token을 GPU time·attempt·화폐 비용으로 나눈다.
+성능을 숫자 하나로 뭉뚱그리면 서로 다른 목적이 뒤섞인다. 그래서 원시 처리량 옆에 네 가지 관점의 goodput을 나란히 펼쳐 본다. **요청 기준 goodput**은 약속을 지킨 논리적 완료 건수(`completions/s`)를 세고, **토큰 기준 goodput**은 그 유효한 요청들이 사용자에게 전달한 출력 토큰 수(`useful output tokens/s`)를 센다. 여기에 시간 약속을 지켰는지 따지는 **마감 시간(deadline) goodput**, 출력 형식이나 정답 불변식을 지켰는지 따지는 **정확성(correctness) goodput**, 그리고 유효한 결과를 실제 투입한 GPU 시간·시도 횟수·비용으로 나눈 **비용 보정(cost-adjusted) goodput**을 구분한다.
 
-A/B 비교를 시작할 때는 결과 비율부터 쓰지 않고, 요청이 제공된 순간부터 유효 결과가 된
-순간까지 같은 모집단이 어떻게 줄었는지 행으로 놓는다. 예를 들어 offered 1,000건 가운데
-admitted 900건, completed 850건, deadline과 correctness를 모두 통과한 700건이라면 700/850과
-700/1,000은 서로 다른 질문의 답이다. 이 비교 축을 고정한 뒤 offered requests, admitted,
-completed, deadline pass, correctness pass, client committed, canceled, retries, computed tokens와
-useful tokens를 같은 표에 둔다. derived metric은 이 원장 열에서 계산하고 서로 다른 로그
-시스템의 집계 창을 섞지 않는다.
+두 설정을 A/B로 비교할 때는 최종 성공 비율부터 적지 말고, 처음 들어온 요청 모집단이 단계마다 어디서 얼마나 줄어들었는지 깔때기(funnel) 모양의 행으로 나란히 놓는다. 예를 들어 외부에서 들어온(offered) 1,000건 가운데 서버가 받아들인(admitted) 것이 900건, 계산을 끝낸(completed) 것이 850건, 마감 시간과 정확성까지 모두 통과한 것이 700건이라면 `700/850`과 `700/1,000`은 전혀 다른 질문의 답이다. 이 기준 축을 먼저 고정한 뒤 제공된 요청 수, 수락 건수, 완료 건수, 마감 통과, 정확성 통과, 사용자 전달 확정, 취소, 재시도 횟수, 총 계산 토큰과 유효 전달 토큰을 한 장부에 나란히 적는다. 파생 지표는 반드시 이 같은 원장 열에서 계산해야 하며, 서로 다른 로그 시스템의 집계 시간창을 임의로 섞지 않는다.
 
-분모에는 open-loop offered arrival을 기본으로 두되 admission policy 자체를 평가할 때 accepted goodput도 보조로 보고한다. accepted-only가 높고 offered goodput이 낮다면 overload를 rejection으로 밀어냈을 수 있다. 빠른 reject가 client retry storm을 만들면 gateway까지 workload boundary를 넓힌다.
+나눗셈의 분모에는 기본적으로 외부 시계에 따라 들어온 전체 수요(open-loop offered arrival)를 두되, 수락 제어(admission policy) 자체를 평가할 때만 수락된 요청 대비 효율(accepted goodput)을 보조 지표로 함께 적는다. 수락된 요청 기준 성적은 높은데 전체 수요 기준 성적이 낮다면, 서버가 과부하를 입구 거절(rejection)로 밀어냈을 가능성이 크다. 게다가 빠른 거절 응답이 클라이언트 쪽의 무차별 재시도 폭풍(retry storm)을 부르면 게이트웨이 바깥까지 측정 경계를 넓혀야 한다.
 
-tokens/s는 prompt와 output을 합쳤는지 밝힌다. prefill token 하나와 decode token 하나의 비용과 사용자 가치가 다르다. input processing throughput, output token throughput과 useful response를 별도 표시하고 하나를 다른 것의 proxy로 쓰는 조건을 설명한다.
+`tokens/s`를 읽을 때도 입력 프롬프트 토큰과 생성된 출력 토큰을 합쳤는지 반드시 밝힌다. 프리필 토큰 1개와 디코드 토큰 1개는 GPU 물리 비용도 다르고 사용자가 느끼는 가치도 다르기 때문이다. 입력 처리 속도, 출력 생성 속도, 그리고 유효 응답 속도를 각각 따로 적고, 어느 하나를 다른 지표의 대리값(proxy)으로 쓸 때는 그 전제 조건을 분명히 밝혀 둔다.
 
 ### 관측이 goodput 손실의 owner를 가리키게 만든다
 
-goodput dashboard는 최종 숫자와 함께 exclusion reason을 보여야 한다. `deadline`, `incorrect`, `canceled`, `rejected`, `transport_lost`, `duplicate`를 중복 없이 한 terminal classification으로 만들고, 여러 원인이 있으면 first violated contract와 보조 flags를 분리한다. 같은 request를 두 reason 분자에서 두 번 빼지 않는다.
+좋은 goodput 대시보드는 최종 점수만 덩그러니 보여 주지 않고, 탈락한 요청들이 **왜 분자에서 빠졌는지(exclusion reason)**를 함께 보여 준다. 마감 초과(`deadline`), 결과 오류(`incorrect`), 사용자 취소(`canceled`), 입구 거절(`rejected`), 전송 유실(`transport_lost`), 중복 처리(`duplicate`)를 서로 겹치지 않는 단 하나의 최종 분류로 확정하고, 한 요청에 여러 원인이 겹쳤다면 가장 먼저 어긴 계약(first violated contract)과 보조 표시(flag)를 분리해 기록한다. 그래야 같은 실패 요청 하나를 두 원인의 실패 건수에서 이중으로 빼는 회계 오류를 막을 수 있다.
 
-reason만으로 root cause를 확정하지 않는다. deadline miss는 scheduler wait, prefill service, decode ITL와 output commit 어느 곳에서도 생길 수 있다. cancellation은 사용자가 먼저 떠난 정상 행동일 수도 있고 server latency의 결과일 수도 있다. classification에서 stage timestamp와 attempt tree로 내려간다.
+물론 탈락 사유 이름표 하나만으로 근본 원인을 단정해서는 안 된다. 마감 시간 초과는 스케줄러 대기, 프리필 계산, 디코드 토큰 간 지연, 출력 전송 중 어느 구간에서도 생길 수 있다. 사용자 취소 역시 원래 변심해서 빨리 창을 닫은 정상 행동일 수도 있고, 서버가 너무 답답하게 느려서 참다못해 떠난 결과일 수도 있다. 분류표에서 출발해 단계별 시각 기록(stage timestamp)과 재시도 이력 트리(attempt tree)로 한 단계 더 내려가야 진짜 범인이 보인다.
 
-metric label은 bounded해야 한다. raw prompt, request id, exact model path와 free-form error를 label에 넣지 않는다. model/version, endpoint, length/deadline bucket, terminal category와 selected backend 정도를 제한된 값으로 두고 sampled trace에서 상세 identity를 연결한다.
+이때 지표 꼬리표(metric label)의 가짓수는 항상 상한이 정해져 있어야(bounded) 한다. 프롬프트 원문이나 요청 ID, 자유 형식의 오류 메시지처럼 요청마다 끝없이 달라지는 값을 꼬리표에 그대로 넣으면 시계열 개수가 폭발한다. 지표에는 모델 버전, 엔드포인트, 길이·마감 구간, 종료 분류, 선택된 백엔드처럼 가짓수가 제한된 값만 두고, 개별 요청의 상세 식별자는 표본 추출한 추적 기록(sampled trace)에서 연결한다.
 
-서버 token counter와 client-observed bytes 사이에는 detokenization, buffering과 disconnect가 있다. 서버가 100 token을 만들었어도 80만 client에 commit됐다면 제품 useful output 정의에 따라 80 또는 terminal 실패 0이 될 수 있다. partial response가 가치 있는 streaming 제품인지 atomic response 제품인지 계약을 먼저 쓴다.
+또한 서버 내부의 토큰 카운터와 사용자가 실제로 화면에서 받은 바이트 사이에는 글자 복원(detokenization), 버퍼 대기, 연결 끊김이라는 간격이 놓여 있다. 서버가 100개의 토큰을 만들었더라도 사용자에게 80개만 전달된 채 끊겼다면, 도중에 받은 부분 답변도 가치가 있는 스트리밍 서비스인지 아니면 끝까지 완결된 JSON 하나만 쓸모가 있는 원자적(atomic) 응답 서비스인지에 따라 유효 토큰이 80이 될 수도 있고 0이 될 수도 있다. 제품 계약을 먼저 문장으로 못 박아야 회계가 흔들리지 않는다.
 
 ## 3.3 계산됐지만 분자에서 빠지는 네 종류의 일
 
@@ -224,30 +223,30 @@ target step 감소를 함께 보아 wall-clock goodput이 실제로 늘었는지
 
 ### cancellation 뒤 계산된 token의 owner를 찾는다
 
-client가 t=4초에 취소했지만 engine이 t=7초까지 decode했다면 3초 구간의 GPU work는 raw throughput에는 들어가도 useful output에는 들어가지 않는다. API가 terminal cancel을 반환한 시각, abort가 scheduler에 도달한 시각, running batch에서 제거된 시각과 KV가 해제된 시각을 분리한다.
+사용자가 4초 시점(`t=4초`)에 창을 닫아 취소했는데 엔진이 7초 시점(`t=7초`)까지 디코드 계산을 계속했다면, 그 3초 동안 돌아간 GPU 작업은 원시 처리량에는 잡히지만 사용자에게 쓸모 있는 출력에는 한 글자도 들어가지 않는다. 원인을 찾으려면 API가 취소 종료를 선언한 시각, 취소 신호가 스케줄러에 도착한 시각, 실행 묶음(running batch)에서 실제로 빠진 시각, 그리고 KV 메모리가 회수된 시각을 네 개의 별도 시계로 나누어 봐야 한다.
 
-cancel counter 하나로 wasted compute를 계산하지 않는다. 취소 전에 이미 계산·전송된 token, 취소 뒤 queue에 남은 output, in-flight kernel에서 피할 수 없었던 quantum과 다음 step까지 계속된 잘못된 membership을 나눈다. 마지막 항목만 줄일 수 있는 scheduler/control-plane waste일 수 있다.
+단순히 취소 건수 카운터 하나만 보고 낭비된 계산량을 어림잡아서는 안 된다. 취소되기 전에 이미 계산해 사용자에게 보낸 토큰, 취소 직후 전송 대기열에 남아 있던 출력, 이미 출발한 커널 묶음 안에서 물리적으로 멈출 수 없었던 최소 실행 단위(quantum), 그리고 취소 신호가 늦어 다음 스텝까지 계속 묶음에 끼어 있던 잔류 실행(stale membership)을 구분해야 한다. 이 가운데 마지막 항목만이 스케줄러나 제어 경로를 고쳐서 실제로 줄일 수 있는 낭비다.
 
-경쟁 가설은 client disconnect detection 지연, abort queue 지연, non-preemptible kernel quantum과 stale output reconciliation이다. timestamp 네 개가 처음 갈라지는 경계로 owner를 고른다. device utilization이 높다는 사실은 네 가설을 구별하지 못한다.
+경쟁 가설은 네 가지다. 연결 끊김 감지 자체가 늦었거나, 취소 제어 대기열이 밀렸거나, 한 스텝의 커널 실행 단위가 너무 길었거나, 뒤늦게 나온 출력을 정리하는 과정이 늦어진 경우다. 앞서 나눈 네 개의 타임스탬프가 처음으로 크게 벌어지는 경계를 보면 담당 소유자(owner)를 정확히 지목할 수 있다. 단순히 “GPU 사용률이 높다”는 사실만으로는 이 네 가설을 전혀 구별할 수 없다.
 
 ### retry가 성공률을 높이고 goodput을 낮추는 시간표
 
-logical request R이 provider/engine attempt A1에서 timeout되고 A2로 retry됐다고 하자. A1이 실제로 취소되지 않고 늦게 성공하면 두 attempt가 compute를 소비한다. client에는 A2만 commit될 수 있으므로 A1 output은 denominator의 offered work에는 영향을 주지만 numerator의 useful completion은 아니다.
+사용자가 보낸 논리적 요청 `R` 하나가 첫 번째 엔진 시도 `A1`에서 시간 초과(timeout)가 나자 게이트웨이가 두 번째 시도 `A2`로 재시도했다고 해 보자. 만약 첫 시도 `A1`이 엔진에서 즉시 취소되지 않은 채 뒤늦게 끝까지 돌고 나서 성공한다면, 사용자 질문은 하나인데 두 번의 시도가 모두 GPU 계산 자원을 소모한다. 사용자 화면에는 `A2`의 답변만 전달되므로 `A1`이 만든 토큰은 서버 부하만 키웠을 뿐 유효 완료(goodput 분자)에는 전혀 보탬이 되지 않는다.
 
-attempt success rate와 logical success rate를 분리한다. logical latency는 첫 admission부터 committed response까지이며 attempt latency 평균으로 대체하지 않는다. retry가 arrival rate를 증폭해 정상 요청까지 queue에서 deadline을 놓치면 개별 R 복구가 전체 goodput을 떨어뜨릴 수 있다.
+따라서 개별 시도의 성공률(attempt success rate)과 사용자가 체감하는 논리적 요청 성공률(logical success rate)을 반드시 분리해야 한다. 사용자가 실제로 기다린 시간도 첫 요청을 보낸 순간부터 최종 답변이 확정되기까지의 총 시간이지, 두 시도 시간의 평균이 아니다. 재시도가 몰리면서 전체 요청 도착률을 부풀려 멀쩡하던 다른 이웃 요청들까지 대기열에서 마감 시간을 놓치게 만든다면, 요청 `R` 하나를 살려 낸 재시도가 서비스 전체의 goodput을 오히려 끌어내릴 수 있다.
 
-fixture에는 retry owner, deadline budget, backoff, idempotency/response commitment와 downstream cancellation acknowledgement를 둔다. retry를 껐을 때 failure가 늘었다는 사실만으로 켜는 결론을 내리지 않는다. retry-on에서 useful completions, total attempts, wasted tokens와 tail latency를 함께 비교한다.
+그래서 재시도 검증 시나리오에는 재시도 주체, 남은 마감 시간 예산, 재시도 대기 간격(backoff), 중복 응답 방지 규칙, 그리고 하위 엔진의 취소 확인 응답(acknowledgement)을 함께 기록한다. 재시도를 껐더니 실패 건수가 늘었다는 사실 하나만으로 무조건 재시도를 켜자는 결론을 내리지 않는다. 재시도를 켰을 때의 유효 완료 건수, 총 시도 횟수, 버려진 토큰 수, 꼬리 지연을 한 표에 놓고 저울질해야 한다.
 
 ## 3.4 vLLM benchmark가 goodput을 세는 코드를 읽는다
 
-추상 정의가 실제 도구에서 어떻게 좁아지는지 vLLM v0.27.1의 Rust benchmark를 보자. CLI는
+추상 정의가 실제 도구에서 어떻게 좁아지는지 vLLM v0.36.0의 Rust benchmark를 보자. CLI는
 `--goodput`에 `ttft`, `tpot`, `e2el`이라는 세 이름과 millisecond 값을 받는다. parser는 다른
 이름과 음수를 거부하고 `GoodputConfig`의 선택 필드로 옮긴다. 즉 이 도구에서 goodput은 임의의
 제품 조건 전체가 아니라 세 latency 조건의 conjunction으로 구현돼 있다.
 
-고정 소스의 [`parse_goodput`](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/rust/src/bench/src/config.rs#L770-L815)은
+고정 소스의 [`parse_goodput`](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/rust/src/bench/src/config.rs#L954-L999)은
 문자열을 field로 바꾸는 입구다. 계산 경로의
-[`calculate_metrics`](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/rust/src/bench/src/metrics/calculator.rs#L131-L171)은
+[`calculate_metrics`](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/rust/src/bench/src/metrics/calculator.rs#L129-L169)은
 성공 요청별로 TTFT·TPOT·E2EL 배열을 같은 index에서 읽는다. 설정된 조건 가운데 하나라도
 초과하면 `is_good=false`가 되고, 모두 통과한 `good_completed`를 benchmark duration으로 나눠
 request goodput을 만든다.
@@ -284,7 +283,7 @@ contract까지 읽어야 한다. calculator 한 함수만 보고 request lifecyc
 
 vLLM benchmark의 고정 README도 goodput을 “지정한 모든 SLO를 만족한 requests/sec”로 설명하고
 rate·concurrency sweep을 제공한다. 원문 좌표는
-[`rust/src/bench/README.md`](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/rust/src/bench/README.md#L246-L262)다.
+[`rust/src/bench/README.md`](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/rust/src/bench/README.md#L241-L257)다.
 예제 명령을 복사하는 것보다 어떤 arrival process와 dataset으로 sweep했는지를 결과에 함께
 남기는 것이 더 중요하다.
 
@@ -354,7 +353,7 @@ GPU가 더 잘 채워지는 구간에서는 batch 효율도 좋아질 수 있다
 | 70 req/s | 55 | 48% | 26.4 | 4.8s |
 | 90 req/s | 56 | 21% | 11.8 | 11.2s |
 
-완료량만 보면 70~90 req/s에서도 서버는 55~56 req/s를 처리한다. goodput 최대는 50 req/s
+완료량만 보면 70–90 req/s에서도 서버는 55–56 req/s를 처리한다. goodput 최대는 50 req/s
 부근이고 그 뒤에는 더 많은 입력이 유효한 완료를 줄인다. 과부하 보호가 필요한 이유다.
 
 이 표에서 50 req/s를 capacity라고 단정할 수도 없다. prompt·output 길이, SLO, burstiness,
@@ -656,16 +655,16 @@ schema validity를 쓸 수 있다. 같은 이름이 다른 contract를 가리키
 ### 장말 소스 노트: goodput 판정을 원문 좌표에 고정한다
 
 이 장의 코드는 server scheduler 전체가 아니라 benchmark가 goodput을 어떻게 정의하는지 보여
-주는 좁은 증거다. 고정 vLLM v0.27.1에서 다시 볼 좌표는 다음과 같다.
+주는 좁은 증거다. 고정 vLLM v0.36.0에서 다시 볼 좌표는 다음과 같다.
 
 - CLI의 `--goodput` 계약:
-  [`rust/src/bench/src/cli.rs`](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/rust/src/bench/src/cli.rs#L503-L506)
+  [`rust/src/bench/src/cli.rs`](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/rust/src/bench/src/cli.rs#L561-L564)
 - 문자열 SLO의 validation과 field 변환:
-  [`parse_goodput`](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/rust/src/bench/src/config.rs#L770-L815)
+  [`parse_goodput`](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/rust/src/bench/src/config.rs#L954-L999)
 - 성공 요청별 conjunction과 duration 분모:
-  [`calculator.rs`](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/rust/src/bench/src/metrics/calculator.rs#L131-L180)
+  [`calculator.rs`](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/rust/src/bench/src/metrics/calculator.rs#L129-L178)
 - benchmark rate·goodput 사용 계약:
-  [`README.md`](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/rust/src/bench/README.md#L246-L262)
+  [`README.md`](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/rust/src/bench/README.md#L241-L257)
 
 문헌 좌표인 [DistServe v3](https://arxiv.org/abs/2401.09670v3)는 TTFT와 TPOT 제약 아래의 서비스
 rate를 설계 목적으로 삼는 사례다. 논문 평가의 배수는 당시 model·GPU·baseline·workload에
@@ -973,10 +972,10 @@ qualification yield를 함께 재구성할 수 있다. Load generator 성공률�
 
 ### source walk는 terminal을 확정하는 consumer에서 시작한다
 
-vLLM commit `6e448d0ea9bf3d88d898b65449ca6dc2aec170ac`에서는 benchmark CLI의 goodput 입력을
-[`parse_goodput`](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/rust/src/bench/src/config.rs#L770-L815)에서
+vLLM commit `770a0d5eab903ce8c34f7fd24334cb190dabae94`에서는 benchmark CLI의 goodput 입력을
+[`parse_goodput`](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/rust/src/bench/src/config.rs#L954-L999)에서
 읽고, 실제 요청별 판정은
-[`calculator.rs`](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/rust/src/bench/src/metrics/calculator.rs#L131-L180)로
+[`calculator.rs`](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/rust/src/bench/src/metrics/calculator.rs#L129-L178)로
 내려가 확인한다. Parser가 threshold를 받아들였다는 사실과 calculator가 같은 clock·단위로
 qualified를 판정했다는 사실은 별개다.
 
@@ -1013,11 +1012,11 @@ KV block의 물리 비용은 모른다. metric 이름부터 맞추는 대신 **�
 그 consumer가 볼 수 있는 상태**를 먼저 찾는다.
 
 vLLM의 고정 revision에서 이 차이는 소스에 그대로 드러난다. Prometheus metric의 정의는
-[`loggers.py`의 `PrometheusStatLogger`](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/v1/metrics/loggers.py#L713-L829)에
+[`loggers.py`의 `PrometheusStatLogger`](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/v1/metrics/loggers.py#L821-L954)에
 있다. `vllm:request_success`는 finish reason별 counter로 만들어지고 TTFT는 별도 histogram으로
 만들어진다. 실제 기록은 같은 파일의
 
-[`log`](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/v1/metrics/loggers.py#L1204-L1234)에서
+[`log`](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/v1/metrics/loggers.py#L1286-L1316)에서
 iteration 동안 모인 TTFT를 관측하고, `finished_requests`를 순회하며 finish reason counter를 올리는
 경로다.
 
@@ -1036,13 +1035,13 @@ Counter 네 개의 합과 차로 이 값을
 bounded event log에서 request별 conjunction을 다시 계산하는 이유다.
 
 SGLang도 metric 이름만으로 의미를 옮기면 안 된다. 고정 revision의
-[`TokenizerMetricsCollector.observe_one_finished_request`](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/observability/metrics_collector.py#L1740-L1798)는
+[`TokenizerMetricsCollector.observe_one_finished_request`](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/observability/metrics_collector.py#L2224-L2284)는
 finished request의 입력·출력 token, cached token, finish reason과 streaming label을 받아
 `sglang:num_requests_total` 등을 기록한다. TTFT는
 
-[`observe_time_to_first_token`](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/observability/metrics_collector.py#L1800-L1812)의
+[`observe_time_to_first_token`](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/observability/metrics_collector.py#L2282-L2291)의
 별도 관측이다. 호출자는
-[`tokenizer_manager.py`의 response 처리 경로](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/managers/tokenizer_manager.py#L2860-L2920)다.
+[`tokenizer_manager.py`의 response 처리 경로](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/managers/tokenizer_manager.py#L4688-L4756)다.
 
 즉 scheduler queue metric, tokenizer manager가 본 응답 terminal, 외부 gateway가 본 사용자 terminal은
 서로 다른 경계다. `num_requests_total` 증가가 곧 schema-valid delivery라는 해석은 source가 보장하지
@@ -1130,12 +1129,11 @@ identity와 retry tree는 sampled trace 또는 보존 기간이 짧은 event led
 
 ## 3.13 coordinated omission이 만든 가짜 승리
 
-한 팀이 concurrency 256의 closed-loop 부하 시험에서 backend 변경 전후를 비교했다. 변경 전은
-평균 91 rps, p99 2.8초였고 변경 후는 96 rps, p99 2.1초였다. GPU utilization도 84%에서 91%로
-올랐다. 보고서는 처리량과 tail latency가 함께 개선됐다고 결론 내렸다. 그러나 실제 제품 traffic은
-초당 110건이 외부 시계에 따라 도착하는 open-loop였다. Closed-loop worker는 느린 응답을 기다리는
-동안 다음 request를 만들지 않았고, 바로 그 시간의 잠재 도착을 표본에서 지웠다. 시스템이 막힐수록
-측정 traffic이 스스로 줄어드는 coordinated omission이었다.
+한 팀이 동시 접속자 수를 256개로 고정하고 응답이 돌아와야 다음 요청을 보내는 폐쇄 루프(closed-loop) 부하 시험으로 백엔드 변경 전후를 비교했다. 변경 전은
+평균 91 rps, p99 2.8초였고 변경 후는 96 rps, p99 2.1초였다. GPU 사용률도 84%에서 91%로
+올랐다. 보고서는 처리량과 꼬리 지연이 나란히 개선됐다고 기쁘게 결론 내렸다. 그러나 실제 운영 서비스의 트래픽은
+앞 요청이 끝났는지와 상관없이 외부 시계에 따라 초당 110건씩 밀려 들어오는 개방 루프(open-loop)였다. 폐쇄 루프 시험에서는 서버가 버벅이며 느린 응답을 붙잡고 있는
+동안 시험 도구도 덩달아 다음 요청 발송을 멈추었기 때문에, 정작 서버가 가장 힘들어하던 시간대에 들어왔어야 할 손님들이 측정 표본에서 통째로 빠져 버렸다. 식당이 밀릴 때 문밖 손님이 아예 줄을 서지 않은 것처럼 기록되어 대기 시간 성적표가 오히려 좋아 보이는 이 측정 착시를 **조율된 누락(coordinated omission)**이라고 부른다.
 
 사건을 외부 시계로 다시 구성한다. 120초 동안 계획된 arrival은 13,200건이다. Load generator의
 connection pool은 512이고 pending queue 상한은 1,000이다. 변경 후 첫 70초에는 110 rps를 따라갔지만

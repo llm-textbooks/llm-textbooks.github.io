@@ -1,73 +1,58 @@
-# 71장. 멈춘 rank가 범인이라는 보장은 없다: NCCL·P/D·network hang 사건집
+# 71장. 멈춘 rank가 범인이라는 보장은 없다: NCCL·P/D·네트워크 멈춤 사건집
 
-D71은 8-GPU tensor-parallel decode replica 두 개 중 하나가 배포 40분 뒤 token 출력을 멈춘 사건이다. Rank 3
-watchdog가 먼저 신고했지만 rank 5의 마지막 collective sequence는 하나 작다. 같은 시각 P/D transfer tail과 import
-대기도 늘었고 한 host의 NIC error counter가 올랐다. Restart 뒤 회복됐다는 사실은 원인을 설명하지 않는다.
+> **이 장의 킥** — 분산 추론이 얼어붙었을 때 가장 먼저 시간 초과 경보를 울린 랭크는 대개 범인이 아니라 기다리다 지쳐 호루라기를 분 목격자일 뿐이다. 호출 접수부터 양쪽 규약 확정까지 다섯 완료 경계를 한 칸씩 맞추면, 진짜로 궤도를 이탈한 한 랭크·한 연결선과 그 탓에 덩달아 멈춰 선 나머지 일곱 동료의 파생 대기를 단번에 갈라낼 수 있다.
+>
+> - **왜 읽는가:** NCCL 집합 통신과 프리필·디코드 분리(P/D) 전송이 한꺼번에 멈췄을 때, 가장 먼저 오류를 찍은 서버만 재시작하거나 타이머 숫자만 늘리다 낡은 세대의 뒤늦은 메모리 덮어쓰기와 반복 장애에 시달리는 악순환을 끊어 준다.
+> - **읽기 가이드:** **꼭 읽을 때** — 다중 GPU 서빙에서 `watchdog timeout`과 전송 대기가 동시에 터져 어디가 최초 원인인지 가려내야 할 때 정독한다 · **건너뛰어도 될 때** — 단일 GPU 환경만 다루거나 이미 최초 원인 경계를 찾아내어 수정 전후 검증 실험만 설계하면 된다면 바로 72장으로 넘어가도 좋다.
 
-이 장은 `submitted`, `device started`, `local completed`, `peer observed`, `protocol committed`를 서로 다른 완료 경계로
-취급한다. Rank×operation sequence와 peer edge의 마지막 진행점을 맞춰 처음 완료되지 않은 edge를 찾고 timeout 신고자,
-semantic owner, abort propagation, residue와 rejoin을 따로 닫는다.
+사건 `D71`은 그래픽 처리 장치(GPU) 8대를 텐서 병렬(tensor-parallel)로 묶은 디코드 복제본(decode replica) 두 개 가운데 하나가, 배포 40분 뒤 갑자기 토큰 출력을 멈춘 사고다. 경보를 가장 먼저 울린 것은 3번 랭크(Rank 3)의 감시 타이머(watchdog)였다. 하지만 기록을 자세히 들여다보면 5번 랭크(Rank 5)가 마지막으로 수행한 집합 통신 순번(collective sequence)이 다른 동료들보다 하나 작다. 설상가상으로 같은 시각에 프리필·디코드 분리 서빙(P/D, prefill/decode disaggregation)의 전송 꼬리 지연과 데이터 반입(import) 대기가 치솟았고, 서버 한 대의 네트워크 카드(NIC) 오류 횟수까지 올라갔다. 급한 대로 프로세스를 재시작하자 서비스는 돌아왔지만, 재시작해서 살아났다는 사실은 왜 멈췄는지를 한 줄도 설명해 주지 않는다.
 
-## 71.1 D71 요청 하나를 application에서 P/D terminal까지 정렬한다
+여덟 명이 바통을 주고받으며 달리는 이어달리기 경기를 떠올려 보자. 여기에 옆 경기장에서 택배 상자를 건네받는 손바닥 맞교환까지 얽혀 있다. 3번 주자가 트랙 한복판에서 "시간이 다 됐는데 아무도 바통을 안 줍니다!"라고 가장 먼저 호루라기를 불었다고 해서 3번 주자가 넘어진 범인인 것은 아니다. 사실은 5번 주자가 택배 상자를 확인하다가 트랙 바깥으로 혼자 빠져나가 버렸고, 나머지 일곱 명은 5번 주자와 발을 맞추려고 제자리에 멈춰 서서 덩달아 기다리는 파생 대기(derivative wait)에 빠졌을 수 있다. 가장 먼저 소리친 주자만 경기장에서 끌어내리고 새 신발을 신겨 봐야 다음 바퀴에서 똑같은 사고가 터진다.
 
-D71의 본문 spine은 timeout 유형 목록이 아니라 요청 `req-71`, collective sequence `S71`, communicator generation `G71`의 한 시간선이다. application wait에서 시작해 producer CUDA stream, NCCL task·plan·device work, proxy·network edge, P/D descriptor와 remote allocation, usable-KV commit, decode admission까지 내려간다. 각 층에서 `last present`와 `first absent`를 한 칸씩 기록한다. 명령과 환경별 변형은 장말 참고 카탈로그로 보내고 이 시간선의 판정 근거로만 호출한다.
+그래서 이 장은 통신 한 번이 끝난다는 말을 뭉뚱그리지 않고 다섯 개의 뚜렷한 완료 경계로 쪼개어 다룬다.
+- **호출 접수(`submitted`)**: 프로그램이 통신 작업을 요청 목록에 올린 단계
+- **장치 작업 시작(`device started`)**: 앞선 연산 대기가 풀려 실제 GPU 커널이나 통신 작업이 출발한 단계
+- **자기 쪽 전송 완료(`local completed`)**: 내 GPU 쪽에서 맡은 작업이 끝난 단계
+- **상대편 수신 확인(`peer observed`)**: 맞은편 동료가 데이터나 제어 신호가 넘어온 것을 확인한 단계
+- **양쪽 규약 확정(`protocol committed`)**: 필요한 모든 랭크와 요청이 결과를 실제로 꺼내 쓸 수 있는 서빙 상태로 승격한 단계
 
-### 71.1.1 watchdog reporter와 failed owner를 분리한다
+이 다섯 경계를 잣대로 삼아 '랭크 × 연산 순번' 표와 동료 간 연결선(peer edge)의 마지막 전진 지점을 한 칸씩 맞추면, 어디서 처음으로 연결이 끊어졌는지 정확히 짚어낼 수 있다. 그래야 시간 초과를 외친 신고자(reporter)와 실제 원인을 쥔 의미상 책임 지점(semantic owner)을 가려내고, 중단 신호 전파(abort propagation), 찌꺼기 상태(residue) 회수, 안전한 재합류(rejoin)까지 빈틈없이 닫을 수 있다.
 
-Rank 3이 10:40:05에 timeout을 출력한 것은 그 rank의 watchdog이 먼저 threshold를 넘었다는 뜻이다. Rank 5가 sequence
-812를 submit하지 않았고 나머지가 812에서 peer를 기다렸다면 reporter와 first divergence owner가 다르다. D71은
-log arrival order 대신 communicator generation, rank, operation sequence와 last submitted/started/completed를 맞춘다.
+## 71.1 D71 요청 하나를 애플리케이션에서 프리필·디코드 종착점까지 정렬한다
 
-Restart로 회복된 것은 communicator, streams, proxy state, endpoint와 P/D generations를 동시에 교체한 복합 intervention이다.
-어느 state가 원인이었는지 반증하지 못한다. Watchdog threshold를 늘려 다음 신고가 늦어져도 progress edge가 닫히지
-않으면 hang은 그대로다. Reporter는 detection owner, collective control flow 또는 peer edge는 semantic owner다.
+`D71` 조사의 뼈대는 시간 초과 오류 메시지를 종류별로 모아 놓은 백과사전이 아니다. 실제 요청 하나(`req-71`), 집합 통신 순번 하나(`S71`), 통신 그룹 세대 하나(`G71`)가 겪은 단일 시간선이다. 가장 위쪽의 애플리케이션 대기 지점에서 출발해 앞단 연산을 만드는 생산자 CUDA 스트림(producer CUDA stream), NCCL 작업·계획·장치 실행 단계, 호스트 중개 스레드(proxy)와 네트워크 연결선, 프리필·디코드 전송 기술자(descriptor)와 원격 메모리 할당, 실제로 쓸 수 있는 KV 캐시 확정, 그리고 마지막 디코드 실행 허가(decode admission)까지 한 층씩 내려간다. 각 층마다 '마지막으로 확인된 흔적(`last present`)'과 '처음으로 비어 있는 흔적(`first absent`)'을 한 칸씩 적는다. 구체적인 실행 명령과 환경별 변형은 장 끝의 참고 카탈로그로 넘기고, 본문에서는 이 시간선을 판정하는 근거로만 불러온다.
 
-Watchdog timestamps는 다른 process clocks에서 온다. Rank3 log가 20ms 빠르다는 사실을 causal order로 쓰려면 uncertainty가
-더 작아야 한다. Sequence ordering은 clock이 불확실해도 쓸 수 있다. Rank5가 811 commit 뒤 812 entry가 없고 peers가
-812 wait이면 exact wall time 없이도 edge를 bound한다.
+### 71.1.1 경보를 울린 신고자와 실제 멈춤 원인을 분리한다
 
-GPU utilization이 0%가 아닌 것은 해당 communicator가 진행한다는 뜻이 아니다. 다른 replica/streams 또는 progress work가
-utilization을 만들 수 있다. Per-rank process/device/stream mapping을 본다. NIC counter도 cumulative reset domain과
-affected interface가 stuck path와 일치할 때만 evidence다.
+3번 랭크가 `10:40:05`에 시간 초과(timeout) 로그를 찍었다는 것은, 그 랭크의 감시 타이머가 정해진 한계 시간을 가장 먼저 넘겼다는 뜻일 뿐이다. 만약 5번 랭크가 812번 통신 순번을 아예 접수조차 하지 않았고 나머지 일곱 랭크가 812번 지점에서 동료를 기다리다 멈췄다면, 경보 신고자와 최초로 경로가 갈라진 원인 제공자는 서로 다르다. 따라서 `D71` 조사에서는 로그가 중앙 수집기에 도착한 시간 순서에 기대지 않고, 통신 그룹 세대(communicator generation), 랭크 번호, 연산 순번, 그리고 각 랭크의 마지막 접수·시작·완료 기록을 나란히 맞춘다.
 
-Timeout은 request deadline, framework watchdog, transport timeout, RAS control timeout과 operator recovery로 나눈다. 먼저
-울린 timer가 semantic owner가 아니며 scope/abort effect를 쓴다. 하나를 늘리면 다른 timer가 먼저 울릴 뿐 edge는 같다.
+프로세스를 재시작해서 서비스가 살아난 것은 통신 그룹, CUDA 스트림, 중개 스레드 상태, 네트워크 종단점(endpoint), 프리필·디코드 세대 번호를 한꺼번에 새것으로 갈아 끼운 복합 처치다. 건물의 두꺼비집을 내렸다 올려서 불이 다시 켜졌다고 어느 방 콘센트가 합선이었는지 알 수 없듯, 재시작 성공은 어떤 상태가 진짜 원인이었는지 가려주지 못한다. 감시 타이머의 제한 시간을 늘려 놓아도 마찬가지다. 다음 신고가 늦게 울릴 뿐 끊어진 전진 경계가 저절로 이어지지는 않으므로 멈춤(hang) 자체는 그대로 남는다. 감시 타이머는 이상을 알아챈 탐지 책임자(detection owner)이고, 어긋난 제어 흐름이나 멈춰 선 동료 연결선이 고쳐야 할 의미상 책임 지점(semantic owner)이다.
 
-### 71.1.2 rank×sequence matrix로 한 칸씩 맞춘다
+게다가 감시 타이머의 시각 기록은 서로 다른 프로세스와 서버의 시계에서 찍힌다. 3번 랭크의 로그가 20밀리초(`ms`) 먼저 찍혔다는 사실만으로 인과 순서를 주장하려면 서버 간 시계 오차가 그보다 훨씬 작다는 보장이 있어야 한다. 반면 연산 순번은 시계가 조금 어긋나 있어도 흔들리지 않는다. 5번 랭크가 811번 확정 뒤에 812번 진입 흔적이 없고 나머지 동료들이 모두 812번 대기 중이라면, 정확한 벽시계 시각을 몰라도 어디서 연결이 끊겼는지 범위를 좁힐 수 있다.
 
-Sequence 811에서 ranks 0~7이 모두 local complete, 812에서는 ranks 0~4·6·7이 submitted이고 rank 5는 last=811이라고
-하자. Count/dtype/root도 812에서 일치한다면 첫 incomplete edge는 rank 5 control flow→collective submit이다. Rank 5도
-812 submitted지만 device start가 없다면 stream/launch, started 뒤 channel 2 recv from rank 4만 incomplete면 peer edge로
-이동한다.
+GPU 사용률(utilization)이 `0%`가 아니라고 해서 문제의 통신 그룹이 정상 전진하고 있다는 뜻도 아니다. 같은 장비에서 도는 다른 복제본이나 별도 스트림, 혹은 상태를 확인하려고 계속 헛돌고 있는 폴링 루프가 사용률 숫자를 올릴 수 있기 때문이다. 반드시 랭크별로 어떤 프로세스가 어느 장치와 스트림에 묶여 있는지 대응표를 봐야 한다. 네트워크 카드의 오류 누적 수치 역시 언제 마지막으로 초기화됐는지(reset domain) 확인하고, 오류가 오른 물리 인터페이스가 실제로 멈춘 통신 경로와 일치할 때만 증거로 채택한다.
 
-Matrix row는 `seq, kind, count, dtype, root, rank generation, API submit, device start, local complete`를 가진다. 빈 칸을
-false나 zero로 채우지 않고 not-observed, not-entered, telemetry-missing을 구분한다. Collective sequence가 framework
-iteration과 같은 번호라고 가정하지 않고 explicit join을 둔다.
+시간 초과도 한 종류가 아니다. 사용자 요청 마감 시간(request deadline), 서빙 프레임워크 감시 타이머, 전송 계층 시간 초과, NCCL 신뢰성·가용성·서비스성(RAS) 제어 시간 초과, 그리고 운영자의 수동 복구 개입으로 나뉜다. 어느 타이머가 먼저 울렸느냐는 원인 지점과 무관하며, 각 타이머가 어느 범위까지 작업을 중단시키는지(abort effect)를 적어야 한다. 한 타이머만 늘려 놓으면 그다음으로 짧은 타이머가 대신 먼저 울릴 뿐, 멈춰 있는 경계는 똑같다.
 
-Operation key는 communicator generation과 sequence pair다. C7 seq812와 C8 seq812는 다른 work다. Grouped calls에서는 API
-ordinal, NCCL task와 device plan sequence를 구분한다. Count가 elements인지 bytes인지 dtype와 계산한다. BF16 count
-4,194,304는 8MiB이고 한 rank가 8,388,608 elements를 넘기면 sequence가 같아도 contract mismatch다.
+### 71.1.2 랭크 × 연산 순번 표로 한 칸씩 맞춘다
 
-Last progress는 최신 log line이 아니다. Buffered log가 늦게 flush되고 telemetry가 먼저 멈출 수 있다. Device event,
-peer observation과 application commit을 evidence grade별로 놓는다. Contradiction을 편리한 source 하나로 지우지 않는다.
+예를 들어 811번 순번에서는 0–7번 랭크가 모두 자기 쪽 전송 완료(`local complete`)까지 마쳤는데, 812번 순번에서는 0–4번과 6–7번 랭크만 호출 접수(`submitted`) 상태이고 5번 랭크의 마지막 기록은 811번에 머물러 있다고 하자. 812번을 접수한 일곱 랭크의 원소 개수(`count`), 데이터 자료형(`dtype`), 기준 랭크(`root`)가 모두 일치한다면, 처음으로 끊어진 경계는 '5번 랭크의 프로그램 제어 흐름 → 집합 통신 호출 접수' 구간이다. 만약 5번 랭크도 812번 호출 접수는 마쳤는데 장치 작업 시작(`device start`)이 없다면 원인은 CUDA 스트림이나 커널 실행 대기로 옮겨 간다. 장치 작업까지 시작됐는데 2번 채널에서 4번 랭크로부터 데이터를 받는 구간만 미완료라면, 그때 비로소 동료 간 네트워크 연결선으로 조사 초점을 옮긴다.
 
-### 71.1.3 다섯 완료 경계와 incident card를 제출한다
+이 대조표의 한 행에는 `순번(seq), 통신 종류(kind), 원소 수(count), 자료형(dtype), 기준 랭크(root), 랭크 세대(rank generation), API 호출 접수, 장치 작업 시작, 자기 쪽 완료` 아홉 칸을 둔다. 비어 있는 칸을 함부로 거짓(`false`)이나 `0`으로 메우지 않고, '관측하지 못함(`not-observed`)', '진입하지 않음(`not-entered`)', '수집 데이터 유실(`telemetry-missing`)'을 엄격히 구분한다. 또한 집합 통신 순번이 서빙 프레임워크의 반복 단계(iteration) 번호와 당연히 똑같을 것이라 넘겨짚지 않고 명시적인 연결 키로 묶는다.
 
-API return은 task acceptance, device start는 stream dependency가 풀려 kernel/work가 시작된 경계다. Local completion은
-해당 rank의 device work가 끝났다는 뜻이고 peer observed는 상대 edge가 data/control progress를 확인한 상태다. Protocol
-commit은 모든 required ranks/requests가 결과를 사용 가능한 serving state로 승격한 경계다. 앞 경계 하나로 뒤를
-대체하지 않는다.
+연산 하나를 식별하는 고유 열쇠는 '통신 그룹 세대 + 연산 순번'의 쌍이다. 7세대 통신 그룹(`C7`)의 812번 순번과 재합류 뒤 새로 만든 8세대 통신 그룹(`C8`)의 812번 순번은 완전히 다른 작업이다. 여러 통신을 묶어 부르는 그룹 호출(grouped calls)에서는 API 호출 순서, NCCL 내부 작업(task), 장치 실행 계획(device plan) 순번을 구분해서 적는다. 원소 개수(`count`) 역시 바이트 단위인지 원소 단위인지 자료형과 함께 검산해야 한다. 2바이트짜리 `BF16` 자료형에서 원소 `4,194,304`개는 정확히 `8 MiB`인데, 어느 한 랭크가 실수로 바이트 수인 `8,388,608`을 원소 개수로 넘기면 순번이 같아도 통신 규약 불일치(contract mismatch)로 멈춰 선다.
 
-Local complete도 consumer-ready를 자동 뜻하지 않는다. Output device work가 끝났어도 consumer stream wait가 없으면 protocol
-commit이 아니다. Transport sender completion도 receiver import를 보장하지 않는다. Completion token producer와 이를
-관측한 consumer generation을 적는다.
+가장 마지막으로 찍힌 로그 한 줄이 곧 마지막 전진 지점인 것도 아니다. 버퍼에 담겨 있던 로그가 뒤늦게 디스크에 기록될 수도 있고, 원격 수집기가 실제 작업보다 먼저 멈췄을 수도 있다. GPU 장치 이벤트, 맞은편 동료의 관측, 애플리케이션 확정 기록을 증거 등급별로 나란히 놓고 비교해야 하며, 서로 어긋나는 기록이 있을 때 보기 편한 출처 하나만 골라 모순을 지워 버리지 않는다.
 
-Tensor collective commit은 required ranks가 correct stream에서 결과를 consume 가능한 상태, P/D commit은 receiver layout과
-request owner가 검증돼 decode admission 가능한 상태다. Ack 하나를 공통 commit으로 쓰지 않는다.
+### 71.1.3 다섯 완료 경계와 사건 카드를 제출한다
 
-D71 card에는 reporter Rank 3, suspected Rank 5, communicator C7, sequences 811/812, first incomplete edge와 evidence를
-쓴다. Timeout propagation, abort acknowledgement, channel/proxy/transport residue, P/D inflight와 rejoin generation을
-별 fields로 둔다. Closure는 restart success가 아니라 no-late-writer, full rank membership과 soak 성능 gate다.
+다섯 완료 경계의 의미를 다시 또렷이 새겨 두자. 함수 호출이 반환된 것은 작업을 목록에 받아들였다는 접수(`API submitted`)일 뿐이다. 장치 작업 시작(`device started`)은 앞선 스트림 의존성이 풀려 GPU 커널이나 통신 작업이 실제로 출발한 경계다. 자기 쪽 완료(`local completed`)는 내 랭크에 배정된 장치 작업이 끝났다는 뜻이고, 상대편 수신 확인(`peer observed`)은 맞은편 연결선이 데이터나 제어 신호의 전진을 확인한 상태다. 마지막으로 양쪽 규약 확정(`protocol committed`)은 필요한 모든 랭크와 요청이 그 결과를 실제 서빙 상태로 꺼내 쓸 수 있게 승격한 경계다. 앞선 경계 하나가 통과됐다고 해서 뒤쪽 경계까지 끝난 것처럼 대신 써서는 안 된다.
+
+자기 쪽 완료가 곧바로 다음 연산이 읽어도 안전한 상태(consumer-ready)를 뜻하지도 않는다. 출력 버퍼에 장치 작업이 끝났더라도 그 결과를 읽을 소비자 스트림(consumer stream)이 완료 신호를 기다리는 대기(wait)를 걸지 않았다면 규약 확정이 아니다. 전송 계층에서 송신자 쪽 전송 완료가 떴다고 해서 수신자가 데이터를 무사히 반입했다는 보장도 없다. 반드시 완료 표식(completion token)을 만든 생산자와 이를 확인한 소비자 세대를 함께 적어야 한다.
+
+텐서 병렬 집합 통신에서의 규약 확정은 '필요한 모든 랭크가 올바른 스트림 위에서 계산 결과를 읽을 수 있는 상태'이고, 프리필·디코드 분리 서빙에서의 규약 확정은 '수신 측 메모리 배치(layout)와 요청 소유자가 모두 검증되어 디코드 스케줄러에 입장할 수 있는 상태'다. 단순한 확인 응답(`ack`) 하나를 두 영역의 공통 확정 신호로 뭉뚱그려 쓰지 않는다.
+
+따라서 `D71` 사건 카드에는 경보 신고자인 3번 랭크, 의심 대상인 5번 랭크, 통신 그룹 `C7`, 순번 `811`과 `812`, 처음으로 미완료인 경계와 그 근거를 나란히 적는다. 여기에 시간 초과 전파 범위, 중단 확인 응답, 채널·중개 스레드·전송 계층에 남은 찌꺼기 상태, 전송 중이던 프리필·디코드 작업, 재합류 세대 번호를 별도 칸으로 둔다. 사건 종결 검증(closure)의 기준은 "재시작했더니 잘 돈다"가 아니라, 뒤늦게 옛 버퍼를 덮어쓰는 지연 기록자(late writer)가 0건이고 전체 랭크 구성원이 합류했으며 충분한 지속 부하 시험(soak test) 동안 성능 기준을 통과하는 것이다.
 
 ```mermaid
 flowchart LR
@@ -77,123 +62,75 @@ flowchart LR
     P --> C[protocol committed]
 ```
 
-## 71.2 application→CUDA stream→NCCL→proxy/network→P/D를 걷는다
+## 71.2 애플리케이션 → CUDA 스트림 → NCCL → 중개 스레드·네트워크 → P/D까지 한 걸음씩 걷는다
 
-### 71.2.1 task·plan·work enqueue는 device 완료가 아니다
+### 71.2.1 작업·계획·대기열 등록은 장치 실행 완료가 아니다
 
-NCCL v2.30.7-1의 고정 [`enqueue.cc` task→work planning](https://github.com/NVIDIA/nccl/blob/73cf112295c33aee2b895f329f592f2a9b4b0f97/src/enqueue.cc#L576-L853)은
-collective tasks를 budget과 channels에 맞춰 plan/work queue로 옮긴다. Host가 이 경로를 지나 API task를 enqueue했다는
-사실은 device가 kernel을 시작하거나 peer가 관측했다는 뜻이 아니다. D71 matrix의 submitted evidence를 local/peer
-completion으로 승격하지 않는다.
+NCCL `v2.30.7-1`의 고정된 [`enqueue.cc` 작업 계획 경로](https://github.com/NVIDIA/nccl/blob/73cf112295c33aee2b895f329f592f2a9b4b0f97/src/enqueue.cc#L576-L853)를 보면, 집합 통신 작업들을 크기 예산(budget)과 통신 채널에 맞춰 실행 계획과 작업 대기열로 옮긴다. 호스트 CPU가 이 코드 경로를 지나 통신 작업을 대기열에 넣었다(enqueue)는 사실은, 단지 출발 준비 줄에 세웠다는 뜻일 뿐 GPU 장치가 커널을 시작했거나 맞은편 동료가 신호를 받았다는 뜻이 아니다. 따라서 `D71` 대조표에서 '호출 접수' 증거를 '자기 쪽 완료'나 '상대편 확인' 증거로 부풀려 읽지 않는다.
 
-소스 walk는 task의 kind/count/dtype/root, chosen channels와 plan boundary를 뽑는다. Empty operation이나 P2P ordering,
-grouped launch가 sequence 관측을 어떻게 바꾸는지 caller와 함께 본다. Rank별 application control flow가 다른 tasks를
-만들었다면 network를 조사하기 전에 divergence를 닫는다.
+코드를 따라갈 때는 작업의 통신 종류·원소 수·자료형·기준 랭크, 선택된 채널 수, 그리고 실행 계획이 나뉘는 경계를 뽑아낸다. 원소 수가 0인 빈 연산(empty operation)이나 일대일 점대점(P2P) 통신 순서, 여러 호출을 묶어 실행하는 그룹 호출이 순번 관측을 어떻게 바꾸는지도 호출자 코드와 함께 살핀다. 랭크마다 애플리케이션 제어 흐름이 갈라져 서로 다른 통신 작업을 만들었다면, 네트워크 장비나 케이블을 의심하기 전에 먼저 제어 흐름 분기부터 바로잡아야 한다.
 
-Work budgeting과 channel assignment 때문에 task 하나가 여러 channel works로 펼쳐질 수 있다. Task submit count와 peer
-edge 수는 같지 않다. Task→plan→channel mapping으로 한 channel stuck과 task not-created를 분리한다. API trace만으로
-valid plan launch를 확정하지 않고 group return/async error도 rank별로 본다.
+또한 작업 예산 배분과 채널 할당 때문에 논리적인 통신 작업 하나가 여러 개의 채널 세부 작업으로 쪼개져 펼쳐질 수 있다. 즉 API 호출 횟수와 동료 간 네트워크 연결선 개수는 일대일로 같지 않다. '작업 → 실행 계획 → 채널' 대응표를 그려야 특정 채널 하나만 막힌 현상과 아예 작업 자체가 생성되지 않은 현상을 깨끗이 가를 수 있다. API 호출 추적 기록만 보고 실행 계획이 무사히 장치에 올라갔다고 단정하지 말고, 그룹 호출 반환값과 비동기 오류도 랭크별로 모두 확인한다.
 
-### 71.2.2 CUDA stream과 launch dependency를 붙인다
+### 71.2.2 CUDA 스트림과 실행 의존성 사슬을 잇는다
 
-Collective work는 caller stream ordering을 가진다. 앞 producer가 event를 record하지 않았거나 communication stream의
-wait가 잘못된 generation을 가리키면 NCCL task가 host에서 보이면서 device start가 늦을 수 있다. 반대로 local kernel
-complete 뒤 consumer wait가 빠졌다면 hang보다 correctness failure가 될 수 있다. Producer→event record→wait→collective
-launch→completion event→consumer를 edge로 적는다.
+집합 통신 작업은 호출자가 지정한 CUDA 스트림의 순서를 따른다. 앞선 텐서를 계산한 생산자 스트림이 완료 이벤트(event)를 기록하지 않았거나, 통신 스트림의 대기 명령이 엉뚱한 이전 세대 이벤트를 바라보고 있으면 호스트 쪽에서는 NCCL 작업이 접수된 것처럼 보여도 정작 GPU 장치 실행은 영영 시작되지 않거나 늦어질 수 있다. 반대로 통신 커널이 자기 쪽 완료를 마친 뒤 결과를 읽는 소비자 스트림에 대기 명령이 빠졌다면, 화면이 멈추는 대신 아직 다 오지 않은 값을 읽어 조용히 오답을 내는 정합성 사고가 터진다. 그러므로 `생산자 연산 → 이벤트 기록 → 통신 스트림 대기 → 집합 통신 실행 → 완료 이벤트 기록 → 소비자 연산`으로 이어지는 고리를 빠짐없이 적어야 한다.
 
-Default stream, explicit communication stream과 CUDA graph capture/replay를 이름만으로 합치지 않는다. Actual stream
-identity, capture generation과 event record/query timestamps를 둔다. 강제 synchronize로 현상이 사라지면 missing ordering
-가설이 강해지지만 concurrency를 제거한 collateral effect가 있으므로 영구 처방으로 쓰지 않는다.
+기본 스트림(default stream), 별도로 분리한 통신 전용 스트림, 그리고 CUDA 그래프 갈무리·재생(capture/replay) 스트림을 이름만 보고 하나로 합쳐 생각하지 않는다. 실제 스트림 식별자, 그래프 갈무리 세대 번호, 이벤트 기록 및 조회 시각을 따로 적는다. 디버깅 도중 강제 전체 동기화(`synchronize`)를 넣었더니 멈춤 현상이 사라진다면 '스트림 순서 고리가 빠졌다'는 가설에 힘이 실리지만, 동시에 겹쳐 돌던 병렬성을 통째로 없애 버린 부작용이 있으므로 이를 영구 처방으로 삼아서는 안 된다.
 
-### 71.2.3 channel·proxy·transport progress를 분리한다
+### 71.2.3 채널·중개 스레드·전송 계층의 전진을 분리한다
 
-고정 [`proxy.cc` progress loop](https://github.com/NVIDIA/nccl/blob/73cf112295c33aee2b895f329f592f2a9b4b0f97/src/proxy.cc#L1760-L1810)는
-host proxy가 ops를 polling/progress하는 경계다. Loop가 살아 CPU를 쓰거나 poll count가 증가해도 특정 send/recv edge의
-network/device completion을 증명하지 않는다. Channel, peer, direction, step과 last progress를 matrix에 둔다.
+NCCL의 고정된 [`proxy.cc` 진행 루프](https://github.com/NVIDIA/nccl/blob/73cf112295c33aee2b895f329f592f2a9b4b0f97/src/proxy.cc#L1760-L1810)는 호스트 측 중개 스레드(proxy thread)가 네트워크 연산 상태를 계속 확인하며 한 단계씩 밀어 주는 경계다. 이 루프가 살아서 CPU를 쓰고 있거나 상태 확인 횟수(poll count)가 꾸준히 올라간다고 해서, 특정 송수신 연결선의 네트워크 패킷이나 장치 작업이 끝났다는 증거가 되지는 않는다. 채널 번호, 상대 랭크, 송수신 방향, 진행 단계(step) 번호, 마지막 전진 시각을 표에 따로 적어야 한다.
 
-Transport submit, local completion flag, remote receive/ack를 분리한다. NIC error가 증가한 host가 있어도 D71의 stuck
-edge가 그 path를 사용했는지 topology/path evidence가 필요하다. 모든 channels가 멈췄는지 한 peer edge만인지에 따라
-communicator-wide stream/control과 transport hypotheses를 나눈다.
+전송 요청 제출, 내 쪽 완료 표시, 원격지 수신 및 확인 응답 역시 각각 분리한다. 네트워크 카드 오류 횟수가 늘어난 서버가 있더라도 `D71`에서 멈춘 연결선이 실제로 그 물리 경로를 지나갔는지 위상(topology)과 라우팅 경로 증거를 대조해야 한다. 모든 채널이 한꺼번에 멈췄는지, 아니면 특정 동료와의 연결선 하나만 멈췄는지에 따라 '통신 그룹 전체의 스트림·제어 문제'와 '개별 전송 경로 문제'로 가설이 갈린다.
 
-## 71.3 사건 1 — collective sequence가 rank마다 다르다
+## 71.3 사건 1 — 집합 통신 순번이 랭크마다 어긋난다
 
-### 71.3.1 count·dtype·root·kind와 sequence를 함께 비교한다
+### 71.3.1 원소 수·자료형·기준 랭크·통신 종류를 순번과 함께 비교한다
 
-D71 sequence 812를 all-reduce, count 4,194,304, BF16, root 없음으로 고정한다. Ranks 0~4·6·7은 812를 submit했고
-rank 5는 811까지다. Rank 3 watchdog은 812를 기다리다 먼저 신고했다. 이 matrix에서 rank 3은 reporter이고 first
-incomplete control edge는 rank 5의 iteration→collective call이다.
+`D71`의 812번 순번을 전체 합산(`all-reduce`), 원소 수 `4,194,304`개, 자료형 `BF16`, 기준 랭크 없음으로 고정해 보자. 0–4번과 6–7번 랭크는 812번을 접수했고, 5번 랭크는 811번에서 멈춰 있다. 3번 랭크의 감시 타이머가 812번 완료를 기다리다 가장 먼저 경보를 울렸다. 이 대조표에서 3번 랭크는 단순 신고자이고, 처음으로 끊어진 제어 경계는 '5번 랭크의 반복 루프 → 집합 통신 함수 호출'이다.
 
-Sequence number만 같아도 kind/count/dtype/root가 다르면 같은 operation이 아니다. Rank 5가 812 broadcast count 0을
-호출하고 다른 ranks가 all-reduce를 호출했다면 “모두 812”라는 요약은 mismatch를 숨긴다. Tensor shape, conditional
-branch, empty-batch handling과 group ordering을 rank별 source inputs까지 역추적한다.
+설령 순번 숫자가 모두 812번으로 같더라도 통신 종류, 원소 수, 자료형, 기준 랭크가 다르면 같은 연산이 아니다. 5번 랭크 혼자 812번에서 원소 수 0짜리 브로드캐스트(`broadcast`)를 부르고 나머지 일곱 랭크가 전체 합산을 불렀다면, "여덟 랭크 모두 812번까지 진입함"이라는 요약은 치명적인 어긋남을 가려 버린다. 텐서 모양(shape), 조건문 분기, 빈 배치 처리, 그룹 호출 순서를 랭크별 입력 데이터까지 거슬러 올라가 대조해야 한다.
 
-Reduction op과 in-place/out-of-place contract도 둔다. Count/dtype가 같아도 one rank만 different op/root를 선택하면 같은
-semantic operation이 아니다. Pointer equality보다 buffer role, allocation generation과 element range를 검증한다. Grouped
-API는 begin/end nesting과 call order를 모아 error path가 flush를 건너뛰는지 본다.
+합산 연산자(reduction op) 종류와 제자리 덮어쓰기(in-place) 여부도 함께 확인한다. 원소 수와 자료형이 같아도 한 랭크만 다른 연산자나 다른 기준 랭크를 고르면 의미상 같은 통신이 아니다. 단순 메모리 주소 일치 여부보다는 버퍼의 역할, 할당 세대, 원소 범위를 검증하고, 그룹 호출 API는 시작과 끝(`GroupStart`/`GroupEnd`)의 중첩 구조와 오류 발생 시 중간 배출(flush)을 건너뛰는 경로가 없는지 살핀다.
 
-### 71.3.2 control-flow와 shape divergence를 반증한다
+### 71.3.2 제어 흐름 분기와 텐서 모양 불일치를 반증한다
 
-경쟁 가설은 rank 5가 request batch/control branch를 달리 탄 경우, tensor shape가 달라 collective metadata가 달라진
-경우, telemetry만 sequence를 잃은 경우다. Scheduler/runner iteration ID, batch request set, tensor shape/count와 NCCL
-submit을 join한다. Rank 5에도 matching submit evidence가 다른 source에 있으면 not-entered 가설은 약해진다.
+이 상황에서 맞붙는 경쟁 가설은 세 가지다. 첫째, 5번 랭크만 요청 배치나 조건문 분기를 다르게 탔을 가능성. 둘째, 텐서 모양이 달라져 통신 메타데이터가 어긋났을 가능성. 셋째, 실제로는 호출했는데 관측 기록만 유실됐을 가능성이다. 이를 가리기 위해 스케줄러와 실행기(runner)의 반복 단계 ID, 배치에 담긴 요청 집합, 텐서 모양과 원소 수, NCCL 호출 접수 기록을 하나로 묶어 대조한다. 만약 다른 로그나 추적 원장에서 5번 랭크의 일치하는 호출 접수 흔적이 나온다면 '진입하지 않았다'는 가설은 힘을 잃는다.
 
-Empty local work를 collective skip 조건으로 썼다면 다른 ranks도 동일 global predicate를 써야 한다. Rank-local `count==0`
-branch로 한 rank만 skip하면 peers는 기다린다. Synthetic matrix에서 one-empty-rank, all-empty, uneven shape를 넣어 모든
-ranks의 ordered call list가 같음을 static/source와 runtime plan으로 검증한다.
+내 랭크에 할 일이 비어 있다는 이유(`count == 0`)로 집합 통신을 건너뛰도록 코드를 짰다면, 반드시 모든 랭크가 똑같은 전역 조건식(global predicate)을 보고 함께 건너뛰어야 한다. 자기 랭크의 지역 조건만 보고 혼자 통신을 빼먹으면 나머지 동료들은 영문도 모른 채 기다린다. 한 랭크만 빈 입력, 전체 빈 입력, 불균형 텐서 모양을 넣은 모의 실험 표를 만들어, 모든 랭크가 호출하는 통신 목록과 순서가 완전히 똑같은지 정적 코드와 실제 실행 계획 양쪽에서 검증한다.
 
-Control-input conservation은 scheduler batch IDs, selected tokens, partition shapes와 collective tuples를 rank별로 비교한다.
-첫 차이가 scheduler broadcast면 NCCL보다 upstream owner다. Rank5가 이후 iterations를 내면서 812만 빠졌다면 conditional
-branch가 강하고, 811 뒤 완전히 silent면 host deadlock/error/OOM을 먼저 찾는다.
+제어 입력 보존 검사는 스케줄러가 뿌린 배치 ID, 선택된 토큰 수, 분할 모양, 그리고 최종 통신 명세 튜플을 랭크별로 나란히 비교하는 작업이다. 최초의 차이가 스케줄러 브로드캐스트 단계에서 이미 나타났다면 원인은 NCCL보다 위쪽인 스케줄러에 있다. 만약 5번 랭크가 812번만 빼먹고 그다음 반복 단계 로그를 계속 남기고 있다면 조건문 분기 버그가 유력하고, 811번 이후로 아예 아무 소리도 없다면 호스트 교착 상태(deadlock), 예외 종료, 메모리 부족(OOM)부터 먼저 찾아야 한다.
 
-### 71.3.3 abort 뒤 communicator residue를 닫는다
+### 71.3.3 중단 뒤 통신 그룹에 남은 찌꺼기 상태를 닫는다
 
-Timeout owner는 watchdog이지만 semantic abort는 communicator generation 전체에 전달돼야 한다. 한 rank만 request를
-fail하고 나머지가 C7 work를 계속 enqueue하면 late completion과 sequence drift가 남는다. New work admission을 막고
-all ranks abort acknowledgement, queued plans/proxy ops와 CUDA work disposition을 수집한다.
+시간 초과를 감지한 것은 한 랭크의 감시 타이머지만, 의미상 작업 중단(abort)은 해당 통신 그룹 세대 전체에 빠짐없이 전달되어야 한다. 한 랭크만 해당 요청을 실패 처리하고 나머지 랭크들이 `C7` 통신 그룹에 다음 작업을 계속 밀어 넣으면, 뒤늦게 도착하는 완료 신호와 순번 밀림(sequence drift)이 남는다. 즉시 새 작업 입장을 막고, 모든 랭크의 중단 확인 응답과 대기 중인 실행 계획, 중개 스레드 연산, CUDA 장치 작업의 최종 처분 결과를 거둬들인다.
 
-Rejoin은 C8의 ranks 0~7이 같은 membership, topology와 first operation sequence에 합의한 뒤 시작한다. C7 completion이
-C8 buffer/request를 mutate하지 않는 no-late-writer gate를 둔다. Closure는 mismatch fixture가 fail-fast하고 normal/empty
-fixtures가 soak 동안 ordered sequence, throughput과 latency envelope를 통과하는 것이다.
+새 통신 그룹 `C8`로의 재합류는 0–7번 모든 랭크가 똑같은 구성원 목록, 연결 위상, 첫 연산 순번에 합의한 뒤에야 시작한다. 옛 `C7` 세대의 뒤늦은 완료 작업이 `C8`의 새 버퍼나 요청을 절대 건드리지 못하게 막는 지연 기록 차단문(no-late-writer gate)도 세운다. 사건 종결은 불일치 재현 시험이 감시 타이머가 터지기 전에 즉시 안전 실패(fail-fast)하고, 정상 배치와 빈 배치 시험이 긴 지속 부하 동안 순번 일치, 처리량, 지연 시간 기준을 모두 통과할 때 선언한다.
 
-Abort timeline은 rank3 report, coordinator issue, ranks 0~7 ack, device/proxy/transport terminal과 C8 create를 둔다. Ack
-없는 rank를 무시하고 C8 rank number를 재사용하면 late C7 writer가 남는다. Fencing/generation guard를 확인한다. Sequence
-validator 자체가 communication을 추가한다면 failure scope와 overhead를 canary에서 측정한다.
+중단 시간선에는 `3번 랭크 신고 → 조정자(coordinator) 중단 명령 발행 → 0–7번 랭크 확인 응답 → 장치·중개 스레드·전송 계층 완전 종료 → C8 새 그룹 생성` 단계를 빠짐없이 적는다. 응답 없는 옛 랭크를 그대로 둔 채 `C8`에서 같은 랭크 번호를 재사용하면 옛 `C7` 프로세스가 남의 메모리에 뒤늦게 값을 쓰는 사고가 난다. 반드시 격리 차단(fencing)과 세대 번호 검사를 확인해야 한다. 또한 순번 검증기 자체가 추가 통신을 일으킨다면, 검증기가 멈췄을 때의 파급 범위와 평소 성능 부담도 카나리 환경에서 미리 재어 둔다.
 
-## 71.4 사건 2 — 모두 enqueue했지만 peer edge 하나가 끝나지 않는다
+## 71.4 사건 2 — 모두 대기열에 올렸지만 동료 연결선 하나가 끝나지 않는다
 
-### 71.4.1 channel×peer last-progress matrix를 만든다
+### 71.4.1 채널 × 동료 마지막 전진 표를 만든다
 
-모든 ranks가 sequence 900을 submit/start했지만 channel 2의 rank4→rank5 edge만 step 31에서 멈췄다고 하자. 다른
-channels는 step 64까지 local/peer complete다. Communicator-wide control hang보다 channel/peer/path hypothesis가 강하다.
-Matrix는 channel, direction, peer, last transport submit, local completion, peer observation과 timestamp를 가진다.
+이번에는 0–7번 모든 랭크가 900번 순번을 정상 접수하고 장치 실행까지 시작했는데, 유독 2번 채널의 '4번 → 5번 랭크' 연결선만 31번 단계(step 31)에서 멈춰 섰다고 하자. 나머지 채널들은 64번 단계까지 자기 쪽 완료와 상대편 확인을 모두 마쳤다. 이러면 통신 그룹 전체의 제어 흐름 문제보다 특정 채널·동료·네트워크 경로 가설이 훨씬 유력해진다. 대조표에는 채널 번호, 송수신 방향, 상대 랭크, 마지막 전송 제출, 자기 쪽 완료, 상대편 관측, 시각 기록을 나란히 적는다.
 
-Chosen topology에서 channel2 ring edge rank4→5만 step31, tree edge가 step64면 logical/physical edge를 좁힐 수 있다.
-Required edges만 그린다. Logical payload 64MiB 중 48MiB submitted, 40MiB local complete, peer observed 32MiB라면 first gap은
-32MiB 이후 receiver/ack다. Retry physical 80MiB여도 useful progress는 32MiB다.
+선택된 통신 위상에서 2번 채널의 고리형(ring) 연결선 `4번 → 5번`만 31번 단계에 묶여 있고 트리형(tree) 연결선은 64번 단계까지 끝났다면, 논리적·물리적 문제 구간을 아주 좁게 압축할 수 있다. 실제로 통신에 쓰인 필수 연결선만 지도에 그린다. 논리 데이터 크기 `64 MiB` 가운데 `48 MiB`가 전송 제출됐고 `40 MiB`가 자기 쪽 완료, 상대편 수신 확인이 `32 MiB`에 머물러 있다면 처음으로 빈틈이 생긴 곳은 `32 MiB` 이후의 수신 처리 또는 확인 응답 구간이다. 재전송 때문에 물리적으로 네트워크를 오간 바이트가 `80 MiB`로 불어났더라도 실제 유효 전진량은 `32 MiB`로 적는다.
 
-Rank 5 전체가 느린지 해당 receive edge만인지 분리한다. Rank5가 다른 peers/channels에서 progress하면 GPU-wide deadlock과
-process death는 약해진다. NIC counter도 stuck edge가 매핑된 interface/path와 시간적으로 일치할 때만 supporting evidence다.
+5번 랭크 전체가 느려진 것인지, 아니면 그 수신 연결선 하나만 막힌 것인지도 가려야 한다. 5번 랭크가 다른 동료나 다른 채널에서는 정상 전진하고 있다면 GPU 전체 교착이나 프로세스 사망 가설은 설득력을 잃는다. 네트워크 카드 오류 횟수 역시 멈춘 연결선이 배정된 물리 인터페이스 및 경로와 시간대가 정확히 맞물릴 때만 보조 증거로 삼는다.
 
-### 71.4.2 proxy polling과 transport completion을 혼동하지 않는다
+### 71.4.2 중개 스레드 폴링과 실제 전송 완료를 혼동하지 않는다
 
-Proxy loop last heartbeat가 최신이어도 op step이 고정이면 “proxy alive, edge no progress”다. CPU starvation이면 모든
-proxy ops의 poll interval이 늘 수 있고, 한 edge만 같은 step이면 transport/peer credit를 본다. Polling evidence를
-network packet completion으로 승격하지 않는다.
+호스트 중개 스레드 루프의 생존 신호(heartbeat)가 방금 전 시각으로 찍혀 있어도 연산 단계가 31번에 못 박혀 있다면, 상태는 "중개 스레드는 살아 있으나 연결선 전진 없음"이다. 호스트 CPU가 고갈됐다면 모든 중개 연산의 확인 주기가 다 함께 늘어날 것이고, 오직 한 연결선만 같은 단계에 머문다면 전송 계층이나 상대편 수신 여유권(credit)을 살펴야 한다. 루프가 돌아가고 있다는 사실만으로 네트워크 패킷이 무사히 전달됐다고 넘겨짚지 않는다.
 
-Path isolation canary는 같은 peer edge를 alternate path로 보낼 때 progress가 회복될 것을 예측한다. 그러나 route 변경은
-topology와 bandwidth를 함께 바꾸므로 source edge와 matched payload를 보존한다. Peer process가 receive를 post하지 않은
-경우 sender NIC만 바꿔도 해결되지 않으며 receive-side last progress가 falsifier다.
+경로 격리 카나리 시험은 문제의 동료 연결선을 예비 우회 경로로 돌렸을 때 전진이 되살아나는지 확인한다. 다만 경로를 바꾸면 위상과 대역폭이 함께 달라지므로 원래 연결선 정보와 동일한 데이터 크기를 유지한 채 비교해야 한다. 만약 맞은편 프로세스가 아예 수신 버퍼를 열어 두지(receive post) 않은 상태라면 송신 측 네트워크 카드를 아무리 바꿔 봐야 해결되지 않으며, 수신 측의 마지막 전진 기록이 이 가설을 깨는 반증 근거가 된다.
 
-### 71.4.3 path 격리와 soak 종료 조건을 둔다
+### 71.4.3 문제 경로 격리와 지속 부하 종결 조건을 둔다
 
-완화는 faulty path 격리, endpoint 재연결, receiver progress 복구 가운데 first incomplete edge owner에 맞춘다. 모든
-traffic을 한 path로 몰아 hang을 피하면 redundancy와 bandwidth가 줄어든다. Alternate path에서 같은 payload/segment와
-sequence가 완료되는지, original path를 다시 넣었을 때 재현되는지를 제한된 canary로 본다.
+완화 조치는 고장 난 물리 경로 격리, 종단점 재연결, 수신 측 진행 복구 가운데 처음으로 끊어진 경계의 실제 책임 지점에 맞춘다. 멈춤을 피하겠다고 모든 트래픽을 단일 경로로 몰아 버리면 이중화 여유와 대역폭이 함께 줄어드는 대가를 치른다. 우회 경로에서 똑같은 데이터 조각과 순번이 끝까지 완료되는지, 그리고 원래 경로를 다시 끼워 넣었을 때 멈춤이 재현되는지를 제한된 카나리 시험으로 확인한다.
 
-Abort 뒤 channel work, proxy op, transport request와 registered buffer reference가 0 또는 terminal이어야 한다. Sender만
-완료 처리하고 receiver late write가 남으면 buffer reuse를 허용하지 않는다. Soak은 one-edge fault injection, bidirectional
-traffic, payload bands와 concurrent collectives를 포함하고 no-progress threshold 이전에도 edge step이 계속 증가하는지
-본다. Throughput이 회복돼도 retry/physical bytes가 지속 증가하면 닫지 않는다.
+작업을 중단한 뒤에는 채널 작업, 중개 연산, 전송 요청, 등록된 메모리 버퍼 참조 횟수가 모두 `0`이거나 완전 종료(terminal) 상태여야 한다. 송신 측만 끝났다고 치부하고 수신 측에 뒤늦은 메모리 쓰기 가능성이 남아 있는 채로 버퍼 재사용을 허가해서는 안 된다. 지속 부하 시험(soak)에는 단일 연결선 장애 주입, 양방향 트래픽, 다양한 크기 구간, 동시 다발 집합 통신을 섞어 넣고, 시간 초과 한계에 닿기 전에도 연결선 단계 번호가 막힘없이 올라가는지 본다. 처리량이 회복됐더라도 재전송과 물리 전송 바이트가 계속 치솟고 있다면 사건을 닫지 않는다.
 
 ```mermaid
 flowchart LR
@@ -203,125 +140,71 @@ flowchart LR
     PR --> ACK[edge completion/ack]
 ```
 
-## 71.5 사건 3 — CUDA stream dependency가 닫히지 않는다
+## 71.5 사건 3 — CUDA 스트림 의존성 고리가 닫히지 않는다
 
-### 71.5.1 collective 앞 producer event를 찾는다
+### 71.5.1 집합 통신 앞단의 생산자 이벤트를 찾는다
 
-Sequence 940이 ranks 모두 host submit됐지만 rank 2만 device start가 없다. Rank2 communication stream C는 producer
-stream P의 event E17을 기다리고, E17 record가 conditional branch에서 생략됐다. Last-progress는 host plan enqueue이며
-first incomplete edge는 `P record E17→C wait satisfied`다. Network와 proxy는 아직 work를 받지 않았으므로 NIC counter는
-원인이 아니다.
+940번 순번을 모든 랭크가 호스트에서 접수했지만 2번 랭크만 GPU 장치 작업 시작(`device start`)이 없다고 해 보자. 2번 랭크의 통신 스트림 `C`는 앞단 계산을 맡은 생산자 스트림 `P`의 완료 이벤트 `E17`을 기다리고 있는데, 정작 조건문 분기 하나에서 `E17`을 기록(`record`)하는 줄이 빠져 버렸다. 이때 마지막 전진 지점은 호스트 실행 계획 대기열 등록이고, 처음으로 끊어진 경계는 `생산자 스트림 P의 E17 기록 → 통신 스트림 C의 대기 해제` 구간이다. 네트워크 카드와 중개 스레드는 아직 일감조차 건네받지 못했으므로 네트워크 오류 수치는 이 사고와 아무 상관이 없다.
 
-Matrix는 rank, producer stream, event generation, record timestamp, wait enqueue, wait satisfied, collective start와
-completion을 둔다. `wait enqueue됨`은 dependency 완료가 아니다. Event handle이 존재해도 old graph replay generation의
-record를 참조하면 current input 준비를 증명하지 않는다.
+이 사건의 대조표에는 랭크, 생산자 스트림, 이벤트 세대 번호, 기록 시각, 대기 명령 등록, 대기 조건 충족, 집합 통신 시작 및 완료를 적는다. '대기 명령이 스트림에 등록됨'은 '의존성이 해결됨'과 전혀 다르다. 이벤트 핸들 객체가 메모리에 살아 있더라도 예전 CUDA 그래프 재생 세대에서 찍어 둔 낡은 기록을 가리키고 있다면 현재 입력 텐서가 준비됐다는 증거가 되지 못한다.
 
-Producer가 실제로 끝나지 않은 경우와 record만 빠진 경우를 나눈다. Producer kernel completion도 없으면 upstream
-compute/memory investigation으로, producer complete인데 record/wait edge만 없으면 orchestration owner로 간다. 강제
-device synchronize로 회복하는 현상은 ordering hypothesis를 지지하지만 모든 concurrency를 제거한 효과도 기록한다.
+앞단 생산자 커널 자체가 아직 끝나지 않은 경우와, 생산자 커널은 끝났는데 이벤트 기록만 빠진 경우도 갈라야 한다. 생산자 커널 완료조차 없다면 위쪽의 연산·메모리 병목 조사로 올라가고, 생산자는 끝났는데 기록·대기 연결 고리만 비어 있다면 스트림 조율(orchestration) 코드 책임자에게 넘긴다. 장치 전체 강제 동기화를 넣었을 때 멈춤이 풀리는 현상은 순서 고리 누락 가설을 뒷받침하지만, 모든 병렬 겹침 실행을 없앤 부작용도 함께 기록해 둔다.
 
-Producer matrix는 work identity도 가진다. Rank2 tensor generation G17 producer complete 11.8ms인데 event가 G16을
-record했다면 wait가 풀려도 wrong-input 위험이다. No-start hang과 premature-start wrong answer는 같은 generation bug의
-다른 결과다. Event handle보다 recorded work generation을 검증한다.
+생산자 대조표에는 작업의 세대 신분도 적는다. 2번 랭크에서 `G17` 세대 텐서를 만든 생산자가 `11.8 ms`에 끝났는데 이벤트가 이전 세대인 `G16`을 기록하고 있었다면, 대기가 즉시 풀리더라도 덜 익은 잘못된 입력을 읽어 가는 위험이 생긴다. 아예 출발하지 못하는 멈춤 사고와 너무 일찍 출발해 오답을 내는 사고는 똑같은 세대 번호 버그의 동전 양면이다. 따라서 단순 이벤트 객체 주소가 아니라 기록된 작업 세대 번호를 검증해야 한다.
 
-Collective local complete 뒤 completion event가 없어서 consumer가 기다리는 경우도 있다. Rank sequence와 proxy가 정상이라면
-first edge는 complete-event→consumer다. Healthy communicator를 abort하지 않는다. Event query timestamp는 host polling이므로
-작은 gaps의 exact device order로 과해석하지 않는다.
+반대로 집합 통신이 자기 쪽 완료까지 잘 끝났는데 완료 이벤트 기록이 빠져서 뒤쪽 소비자 스트림이 끝없이 기다리는 경우도 있다. 랭크 순번과 중개 스레드가 모두 멀쩡하다면 첫 미완료 경계는 `통신 완료 이벤트 → 소비자 스트림`이다. 이때는 멀쩡한 통신 그룹을 부수지 않는다. 또한 호스트에서 이벤트 상태를 조회한 시각은 폴링 주기가 끼어 있으므로 아주 작은 시간 차이를 실제 GPU 내부의 정밀한 순서로 과대 해석하지 않는다.
 
-### 71.5.2 default·communication·capture stream을 구분한다
+### 71.5.2 기본 스트림·통신 스트림·그래프 갈무리 스트림을 구분한다
 
-Default stream semantics를 모든 build/runtime에 보편 규칙처럼 추정하지 않는다. Actual stream handles, per-thread/default
-mode, event flags와 capture state를 packet에 둔다. CUDA graph capture에서 record/wait가 capture됐는지, replay마다
-입력 generation과 동일 edge인지 source/capture artifact로 확인한다.
+CUDA 기본 스트림(default stream)의 암묵적 동기화 동작이 모든 빌드 옵션과 실행 환경에서 똑같이 작동할 것이라 어림짐작하지 않는다. 실제 스트림 핸들 값, 스레드별 스트림 모드 여부, 이벤트 플래그, 그래프 갈무리 상태를 사건 기록 묶음에 담는다. CUDA 그래프 갈무리 구간에서는 이벤트 기록과 대기가 그래프 안에 제대로 포획됐는지, 재생할 때마다 입력 세대와 똑같은 의존성 고리가 유지되는지 코드와 갈무리 산출물로 확인한다.
 
-수치 예에서 ranks 0,1,3~7은 E17 satisfied 12.0ms, collective start 12.1ms, local complete 13.0ms다. Rank2는 wait
-enqueue 11.9ms 뒤 satisfied/start가 없다. Watchdog는 rank6에서 60s 뒤 울렸어도 divergence는 rank2 event다. 다른 ranks의
-proxy가 기다리는 것은 downstream 결과다.
+구체적인 수치 예를 보자. 0, 1, 3–7번 랭크는 `12.0 ms`에 `E17` 대기 충족, `12.1 ms`에 집합 통신 시작, `13.0 ms`에 자기 쪽 완료를 찍었다. 반면 2번 랭크는 `11.9 ms`에 대기 명령만 등록한 뒤 대기 충족도 통신 시작도 없다. 60초 뒤에 감시 타이머가 6번 랭크에서 먼저 울렸더라도 최초로 갈라진 지점은 2번 랭크의 이벤트다. 다른 일곱 랭크의 중개 스레드가 멈춰 서서 기다리는 것은 그 아래쪽에서 벌어진 파생 결과일 뿐이다.
 
-Competing hypotheses는 missing record, wrong stream, event reuse/generation, producer stall이다. Explicit fresh event canary,
-capture bypass, same producer with a known marker를 한 축씩 바꾼다. Marker가 complete인데 wait가 안 풀리면 producer stall은
-약해진다. Capture bypass만 회복하면 capture topology를 더 읽는다.
+맞붙는 경쟁 가설은 이벤트 기록 누락, 엉뚱한 스트림 지정, 이벤트 재사용·세대 착오, 생산자 커널 정체 네 가지다. 매번 새 이벤트를 만드는 명시적 카나리, 그래프 갈무리 우회, 완료 표식을 남기는 동일 생산자 시험을 한 축씩만 바꿔 가며 검증한다. 생산자 완료 표식이 찍혔는데도 대기가 안 풀리면 생산자 정체 가설은 기각된다. 그래프 갈무리를 우회했을 때만 살아난다면 그래프 내부 연결 위상을 더 깊게 읽는다.
 
-Graph matrix는 capture generation, replay ordinal, input buffer generation, producer event node, NCCL/consumer nodes를 둔다.
-Replay 1~99 정상, 100에서 pool generation만 바뀌었다면 stale ownership을 본다. Wrong-stream negative fixture는 hang 대신
-unprepared input을 읽을 수 있어 output sentinel correctness를 latency보다 먼저 검사한다.
+그래프 대조표에는 갈무리 세대, 재생 회차, 입력 버퍼 세대, 생산자 이벤트 노드, NCCL 및 소비자 노드를 적는다. 1–99회 재생까지 멀쩡하다가 100회째에 메모리 풀 세대만 바뀐 직후 멈췄다면 낡은 주소 소유권을 의심한다. 스트림을 잘못 지정한 역방향 시험은 멈추는 대신 준비되지 않은 쓰레기 입력값을 읽을 수 있으므로, 지연 시간보다 출력 감시값(sentinel)의 정답 여부부터 먼저 검사한다.
 
-Cancellation에서는 dummy event로 collective sequence만 맞추지 않는다. Invalid tensor를 reduce할 수 있다. All ranks가
-collective skip/abort를 coordinated하게 결정해야 한다. Global synchronize fix의 token-throughput loss를 측정하고 minimal
-record/wait edge로 correctness와 overlap을 회복한다.
+요청이 취소됐을 때도 집합 통신 순번 숫자만 억지로 맞추겠다고 가짜 이벤트(dummy event)를 쏘아 올려서는 안 된다. 초기화되지 않은 엉뚱한 텐서가 전체 합산에 섞여 들어갈 수 있기 때문이다. 반드시 모든 랭크가 통신 건너뛰기나 작업 중단을 발맞춰 결정해야 한다. 또한 전역 강제 동기화로 땜질했을 때 초당 토큰 처리량이 얼마나 깎이는지 재어 두고, 꼭 필요한 최소한의 기록·대기 고리만 이어 정합성과 연산 겹침(overlap)을 함께 되살린다.
 
-### 71.5.3 timeout을 늘리지 않고 missing edge를 회귀한다
+### 71.5.3 타이머 시간을 늘리지 않고 빠진 연결 고리를 회귀 시험한다
 
-Watchdog 60→300s 변경은 missing event를 만들지 않을 뿐 아니라 더 오래 buffer와 communicator를 점유한다. 수정은
-producer mutation과 event record를 same control path에 두거나 branch별 equivalent dependency를 보장해야 한다. Consumer
-launch 전 event generation validation을 fail-fast할 수도 있다.
+감시 타이머 한계를 60초에서 300초로 늘려 봐야 빠진 이벤트가 저절로 생겨나지 않을뿐더러, 고장 난 채로 메모리 버퍼와 통신 그룹을 5분 동안이나 붙잡고 늘어지게 만든다. 올바른 수정은 생산자의 텐서 갱신과 이벤트 기록을 같은 제어 경로 안에 묶거나, 어느 조건 분기로 빠지든 동등한 의존성 고리를 보장하는 것이다. 소비자 커널을 띄우기 직전에 이벤트 세대 번호가 맞는지 검사해 즉시 안전 실패하도록 방어선을 둘 수도 있다.
 
-Regression은 normal, empty batch, cancelled producer, graph capture/replay, eager fallback과 stream reuse를 포함한다.
-모든 ranks에서 record→wait satisfied→collective start ordering이 있고, cancellation은 consumer work를 enqueue하지 않거나
-terminal abort로 전파해야 한다. Old event completion이 new request를 release하지 않는 no-cross-generation gate를 둔다.
+회귀 시험 묶음에는 정상 배치, 빈 배치, 중간 취소된 생산자, 그래프 갈무리·재생, 즉시 실행(eager) 폴백, 스트림 재사용 시나리오를 모두 넣는다. 모든 랭크에서 `기록 → 대기 충족 → 집합 통신 시작` 순서가 지켜져야 하고, 취소 시에는 소비자 작업을 대기열에 올리지 않거나 완전 종료 중단으로 전파해야 한다. 옛 세대 이벤트 완료 신호가 새 요청의 빗장을 풀어 버리지 못하도록 세대 교차 차단문(no-cross-generation gate)도 세운다.
 
-Owner는 producer subsystem과 stream orchestration, timeout reporter는 watchdog이다. Cleanup은 pending events, graph
-executables와 collective plans의 disposition을 확인한다. Soak 동안 hang이 없다는 것뿐 아니라 expected overlap과 latency가
-회복돼 과도한 synchronization collateral이 없는지 본다.
+이 사건의 수정 책임자는 앞단 생산자 하위 시스템과 스트림 조율 코드이며, 시간 초과 신고자는 감시 타이머다. 뒷정리 단계에서는 미결 이벤트, 그래프 실행 객체, 집합 통신 실행 계획이 모두 안전하게 처분됐는지 확인한다. 지속 부하 시험 동안 멈춤이 없는 것은 물론이고, 원래 기대했던 연산 겹침과 낮은 지연 시간이 회복되어 과도한 동기화 부작용이 남지 않았는지까지 확인한다.
 
-## 71.6 사건 4 — P/D bootstrap room과 allocation에서 기다린다
+## 71.6 사건 4 — 프리필·디코드 초기 연결 방(bootstrap room)과 원격 할당에서 멈춘다
 
-### 71.6.1 connection 실패와 remote capacity wait를 나눈다
+### 71.6.1 네트워크 연결 실패와 원격 용량 대기를 가른다
 
-P/D request K71이 bootstrap room을 얻기까지 4.0s 기다렸다고 하자. DNS/connect/handshake가 실패한 것인지 remote room
-capacity credit가 0이어서 대기한 것인지 같은 `bootstrap timeout`으로 묶지 않는다. Connection state, endpoint generation,
-room request/offer, remote allocation start/end와 retry reason을 단계별로 둔다.
+프리필·디코드 분리 요청 `K71`이 초기 연결 방(bootstrap room)을 배정받기까지 `4.0초`를 기다리다 시간 초과가 났다고 하자. 이름 풀이(DNS)나 소켓 연결·악수(handshake) 자체가 실패한 것인지, 아니면 연결은 순식간에 됐는데 상대편 디코드 서버의 방 용량 여유권(credit)이 바닥나 줄을 서다 끝난 것인지를 똑같은 `초기 연결 시간 초과(bootstrap timeout)` 한 줄로 묶어서는 안 된다. 연결 상태, 종단점 세대, 방 요청과 제안(offer), 원격 메모리 할당 시작·종료, 재시도 사유를 단계별로 쪼개어 적는다.
 
-Connection은 20ms에 established됐지만 room offer가 4,020ms라면 network reachability는 정상이고 capacity/allocator가
-first incomplete edge다. Connect SYN/handshake 자체가 완료되지 않으면 remote free blocks graph로 설명하지 않는다.
-Room ID나 address가 왔다고 allocation과 registration이 usable하다는 뜻도 아니다.
+연결이 `20 ms` 만에 성립됐는데 방 제안이 `4,020 ms`에 도착했다면 네트워크 도달성에는 아무 문제가 없고 원격 용량이나 할당기가 첫 미완료 경계다. 반대로 연결 시작 패킷(`SYN`)과 초기 악수 자체가 끝나지 않았다면 원격 서버의 빈 메모리 블록 그래프를 아무리 들여다봐야 원인을 설명할 수 없다. 또한 방 번호나 메모리 주소가 넘어왔다고 해서 실제 할당과 등록이 곧바로 쓸 수 있는 상태라고 넘겨짚지도 않는다.
 
-SGLang 고정 [`ReqTimeStats` P/D fields](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/observability/req_time_stats.py#L596-L623)와
-[bootstrap/transfer duration](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/observability/req_time_stats.py#L1010-L1040)을
-phase evidence로 쓰되 metric duration만으로 internal connection/allocation state를 만들어내지 않는다. Missing subspan은
-explicit observation-required로 둔다.
+SGLang의 고정된 [`ReqTimeStats` 프리필·디코드 분리 필드](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/observability/req_time_stats.py#L687-L715)와 [초기 연결·전송 소요 시간 계산](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/observability/req_time_stats.py#L1111-L1141) 코드는 구간별 소요 시간을 재는 좋은 단서지만, 집계된 소요 시간 숫자 하나만 보고 내부의 연결 상태나 할당기 상태를 지어내지는 않는다. 코드가 직접 드러내지 않는 세부 구간은 '추가 관측 필요'로 명확히 비워 둔다.
 
-Bootstrap edge matrix는 requester connect issued/established, room request sent/peer observed, allocation queued/started/completed와
-descriptor publish를 양쪽에서 맞춘다. K71-A는 connect 20ms, room request observed 25ms, allocation queued 30ms, start
-3,900ms, complete 4,000ms다. K71-B는 connect retries만 있고 established가 없다. 둘 다 4s timeout이지만 A는 remote
-allocator, B는 connection owner다.
+초기 연결 대조표는 요청자의 연결 시도·성립, 방 요청 송신·상대편 수신, 원격 할당 대기열 진입·시작·완료, 전송 기술자 발행(descriptor publish)을 양쪽 서버 기록으로 맞춘다. 예를 들어 `K71-A`는 연결 성립 `20 ms`, 방 요청 수신 `25 ms`, 할당 대기열 진입 `30 ms`, 할당 시작 `3,900 ms`, 할당 완료 `4,000 ms`다. 반면 `K71-B`는 연결 재시도만 거듭하다 연결 성립 기록이 없다. 겉으로는 둘 다 `4초` 시간 초과지만, `A`는 원격 할당기 책임이고 `B`는 네트워크 연결 책임이다.
 
-Remote free bytes만으로 capacity를 확정하지 않는다. Free 16GiB인데 8GiB request가 기다리면 contiguous/layout-compatible
-blocks, reservations, credits와 fairness를 본다. Small 1GiB requests가 계속 large 8GiB 앞에 배정되며 oldest가 20s로
-자라면 total capacity보다 allocation starvation일 수 있다.
+원격 서버의 총 빈 메모리 바이트 숫자만 보고 용량이 넉넉하다고 단정해서도 안 된다. 빈 공간이 `16 GiB`나 남아 있는데 `8 GiB` 요청이 기다리고 있다면 연속된 블록이나 배치 호환 블록 부족, 예약석 점유, 여유권 한도, 배정 공정성을 살펴야 한다. 자잘한 `1 GiB` 요청들이 계속 새치기하듯 먼저 배정되면서 가장 오래 기다린 `8 GiB` 요청의 대기 나이가 `20초`까지 불어났다면, 총용량 부족이 아니라 큰 요청 굶주림(starvation) 현상이다.
 
-### 71.6.2 descriptor generation과 allocation owner를 고정한다
+### 71.6.2 전송 기술자 세대와 할당 소유자를 고정한다
 
-Room/descriptor는 P endpoint P7, D endpoint D12, allocator generation A4와 request generation R9를 묶는다. 주소와 byte
-length가 같아도 D restart 뒤 A5가 됐다면 A4 descriptor는 stale다. Allocation success는 publish/transfer/commit을
-자동 증명하지 않는다.
+초기 연결 방과 전송 기술자(descriptor)는 프리필 종단점 `P7`, 디코드 종단점 `D12`, 할당기 세대 `A4`, 요청 세대 `R9`를 한 묶음으로 맺어 준다. 메모리 주소와 바이트 길이가 우연히 똑같더라도 디코드 서버가 재시작해 할당기 세대가 `A5`로 넘어갔다면 옛 `A4` 기술자는 폐기 대상(stale)이다. 또한 원격 할당이 성공했다고 해서 데이터 발행, 전송, 최종 반입 확정까지 저절로 보증되지는 않는다.
 
-Capacity wait hypothesis는 remote free/contiguous blocks, queued allocation bytes와 release progress가 room offer 전에
-악화될 것을 예측한다. Connection hypothesis는 endpoint handshake/retry가 먼저 실패한다. Descriptor mismatch는 offer와
-allocation이 빠르지만 transfer/import validation에서 generation reject를 낸다. P/D bypass, preallocated room, fresh
-endpoint canaries로 각각 반증한다.
+용량 대기 가설이 맞다면 방 제안이 나오기 직전에 원격 서버의 빈 블록이나 호환 블록이 줄고 할당 대기 바이트가 쌓이며 반납 속도가 느려지는 현상이 함께 보여야 한다. 연결 실패 가설이 맞다면 종단점 악수와 재시도가 가장 먼저 무너진다. 기술자 세대 불일치 가설이라면 방 제안과 할당은 빠르게 끝나지만 전송이나 반입 검증 단계에서 세대 번호 거부(generation reject)가 뜬다. 프리필·디코드 분리 우회, 미리 할당해 둔 방 사용, 새 종단점 연결 카나리 시험으로 세 가설을 하나씩 반증한다.
 
-수치 ledger는 requested 8GiB, offered 8GiB, registered 8GiB, submitted/completed physical bytes와 accepted imported bytes를
-둔다. Bytes가 모두 8GiB여도 wrong layer/rank layout이면 usable commit은 0이다. Capacity 숫자와 semantic layout을 별로
-검증한다.
+수치 원장에는 요청한 크기 `8 GiB`, 제안받은 크기 `8 GiB`, 등록된 크기 `8 GiB`, 실제 전송 제출·완료된 물리 바이트, 그리고 검증을 통과해 반입 승인된 바이트를 나란히 적는다. 모든 바이트 숫자가 `8 GiB`로 딱 맞아떨어져도 층(layer)이나 텐서 병렬 랭크 배치가 어긋나 있으면 실제로 쓸 수 있는 확정 바이트는 `0`이다. 용량 크기와 의미상 메모리 배치는 따로 검증해야 한다.
 
-Preallocated canary가 회복하면 allocation wait가 필요 조건일 수 있지만 stale validation을 우회했는지 본다. Fresh endpoint는
-connection/path도 함께 바꾸므로 generation만 단독 확정하지 않는다. P/D bypass는 bootstrap·transfer·import 전체를 제거해
-boundary 필요성만 보여 준다.
+미리 할당해 둔 방을 쓰는 카나리에서 멈춤이 사라진다면 할당 대기가 사고의 필요조건일 수는 있지만, 그 과정에서 세대 검증까지 건너뛰어 버린 것은 아닌지 확인해야 한다. 새 종단점으로 갈아타는 시험 역시 연결과 물리 경로를 한꺼번에 바꾸므로 세대 불일치만 단독 원인으로 확정하지 않는다. 분리 서빙 자체를 끄는 우회 시험은 초기 연결·전송·반입 경계를 통째로 없애 버리므로 그 경계 어딘가에 문제가 있다는 사실만 알려 줄 뿐이다.
 
-### 71.6.3 timeout·release·retry residue를 보존한다
+### 71.6.3 시간 초과·반납·재시도 뒤의 찌꺼기 방을 보존식으로 닫는다
 
-Bootstrap timeout owner는 requester policy이고 remote allocation의 semantic cancel owner와 다를 수 있다. Requester가
-3s에 떠났는데 4s에 room이 배정되면 late offer를 release해야 한다. Retry R10이 같은 logical request로 새 allocation을
-받을 때 R9 late callback가 R10 descriptor를 덮지 못하게 generation guard를 둔다.
+초기 연결 시간 초과를 선언하는 주체는 요청자 쪽 정책이지만, 원격 메모리를 실제로 취소하고 비워 주는 의미상 취소 책임자는 원격 할당기여서 서로 주체가 다를 수 있다. 요청자가 `3초` 만에 지쳐 포기하고 떠났는데 원격 할당기가 `4초`째에 뒤늦게 방을 배정했다면, 이 늦게 도착한 제안(late offer)을 반드시 즉시 반납(release)해야 한다. 뒤이어 재시도 요청 `R10`이 같은 논리 요청을 위해 새 할당을 받을 때, 앞서 포기한 `R9`의 뒤늦은 콜백이 `R10`의 새 기술자를 덮어쓰지 못하도록 세대 번호 방어막을 세운다.
 
-Conservation은 `requested rooms = waiting + allocated + imported + released + terminal_failed`로 검사한다. Retry마다
-allocated/released가 누락되면 remote capacity가 줄어 다음 요청 tail을 만든다. Timeout을 늘려 성공하면 leak가 늦게
-보일 뿐이다.
+방 개수 보존식은 `요청한 방 총수 = 대기 중 + 할당됨 + 반입 완료 + 반납 완료 + 최종 실패 종료`로 검산한다. 재시도가 일어날 때마다 할당과 반납 정산이 한두 건씩 새어 나가면 원격 서버의 가용 용량이 야금야금 줄어들어 결국 다음 요청들의 꼬리 지연을 폭발시킨다. 시간 초과 한계만 늘려서 당장 성공률을 높여 놓으면 이 메모리 누수가 더 늦게 발견될 뿐이다.
 
-Regression은 capacity full/release, connect failure, late offer, requester cancellation과 endpoint restart를 포함한다.
-No orphan room, no late writer, waiters bounded terminal, normal allocation latency와 throughput을 soak에서 확인한다. Room
-quota를 늘린 완화는 KV/cache capacity collateral을 기록한다.
+회귀 시험에는 용량 만석 후 반납, 연결 실패, 뒤늦은 방 제안, 요청자 중도 취소, 종단점 재시작을 모두 넣는다. 주인 잃은 고아 방(orphan room) 0건, 지연 기록자 0건, 대기자들의 유한 시간 내 종료, 정상 할당 지연 시간과 처리량을 지속 부하 시험에서 확인한다. 방 한도(quota)를 늘려 완화했다면 그만큼 일반 KV 캐시 용량이 줄어든 반대급부도 정직하게 기록한다.
 
 ```mermaid
 flowchart LR
@@ -332,176 +215,105 @@ flowchart LR
     I --> Q[decode admission]
 ```
 
-## 71.7 사건 5 — KV transfer는 끝났지만 decode admission이 없다
+## 71.7 사건 5 — KV 전송은 끝났지만 디코드 입장 허가가 나지 않는다
 
-Late room offer는 requester stale-reject와 allocator release가 모두 보여야 한다. Callback drop만 하면 allocated room이
-남는다. Timeout 2.9s offer와 3.1s late offer race에서 exactly one of imported/terminal-released가 성립해야 한다. Release
-ack 유실은 same generation idempotent retry로 정리하며 다른 owner allocation을 free하지 않는다.
+사건 4의 끝자락에서 본 뒤늦은 방 제안 경합도 여기서 함께 맞물린다. 요청자의 낡은 제안 거부와 원격 할당기의 방 반납이 양쪽 기록에 모두 남아야 한다. 콜백만 조용히 버리면 원격 서버에는 주인 없는 할당 방이 남는다. 시간 초과 직전인 `2.9초` 제안과 직후인 `3.1초` 제안이 아슬아슬하게 엇갈리는 경합에서도 '반입 확정' 또는 '최종 반납 종료' 둘 중 정확히 하나만 성립해야 하며, 반납 확인 응답이 유실되더라도 같은 세대 안에서만 멱등적(idempotent, 여러 번 실행해도 결과가 같은 성질)으로 재시도해 남의 할당을 잘못 해제하지 않아야 한다.
 
-### 71.7.1 bytes 완료와 usable KV commit을 분리한다
+### 71.7.1 바이트 전송 완료와 사용 가능한 KV 확정을 분리한다
 
-P가 8GiB 전송 complete를 보고했지만 D request는 import waiting에 남았다. Transport local completion은 source buffer를
-재사용할 수 있다는 의미조차 backend contract에 따라 다르며 receiver layout validation과 scheduler admission을 증명하지
-않는다. D71 다섯 경계에서 transfer-complete와 protocol-commit 사이를 펼친다.
+프리필 서버 `P`가 `8 GiB` 전송 완료를 보고했는데도 디코드 서버 `D`의 요청은 여전히 '반입 대기(import waiting)' 줄에 갇혀 있다고 하자. 전송 계층의 자기 쪽 완료는 백엔드 규약에 따라 송신 버퍼를 이제 비워도 좋다는 뜻조차 되지 못할 때가 많으며, 수신 측 메모리 배치 검증과 디코드 스케줄러 입장 허가를 증명하지는 더더욱 못한다. `D71`의 다섯 완료 경계 가운데 '전송 완료'와 '양쪽 규약 확정' 사이를 현미경으로 펼쳐 볼 차례다.
 
-vLLM 고정 [KV connector metric handoff](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/v1/metrics/loggers.py#L1140-L1149)와
-[`PrefillStats` token conservation](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/v1/metrics/stats.py#L300-L342)은
-관측/accounting 경계다. Metric update 하나로 peer import 완료를 주장하지 않는다. Computed/local/external tokens의 합과
-request accepted tokens가 맞는지 별 artifact에서 확인한다.
+vLLM의 고정된 [KV 커넥터 지표 전달 경계](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/v1/metrics/loggers.py#L1209-L1218)와 [`PrefillStats` 토큰 보존 집계](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/v1/metrics/stats.py#L455-L501)는 관측과 회계 정산을 위한 경계다. 지표 숫자가 갱신됐다는 사실 하나로 상대편 서버의 반입이 끝났다고 주장하지 않는다. 직접 계산한 토큰, 로컬 캐시 토큰, 외부에서 받아온 토큰의 합이 실제 요청이 승인받은 토큰 수와 딱 맞는지 별도 산출물에서 검산한다.
 
-SGLang [transfer speed·latency metrics](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/observability/metrics_collector.py#L484-L522)도
-transfer observation이지 decode-usable commit이 아니다. Source calculation endpoints와 request phase timestamps를 연결한다.
+SGLang의 고정된 [전송 속도·지연 시간 지표 수집기](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/observability/metrics_collector.py#L707-L735) 역시 전송 과정에 대한 관측치일 뿐 디코드가 곧바로 읽을 수 있는 확정 신호가 아니다. 지표 계산이 참조하는 시작·끝 지점과 요청 단계별 시각 기록을 직접 이어 보아야 한다.
 
-Completion semantics는 backend call/source로 확인한다. Sender future done, device/network completion, receiver callback와
-application ack를 별 columns로 둔다. K71-C는 local complete 120ms, peer callback 125ms, import start 130ms, layout complete
-180ms, wake 185ms, decode 220ms다. K71-D는 180ms 뒤 wake가 없다. Same transfer metric으로 구별할 수 없다.
+완료의 정확한 의미는 사용 중인 전송 백엔드 코드를 열어 확인한다. 송신 비동기 객체(future) 완료, 장치·네트워크 완료, 수신 측 콜백 호출, 애플리케이션 확인 응답을 서로 다른 열로 둔다. 예를 들어 `K71-C`는 송신 쪽 완료 `120 ms`, 수신 콜백 `125 ms`, 반입 시작 `130 ms`, 배치 정리 완료 `180 ms`, 스케줄러 깨우기(wake) `185 ms`, 디코드 시작 `220 ms`로 매끄럽게 이어졌다. 반면 `K71-D`는 `180 ms`에 배치 정리가 끝난 뒤 스케줄러 깨우기 신호가 감감무소식이다. 겉으로 찍히는 전송 속도 지표만 보고서는 `C`와 `D`를 절대 구별할 수 없다.
 
-### 71.7.2 import layout·generation·request owner를 검증한다
+### 71.7.2 반입 배치·세대·요청 소유자를 검증한다
 
-Import는 model revision, KV dtype, layer/head/rank slices, block table destination과 allocation generation을 검증해야 한다.
-Bytes count가 맞아도 TP rank mapping이 old topology면 reject하거나 잘못된 cache가 된다. D12/A5/request R10에 P7/A4
-descriptor를 적용하지 않는다.
+데이터 반입 단계는 모델 리비전, KV 자료형, 층·어텐션 헤드·텐서 병렬 랭크 조각(slice), 블록 테이블 목적지, 할당 세대 번호를 꼼꼼히 대조해야 한다. 총 바이트 수가 딱 맞아도 텐서 병렬 랭크 대응 규칙이 재시작 전의 낡은 위상 기준이면 즉시 거부해야 하며, 그냥 통과시키면 엉뚱한 캐시를 읽어 오답을 낸다. 디코드 종단점 `D12`·할당 세대 `A5`·요청 `R10` 자리에 옛 `P7`·`A4` 기술자를 끼워 넣지 못하게 막는다.
 
-Matrix는 transfer complete 120ms, receiver observed 125ms, import validation 130ms, copy/layout complete 180ms, scheduler
-wake 없음으로 둔다. First incomplete edge는 import owner→scheduler wake다. Validation 자체가 5s 걸리면 import owner,
-generation reject가 즉시 terminal이면 upstream stale descriptor owner다.
+대조표에 전송 완료 `120 ms`, 수신 관측 `125 ms`, 반입 검증 `130 ms`, 복사·배치 완료 `180 ms`, 스케줄러 깨우기 없음이라고 적혔다면 첫 미완료 경계는 `반입 책임자 → 스케줄러 깨우기` 구간이다. 만약 검증 단계 자체에서 `5초`를 끌었다면 반입 검증기가 병목이고, 세대 번호 불일치로 즉시 실패 종료됐다면 위쪽에서 낡은 기술자를 내려보낸 쪽이 원인이다.
 
-Competing hypotheses는 incomplete bytes, layout mismatch, generation reject, block allocation unavailable, lost scheduler wake다.
-Checksum만으로 layout ownership을 증명하지 않는다. Same descriptor를 isolated validator에 통과시키고 fresh allocation에서
-재현하며 wake callback count를 conservation에 넣는다.
+맞붙는 경쟁 가설은 바이트 일부 누락, 메모리 배치 불일치, 세대 번호 거부, 목적지 블록 할당 불가, 스케줄러 깨우기 신호 유실 다섯 가지다. 단순 체크섬(checksum) 일치만으로는 배치와 소유권 정합성을 증명할 수 없다. 같은 기술자를 격리된 검증기에 통과시켜 보고, 새 할당 환경에서 재현하며, 깨우기 콜백 호출 횟수가 요청 수와 보존식을 이루는지 확인한다.
 
-Rank layout matrix는 source/destination TP rank, layers, KV-head slice, block IDs와 byte offsets를 가진다. Total 8GiB가 맞아도
-rank2 slice가 rank3 destination이면 unusable이다. Per-slice coverage/non-overlap과 generation 뒤 bytes를 본다. OOM과 stale
-generation은 retryability가 달라 generic transfer retry로 physical bytes를 늘리지 않는다.
+랭크 배치 대조표에는 출발지·목적지 텐서 병렬 랭크, 층 범위, KV 헤드 조각, 블록 ID, 바이트 오프셋을 적는다. 총합 `8 GiB`가 맞아도 2번 랭크 조각이 3번 랭크 자리로 들어갔다면 쓸 수 없는 데이터다. 조각별 빠짐없는 범위와 겹침 없음, 세대 번호 검증 통과 바이트를 확인한다. 메모리 부족과 낡은 세대 번호는 재시도 가능 여부가 전혀 다르므로, 무작정 전송 재시도만 반복해 네트워크 물리 바이트만 부풀리지 않는다.
 
-### 71.7.3 scheduler wake와 terminal conservation을 닫는다
+### 71.7.3 스케줄러 깨우기와 최종 상태 보존식을 닫는다
 
-`published = transfer_inflight + receiver_observed + importing + runnable + terminal_failed + cancelled_released`가 request
-generation별로 맞아야 한다. Import complete request가 runnable/terminal 어디에도 없으면 lost handoff다. Runnable인데
-selected되지 않으면 decode scheduler capacity/fairness로 boundary가 이동한다.
+요청 세대별로 `발행된 요청 총수 = 전송 중 + 수신 확인됨 + 반입 처리 중 + 실행 가능 대기열(runnable) + 최종 실패 + 취소 및 반납 완료` 보존식이 빈틈없이 맞아야 한다. 반입까지 끝난 요청이 실행 가능 대기열에도 없고 최종 종료 목록에도 없다면 중간 인계 신호가 증발한(lost handoff) 것이다. 반대로 실행 가능 대기열에는 무사히 들어갔는데 한참 동안 선택되지 못한다면, 문제의 경계는 반입기가 아니라 디코드 스케줄러의 용량이나 공정성 쪽으로 넘어간다.
 
-완화는 generation validation, import failure propagation 또는 idempotent wake에 맞춘다. Blind retry가 duplicate import와
-block ownership 충돌을 만들 수 있다. Wake retry는 request generation과 exactly-once terminal guard를 가진다.
+완화 조치는 세대 검증 강화, 반입 실패의 즉시 전파, 또는 여러 번 불러도 안전한 멱등적 깨우기 신호 가운데 실제 끊어진 고리에 맞춘다. 눈감고 무작정 전체 재시도를 걸면 중복 반입과 블록 소유권 충돌이 터질 수 있다. 깨우기 재시도는 반드시 요청 세대 번호와 '단 한 번만 최종 전이(exactly-once terminal)'하는 보호막을 가져야 한다.
 
-Closure는 correct/wrong layout, stale generation, import OOM, cancel during import와 duplicate completion fixtures를
-통과한다. No orphan blocks, no late scheduler insertion, token conservation과 decode TTFT/throughput이 soak envelope를
-만족한다. Transfer graph만 green인 상태로 닫지 않는다.
+사건 종결은 올바른 배치·틀린 배치, 낡은 세대, 반입 도중 메모리 부족, 반입 도중 취소, 중복 완료 콜백 시험을 모두 통과할 때 선언한다. 주인 잃은 고아 블록 0개, 뒤늦은 스케줄러 끼어들기 0건, 토큰 수 보존식 일치, 디코드 첫 토큰 지연 시간(TTFT)과 처리량이 지속 부하 기준을 만족해야 한다. 전송 속도 그래프만 초록불이라고 사건을 닫지 않는다.
 
-Duplicate wake fixture는 runnable insertion, terminal transition과 block release가 각각 한 번인지 확인한다. Imported request만
-selection이 늦는지 all runnable이 늦는지 비교해 handoff와 scheduler capacity를 분리한다.
+중복 깨우기 시험에서는 실행 가능 대기열 삽입, 최종 종료 전이, 블록 반납이 각각 정확히 한 번씩만 일어나는지 확인한다. 또한 외부에서 반입된 요청만 선택이 늦어지는지, 아니면 모든 실행 가능 요청이 다 함께 늦어지는지 비교해 인계 누락과 스케줄러 용량 부족을 깔끔히 분리한다.
 
-## 71.8 사건 6 — cancellation 뒤 late completion이 도착한다
+## 71.8 사건 6 — 취소된 작업의 완료 신호가 뒤늦게 도착한다
 
-### 71.8.1 timeout reporter와 semantic abort owner를 나눈다
+### 71.8.1 시간 초과 신고자와 의미상 중단 책임자를 나눈다
 
-Request R20이 3s timeout으로 cancelled됐지만 transport T20은 3.2s에 local complete, receiver import callback은 3.3s에
-도착했다. Timeout을 낸 API/request manager는 reporter이며 transfer engine, importer와 scheduler가 각 outstanding state를
-terminal로 만드는 semantic owners다. Reporter가 future를 버렸다고 device/network work가 자동 취소되지 않는다.
+요청 `R20`이 `3.0초` 시간 초과에 걸려 취소됐는데, 이미 출발해 있던 전송 작업 `T20`이 `3.2초`에 자기 쪽 완료를 찍고 `3.3초`에 수신 측 반입 콜백까지 도착했다고 하자. 시간 초과를 선언한 API·요청 관리자는 단지 신고자일 뿐이고, 이미 날아가고 있던 전송 엔진·반입기·스케줄러의 미결 상태를 안전하게 끝맺는 의미상 책임자는 따로 있다. 신고자가 비동기 결과 객체(future)를 버렸다고 해서 GPU 장치나 네트워크 카드에서 돌던 작업이 마법처럼 즉시 사라지지는 않는다.
 
-Abort ledger는 request cancel issued/ack, transport cancel supported/accepted, device completion, receiver reject/release,
-scheduler removal과 buffer free를 둔다. Backend가 in-flight cancellation을 지원하지 않으면 completion을 기다린 뒤 result를
-discard/release하는 owner가 필요하다. “취소 성공” 한 boolean으로 이 차이를 숨기지 않는다.
+중단 원장에는 요청 취소 발행·확인, 전송 계층의 비행 중 취소(in-flight cancel) 지원 및 수락 여부, 장치 작업 완료 시각, 수신 측 거부·반납, 스케줄러 대기열 제거, 메모리 버퍼 해제를 단계별로 적는다. 만약 전송 백엔드가 한창 진행 중인 작업의 즉시 취소를 지원하지 않는다면, 끝날 때까지 기다렸다가 결과물만 조용히 폐기하고 자원을 반납하는 전담 수거자가 반드시 있어야 한다. "취소 성공(`true`)"이라는 불리언 값 하나로 이 중요한 차이를 덮어 버리지 않는다.
 
-처음 확인되지 않은 cleanup edge는 cancel propagation이 끊긴 곳이다. Request terminal인데 transport ownership이 active면
-connector, receiver가 imported 뒤 scheduler에 삽입하면 generation validation/wake owner다. Watchdog communicator abort와
-individual request timeout도 scope가 다르다.
+뒷정리 사슬에서 처음으로 비어 있는 칸이 바로 취소 전파가 끊긴 지점이다. 요청 상태는 종료로 바뀌었는데 전송 소유권이 여전히 살아 있다면 커넥터 책임이고, 수신 측이 뒤늦게 반입한 데이터를 스케줄러에 밀어 넣었다면 세대 검증 및 깨우기 책임이다. 감시 타이머가 통신 그룹 전체를 부수는 중단과 개별 요청 하나만 접는 시간 초과 역시 파급 범위가 완전히 다르다.
 
-Timeout 시 operation이 submitted-only, device-started, peer-observed 중 어디인지에 따라 cleanup이 다르다. State unknown에서
-buffer를 즉시 reuse하지 않는다. Communicator abort는 shared operations를 poison하고 request cancel은 logical one만 terminal로
-만든다. Already launched batch에서 member 하나를 빼 sequence를 바꾸지 않는다.
+시간 초과가 난 순간 해당 연산이 '접수만 된 상태'인지, '장치 실행이 시작된 상태'인지, '상대편이 이미 관측한 상태'인지에 따라 뒷정리 절차가 달라진다. 상태를 정확히 모르는 채로 메모리 버퍼를 즉시 빈 공간 목록에 돌려보내 재사용해서는 안 된다. 통신 그룹 전체 중단은 공유 연산들을 오염된 상태로 폐기하고, 개별 요청 취소는 그 논리 요청 하나만 종료로 만든다. 이미 출발한 집합 통신 배치에서 한 요청만 쏙 빼내어 순번을 뒤틀리게 만들지도 않는다.
 
-### 71.8.2 old completion이 새 generation을 mutate하지 못하게 한다
+### 71.8.2 옛 작업의 완료 신호가 새 세대를 건드리지 못하게 막는다
 
-Retry R21이 같은 logical key로 새 block B9를 소유할 때 R20 late completion이 key equality만 보고 B9 ready를 set하면
-wrong KV 또는 premature admission이 된다. Callback payload에 request attempt, endpoint/allocator generation과 operation
-sequence를 넣고 current owner와 일치할 때만 commit한다.
+재시도 요청 `R21`이 똑같은 논리 키로 새 메모리 블록 `B9`를 배정받았는데, 앞서 취소된 `R20`의 뒤늦은 완료 콜백이 논리 키 문자열만 보고 `B9`에 "준비 완료!" 표시를 켜 버리면 엉뚱한 옛 KV 캐시를 읽거나 덜 끝난 데이터가 조기 입장하는 대형 사고가 난다. 콜백이 들고 오는 정보에는 반드시 요청 시도 회차(attempt), 종단점·할당기 세대 번호, 연산 순번을 함께 담아 현재 소유자와 완전히 일치할 때만 확정해야 한다.
 
-수치 matrix는 R20 cancel 3000ms, R21 allocate 3050ms, T20 complete 3200ms, R21 transfer complete 3300ms다. Generation
-guard가 없으면 3200ms callback가 R21을 100ms 일찍 wake할 수 있다. Guard는 T20을 stale terminal로 분류하고 its buffer/
-credit만 release한다.
+수치 대조표로 보면 `R20` 취소 `3,000 ms`, `R21` 새 할당 `3,050 ms`, 옛 전송 `T20` 완료 `3,200 ms`, `R21`의 새 전송 완료 `3,300 ms`다. 세대 번호 방어막이 없으면 `3,200 ms`에 도착한 옛 콜백이 `R21`을 `100 ms`나 일찍 깨워 버린다. 세대 방어막은 `T20`을 '시효 지난 종료(stale terminal)'로 분류해 새 요청에는 손끝 하나 대지 못하게 막고, `T20` 자신이 쥐고 있던 옛 버퍼와 여유권만 안전하게 반납시킨다.
 
-Falsifier는 late callback를 의도적으로 reorder해 new owner state가 불변인지 확인하는 fixture다. Callback drop만 하면
-old resources가 leak될 수 있으므로 “mutate 금지”와 “cleanup 수행”을 동시에 검증한다. Idempotent duplicate completion도
-reference count를 두 번 줄이지 않아야 한다.
+이를 검증하는 반증 시험은 뒤늦은 콜백의 도착 순서를 일부러 뒤섞어 놓아도 새 소유자의 상태가 미동도 하지 않는지 확인한다. 그렇다고 옛 콜백을 아무 처리 없이 그냥 무시해 버리면(drop) 옛 자원이 영영 누수되므로, '새 상태 변경 금지'와 '옛 자원 반납 수행' 두 가지를 동시에 통과해야 한다. 똑같은 완료 콜백이 중복 도착하더라도 참조 횟수(reference count)를 두 번 깎지 않도록 멱등성도 지킨다.
 
-Buffer sentinel fixture는 R20/R21에 다른 generation patterns를 둔다. Host callback rejection 전에 DMA가 이미 destination을
-쓸 수 있어 device/network terminal evidence 전 address를 pool로 반환하지 않는다. Generation-safe staging은 memory/latency
-cost가 있지만 new owner corruption을 막는다.
+버퍼 감시값 시험에서는 `R20`과 `R21`의 버퍼에 서로 다른 세대 무늬(pattern)를 적어 둔다. 호스트 CPU가 콜백을 거부하기 전에 네트워크 카드의 직접 메모리 접근(DMA)이 이미 목적지 주소를 덮어쓸 수 있으므로, 장치와 네트워크 작업이 완전히 끝났다는 증거가 나오기 전에는 해당 물리 주소를 공용 풀에 반환하지 않는다. 세대 분리용 임시 완충 버퍼(staging)는 메모리와 지연 시간 비용이 조금 들지만 새 소유자의 데이터가 오염되는 치명상을 막아 준다.
 
-### 71.8.3 loser cleanup과 no-late-writer gate를 둔다
+### 71.8.3 패배한 시도의 뒷정리와 지연 기록 차단문을 세운다
 
-Timeout 완화는 deadline 연장이 아니라 cancel propagation과 generation guard다. Transport를 강제 abort하면 communicator나
-shared channel의 다른 requests까지 영향받는지 scope를 기록한다. Graceful drain은 안전하지만 buffer reuse와 retry latency를
-늦춘다. Policy는 correctness를 먼저 지키고 collateral goodput을 측정한다.
+시간 초과 사고의 근본 완화는 마감 시간 연장이 아니라 빈틈없는 취소 전파와 세대 번호 방어막이다. 전송을 강제로 끊어 버릴 때 통신 그룹이나 공유 채널을 함께 쓰던 무관한 요청들까지 다치는지 파급 범위를 기록한다. 끝날 때까지 차분히 비워 내는 우아한 배출(graceful drain)은 안전하지만 버퍼 재사용과 재시도 속도를 늦춘다. 운영 정책은 언제나 데이터 정합성을 최우선으로 지키고, 부수적인 유효 처리량(goodput) 손실을 계량해 판단한다.
 
-No-late-writer gate는 cancellation 이후 old operation이 request status, block table, KV bytes, credit, scheduler queue를
-변경하지 않는 것이다. 허용되는 mutation은 old generation 소유 resource의 terminal release뿐이다. Audit log에는 rejected
-late callback reason을 bounded class로 남기며 raw request ID를 metric label로 쓰지 않는다.
+지연 기록 차단문(no-late-writer gate)의 핵심 원칙은 명확하다. 취소된 이후에는 옛 연산이 요청 상태, 블록 테이블, KV 바이트, 여유권, 스케줄러 대기열 가운데 어느 것도 변경할 수 없으며, 오직 옛 세대가 소유하던 자원의 최종 반납만 허용된다. 감사 로그에는 거부된 지연 콜백의 사유를 정해진 유한 분류 코드로 남기되, 개별 요청 ID 원문을 모니터링 지표 라벨로 붙여 시계열 개수를 폭발시키지는 않는다.
 
-Soak은 cancel-before-submit, during-device-work, after-local-complete-before-peer-observed, after-import-before-wake를 포함한다.
-All operations terminal, buffer/credit conservation과 retry correctness, latency/throughput을 확인한다.
+지속 부하 시험에는 접수 전 취소, 장치 실행 중 취소, 자기 쪽 완료 직후·상대편 확인 전 취소, 반입 직후·스케줄러 깨우기 전 취소를 고루 섞어 넣는다. 모든 연산의 완전 종료, 버퍼·여유권 보존식 일치, 재시도 정답 여부, 지연 시간과 처리량을 함께 확인한다.
 
-Abort가 communicator-wide라면 unrelated requests의 collateral cancellation을 센다. Request-local timeout 하나가 shared
-communicator를 abort해 99개 정상 requests를 잃을 수 있고, local discard만 하면 collective peers가 계속 기다릴 수 있다.
-Scope는 operation semantics와 backend cancellation capability에서 결정한다.
+만약 중단 범위가 통신 그룹 전체라면 덩달아 취소된 무고한 이웃 요청 수를 따로 센다. 개별 요청 하나의 시간 초과 때문에 공유 통신 그룹을 통째로 부수면 멀쩡하던 99개 요청이 함께 날아갈 수 있고, 반대로 내 쪽에서만 조용히 버리면 집합 통신 동료들이 끝없이 기다릴 수 있다. 중단 범위는 연산의 의미 규약과 백엔드의 취소 지원 능력에 맞춰 설계해야 한다.
 
-Late completion은 빈도가 낮아도 correctness risk다. Generation rejection, stale releases와 new-state mutation assertion을
-본다. Callback를 drop해 rejection 0으로 만드는 완화는 release leak를 숨긴다. Old attempts가 terminal 전 unlimited retry되면
-rooms/credits/physical work가 증폭하므로 active attempts를 bounded하게 유지한다.
+뒤늦은 완료 신호는 발생 빈도가 낮더라도 단 한 번으로 오답을 만드는 정합성 위험이다. 세대 거부 횟수, 시효 지난 자원 반납 수, 새 상태 불변 단언문(assertion)을 상시 감시한다. 콜백을 아예 버려서 거부 횟수를 0으로 보이게 만드는 눈속임은 자원 누수를 숨길 뿐이다. 또한 옛 시도들이 종료되기 전에 무제한 재시도가 겹치면 방·여유권·물리 전송량이 눈덩이처럼 불어나므로 동시에 살아 있는 시도 횟수에 상한을 둔다.
 
-Loser table은 attempt, bytes, local/peer state, abort requested/acked, buffer owner, credit/room release와 terminal timestamp를
-가진다. Winner success가 loser rows를 지우지 않는다. Delayed/duplicate/reversed callbacks와 restart soak에서 old writes
-rejected, resources released, outstanding slope 0과 goodput을 확인한다.
+경합에서 진 패배 시도 원장(loser table)에는 시도 번호, 바이트 수, 내 쪽·상대편 상태, 중단 요청·확인 시각, 버퍼 소유자, 여유권·방 반납 여부, 최종 종료 시각을 적는다. 뒤이은 재시도가 성공했다고 해서 패배 시도의 행을 지워 버리지 않는다. 지연·중복·역순 콜백과 재시작을 섞은 지속 부하 시험에서 옛 쓰기 거부, 자원 완전 회수, 미결 건수 증가 기울기 `0`, 유효 처리량을 모두 확인한다.
 
-## 71.9 사건 7 — node·NIC flap 뒤 부분 rejoin한다
+## 71.9 사건 7 — 서버·네트워크 카드 흔들림(flap) 뒤 일부만 어설프게 재합류한다
 
-### 71.9.1 communicator·rank·endpoint generation을 함께 바꾼다
+### 71.9.1 통신 그룹·랭크·종단점 세대를 한꺼번에 올린다
 
-Node N5 NIC flap 뒤 process만 재시작하고 peers가 communicator C7을 유지하면 rank 5 endpoint와 peer connection state가
-엇갈릴 수 있다. New process가 같은 rank number/IP를 가져도 incarnation이 다르다. Communicator C8, rank incarnation,
-transport endpoint E8과 P/D cache/descriptor generation을 함께 합의한다.
+`N5` 서버의 네트워크 카드가 잠깐 끊겼다 살아난(NIC flap) 뒤 해당 서버의 워커 프로세스만 재시작하고 나머지 동료들은 기존 통신 그룹 `C7`을 그대로 들고 있으면, 5번 랭크의 종단점과 동료들의 연결 상태가 어긋난다. 새로 뜬 프로세스가 예전과 똑같은 랭크 번호와 IP 주소를 쓰더라도 환생 세대(incarnation)는 완전히 새것이다. 반드시 새 통신 그룹 `C8`, 새 랭크 환생 번호, 새 전송 종단점 `E8`, 그리고 새 프리필·디코드 캐시·기술자 세대에 다 함께 합의해야 한다.
 
-Rejoin state는 discovered, connected, communicator-ready, cache-compatible, work-admitted를 나눈다. Health endpoint가 up인
-것은 collective membership agreement가 아니다. 일부 peers만 E8을 보고 다른 peers가 E7을 보면 첫 collective가 peer
-edge에서 멈출 수 있다.
+재합류 준비 단계는 `발견됨(discovered) → 연결됨(connected) → 통신 그룹 준비 완료(communicator-ready) → 캐시 호환 확인(cache-compatible) → 작업 입장 허가(work-admitted)` 다섯 칸으로 나눈다. 상태 확인용 웹 주소(health endpoint)가 살아 있다고 해서 집합 통신 구성원 합의가 끝난 것이 아니다. 일부 동료는 새 종단점 `E8`을 바라보고 다른 동료는 캐시에 남은 옛 `E7`을 바라보면, 재합류 직후 첫 집합 통신이 동료 연결선에서 다시 멈춰 선다.
 
-Matrix는 ranks 0~4·6·7 membership C8/E8, rank5 C8/E8인데 peer rank2만 cached endpoint E7인 상황을 명시한다. Full
-pairwise required edges 또는 topology-specific required adjacency가 same generation을 가리켜야 work를 admit한다.
+대조표에는 0–4번과 6–7번 랭크가 `C8/E8`에 합류했고 5번 랭크도 `C8/E8`로 떴는데, 유독 2번 랭크만 캐시에 낡은 `E7` 종단점을 쥐고 있는 상황을 명시한다. 모든 필수 쌍별 연결선(또는 해당 위상의 필수 인접 연결선)이 똑같은 새 세대를 가리킬 때만 실제 트래픽 입장을 연다.
 
-Rejoin rank matrix는 each rank가 본 communicator, world/rank map, peer endpoint generations, channel plan hash와 ready epoch를
-가진다. Coordinator view만 정상이면 부족하다. All required ranks가 same matrix를 ack한 뒤 admission을 연다. PID/IP/GPU가
-같아도 CUDA context, registration keys와 communicator는 새 incarnation이다.
+재합류 랭크 대조표에는 각 랭크가 바라보는 통신 그룹 ID, 전체 크기와 랭크 지도, 동료 종단점 세대 목록, 채널 계획 해시값, 준비 완료 시점을 적는다. 중앙 조정자 한 명의 시야만 정상인 것으로는 부족하다. 필요한 모든 랭크가 똑같은 대조표에 확인 응답을 보낸 뒤에야 입장 문을 연다. 프로세스 ID(PID), IP 주소, GPU 번호가 우연히 같더라도 CUDA 컨텍스트, 메모리 등록 키, 통신 그룹은 모두 새 환생 세대다.
 
-### 71.9.2 partial membership과 stale cache를 반증한다
+### 71.9.2 반쪽 구성원 합류와 낡은 캐시를 반증한다
 
-Competing hypotheses는 communicator membership split, stale endpoint/registration, link degradation, application control-flow
-skew다. First collective call lists가 같고 channel 1 rank2↔rank5만 connect/retry면 membership/endpoint가 강하다. Rank5가
-collective를 호출하지 않았으면 flap 후 scheduler/request recovery control을 먼저 본다.
+이 사건의 경쟁 가설은 통신 그룹 구성원 분열(split), 낡은 종단점·메모리 등록 키 잔류, 물리 링크 품질 저하, 애플리케이션 제어 흐름 어긋남 네 가지다. 첫 집합 통신 호출 목록은 모두 똑같은데 1번 채널의 `2번 ↔ 5번` 연결선만 연결 재시도를 반복한다면 구성원·종단점 세대 불일치가 유력하다. 만약 5번 랭크가 아예 집합 통신을 부르지조차 않았다면 네트워크 흔들림 이후의 스케줄러·요청 복구 제어 흐름부터 먼저 살핀다.
 
-Stale KV/cache descriptor도 같은 endpoint address 때문에 통과할 수 있다. Registration generation과 allocator/cache
-generation을 rejoin gate에 넣는다. Old P/D publish를 C8/D8에 적용하지 않고 fail/recompute 또는 verified migration을
-선택한다. Address equality는 ownership equality가 아니다.
+낡은 KV·캐시 기술자 역시 종단점 IP 주소가 같다는 이유로 슬그머니 검사를 통과할 위험이 있다. 메모리 등록 세대와 할당기·캐시 세대를 재합류 관문에 반드시 포함시킨다. 옛 세대에서 발행된 프리필·디코드 데이터를 새 `C8/D8` 세대에 그냥 끼워 넣지 말고 안전하게 실패 후 재계산하거나 검증된 이관 절차를 거친다. 주소가 같다는 사실은 소유권이 같다는 뜻이 아니다.
 
-Fresh endpoint cache canary에서 회복해도 link degradation을 완전히 반증하지 않는다. Path error counters, matched edge
-progress와 retry를 같이 본다. Node 전체를 격리해 회복하는 것은 communicator/endpoint/path를 동시에 바꾼 intervention이다.
+종단점 캐시를 강제로 비운 카나리 시험에서 서비스가 살아났더라도 물리 링크 품질 저하 가설이 완전히 기각된 것은 아니다. 경로 오류 횟수, 대응 연결선의 전진 속도, 재전송률을 함께 살핀다. 문제 서버 한 대를 아예 클러스터에서 빼 버려서 회복된 결과는 통신 그룹·종단점·물리 경로를 한꺼번에 바꾼 복합 처치일 뿐이다.
 
-Partial falsifier는 actual first send/recv handles의 generation이다. Config table이 split여도 data edges가 모두 E8이면 metadata
-stale일 수 있고, table이 같아도 handle E7이면 operational split다. Sequence가 증가해도 retry/physical bytes와 edge age가
-나쁘면 degraded link/recovery debt가 남는다.
+반쪽 합류를 가려내는 날카로운 반증 단서는 실제 첫 송수신 핸들에 찍힌 세대 번호다. 설정 테이블이 엇갈려 보여도 실제 데이터 연결선이 모두 `E8`이면 메타데이터 갱신 지연일 수 있고, 반대로 설정 테이블은 모두 `E8`인데 실제 통신 핸들이 `E7`을 쥐고 있다면 실행 계층이 분열된 것이다. 순번이 조금씩 올라가더라도 재전송 물리 바이트와 연결선 체류 나이가 나쁘다면 링크 열화나 복구 빚이 남아 있는 상태다.
 
-### 71.9.3 rejoin matrix와 soak window를 통과한다
+### 71.9.3 재합류 대조표와 지속 부하 창을 통과한다
 
-Rejoin admission 전에 ranks가 communicator unique identity, rank map, topology/channel plan, endpoint generations와 first
-operation sequence에 합의한다. P/D endpoints는 descriptor/cache generation과 capacity readiness도 통과한다. 하나라도
-unknown이면 traffic을 받지 않는다.
+재합류 입장을 열기 전에 모든 랭크가 통신 그룹 고유 식별자, 랭크 배치 지도, 위상·채널 계획, 종단점 세대, 첫 연산 순번에 합의한다. 프리필·디코드 종단점들은 기술자·캐시 세대와 용량 준비 상태까지 함께 통과해야 한다. 단 한 항목이라도 미확인(`unknown`)이면 실전 트래픽을 받지 않는다.
 
-Fault matrix는 NIC flap, process death, delayed peer, repeated flap과 flap during P/D transfer를 포함한다. Abort C7, cleanup,
-C8 formation, first collective, P/D import와 request output까지 timeline을 검증한다. C7 late completion이 C8 state를
-mutate하지 않는 no-late-writer gate를 재사용한다.
+장애 주입 시험표에는 네트워크 카드 흔들림, 프로세스 강제 종료, 한 동료의 지연 합류, 연속 반복 흔들림, 프리필·디코드 전송 도중 흔들림을 모두 넣는다. `C7 중단 → 뒷정리 → C8 결성 → 첫 집합 통신 → 프리필·디코드 반입 → 최종 응답 출력`까지 전 구간의 시간선을 검증하고, `C7`의 뒤늦은 완료 신호가 `C8` 상태를 건드리지 못하게 막는 지연 기록 차단문을 그대로 재사용한다.
 
-Soak은 sequence skew 0, peer edge progress, retry/physical bytes stable, no stale descriptor rejects, latency/throughput baseline
-envelope를 요구한다. Restart 직후 몇 requests 성공한 것만으로 닫지 않는다. Repeated rejoin이 resource/registration leak를
-만드는지도 본다.
+지속 부하 시험은 순번 어긋남 `0`, 모든 동료 연결선의 막힘없는 전진, 재전송·물리 바이트 안정, 낡은 기술자 거부 오류 `0`, 지연 시간·처리량 기준선 충족을 요구한다. 재시작 직후 요청 몇 건이 성공했다고 서둘러 닫지 않으며, 재합류가 여러 번 반복될 때 메모리 등록이나 자원 누수가 쌓이지 않는지도 끝까지 확인한다.
 
 ```mermaid
 flowchart TD
@@ -512,787 +324,320 @@ flowchart TD
     W --> S[soak + no residue]
 ```
 
-Repeated flap 10회에서 registrations/outstanding가 매번 증가하면 fail이다. Generation-owned objects C7...C16이 terminal인지
-본다. Immediate recovery와 warm steady window를 분리하고 sequence skew 0, stale reject baseline, latency/throughput을 모두
-통과한다.
+네트워크 흔들림을 10회 연속 재현했을 때 메모리 등록 건수나 미결 작업 수가 매회 계단처럼 올라가면 즉시 불합격이다. 세대별로 소유된 객체 `C7`부터 `C16`까지가 모두 완전 종료 상태인지 확인한다. 재합류 직후의 초기 회복 구간과 예열이 끝난 안정 구간을 분리해 측정하고, 순번 어긋남 `0`, 낡은 세대 거부 기준선, 지연 시간과 처리량을 모두 통과해야 한다.
 
-## 71.10 사건 8 — watchdog·RAS·telemetry가 먼저 실패한다
+## 71.10 사건 8 — 감시 타이머·RAS 제어망·원격 계측기가 먼저 멈춘다
 
-### 71.10.1 RAS control plane과 data collective를 분리한다
+### 71.10.1 RAS 제어 평면과 실제 데이터 집합 통신을 분리한다
 
-NCCL 고정 [RAS network timeout handling](https://github.com/NVIDIA/nccl/blob/73cf112295c33aee2b895f329f592f2a9b4b0f97/src/ras/rasnet.cc#L714-L815)은
-keepalive/control connection timeout 경계다. 고정 [RAS collective timeout state](https://github.com/NVIDIA/nccl/blob/73cf112295c33aee2b895f329f592f2a9b4b0f97/src/ras/ras_internal.h#L229-L266)는
-RAS 자체 collective leg/whole-operation state다. 둘을 model execution all-reduce watchdog과 같은 timeout으로 쓰지 않는다.
+NCCL의 고정된 [RAS 네트워크 시간 초과 처리](https://github.com/NVIDIA/nccl/blob/73cf112295c33aee2b895f329f592f2a9b4b0f97/src/ras/rasnet.cc#L714-L815) 코드는 상태 확인용 제어 연결(keepalive/control connection)의 시간 초과 경계를 다룬다. 그리고 고정된 [RAS 집합 통신 시간 초과 상태](https://github.com/NVIDIA/nccl/blob/73cf112295c33aee2b895f329f592f2a9b4b0f97/src/ras/ras_internal.h#L229-L266) 헤더는 RAS 진단 기능 자체가 수행하는 내부 통신 상태를 뜻한다. 이 둘을 실제 모델 추론의 전체 합산(`all-reduce`)을 감시하는 실행 감시 타이머와 똑같은 시간 초과로 섞어 읽지 않는다.
 
-RAS가 먼저 silent해도 data channel이 진행할 수 있고, RAS heartbeat가 살아도 data edge는 멈출 수 있다. Control-plane
-last heartbeat, data collective sequence/channel step과 application output을 병렬 rows로 둔다. Reporter plane과 semantic
-data owner를 분리한다.
+RAS 제어망이 먼저 조용해져도 실제 GPU 데이터 채널은 멀쩡히 토큰을 뽑아낼 수 있고, 거꾸로 RAS 생존 신호가 쌩쌩하게 살아 있어도 데이터 연결선 하나는 꽉 막혀 있을 수 있다. 따라서 제어 평면의 마지막 생존 신호, 데이터 집합 통신 순번과 채널 단계, 애플리케이션 토큰 출력을 나란히 별도 행에 놓고 비교해야 한다. 경보를 나르는 관측 평면과 실제 데이터를 나르는 의미상 소유자를 분리하는 것이다.
 
-RAS reporter가 먼저 사라진 run에서 data seq가 900→950까지 commit되면 control-plane loss와 data hang을 합치지 않는다.
-반대로 heartbeat는 정상인데 channel2 step31이 60초 고정되면 healthy RAS가 data progress를 반증하지 않는다. Shared
-node failure라면 두 planes가 함께 나빠질 수 있지만 각각의 first edge를 보존한다.
+RAS 보고 스레드가 먼저 끊긴 실행에서 데이터 통신 순번이 `900`번에서 `950`번까지 거침없이 확정되고 있다면, 제어망 손실과 데이터 멈춤을 한 사고로 뭉뚱그리지 않는다. 반대로 RAS 생존 신호는 정상인데 데이터 2번 채널의 31번 단계가 60초째 얼어붙어 있다면, RAS가 건강하다는 사실이 데이터 멈춤의 반증 근거가 되지 못한다. 물론 서버 자체가 통째로 꺼진 사고라면 두 평면이 동시에 무너지겠지만, 그때도 각 평면에서 최초로 끊어진 경계는 따로 보존한다.
 
-RAS timeout 연장은 control tolerance를 바꾸며 model watchdog 원인을 고치지 않는다. False positive면 heartbeat scheduling/
-coverage와 data outcomes를 비교한다. RAS가 data abort를 trigger한다면 propagation source와 generation scope를 확인한다.
+RAS 시간 초과 한계를 늘리는 조치는 제어망의 인내심을 넓힐 뿐 모델 실행 멈춤의 원인을 고치지 못한다. 오경보(false positive)가 의심된다면 생존 신호 스케줄링 주기와 실제 데이터 완료 결과를 나란히 대조한다. 만약 RAS 경보가 실제 데이터 통신 중단을 방아쇠 당기도록 묶여 있다면 그 전파 경로와 세대 범위를 정확히 확인한다.
 
-### 71.10.2 관측 공백에서도 last progress를 bound한다
+### 71.10.2 관측 공백 속에서도 마지막 전진 지점의 상하한을 잡는다
 
-Telemetry exporter가 10:40:00에 멈추고 watchdog이 10:40:05에 울렸다면 마지막 sample을 data progress 정지 시각으로
-쓰지 않는다. Rank-local sequence logs, CUDA events, proxy/transport counters와 peer observations 중 남은 evidence로 lower/
-upper bound를 만든다. Missing rank를 completed=false로 단정하지 않는다.
+지표 내보내기 프로세스(telemetry exporter)가 `10:40:00`에 먼저 죽고 감시 타이머가 `10:40:05`에 울렸다면, 수집기에 마지막으로 찍힌 `10:40:00` 표본을 데이터 전진이 멈춘 시각으로 착각해서는 안 된다. 각 랭크 로컬에 남은 순번 로그, CUDA 이벤트, 중개 스레드·전송 계층 카운터, 맞은편 동료의 관측 기록 가운데 살아남은 단서들을 모아 전진 범위의 하한과 상한(lower/upper bound)을 세운다. 보고가 비어 있는 랭크를 함부로 `완료 실패(completed=false)`로 단정하지 않는다.
 
-Rank5 last logged submit 811, peer ranks가 812 wait를 시작했고 811 output까지 client commit됐다면 rank5 progress는 최소
-811 commit, 812 entry는 unknown이다. Framework iteration trace가 rank5 branch skip을 보이면 not-entered가 supported된다.
-Evidence absence와 negative evidence를 구분한다.
+예를 들어 5번 랭크의 마지막 로컬 접수 로그가 811번이고 동료 랭크들이 812번 대기에 들어갔으며 사용자에게 811번 결과 토큰까지 무사히 전달됐다면, 5번 랭크의 전진 상태는 최소 '811번 확정 완료' 이상이고 '812번 진입 여부'만 미확인(`unknown`)이다. 여기에 프레임워크 반복 추적 기록이 5번 랭크의 조건 분기 이탈을 보여 준다면 비로소 '812번 미진입' 가설이 뒷받침된다. '증거가 비어 있음(absence of evidence)'과 '진입하지 않았다는 증거(evidence of absence)'를 엄격히 가르는 것이다.
 
-Telemetry high sampling을 켜 hang이 사라지면 timing/overhead가 workload를 바꿨을 수 있다. Static fields, bounded ring
-buffer와 postmortem dump처럼 hot path 영향을 줄이는 plan을 쓰고 production performance run과 분리한다.
+원인을 잡겠다고 계측 표본 추출률을 최고로 높였더니 거짓말처럼 멈춤 현상이 사라졌다면, 계측 부하가 실행 타이밍을 바꿔 경합 조건을 가렸을 가능성이 크다. 평소 핵심 실행 경로(hot path)에 부담을 주지 않는 고정 크기 고리형 버퍼(bounded ring buffer)와 사후 메모리 덤프 방식을 활용하고, 무거운 정밀 계측 실행은 실전 성능 측정 실행과 분리한다.
 
-Bound는 rank5 `seq811 committed ≤ progress < seq813`처럼 쓴다. Peer wait812는 rank5 entry 증명이 아니다. Explicit branch
-skip marker가 있으면 bound가 좁아지지만 missing log는 no-call이 아니다.
+전진 범위는 5번 랭크에 대해 `811번 확정 ≤ 실제 전진 < 813번`처럼 부등식으로 적는다. 동료들이 812번을 기다리고 있다는 사실만으로는 5번 랭크가 812번에 들어왔는지 증명할 수 없다. 명시적인 분기 건너뛰기 표식이 있으면 범위가 좁혀지지만, 단순히 로그가 없는 것은 함수를 부르지 않았다는 뜻이 아니다.
 
-Bounded ring buffer는 last tuples/states를 crash 뒤 회수할 수 있지만 hot-path synchronize를 넣지 않는다. Device event
-query, proxy snapshots와 async dump의 overhead/drop을 canary에서 측정한다. Heavy profiler가 timing을 바꾸면 production과
-분리한다.
+고정 크기 고리형 버퍼는 프로세스가 비정상 종료된 뒤에도 직전 연산 튜플과 상태를 회수할 수 있게 해 주지만, 핵심 실행 경로 한가운데 강제 동기화를 끼워 넣어서는 안 된다. 장치 이벤트 조회, 중개 스레드 스냅샷, 비동기 덤프가 만드는 지연 부담과 유실률을 카나리에서 미리 측정하고, 타이밍을 크게 흔드는 무거운 프로파일러는 운영 트래픽과 분리한다.
 
-Stuck operations가 event size를 키워 exporter에서 더 drop될 수 있다. Trace-present cases가 빠른 쪽으로 편향되는지
-serialized bytes, drop reason과 duration proxy를 본다. Random missing 가정으로 cause frequency를 계산하지 않는다.
+또한 멈춰 서 있는 연산일수록 상태 기록 크기가 비대해져 오히려 수집기에서 더 잘 버려질(drop) 수 있다. 추적 기록이 무사히 남은 표본들이 빨리 끝난 정상 요청 쪽으로 치우쳐 있지 않은지 직렬화 바이트 크기, 유실 사유, 소요 시간 대리 지표를 함께 살핀다. 관측 누락이 무작위로 일어났을 것이라 멋대로 가정하고 원인별 발생 빈도를 계산하지 않는다.
 
-### 71.10.3 telemetry와 data-plane closure를 별로 둔다
+### 71.10.3 계측 평면 종결과 데이터 평면 종결을 따로 닫는다
 
-Data-plane abort/rejoin이 성공해 output이 회복해도 RAS/exporter loss가 남으면 detection incident는 open이다. Telemetry가
-복구돼 exact edge를 보여도 collective가 stuck면 service incident는 open이다. Two-state closure와 owner를 둔다.
+데이터 평면의 중단과 재합류가 성공해 토큰 출력이 정상으로 돌아왔더라도 RAS 제어망이나 계측 수집기 유실이 그대로 남아 있다면 '탐지 장애 사건'은 아직 열려 있는 상태다. 거꾸로 계측기는 완벽히 살아나 끊어진 연결선을 또렷이 보여 주는데 정작 집합 통신이 여전히 멈춰 있다면 '서비스 장애 사건'은 열려 있다. 그래서 두 평면의 종결 상태와 책임자를 따로 둔다.
 
-Telemetry 종료는 per-rank/edge coverage, sequence join, clocks/generation과 drop counts가 정상인 상태다. Data 종료는
-first incomplete edge 수정, abort residue 0, rejoin/soak와 performance gate다. Sampling을 무제한 올리는 것은 privacy와
-overhead collateral을 가진다.
+계측 종결은 랭크·연결선별 수집 범위, 순번 결합 키, 시계 오차와 세대 번호, 유실 건수가 모두 정상 범위로 돌아온 상태다. 데이터 종결은 첫 미완료 경계 수정, 중단 찌꺼기 `0`, 재합류·지속 부하 통과, 성능 관문 통과다. 잘 보겠다고 표본 추출률을 무제한으로 끌어올리는 것은 개인정보 노출과 성능 저하라는 부작용을 낳는다.
 
-Two-state table은 data `open/contained/rejoined/closed`, telemetry `open/contained/closed`다. Data closed·telemetry open이면
-future detection risk가 남고 telemetry closed·data open이면 조사를 계속한다. Historical D71은 당시 evidence confidence를
-유지하고 새 telemetry로 소급해 root cause를 과장하지 않는다.
+이중 상태 판정표는 데이터 평면을 `열림 / 확산 차단 / 재합류 / 종결`로, 계측 평면을 `열림 / 확산 차단 / 종결`로 관리한다. 데이터는 닫혔는데 계측이 열려 있으면 다음 사고를 놓칠 위험이 남고, 계측은 닫혔는데 데이터가 열려 있으면 원인 조사를 계속한다. 과거 `D71` 사건 기록은 사고 당시 확보한 증거 수준 그대로 신뢰도를 남겨 두며, 나중에 새로 붙인 계측 결과를 소급 적용해 당시 원인을 과장하지 않는다.
 
-Temporary sampling/dumps는 expiry와 removal을 검증한다. 제거 뒤 canonical rank/edge coverage는 유지해야 한다. Debug raw
-pointers/request IDs를 장기 저장하지 않고 bounded metadata와 generation joins만 남긴다.
+임시로 켜 둔 고밀도 표본 추출과 디버그 덤프는 만료 기한과 제거 여부까지 확인한다. 임시 장치를 떼어 낸 뒤에도 기본 랭크·연결선 관측 범위는 유지되어야 하며, 디버그용 원시 메모리 주소나 사용자 요청 ID를 장기 보관하지 않고 유한한 메타데이터와 세대 결합 키만 남긴다.
 
-## 71.11 D71 단일 시간선으로 timeout·abort·rejoin을 회귀한다
+## 71.11 D71 단일 시간선으로 시간 초과·중단·재합류를 회귀 검증한다
 
-### 71.11.1 operation·edge·generation packet을 제출한다
+### 71.11.1 연산·연결선·세대 기록 묶음(packet)을 제출한다
 
-Packet의 generation header는 deployment D19, communicator C7, ranks별 process incarnation, CUDA device/context, P/D endpoints,
-allocator/cache generations를 가진다. Rank number만으로 process를 식별하지 않는다. Restart 전후 같은 rank 5라도
-`rank5/C7/P42`와 `rank5/C8/P43`은 다른 owner다.
+사건 기록 묶음의 세대 머리말에는 배포 세대 `D19`, 통신 그룹 `C7`, 랭크별 프로세스 환생 번호, CUDA 장치·컨텍스트, 프리필·디코드 종단점, 할당기·캐시 세대 번호를 적는다. 랭크 번호 숫자 하나만으로 프로세스를 식별하지 않는다. 재시작 전후에 똑같이 5번 랭크라는 이름을 달고 있어도 `rank5/C7/P42`와 `rank5/C8/P43`은 완전히 다른 소유자다.
 
-Operation row는 framework iteration, communicator, seq, kind, count, dtype, root, ranks별 submitted/started/local-complete,
-stream/event generation을 가진다. Collective ordering을 비교할 때 logs의 문자열 순서가 아니라 same communicator의 ordered
-call list를 만든다. Empty operation과 grouped calls가 sequence를 소비하는 규칙은 pinned source/call path로 확인한다.
+연산 행에는 프레임워크 반복 단계, 통신 그룹, 순번, 통신 종류, 원소 수, 자료형, 기준 랭크, 랭크별 접수·시작·자기 쪽 완료 여부, 스트림·이벤트 세대를 적는다. 집합 통신 순서를 비교할 때는 로그 파일에 찍힌 문자열 줄 순서가 아니라 같은 통신 그룹 안에서 호출된 순서 목록을 만든다. 빈 연산과 그룹 호출이 순번을 어떻게 소비하는지는 고정된 버전의 소스 코드 경로로 확인한다.
 
-Edge row는 channel, sender/receiver, proxy op/step, transport/path, local completion, peer observation와 timestamp/clock이다.
-P/D row는 request generation, bootstrap room, allocation/descriptor, publish, physical bytes, receiver/import, scheduler wake와
-terminal을 가진다. Collective와 P/D가 같은 NIC를 썼다는 사실만으로 causal edge를 합치지 않는다.
+연결선 행에는 채널, 송신·수신 랭크, 중개 연산·단계, 전송 경로, 자기 쪽 완료, 상대편 확인, 시각과 시계 출처를 적는다. 프리필·디코드 행에는 요청 세대, 초기 연결 방, 원격 할당·기술자, 데이터 발행, 물리 전송 바이트, 수신·반입, 스케줄러 깨우기, 최종 종료 상태를 적는다. 집합 통신과 프리필·디코드 전송이 우연히 같은 네트워크 카드를 썼다는 사실만으로 두 사건의 인과 고리를 하나로 합치지 않는다.
 
-최소 D71 matrix는 다음 판단을 재현한다. Seq811은 ranks 0~7 protocol commit. Seq812는 ranks 0~4·6·7 submit/start,
-rank5 not-entered 또는 unknown. Rank3 watchdog 60s. Channel edge evidence는 seq812 device work가 rank5에서 없으므로 아직
-network first edge가 아니다. 동시에 P/D K71은 transfer complete 뒤 import wait이므로 별 incident branch다.
+최소 `D71` 대조표는 다음 판정을 누구나 똑같이 재현하게 해 준다. 811번 순번은 0–7번 랭크 모두 양쪽 규약 확정 완료. 812번 순번은 0–4번과 6–7번 랭크가 접수·시작했으나 5번 랭크는 미진입 또는 미확인. 3번 랭크 감시 타이머가 60초에 경보 발생. 5번 랭크에 812번 장치 작업 자체가 없으므로 채널 연결선 증거는 아직 네트워크가 첫 원인 경계가 아님을 가리킨다. 동시에 프리필·디코드 요청 `K71`은 바이트 전송 완료 뒤 반입 대기 중이므로 별도 사건 가지로 다룬다.
 
-Evidence coordinate에는 producer와 semantic 범위를 쓴다. NCCL enqueue source는 plan construction, proxy source는 host
-progress loop, RAS source는 control/RAS timeout, framework metric은 request accounting이다. 어느 source도 runtime D71이
-실제로 그 branch를 탔다고 단독 증명하지 않는다. Runtime-required cells를 source-derived로 위장하지 않는다.
+증거 좌표 옆에는 그 기록을 만든 생산자와 의미 범위를 적는다. NCCL의 `enqueue.cc` 소스는 실행 계획 조립 경계를, `proxy.cc` 소스는 호스트 진행 루프를, RAS 소스는 제어망 시간 초과를, 프레임워크 지표 코드는 요청 토큰 회계를 보여 줄 뿐이다. 어느 소스 코드도 실행 중이던 `D71`이 실제로 그 분기를 탔다고 단독으로 증명해 주지는 못한다. 반드시 런타임 관측으로 채워야 할 빈칸을 정적 코드 설명으로 슬쩍 때우지 않는다.
 
-Packet은 raw pointers, payload와 request IDs를 장기 저장하지 않는다. Communicator/generation, bounded op metadata, sizes,
-pseudonymous request join과 relative timestamps로 재현한다. Pointer가 필요하면 run-scoped opaque ID와 ownership generation을
-사용한다.
+사건 기록 묶음에는 원시 메모리 포인터, 요청 본문 데이터, 실제 사용자 요청 ID를 장기 보관하지 않는다. 통신 그룹과 세대 번호, 유한한 연산 메타데이터, 텐서 크기, 가명 처리된 요청 결합 키, 상대 시각만으로 사건을 재현하며, 포인터 구분이 꼭 필요하면 해당 실행 안에서만 유효한 불투명 식별자(opaque ID)와 소유 세대 번호를 쓴다.
 
-### 71.11.2 competing hypothesis와 first incomplete edge를 닫는다
+### 71.11.2 경쟁 가설을 가르고 첫 미완료 경계를 닫는다
 
-Hypothesis row는 claim, predicts, observations, falsifier, result, semantic owner와 timeout reporter를 가진다. `NIC error`가
-아니라 `channel2 rank4→5 transport step31이 고정되고 alternate path에서 같은 seq/payload가 진행할 것`처럼 쓴다.
-Rank5 control-flow 가설은 matching seq812 submit evidence가 나오면 reject된다.
+가설 대조표의 각 행은 `주장, 예측 현상, 실제 관측, 반증 조건(falsifier), 판정 결과, 의미상 책임자, 시간 초과 신고자` 일곱 칸을 가진다. 막연하게 `네트워크 카드 오류`라고 적지 않고, `2번 채널의 4번 → 5번 전송이 31번 단계에 고정되고 우회 경로로 돌리면 같은 순번과 데이터가 전진할 것`처럼 검증 가능한 문장으로 적는다. 5번 랭크 제어 흐름 이탈 가설은 일치하는 812번 호출 접수 증거가 발견되는 즉시 기각된다.
 
-D71의 초기 가설은 여섯 개다. Rank5 branch/shape divergence, rank3 stream dependency, rank4↔5 transport, P/D import lost
-wake, communicator generation split, telemetry loss다. Operation matrix가 rank5 not-entered를 support하면 transport는
-collective branch에서 reject되지만 P/D transport는 별 request로 남을 수 있다. 두 증상을 하나로 합치지 않는다.
+`D71`의 초기 가설은 여섯 개다. ① 5번 랭크 제어 분기·모양 어긋남, ② 3번 랭크 스트림 의존성 누락, ③ 4번 ↔ 5번 전송 경로 장애, ④ 프리필·디코드 반입 뒤 깨우기 신호 유실, ⑤ 통신 그룹 세대 분열, ⑥ 계측 기록 유실이다. 연산 대조표에서 5번 랭크 미진입이 확인되면 집합 통신 가지에서 전송 경로 가설은 기각되지만, 프리필·디코드 가지의 반입 대기 사건은 별도 요청으로 계속 남을 수 있다. 두 증상을 억지로 한 바구니에 합치지 않는다.
 
-처음 확인되지 않은 edge review는 producer/consumer와 last confirmed states를 명시한다. `rank5 runner iteration 4021 completed,
-expected collective seq812 call absent; peers seq812 submitted`처럼 쓴다. “rank5 failed”보다 code owner와 instrumentation
-gap이 명확하다. Entry가 unknown이면 source branch trace를 추가하기 전 control divergence를 확정하지 않는다.
-
-동시에 여러 edges가 incomplete이면 causal ordering을 본다. P/D import wait가 rank5 scheduler를 막아 collective call을
-skip했다면 P/D가 upstream이고 collective mismatch는 consequence다. Rank5 scheduler가 다른 requests를 계속 수행하고
-P/D request만 blocked라면 causal link는 약하다. Iteration request set과 blocked dependency를 join한다.
-
-Falsifier는 safe intervention과 observation으로 쓴다. P/D bypass에서 collective sequence가 맞아지면 coupling hypothesis가
-강해지지만 topology/workload도 바뀐다. Same rank control input에 dummy-ready dependency를 주는 limited fixture, identical
-batch shape replay로 confounder를 줄인다. Production에서 destructive fault를 즉흥 실행하지 않는다.
-
-Result는 supported/rejected/unknown/invalid-run이다. Missing rank log를 not-entered로, absent NIC error를 healthy path로
-바꾸지 않는다. Coverage, clock uncertainty와 mixed generations가 있으면 unknown/invalid를 유지한다. Unknown에는 next
-observation owner와 expiry가 있다.
-
-### 71.11.3 fault matrix가 residue와 성능을 함께 검증한다
-
-Fault rows는 one-rank branch skip, count/dtype mismatch, missing stream event, one peer edge stall, proxy starvation, bootstrap
-capacity full, import generation reject, late completion, NIC flap과 telemetry loss다. Columns는 first edge, expected reporter,
-abort scope, terminal resources, rejoin generation, correctness, latency/throughput과 coverage다.
-
-Branch-skip fixture는 one rank가 seq N을 호출하지 않을 때 watchdog 전 ordered-call validator가 fail-fast 가능한지 본다.
-Mismatch fixture는 count/dtype/root differences를 inject하고 buffers를 실행 전에 reject한다. Stream fixture는 event record
-branch를 제거해 host submit 뒤 no-start pattern을 재현한다. 각 fixture가 다른 first edge를 내야 incident classifier가
-의미 있다.
-
-Peer stall fixture는 channel 하나의 receive/progress를 지연하고 다른 channels가 진행하는지 본다. Proxy starvation은
-모든 proxy op polling interval을 늘려 one-edge transport와 구분한다. Bootstrap full은 connection success와 room delay,
-import reject는 physical complete와 protocol commit 차이를 oracle로 둔다.
-
-Late-completion fixture는 cancel과 retry callbacks를 reorder한다. Old attempt는 new request/block을 mutate하지 않고 own
-resource만 release해야 한다. NIC flap fixture는 C7 abort, full cleanup, C8 membership/endpoint/cache agreement와 first
-collective/P/D request를 검증한다. Partial peer E7 cache가 남으면 admission을 막는다.
-
-Residue ledger는 communicator plans, CUDA events/graphs, proxy ops, transport requests, registered buffers, P/D rooms/credits,
-blocks, scheduler requests와 callbacks를 owner별로 센다. 정상 steady-state pool objects와 incident-created outstanding을
-구분한다. “메모리가 남아 있다”가 leak 증거가 아니며 generation별 outstanding이 terminal인지 본다.
-
-Performance gate는 recovery correctness 뒤에 둔다. Excess synchronization, path disable, retry suppression이나 smaller
-batches가 hang을 숨길 수 있다. Matched workload의 token/request throughput, TTFT/ITL, collective/P/D latency, physical bytes와
-CPU proxy cost를 baseline envelope와 비교한다. Timeout 증가로 success rate만 좋아진 결과는 fail이다.
-
-Soak은 정상 steady traffic, collective burst, P/D burst, cancellation과 one controlled recovery를 포함한다. Sequence skew,
-no-progress edge, stale generation rejects, late writer와 residue growth가 없어야 한다. Workload가 해당 path를 밟지 않은
-window는 not-exercised이지 pass가 아니다.
-
-Rollback도 generation transition이다. Fix config를 원복한 순간, new communicator formation, old operations drain과 traffic
-admission을 분리한다. Mixed C7/C8 window의 successes를 어느 버전 성능으로 쓰지 않는다. Rollback이 correctness gate를
-지키지 못하면 자동화보다 drain/isolation을 우선한다.
-
-## 71.12 MRH-71: rank 3이 신고했지만 rank 5의 application branch가 처음 갈라졌다
-
-MRH-71 fixture는 tensor-parallel world size 8인 decode replica D71, communicator C17, application iteration 4421과
-collective sequence 812를 사용한다. 같은 시각 prefill replica P71에서 request R71의 KV transfer T71이 decode로
-도착한다. Dashboard는 decode output 0, rank3 watchdog timeout, P/D import waiting 24건, NIC receive error 증가를
-동시에 보여 준다. 네 신호가 한 원인이라는 가정 없이 같은 timeline에 올린다.
-
-Identity ledger는 `(deployment G17, communicator C17, rank 0..7, app iteration 4421, collective seq812, CUDA
-stream generation S17, P/D request R71, transfer T71, KV generation K17)`을 가진다. Rank3 timeout log와 rank5
-application trace, rank4→5 transport edge, R71 Store/connector commit을 이 tuple로 join한다. 같은 sequence나 request
-문자열만으로 generation을 지우지 않는다.
-
-Wall-clock은 host마다 ±12ms uncertainty가 있어 log line 순서만으로 first divergence를 고르지 않는다. Application
-iteration과 collective sequence, CUDA event partial order, proxy step과 P/D state transition을 먼저 사용한다.
-Timestamp는 duration과 동시성 범위를 보조한다. Rank3 report가 10:40:05.000이고 rank5 error가 10:40:05.007이어도
-rank3이 원인이라는 결론은 나오지 않는다.
-
-정상 iteration 4420에서 ranks 0~7은 application batch manifest B4420을 받고 local tensor를 준비해 seq811을 같은
-kind/count/dtype로 submit한다. Communication stream에서 device start, local complete와 consumer event가 모두 닫히고
-token output이 commit된다. R71 이전 P/D request도 transfer coverage, import validation, scheduler admission 순으로
-끝난다. 이 정상 row가 incident row의 비교 기준이다.
-
-Incident iteration 4421에서 ranks 0~4·6·7은 B4421을 받고 seq812 all-reduce, BF16, count4,194,304를 host submit한다.
-Rank5는 connector completion callback를 처리하는 application thread에서 R71 generation validation failure 뒤 early
-return한다. 이 branch가 collective call까지 공유된 control path를 빠져나가 seq812를 만들지 않는다. Rank5 last
-submitted는 seq811이다.
-
-다른 ranks는 seq812를 host enqueue하고 CUDA communication stream에서 device work를 시작한다. NCCL plan은 required
-rank5 peer participation을 기다린다. Proxy threads와 일부 channel steps는 진행하지만 collective 전체 local completion은
-닫히지 않는다. Rank3 watchdog가 threshold를 먼저 넘겨 신고한다. Rank3은 가장 느린 rank가 아니라 먼저 관측한
-detection owner다.
-
-같은 시각 R71은 P/D transfer T71의 bytes 4/4 완료를 기록했지만 decode-side object generation validation에서
-K17 layout mismatch로 commit되지 않았다. Import waiting gauge 24에는 R71과 정상 transfers가 함께 있다. R71의
-P/D commit wait는 rank5 early return을 촉발한 upstream event지만 bytes/network failure는 아니다. First application
-divergence는 rank5 error branch가 collective participation까지 건너뛴 지점이다.
-
-위에서 아래 추적은 Rank3 application future부터 시작한다. Future는 iteration4421 token output을 기다리고, output
-owner는 consumer stream의 collective result event를 기다린다. 해당 CUDA stream은 seq812 NCCL work completion을
-기다린다. Task/plan matrix는 rank5 task absence를 보여 준다. Rank5에는 device/proxy/transport edge가 생기지 않았으므로
-network path를 더 내려가는 것은 이 branch의 원인 조사가 아니다.
-
-아래에서 위 추적은 NIC와 proxy에서 시작한다. Rank4→5 receive edge가 no-progress처럼 보이지만 rank5 proxy에는
-matching seq812 receive task가 없다. NIC error counter는 같은 host의 다른 traffic에서도 증가하고 affected interface가
-C17 chosen path와 일치하지 않는다. Transport submit 부족을 application call list까지 역추적하면 rank5 seq812 absence에
-도달한다. Network failure 가설은 matching work가 생성되지 않았다는 evidence로 반증된다.
-
-CUDA stream 가설도 같은 방식으로 분기한다. Rank5 host task 자체가 없으므로 missing producer event가 device start를
-막은 상황과 다르다. Ranks0~4·6·7은 producer event satisfied와 NCCL start가 관측된다. Rank5에 submit가 있었다면
-record→wait satisfied→device start를 보겠지만 여기서는 첫 edge가 그보다 위다. Forced synchronize로 incident가
-사라질 수 있다는 추측은 관련 없는 concurrency 변경이다.
-
-Collective mismatch 가설은 두 단계다. 첫째 ordered call list 길이가 rank5에서 하나 짧으므로 sequence mismatch는
-사실이다. 둘째 kind/count/dtype/root mismatch가 원인인지는 별도다. Rank5가 seq812를 다른 metadata로 호출한 것이
-아니라 아예 호출하지 않았다. 따라서 tensor shape mismatch보다 conditional control-flow divergence가 정확한 owner다.
-Metadata table의 빈 칸을 count0으로 채우지 않는다.
-
-Rank skew 가설은 “rank5가 느려서 아직 도착하지 않았다”를 예측한다. 그러나 rank5 application thread는 iteration4422
-housekeeping log까지 남기고 B4421 state를 terminal error로 바꿨다. Matching collective call이 나중에 도착할 수 있는
-pending state가 아니다. Scheduler/runner input은 다른 ranks와 같았고 connector validation branch만 달랐다. 단순
-compute skew나 CPU starvation은 약해진다.
-
-P/D commit wait 가설은 collective와 독립적인 decode admission stall을 설명하지만 rank collective hang 전체의
-semantic owner인지는 묻는다. Correct design이라면 R71 import failure는 R71만 fail/retry하고 모든 ranks가 iteration
-control을 합의하거나 coordinated skip을 수행해야 한다. Rank5 local callback가 TP-wide call path를 단독 탈출한 것이
-coupling bug다. Connector validation failure 자체는 합법적인 실패일 수 있다.
-
-소스 walk는 application branch에서 NCCL wrapper까지 실제 call consumer를 고정한다. NCCL의 고정 enqueue task→plan
-source는 rank별 task가 있어야 work가 만들어짐을 보여 주고, proxy progress loop는 존재하는 ops만 진행한다. Rank5
-application submit evidence가 없는데 proxy가 해결할 것이라 기대하지 않는다. P/D connector 쪽에서는 bytes completion,
-import validation, scheduler/request terminal의 owner를 나누고 callback error가 rank-local return을 만드는 caller를
-찾는다.
-
-MRH-71 rank matrix는 각 rank에 `batch manifest digest`, `connector result seen`, `application branch`, `collective
-tuple`, `host enqueue`, `stream start`, `local terminal`, `watchdog report`를 둔다. Ranks0~4·6·7은 connector result를
-global control input으로 받지 않았고 normal branch로 seq812를 호출한다. Rank5만 local R71 error를 iteration-wide
-return predicate로 사용한다. 최초 다른 열은 application branch다.
-
-Collective tuple matrix 다음에는 channel matrix를 둔다. Seq812 task가 있는 ranks에 대해서만 plan/channel/peer edges를
-펼친다. Rank4→5 edge가 step31에서 보인다는 telemetry가 있어도 rank5 matching task absence를 함께 표시한다. Sender
-proxy heartbeat, transport attempts와 receiver no-task를 구분한다. “network edge stuck”과 “peer never posted required
-work”는 recovery가 다르다.
-
-P/D matrix는 T71 submitted, slices terminal, decode allocation, validation, object commit, request admission과 cleanup을
-둔다. Bytes complete는 true, validation false, commit false다. R71 should fail or retry safely; K17을 usable로
-승격하지 않는다. Collective를 맞추려고 invalid KV를 decode batch에 넣는 dummy success는 correctness를 훼손한다.
-
-Containment 첫 단계는 C17에 새 work admission을 막고 ranks0~7에 coordinated abort를 전파하는 것이다. Rank3 timeout만
-fail하고 다른 ranks가 seq813을 enqueue하지 않게 한다. Application requests는 C17 generation에 묶여 fail/retry
-policy로 이동한다. R71 K17은 query/admission에서 숨기고 T71 late events가 새 attempt를 바꾸지 못하게 격리한다.
-
-둘째 단계는 reporter rank만 재시작하는 것이 아니라 communicator generation C17 전체를 drain/abort한다. 각 rank의
-queued plan, CUDA work, proxy op, transport request와 consumer event disposition을 모은다. Abort acknowledgement가
-host return만 뜻하는지 device/transport residue까지 뜻하는지 확인한다. Unknown late writer가 있는 buffers는 reuse하지
-않고 quarantine한다.
-
-셋째 단계는 R71 retry를 new request/import generation R72/T72/K18로 만든다. Same key와 buffer address를 generation
-identity로 쓰지 않는다. Late T71 completion은 K17 closed ledger만 terminalize하며 K18 commit을 바꾸지 않는다.
-Connector retry 성공이 C17 collective residue를 정리했다고 가정하지 않는다. 두 cleanup graph는 join되지만 owner가
-다르다.
-
-Known-good rollback은 G16 connector callback policy와 TP control-flow adapter를 한 set으로 되돌린다. Image만 내리고
-in-memory callback이나 cached graph가 G17 branch를 유지하지 않는지 확인한다. C18 communicator를 새 membership과
-stream generation으로 만들고 ranks0~7 ordered call digest가 첫 operation부터 일치해야 request를 받는다.
-
-Rollback gate는 먼저 correctness다. Import validation failure가 rank-local invalid KV decode로 우회되지 않고 R71만
-fail/retry하며, TP ranks는 global iteration decision을 공유해야 한다. 다음은 liveness다. One-rank connector failure
-fixture에서도 all ranks가 동일 collective call 또는 coordinated skip/abort terminal에 도달한다. 마지막은 performance다.
-Normal P/D traffic의 TTFT/ITL과 collective throughput이 baseline envelope를 통과한다.
-
-Permanent fix는 connector callback result를 rank-local early return에 직접 연결하지 않는다. Batch manifest/control
-owner가 ranks 사이에 outcome을 합의하고, proceed면 모두 동일 ordered collective list를 실행하며 abort면 모두 current
-iteration을 terminalize한다. Empty/failed local work를 rank-local predicate로 collective skip하지 않는다. Exact
-broadcast mechanism은 framework source에 맞추되 global predicate invariant를 fixture로 검증한다.
-
-반증 fixture A는 rank5에서 connector validation failure를 주입한다. 기대값은 ranks0~7이 모두 seq812를 호출하지
-않고 coordinated request failure를 내거나, validated fallback data로 모두 동일 seq812를 호출하는 둘 중 하나다.
-일부 rank만 호출하는 결과는 실패다. Watchdog timeout까지 기다리지 않고 ordered call validator가 fail-fast해야 한다.
-
-Fixture B는 모든 ranks가 matching seq900을 submit한 뒤 실제 rank4→5 transport edge를 끊는다. 이때 rank matrix는
-모두 host/device start이고 channel matrix에서 특정 edge progress가 멈춰야 한다. Alternate path 또는 edge recovery가
-원인을 바꾸고 application call lists는 동일하게 남는다. MRH-71 fix가 genuine network failure까지 control-flow 오류로
-오분류하지 않는지 본다.
-
-Fixture C는 rank2 producer event record를 생략한다. Rank2 host submit는 존재하지만 device start가 없고 proxy task
-progress 전 stream wait에서 멈춰야 한다. Fresh event 또는 correct record/wait fix가 직접 회복한다. Rank task absence인
-MRH-71과 관측 column이 다르다. 이 negative control이 source layer 분기를 검증한다.
-
-Fixture D는 T71 bytes를 모두 전송하고 K17 import validation만 실패시킨다. TP global control이 이를 안전하게 합의하고
-collective mismatch 없이 request terminal을 만들어야 한다. Bytes complete를 commit으로 승격하지 않고 stale K17
-query/admission이 0인지 본다. P/D commit wait와 NCCL progress가 서로 다른 terminal을 유지해야 한다.
-
-Fixture E는 rank5 process를 500ms 늦추되 결국 같은 seq812 tuple을 submit하게 한다. Watchdog threshold 아래에서는
-모두 완료되고 rank skew로 기록된다. Delay를 늘려 timeout이 나도 ordered call list는 matching이며 first incomplete
-edge는 not-entered branch가 아니라 late application/submit이다. MRH-71 control divergence와 구분한다.
-
-Recovery terminal은 한 번 token이 나온 것으로 닫지 않는다. C17 all-rank abort/disposition, no-late-writer, old proxy/
-transport refs=0 또는 quarantined, K17 invisible와 cleanup, C18 full membership, R72/K18 validated commit이 필요하다.
-정상·validation failure·one-rank delay·edge failure를 90분 섞어 ordered sequences와 resource conservation을 본다.
-
-운영 timeline은 `last known good`, `first application divergence`, `downstream wait`, `report`, `containment`, `abort
-acks`, `new generation admission`, `old residue terminal`의 여덟 marker를 가진다. Rank3 report를 incident start로
-쓰면 rank5 branch와 그 앞의 connector validation을 놓친다. Wall time uncertainty가 있어도 sequence와 state transition으로
-marker partial order를 보존한다.
-
-양방향 추적의 위쪽 cursor는 application future F4421이다. 이 future가 기다리는 output token O4421, consumer event,
-seq812 collective handle, NCCL plan/task를 차례로 내려간다. 각 edge에 producer, consumer, expected generation과 terminal
-predicate를 쓴다. `wait()` stack frame 하나는 무엇을 기다리는지 알려 주지만 그 producer가 어느 rank에서 왜
-멈췄는지는 알려 주지 않는다.
-
-아래쪽 cursor는 rank4 sender edge와 rank5 receiver edge다. Transport request, proxy op, channel work, device plan,
-host task와 application call을 거슬러 올라간다. Matching receiver task가 없으면 NIC packet/credit 분석을 계속하기
-전에 task creation owner로 이동한다. 양 cursor가 rank5 seq812 application call absence에서 만나는 지점이 MRH-71의
-최소 cut이다.
-
-추적표의 edge 상태는 `not-created`, `created-not-submitted`, `submitted-not-started`, `started-no-progress`,
-`partial`, `local-terminal`, `peer-terminal`, `consumer-committed`, `unknown`으로 제한한다. “stuck” 하나로 쓰지 않는다.
-Rank5 seq812 task는 not-created이고, ranks0~4·6·7 tasks는 started-no-global-terminal이다. T71은 transfer-terminal이지만
-consumer-commit-failed다.
-
-Not-created와 unknown도 다르다. Rank5 application ordered-call log와 branch trace가 seq812 skip을 증명하면
-not-created다. Telemetry가 유실돼 submit 여부를 모르면 unknown이며 network와 control-flow 가설을 둘 다 연다.
-Absence of log를 call absence로 확정하지 않는다. Independent call-list digest나 task registry가 corroborate해야 한다.
-
-Ordered-call digest는 `(ordinal, kind, count, dtype, root, reduction op, buffer role)` tuples를 iteration별로 hash한다.
-Ranks0~4·6·7 digest는 H812, rank5는 H811-end다. Hash mismatch만으로 원인을 숨기지 않고 최초 다른 tuple/length를
-펼친다. Sensitive pointer 값 대신 allocation/generation과 element range를 사용한다. Hash collision에 correctness를
-의존하지 않고 진단 요약으로만 쓴다.
-
-Application control input도 conservation한다. B4421 manifest가 ranks0~7에 동일 digest로 전달됐고 selected request
-set과 tensor shapes가 같다면 scheduler broadcast divergence는 약하다. Rank5 connector callback result가 local-only
-field를 바꾼 뒤 collective call list만 짧아졌다는 순서를 본다. Manifest 자체가 다르면 first divergence는 더 위의
-broadcast/serialization owner로 이동한다.
-
-P/D callback thread와 model execution thread가 다르면 causal handoff를 명시한다. Callback가 R71 import future를
-error terminal로 만들고 rank5 iteration owner가 이를 poll/consume한 시각을 기록한다. Callback error가 다른 ranks에
-어떻게 전파돼야 했는지 source owner를 찾는다. Thread timestamp가 겹쳐도 shared future/state generation과 wake-up
-edge가 있어야 인과를 주장한다.
-
-CUDA stream table은 task가 존재하는 ranks에 `producer event`, `wait satisfied`, `NCCL start`, `NCCL completion event`,
-`consumer wait`를 둔다. Ranks0~4·6·7의 NCCL start가 true여도 collective local completion은 peer participation 때문에
-false다. Rank5 row는 N/A가 아니라 host-task-not-created라 적는다. 그래야 stream 문제와 application skip을 혼동하지
-않는다.
-
-Proxy table도 task 존재를 전제로 한다. Rank4 channel2 send proxy가 rank5 receive를 기다리며 poll count를 늘리는
-것은 proxy loop failure가 아니다. Rank5 matching op가 없으면 progress loop는 만들지 않은 work를 복구할 수 없다.
-CPU usage나 heartbeat가 정상이어도 edge terminal은 false일 수 있고, heartbeat가 느려도 not-created task의 root
-cause가 되지는 않는다.
-
-Network counter를 적용하려면 interface mapping을 증명한다. Rank4/5의 chosen transport, NIC device/port, queue pair나
-socket path와 error counter scope를 tuple에 붙인다. MRH-71에서 오류가 증가한 NIC1은 C17이 사용한 NIC0와 달랐다.
-시간 상관만으로 network failure를 택한 오진이다. Fixture B에서는 일부러 chosen NIC0 edge를 끊어 이 mapping
-검사가 실제 fault를 잡는지 확인한다.
-
-Rank skew 판정에는 absolute submit time보다 ordered progress를 사용한다. Rank5가 seq811 뒤 application error
-terminal이고 seq812 pending state가 없다면 infinite skew로 기다릴 이유가 없다. 반대로 fixture E에서는 rank5
-iteration state가 RUNNING이고 eventual submit가 관측된다. Timeout 전 dynamic threshold를 늘릴지보다 skew owner가
-진행 중인지 정체됐는지 구분한다.
-
-Collective mismatch는 fail-fast validator 자체가 새 collective dependency를 만들지 않게 설계한다. Control plane에서
-ordered-call metadata를 비교할 경우 validator timeout과 failure scope를 둔다. Hot path overhead를 측정하고 sampling으로
-줄이더라도 error/rollout fixtures에서는 full validation을 쓴다. Validator가 멈춰 원 collective보다 먼저 hang하면
-관측 도구가 새 failure owner가 된다.
-
-Application-level coordinated abort는 모든 rank가 같은 지점에 도달해야 하지만 실패한 rank의 응답을 무한히 기다릴
-수는 없다. Coordinator generation과 deadline, observed member set, missing disposition을 기록한다. Missing rank를
-fence한 뒤 C17 generation을 폐기하며, surviving ranks가 C17 buffer를 새 C18 request에 재사용하지 못하게 한다.
-
-CUDA work abort의 결과는 성공 bool 하나가 아니다. 아직 시작하지 않은 plan, running device kernel, local completed
-but peer-unobserved work와 consumer event waiter가 서로 다른 residue를 가진다. Abort API return 뒤 각 category가
-terminal인지, driver/process teardown에 의존하는지 source와 runtime artifact로 표시한다. Unknown work의 buffer를
-free list로 돌리지 않는다.
-
-Proxy/transport cleanup도 reference conservation으로 본다. C17 op handles created = completed + failed + quarantined가
-맞아야 한다. Registered buffers는 last referencing op terminal 뒤 deregister/reuse한다. Sender local completion만
-보고 receiver late write 가능성을 지우지 않는다. Fault injection 후 retry physical bytes와 orphan age가 bounded하게
-수렴하는지 본다.
-
-P/D cleanup equation은 R71 states created = admitted + failed + cancelled + quarantined다. K17 object는 validation
-failure로 admitted에 들어가지 않는다. T71 terminal bytes가 있어도 K17 visibility와 scheduler admission은 false다.
-R72/K18 retry success가 R71을 success로 재분류하지 않는다. 두 generations의 allocator and request refs를 각각
-회수한다.
-
-C18 rejoin 전에 four-way gate를 둔다. Membership gate는 ranks0~7 process/device mapping과 communicator incarnation,
-stream gate는 current producer/consumer event generations, call-list gate는 normal/empty/error fixture의 ordered tuples,
-connector gate는 P/D validation failure가 global decision으로 변환되는지 확인한다. 하나라도 실패하면 production
-request admission을 열지 않는다.
-
-Rejoin 첫 collective를 health-check payload만으로 끝내지 않는다. Realistic counts/dtypes, grouped calls, empty local
-work와 connector error branch를 포함한다. Tiny all-reduce 하나가 성공해도 MRH-71 conditional skip path는 실행되지
-않을 수 있다. 첫 100 iterations의 per-rank call digest와 completion frontier를 비교하고 sampling을 정상 수준으로
-낮춘다.
-
-Recovery 성능 gate는 정상 throughput만 보지 않는다. C18 collective p99, P/D import p99, TTFT/ITL, proxy retry bytes,
-rank skew와 call validator overhead를 baseline과 비교한다. Alternate network path로 우회했다면 bandwidth 감소를
-명시한다. Connector failure traffic에서 fail-fast latency와 unaffected request goodput도 본다.
-
-False recovery 반례는 rank5를 재시작해 C17 remnants를 process teardown으로 우연히 없애는 것이다. Token output은
-돌아오지만 다른 ranks의 old proxy ops나 K17 stale callbacks가 남을 수 있다. C18 generation fence와 old residue
-terminal evidence가 없으면 restart success는 containment일 뿐이다. Same address/PID/rank number 재사용이 identity를
-대신하지 않는다.
-
-False root-cause 반례는 NIC error가 사라진 뒤 incident가 회복된 경우다. Rollback이 connector adapter, communicator와
-NIC path를 동시에 바꿨다면 어느 intervention이 작동했는지 알 수 없다. MRH-71 replay에서 NIC path를 고정하고 rank5
-branch만 수정해 recovery를 재현한다. Genuine edge fault fixture에서는 반대로 branch fix가 해결하지 못해야 한다.
-
-False P/D recovery 반례는 validation을 비활성화해 R71을 decode에 넣는 것이다. Collective lists는 맞고 hang은
-사라질 수 있지만 layout/generation이 틀린 KV를 소비해 wrong answer가 된다. Output oracle과 validation rejection을
-liveness gate보다 먼저 둔다. Global skip/abort는 invalid data를 이용하는 것보다 느려도 올바른 recovery다.
-
-첫 divergent owner 기록에는 직접 원인과 설계 coupling을 분리한다. Direct trigger는 rank5 R71 validation failure,
-first divergent control edge는 rank5 early return, design defect는 rank-local connector outcome이 TP-wide collective
-participation을 바꿀 수 있었던 coupling이다. NCCL peers와 rank3 watchdog은 피해/관측 owner다. 이 구분이 수정
-repository와 runbook escalation을 정확히 한다.
-
-Incident 15분 checklist는 간단하다. 1분에 communicator/rank/generation을 freeze하고, 3분에 rank×call matrix를,
-5분에 host task/device start matrix를, 8분에 channel/proxy edge를, 10분에 P/D transfer/commit을 채운다. Earliest
-non-matching column을 찾은 뒤 그 위아래 한 edge씩 corroborate한다. 모든 logs를 먼저 모을 때까지 containment를
-늦추라는 뜻은 아니다. Unsafe new work와 reuse는 즉시 막는다.
-
-60분 recovery checklist는 C17 admission block, all-rank abort/disposition, K17 revoke/quarantine, C18 four-way gate,
-R72 validated retry와 old reference conservation이다. 각 항목에 owner와 timestamp, unknown disposition을 남긴다.
-Unknown을 0이나 cleaned로 채우지 않는다. Quarantine capacity가 임계치를 넘으면 traffic admission을 줄이되 safety
-gate를 해제하지 않는다.
-
-90분 soak fault schedule은 0~15분 normal, 15분 rank5 connector validation failure, 30분 one-rank delay, 45분
-rank4→5 chosen edge failure, 60분 missing CUDA event, 75분 cancellation+late T71 completion을 주입한다. 각 fault가
-application, stream, task, edge, P/D commit columns에서 서로 다른 최초 빈칸을 만들어야 한다. Recovery 뒤 다음 fault가
-old residue 때문에 오염되지 않아야 한다.
-
-Soak terminal table은 ordered-call mismatch detected before watchdog, no invalid KV admission, no cross-generation write,
-C17 refs convergence, C18 full membership, rank skew bound와 performance envelope를 가진다. Error logs가 0인 것이
-목표가 아니다. 주입한 fault는 올바른 owner와 disposition으로 탐지돼야 한다. Alert를 조용하게 만드는 timeout 증가나
-log suppression은 실패다.
-
-MRH-71의 최종 한 문장은 모호한 “NCCL network hang”이 아니다. “R71 import validation failure를 소비한 rank5
-application branch가 TP-wide seq812를 단독 skip했고, ranks peers가 기다리다 rank3 watchdog이 신고했다. C17과 K17을
-각 owner로 abort/fence하고 global decision adapter로 call-list invariant를 회복했으며 C18/R72 soak에서 control,
-stream, transport와 P/D terminal을 모두 닫았다.”라고 쓴다.
-
-소스 근거 표에는 주장 범위도 붙인다. NCCL enqueue source는 task와 plan 생성 경계를, proxy loop source는
-존재하는 operation의 progress 경계를 보여 준다. 이것만으로 rank5 application branch나 특정 NIC fault를 증명하지
-않는다. Framework callback caller, runtime rank matrix와 fault injection이 나머지 칸을 채운다. Source-derived와
-runtime-observed를 한 confidence로 섞지 않는다.
-
-Application wait stack을 수집할 때도 process를 멈춰 liveness를 바꿀 수 있음을 기록한다. 짧은 coordinated snapshot,
-existing watchdog artifacts와 non-blocking state dump를 우선하고, attach 비용을 canary에서 측정한다. Debugger 정지로
-모든 ranks가 timeout되면 원래 first divergence와 관측 부작용을 분리한다. Evidence 수집이 새 collective skew를
-만들지 않게 한다.
-
-Rank matrix cardinality는 bounded하지만 request identity를 metric label로 내지 않는다. Communicator generation,
-rank와 bounded frontier state는 metric에 둘 수 있고 exact iteration/request/call tuple은 incident trace에 둔다.
-평상시에는 digest mismatch와 frontier spread를 집계하고 mismatch 발생 시 짧은 고해상도 window를 보존한다. 관측
-비용 절감 때문에 오류 branch의 최초 tuple을 잃지 않는다.
-
-P/D와 TP가 별 control planes를 쓴다면 failure propagation order를 문서화한다. Connector request abort가 TP iteration
-decision으로 번역되고, TP communicator abort가 connector allocation cleanup을 요청할 수 있지만 서로의 terminal을
-자동 보장하지 않는다. Deadlock을 피하려면 lock/callback ordering과 idempotent terminal handling을 fixture에서
-검증한다. 한 owner가 다른 owner acknowledgement를 영원히 기다리는 recovery cycle을 만들지 않는다.
-
-정상 종료 conservation은 수치로 남긴다. C17 ranks8 중 abort ack8, tasks7 submitted, local terminal0, failed7,
-quarantined0처럼 실제 category 합을 맞춘다. R71 object1은 validation-failed1, visible0이며 T71 handles는 terminal4다.
-C18 ranks8 ready8, first100 operations call-digest mismatch0, R72 visible1이다. “모두 정리됨”보다 누락을 찾기 쉽다.
-
-Rollback decision record에는 어떤 기능을 희생했는지도 쓴다. G16 adapter가 connector failure에서 entire TP batch를
-abort해 unaffected requests까지 retry시킨다면 liveness/correctness known-good이지만 availability 비용이 있다.
-Permanent global decision fix는 affected request만 안전하게 분리할 수 있는지 후속 개선한다. 긴급 rollback과 최종
-최적 설계를 같은 완료 조건으로 혼동하지 않는다.
-
-마지막 review 질문은 네 개다. 어느 rank의 어떤 ordered call이 처음 달랐는가. Matching CUDA/NCCL work가 생성됐다면
-어느 edge에서 progress가 멈췄는가. P/D bytes와 usable commit 중 무엇을 기다렸는가. Abort/rejoin 뒤 old generation이
-새 buffer/request를 바꿀 수 없는가. MRH-71 dossier가 네 질문에 source와 runtime evidence로 답할 때만 사건을 닫는다.
-
-사건 종료 뒤 첫 정기 훈련에서도 같은 다섯 fault를 재주입한다. Release가 바뀌어 callback, stream 또는 transport
-owner가 이동했다면 기존 terminal을 자동 상속하지 않는다. Ordered call과 generation fence가 새 source consumer에서도
-유지되는지 다시 증명한다.
-
-**왜 reporter rank가 원인이 아닐 수 있는가.** collective는 여러 rank의 ordered participation을 기다리므로 먼저 timeout을 출력한 rank는 단지 기다림을 관측했을 수 있다. 다른 rank의 application branch, earlier collective tuple 또는 PD transfer completion이 처음 어긋나면 이후 rank가 NCCL 안에서 멈춘다. 그래서 비용과 원인은 error line이 아니라 rank별 last completed/enqueued operation과 topology edge의 첫 불일치에서 찾는다.
-
-## 71.13 마지막 회고: 신고한 rank가 아니라 끊어진 edge를 고친다
+처음으로 확인되지 않은 경계를 검토할 때는 앞단 생산자와 뒷단 소비자, 그리고 마지막으로 확인된 상태를 구체적으로 적는다. 단순히 "5번 랭크 고장"이라고 쓰는 대신 `5번 랭크 실행기 4021번 반복 완료, 예정된 집합 통신 812번 호출 없음, 동료 랭크들은 812번 접수 완료`처럼 적어야 담당 코드 위치와 계측 빈틈이 한눈에 드러난다. 진입 여부가 미확인이라면 분기 추적 로그를 보강하기 전에 성급히 제어 흐름 버그로 확정하지 않는다.
+
+동시에 여러 경계가 미완료로 보일 때는 인과 선후 관계를 따진다. 프리필·디코드 반입 대기가 5번 랭크 스케줄러를 가로막아 집합 통신 호출까지 건너뛰게 만들었다면 프리필·디코드 쪽이 상류 원인이고 집합 통신 불일치는 하류 결과다. 반대로 5번 랭크 스케줄러가 다른 요청들은 계속 돌리고 있고 문제의 프리필·디코드 요청 하나만 묶여 있다면 두 사건 사이의 인과 고리는 약하다. 반복 단계의 요청 목록과 막혀 있는 의존성을 직접 결합해 확인한다.
+
+반증 시험은 안전한 개입과 관측으로 설계한다. 프리필·디코드 분리를 껐을 때 집합 통신 순번이 맞아떨어지면 두 경로가 얽혀 있다는 결합(coupling) 가설에 힘이 실리지만 위상과 부하 모양도 함께 바뀐다. 같은 랭크 제어 입력에 가짜 준비 완료 의존성만 넣어 주는 좁은 모의 시험과 동일 배치 모양 재생으로 교란 요인을 줄이며, 운영 중인 실전 서버에 파괴적인 장애를 즉흥적으로 주입하지 않는다.
+
+판정 결과는 `뒷받침됨(supported) / 기각됨(rejected) / 미확인(unknown) / 무효 실행(invalid-run)` 넷으로 나눈다. 랭크 로그가 비어 있다고 '미진입'으로, 네트워크 오류 카운터가 0이라고 '경로 완전 정상'으로 둔갑시키지 않는다. 수집 누락, 시계 불확실성, 세대 뒤섞임이 있으면 정직하게 미확인이나 무효 실행으로 남겨 두고, 미확인 항목에는 다음 관측 책임자와 만료 기한을 붙인다.
+
+### 71.11.3 장애 주입 시험표로 찌꺼기 상태와 성능을 함께 검증한다
+
+장애 주입 행에는 ① 한 랭크 분기 건너뛰기, ② 원소 수·자료형 불일치, ③ 스트림 이벤트 누락, ④ 동료 연결선 하나 정체, ⑤ 중개 스레드 기아, ⑥ 초기 연결 방 만석, ⑦ 반입 세대 거부, ⑧ 취소 뒤 지연 완료, ⑨ 네트워크 카드 흔들림, ⑩ 계측 수집 중단 열 가지를 둔다. 열에는 `첫 미완료 경계, 예상 신고자, 중단 범위, 회수할 자원, 재합류 세대, 정합성, 지연 시간·처리량, 관측 범위`를 적는다.
+
+분기 건너뛰기 시험은 한 랭크가 `N`번 순번을 부르지 않을 때 감시 타이머가 터지기 전에 호출 순서 검증기가 먼저 안전 실패를 내는지 본다. 불일치 시험은 원소 수·자료형·기준 랭크 차이를 주입해 실제 실행 전에 버퍼를 거부하는지 본다. 스트림 시험은 이벤트 기록 분기를 빼서 호스트 접수 뒤 장치 미시작 무늬가 정확히 재현되는지 확인한다. 열 가지 시험이 제각기 다른 첫 미완료 경계를 가리켜야 사건 분류기가 실전에서 쓸모가 있다.
+
+동료 정체 시험은 한 채널의 수신·진행만 늦추고 다른 채널은 나아가는지 본다. 중개 스레드 기아 시험은 모든 중개 연산의 폴링 간격을 함께 늘려 단일 연결선 장애와 구별되게 한다. 초기 연결 만석 시험은 소켓 연결 성공 뒤 방 제안 지연을, 반입 거부 시험은 물리 바이트 완료와 규약 확정 사이의 간극을 판정 기준(oracle)으로 삼는다.
+
+지연 완료 시험은 취소와 재시도 콜백의 순서를 뒤집어도 옛 시도가 새 요청·블록을 건드리지 않고 자기 자원만 반납하는지 본다. 네트워크 흔들림 시험은 `C7` 중단, 완전 회수, `C8` 구성원·종단점·캐시 합의, 첫 집합 통신과 프리필·디코드 요청 완료를 검증하며, 한 동료라도 옛 `E7` 캐시를 쥐고 있으면 입장을 막는지 확인한다.
+
+찌꺼기 자원 원장(residue ledger)은 통신 그룹 실행 계획, CUDA 이벤트·그래프, 중개 연산, 전송 요청, 등록 버퍼, 프리필·디코드 방·여유권·블록, 스케줄러 요청과 콜백을 소유자별로 센다. 평상시 재사용을 위해 상주하는 정상 메모리 풀 객체와 사고 때문에 생긴 미결 찌꺼기를 구분해야 한다. 단순히 "메모리 사용량이 남아 있다"는 사실만으로는 누수 증거가 아니며, 옛 세대 소유 미결 자원이 모두 완전 종료 상태인지가 핵심이다.
+
+성능 관문은 복구 정합성 검증 뒤에 둔다. 과도한 강제 동기화, 물리 경로 비활성화, 재시도 억제, 배치 크기 축소로 멈춤 현상만 눈앞에서 치워 버렸을 수 있기 때문이다. 동일한 부하에서 초당 토큰·요청 처리량, 첫 토큰 지연(TTFT)과 토큰 간 지연(ITL), 집합 통신·분리 서빙 지연, 물리 전송 바이트, 호스트 중개 스레드 CPU 비용을 기준선과 대조한다. 시간 초과 한계만 늘려 성공률을 높인 결과는 불합격이다.
+
+지속 부하 시험은 평상시 트래픽, 집합 통신 급증, 프리필·디코드 급증, 취소 요청, 통제된 복구 1회를 모두 포함한다. 순번 어긋남, 멈춘 연결선, 낡은 세대 거부 누적, 지연 기록자, 찌꺼기 증가 기울기가 모두 없어야 한다. 시험 시간 동안 부하가 정작 문제의 코드 경로를 한 번도 밟지 않았다면 '미검증(not-exercised)'이지 '통과(pass)'가 아니다.
+
+이전 버전으로 되돌리는 롤백 역시 하나의 세대 전환이다. 설정 파일을 되돌린 시각, 새 통신 그룹 결성, 옛 연산 배출, 새 트래픽 입장 개시를 단계별로 분리한다. 옛 `C7`과 새 `C8`이 뒤섞여 돌던 과도기의 성공 요청을 어느 한쪽 버전의 실력으로 집계하지 않는다. 자동 롤백 절차가 정합성 관문을 스스로 보장하지 못한다면 무작정 자동화하기보다 안전한 배출과 격리를 먼저 택한다.
+
+## 71.12 MRH-71: 3번 랭크가 신고했지만 실제로는 5번 랭크의 애플리케이션 분기가 처음 갈라졌다
+
+복합 장애 시나리오 `MRH-71`은 텐서 병렬 크기 8인 디코드 복제본 `D71`, 통신 그룹 `C17`, 애플리케이션 반복 단계 `4421`, 집합 통신 순번 `812`를 무대로 삼는다. 바로 같은 시각에 프리필 복제본 `P71`에서 보낸 요청 `R71`의 KV 전송 `T71`이 디코드 서버로 도착한다. 운영 대시보드에는 네 가지 빨간불이 동시에 켜진다. ① 디코드 토큰 출력 `0`, ② 3번 랭크 감시 타이머 시간 초과, ③ 프리필·디코드 반입 대기 `24건`, ④ 네트워크 카드 수신 오류 횟수 증가다. 이 네 신호가 모두 한 가지 원인에서 비롯됐을 것이라 미리 단정하지 않고 하나의 시간선 위에 나란히 올려놓는다.
+
+신분 원장(identity ledger)은 `(배포 세대 G17, 통신 그룹 C17, 랭크 0..7, 앱 반복 4421, 집합 통신 seq812, CUDA 스트림 세대 S17, P/D 요청 R71, 전송 T71, KV 세대 K17)` 아홉 좌표를 한 묶음으로 가진다. 3번 랭크의 시간 초과 로그, 5번 랭크의 애플리케이션 추적 기록, `4번 → 5번` 전송 연결선, `R71` 저장소·커넥터 확정 상태를 이 아홉 좌표로 결합한다. 순번 숫자나 요청 문자열만 같다고 세대 번호를 지워 버리지 않는다.
+
+서버마다 벽시계 시각에 `±12 ms`의 불확실성이 있으므로 로그 줄에 찍힌 시각 순서만으로 어디가 처음 갈라졌는지 고르지 않는다. 애플리케이션 반복 번호와 집합 통신 순번, CUDA 이벤트의 부분 순서, 중개 스레드 단계 번호, 프리필·디코드 상태 전이를 먼저 잣대로 삼고 벽시계 시각은 소요 시간과 동시 발생 범위를 가늠하는 보조 도구로만 쓴다. 그래서 3번 랭크의 경보 시각이 `10:40:05.000`이고 5번 랭크의 오류 로그가 `10:40:05.007`로 7밀리초 뒤에 찍혔더라도 3번 랭크가 원인이라는 결론은 나오지 않는다.
+
+직전 정상 반복인 `4420`번에서는 0–7번 모든 랭크가 똑같은 배치 명세서 `B4420`을 받아 로컬 텐서를 준비한 뒤, `811`번 통신을 똑같은 통신 종류·원소 수·자료형으로 접수했다. 통신 스트림에서 장치 작업 시작, 자기 쪽 완료, 소비자 완료 이벤트까지 모두 닫히며 토큰 출력이 무사히 확정됐다. `R71` 직전의 프리필·디코드 요청들 역시 전송 범위 확인, 반입 검증, 스케줄러 입장 순으로 깔끔하게 끝났다. 이 정상 행이 사고 행과 대조할 기준선이 된다.
+
+사고가 터진 `4421`번 반복에서 0–4번과 6–7번 랭크는 배치 명세서 `B4421`을 받고 `812`번 전체 합산(`all-reduce`), 자료형 `BF16`, 원소 수 `4,194,304`개를 호스트에서 정상 접수한다. 그런데 5번 랭크에서는 커넥터 완료 콜백을 처리하던 애플리케이션 스레드가 요청 `R71`의 세대 검증 실패를 만난 직후 조기 반환(`early return`)해 버린다. 이 예외 분기가 여덟 랭크가 함께 밟아야 할 공통 제어 경로를 혼자 빠져나가면서 `812`번 집합 통신 자체를 만들지 않는다. 그 결과 5번 랭크의 마지막 접수 기록은 `811`번에 멈춘다.
+
+나머지 일곱 랭크는 `812`번을 호스트 대기열에 올리고 CUDA 통신 스트림에서 장치 작업을 시작한다. NCCL 실행 계획은 필수 동료인 5번 랭크의 합류를 기다린다. 중개 스레드와 일부 채널 단계는 돌아가지만 집합 통신 전체의 자기 쪽 완료는 끝내 닫히지 않는다. 기다리다 지친 3번 랭크의 감시 타이머가 한계 시간을 가장 먼저 넘겨 신고한다. 즉 3번 랭크는 가장 느린 범인이 아니라 멈춤을 가장 먼저 알아챈 탐지 책임자다.
+
+같은 시각 요청 `R71`은 프리필·디코드 전송 `T71`의 바이트 조각 `4/4` 전송 완료를 기록했지만, 디코드 측 객체 세대 검증에서 `K17` 메모리 배치 불일치에 걸려 확정되지 못했다. 대시보드의 반입 대기 `24건` 계기판에는 문제가 된 `R71`과 그 뒤에 줄 선 멀쩡한 전송들이 함께 섞여 있다. `R71`의 반입 확정 대기는 5번 랭크의 조기 반환을 촉발한 상류 사건이지만 바이트 유실이나 물리 네트워크 고장은 아니다. 최초의 애플리케이션 분기 이탈은 '5번 랭크의 오류 처리 분기가 집합 통신 참여 구간까지 통째로 건너뛴 지점'이다.
+
+위에서 아래로 내려가는 하향 추적은 3번 랭크의 애플리케이션 비동기 결과 객체(`future`)에서 출발한다. 이 객체는 `4421`번 반복의 출력 토큰을 기다리고, 출력 담당자는 소비자 스트림의 집합 통신 완료 이벤트를 기다리며, 해당 CUDA 스트림은 `812`번 NCCL 작업 완료를 기다린다. 여기서 작업·실행 계획 대조표를 열면 5번 랭크의 작업 부재가 한눈에 드러난다. 5번 랭크에는 애초에 장치·중개 스레드·전송 연결선이 만들어진 적이 없으므로, 이 지점에서 네트워크 물리 경로를 더 파고드는 것은 헛수고다.
+
+거꾸로 아래에서 위로 올라가는 상향 추적은 네트워크 카드와 중개 스레드에서 출발한다. 겉보기에는 `4번 → 5번` 수신 연결선이 전진하지 않는 것처럼 보이지만, 5번 랭크 중개 스레드를 열어 보면 짝이 맞는 `812`번 수신 작업 자체가 없다. 네트워크 카드 오류 횟수는 같은 서버의 다른 트래픽에서도 올라가고 있었으며, 오류가 난 물리 인터페이스는 `C17` 통신 그룹이 선택한 경로와 아예 다른 포트였다. 전송 제출이 비어 있는 이유를 애플리케이션 호출 목록까지 거슬러 올라가면 결국 5번 랭크의 `812`번 호출 부재에 다다른다. 이로써 네트워크 하드웨어 고장 가설은 '짝이 맞는 작업 자체가 생성되지 않았다'는 증거로 깔끔하게 기각된다.
+
+CUDA 스트림 의존성 가설도 똑같은 이치로 갈라진다. 5번 랭크에는 호스트 작업 접수 자체가 없으므로, 앞단 생산자 이벤트가 빠져 장치 시작만 막혔던 사건 3과는 양상이 다르다. 0–4번과 6–7번 랭크에서는 생산자 이벤트 충족과 NCCL 시작이 모두 관측된다. 만약 5번 랭크에 호스트 접수 기록이 있었다면 `이벤트 기록 → 대기 충족 → 장치 시작` 고리를 의심했겠지만, 여기서는 끊어진 첫 고리가 그보다 한 층 위에 있다. 강제 동기화를 넣으면 고쳐질 것이라는 추측은 문제와 무관한 병렬성만 망가뜨릴 뿐이다.
+
+집합 통신 불일치 가설은 두 단계로 나누어 판정한다. 첫째, 순서대로 부른 호출 목록의 길이가 5번 랭크에서만 하나 짧으므로 순번 불일치가 일어난 것은 명백한 사실이다. 둘째, 통신 종류·원소 수·자료형·기준 랭크가 서로 달라서 멈췄는지는 별개 문제다. 5번 랭크는 `812`번을 다른 메타데이터로 잘못 부른 것이 아니라 아예 부르지 않았다. 따라서 텐서 모양 불일치보다 조건부 제어 흐름 이탈이 정확한 원인 분류이며, 메타데이터 표의 빈칸을 멋대로 `원소 수 0`으로 채워 넣지 않는다.
+
+랭크 속도 편차(rank skew) 가설은 "5번 랭크가 연산이 느려서 아직 812번에 도착하지 못했을 뿐이다"라고 예측한다. 하지만 5번 랭크의 애플리케이션 스레드는 이미 다음 단계인 `4422`번 정리 로그까지 남겼고 `B4421` 배치 상태를 최종 오류로 못 박아 두었다. 조금 더 기다린다고 짝이 맞는 집합 통신 호출이 뒤늦게 도착할 진행 중(`pending`) 상태가 아닌 것이다. 스케줄러 입력은 여덟 랭크가 모두 똑같았고 오직 커넥터 검증 실패 분기만 달랐으므로 단순 연산 지연이나 CPU 기아 가설도 힘을 잃는다.
+
+프리필·디코드 확정 대기 가설은 집합 통신과 무관한 개별 요청의 입장 지연을 설명해 주지만, 여덟 랭크 전체의 집합 통신 멈춤까지 책임져야 할 의미상 주인인지를 따져 봐야 한다. 올바르게 설계된 시스템이라면 `R71` 반입 검증이 실패했을 때 `R71` 요청 하나만 안전하게 실패·재시도 처리하고, 여덟 랭크 모두 반복 단계 제어 결정을 함께 맞추거나 발맞춰 건너뛰어야 한다. 5번 랭크의 지역 콜백 하나가 텐서 병렬 전체가 공유하는 호출 경로를 단독으로 이탈해 버린 결합 구조(coupling)가 진짜 설계 결함이며, 커넥터가 잘못된 배치를 거부한 검증 실패 자체는 지극히 정상적인 방어 동작이다.
+
+소스 코드 추적은 애플리케이션 분기에서 NCCL 래퍼(wrapper)까지 실제 함수를 부르는 소비자 지점을 고정한다. 앞서 본 NCCL `enqueue.cc`의 작업 계획 코드는 각 랭크가 작업을 접수해야만 실행 계획이 만들어진다는 사실을 보여 주고, `proxy.cc` 진행 루프는 이미 존재하는 연산만 한 단계씩 밀어 줄 뿐이다. 5번 랭크가 애초에 접수하지도 않은 작업을 중개 스레드가 알아서 살려 낼 리 없다. 프리필·디코드 커넥터 쪽 코드에서는 바이트 전송 완료, 반입 검증, 스케줄러·요청 종료 처리의 책임자를 나누고, 콜백 오류가 한 랭크만 단독 반환하게 만든 호출자를 찾아낸다.
+
+`MRH-71` 랭크 대조표는 각 랭크마다 `배치 명세 해시 요약, 커넥터 결과 관측 여부, 애플리케이션 분기, 집합 통신 튜플, 호스트 대기열 등록, 스트림 시작, 자기 쪽 종료, 감시 타이머 신고` 여덟 열을 둔다. 0–4번과 6–7번 랭크는 커넥터 검증 결과를 전역 제어 입력으로 전달받지 못해 정상 분기를 타고 `812`번을 호출했다. 오직 5번 랭크만 로컬 `R71` 오류를 반복 단계 전체의 탈출 조건으로 써 버렸다. 여덟 랭크의 값이 처음으로 달라지는 열은 정확히 '애플리케이션 분기' 열이다.
+
+집합 통신 튜플 표 다음에는 채널 대조표를 둔다. `812`번 작업이 실제로 존재하는 일곱 랭크에 대해서만 실행 계획·채널·동료 연결선을 펼친다. 계측기에 `4번 → 5번` 연결선이 31번 단계에 멈춰 있는 것처럼 찍히더라도 그 옆에 '5번 랭크 측 대응 작업 없음'을 반드시 나란히 적는다. 송신 중개 스레드의 생존 신호, 전송 시도, 수신 측 작업 미생성을 구분해야 하는 이유는 '네트워크 연결선이 막힌 사고'와 '상대 동료가 필수 작업을 아예 올리지 않은 사고'의 복구 처방이 전혀 다르기 때문이다.
+
+프리필·디코드 대조표에는 `T71 제출, 조각별 종료, 디코드 메모리 할당, 반입 검증, 객체 확정, 요청 입장, 뒷정리`를 적는다. 바이트 전송 완료는 참(`true`)이지만 검증 통과는 거짓(`false`), 최종 확정도 거짓(`false`)이다. 따라서 `R71`은 안전하게 실패하거나 재시도되어야 하며 잘못된 `K17`을 사용 가능 상태로 승격해서는 안 된다. 집합 통신 개수만 억지로 맞추겠다고 오염된 KV 캐시를 디코드 배치에 밀어 넣는 가짜 성공은 모델 출력 정합성을 망가뜨린다.
+
+확산 차단(containment)의 첫 단계는 `C17` 통신 그룹에 새 작업이 들어오는 문을 즉시 닫고 0–7번 모든 랭크에 합의된 중단 신호를 퍼뜨리는 것이다. 3번 랭크만 시간 초과 실패로 처리하고 다른 랭크들이 `813`번을 계속 대기열에 올리도록 방치하지 않는다. 진행 중이던 애플리케이션 요청들은 `C17` 세대에 묶인 채 실패·재시도 정책으로 넘기고, 문제의 `R71`·`K17`은 조회와 입장에서 완전히 숨기며 `T71`의 뒤늦은 이벤트가 새 재시도를 건드리지 못하게 격리한다.
+
+둘째 단계는 신고자인 3번 랭크 하나만 재시작하는 땜질 대신 통신 그룹 세대 `C17` 전체를 비우고 중단시키는 것이다. 각 랭크에 쌓인 실행 계획, CUDA 장치 작업, 중개 연산, 전송 요청, 소비자 이벤트의 최종 처분 상태를 모두 거둬들인다. 중단 확인 응답이 단순히 호스트 함수 반환만 뜻하는지, 장치와 전송 계층의 찌꺼기 정리까지 끝났다는 뜻인지 확인하고, 뒤늦은 기록자가 남아 있을지 모르는 버퍼는 재사용하지 않고 격리 보관(quarantine)한다.
+
+셋째 단계는 `R71`의 재시도를 완전히 새로운 요청·전송·반입 세대인 `R72 / T72 / K18`로 발급하는 것이다. 같은 논리 키 문자열이나 우연히 재사용된 버퍼 주소를 세대 신분증으로 쓰지 않는다. 뒤늦게 도착한 옛 `T71` 완료 신호는 이미 닫힌 `K17` 원장만 최종 종료로 마감할 뿐 새 `K18` 확정을 건드리지 못한다. 또한 커넥터 재시도가 성공했다고 해서 `C17` 집합 통신 찌꺼기까지 저절로 청소됐다고 넘겨짚지 않는다. 두 뒷정리 그래프는 서로 연결되지만 책임 주체는 따로 있다.
+
+검증된 안전 버전으로의 롤백(known-good rollback)은 이전 `G16` 세대의 커넥터 콜백 정책과 텐서 병렬 제어 흐름 어댑터를 한 묶음으로 되돌린다. 컨테이너 이미지만 내렸는데 메모리에 상주하던 콜백이나 갈무리된 그래프가 `G17`의 문제 분기를 그대로 붙잡고 있지 않은지 확인한다. 새 구성원과 새 스트림 세대로 `C18` 통신 그룹을 꾸리고, 첫 연산부터 0–7번 랭크의 호출 순서 해시 요약(ordered call digest)이 완전히 일치할 때만 실전 요청을 받는다.
+
+롤백 승인 관문은 첫째가 정합성이다. 반입 검증 실패가 한 랭크의 잘못된 KV 디코드로 우회되지 않고 `R71`만 실패·재시도하며, 텐서 병렬 모든 랭크가 전역 반복 결정을 공유해야 한다. 둘째는 생존성(liveness)이다. 한 랭크에서만 커넥터 오류가 터지는 모의 시험에서도 여덟 랭크 모두가 똑같은 집합 통신을 부르거나 다 함께 발맞춰 건너뛰기·중단 종료에 도달해야 한다. 셋째는 성능이다. 정상 프리필·디코드 트래픽의 첫 토큰 지연·토큰 간 지연과 집합 통신 처리량이 기준선 범위를 통과해야 한다.
+
+영구 수정(permanent fix)은 커넥터 콜백 결과를 한 랭크의 지역 조기 반환문에 곧바로 연결하지 않는 구조다. 배치 명세서와 제어 흐름을 쥔 책임자가 모든 랭크 사이에 결과를 먼저 합의시킨 뒤, 계속 진행하기로 했으면 여덟 랭크 모두 똑같은 순서의 집합 통신 목록을 실행하고, 접기로 했으면 모두 현재 반복 단계를 깔끔하게 종료한다. 내 랭크의 로컬 일감이 비었거나 실패했다는 지역 조건만으로 집합 통신을 혼자 건너뛰지 않는다. 구체적인 합의 전파 방식은 프레임워크 코드 구조에 맞추되 '전역 조건 불변식'을 모의 시험으로 검증한다.
+
+이를 검증하는 다섯 가지 반증 모의 시험(fixture)을 설계한다.
+- **모의 시험 A (단일 랭크 커넥터 검증 실패 주입)**: 5번 랭크에만 커넥터 검증 실패를 넣는다. 기대 결과는 0–7번 모든 랭크가 발맞춰 `812`번을 부르지 않고 합의된 요청 실패를 내거나, 검증된 대체 데이터로 여덟 랭크 모두 똑같은 `812`번을 부르는 둘 중 하나다. 일부 랭크만 부르면 즉시 실패며, 감시 타이머가 울릴 때까지 기다리지 않고 호출 순서 검증기가 먼저 안전 실패를 내야 한다.
+- **모의 시험 B (실제 네트워크 연결선 절단)**: 모든 랭크가 일치하는 `900`번 통신을 접수한 뒤 실제로 `4번 → 5번` 전송 연결선을 끊는다. 이때는 랭크 대조표의 호스트·장치 시작이 모두 참이고 채널 대조표에서만 해당 연결선 전진이 멈춰야 한다. 우회 경로나 연결 복구가 해결책이 되며 애플리케이션 호출 목록은 끝까지 동일하게 남는다. `MRH-71` 수정 코드가 진짜 네트워크 고장까지 제어 흐름 오류로 오진하지 않는지 걸러 내는 시험이다.
+- **모의 시험 C (CUDA 스트림 이벤트 기록 생략)**: 2번 랭크의 생산자 이벤트 기록을 빼 버린다. 2번 랭크의 호스트 접수는 존재하지만 장치 시작이 없고 중개 스레드 전진 이전의 스트림 대기에서 멈춰야 하며, 새 이벤트 기록 복구로 즉시 살아나야 한다. 호스트 작업 자체가 생성되지 않았던 `MRH-71`과 비어 있는 열이 뚜렷이 구별되는지 확인하는 음성 대조군이다.
+- **모의 시험 D (바이트 전송 완료 뒤 반입 검증만 실패)**: `T71` 바이트를 100% 보낸 뒤 `K17` 반입 검증만 실패시킨다. 텐서 병렬 전역 제어가 이를 안전하게 합의해 집합 통신 어긋남 없이 해당 요청만 종료시켜야 한다. 바이트 완료를 규약 확정으로 잘못 승격하지 않고 낡은 `K17` 조회·입장이 `0건`인지, 분리 서빙 확정 대기와 NCCL 전진이 서로 독립된 종료 상태를 유지하는지 확인한다.
+- **모의 시험 E (단일 랭크 500밀리초 지연 후 정상 접수)**: 5번 랭크 프로세스를 `500 ms` 늦추되 결국 똑같은 `812`번 튜플을 접수하게 만든다. 감시 타이머 한계 안에서는 모두 정상 완료되고 단순 속도 편차로만 기록된다. 지연을 더 늘려 시간 초과가 나더라도 호출 순서 목록 자체는 일치하며 첫 미완료 경계는 '분기 미진입'이 아니라 '늦은 애플리케이션 접수'로 찍혀야 `MRH-71`의 제어 흐름 분열과 구별된다.
+
+복구 최종 종료는 토큰 한두 개가 다시 찍혔다는 사실로 선언하지 않는다. `C17` 전 랭크 중단 처분 완료, 지연 기록자 없음, 옛 중개·전송 참조 횟수 `0` 또는 격리 보관 완료, `K17` 완전 비가시화 및 청소, `C18` 전 랭크 합류, `R72 / K18` 검증 확정까지 모두 확인해야 한다. 정상 트래픽·검증 실패·단일 랭크 지연·연결선 장애를 90분 동안 섞어 돌리며 호출 순서 일치와 자원 보존식을 검산한다.
+
+운영 시간선에는 ① 마지막 정상 시점(`last known good`), ② 최초 애플리케이션 분기 이탈, ③ 하류 파생 대기, ④ 경보 신고, ⑤ 확산 차단, ⑥ 중단 확인 응답 완료, ⑦ 새 세대 입장 개시, ⑧ 옛 찌꺼기 완전 종료의 여덟 이정표를 남긴다. 3번 랭크의 신고 시각을 사고 시작점으로 적으면 그보다 앞서 일어난 5번 랭크의 분기 이탈과 커넥터 검증 실패를 놓치게 된다. 벽시계 오차가 있더라도 연산 순번과 상태 전이 순서로 여덟 이정표의 선후 관계를 흔들림 없이 보존한다.
+
+양방향 추적의 위쪽 커서는 애플리케이션 비동기 결과 객체 `F4421`에서 출발해 출력 토큰 `O4421`, 소비자 이벤트, `812`번 집합 통신 핸들, NCCL 실행 계획·작업 순으로 한 계단씩 내려간다. 각 연결선마다 생산자, 소비자, 기대 세대 번호, 종료 조건식을 적는다. 멈춰 있는 스레드의 `wait()` 호출 스택 한 줄은 지금 무엇을 기다리는지는 알려 주지만, 정작 그 신호를 만들어야 할 생산자가 어느 랭크에서 왜 멈췄는지는 알려 주지 않는다.
+
+아래쪽 커서는 4번 랭크 송신 연결선과 5번 랭크 수신 연결선에서 출발해 전송 요청, 중개 연산, 채널 작업, 장치 실행 계획, 호스트 작업, 애플리케이션 함수 호출 순으로 거슬러 올라간다. 짝이 맞는 수신 작업 자체가 없다면 네트워크 패킷이나 수신 여유권 분석에 매달리지 말고 즉시 작업 생성 책임자로 올라간다. 위쪽 커서와 아래쪽 커서가 '5번 랭크의 812번 애플리케이션 호출 부재'라는 한 점에서 딱 만나는 곳이 바로 `MRH-71`의 최소 절단면(minimum cut)이다.
+
+추적표의 연결선 상태도 막연히 "멈춤(`stuck`)" 한 단어로 뭉뚱그리지 않고 아홉 가지 정밀한 상태로만 적는다. `미생성(not-created)`, `생성 후 미접수(created-not-submitted)`, `접수 후 미시작(submitted-not-started)`, `시작 후 전진 없음(started-no-progress)`, `부분 진행(partial)`, `자기 쪽 종료(local-terminal)`, `상대편 종료(peer-terminal)`, `소비자 확정 완료(consumer-committed)`, `미확인(unknown)`이다. 이 기준을 쓰면 5번 랭크의 `812`번 작업은 `미생성`, 나머지 일곱 랭크의 작업은 `시작 후 전역 종료 대기`, 전송 `T71`은 `전송 계층 종료이나 소비자 확정 실패`로 한눈에 정리된다.
+
+`미생성`과 `미확인`도 엄격히 다르다. 5번 랭크의 호출 순서 로그와 분기 추적이 `812`번 건너뛰기를 직접 보여 줄 때만 `미생성`이다. 만약 계측 유실로 접수 여부 자체를 모른다면 `미확인`으로 두고 네트워크 가설과 제어 흐름 가설을 둘 다 열어 둔다. 로그가 비어 있다는 사실만으로 호출이 없었다고 단정하지 않으며, 독립된 호출 목록 해시 요약이나 작업 등록 원장으로 교차 검증한다.
+
+호출 순서 해시 요약(ordered-call digest)은 반복 단계마다 `(호출 순서, 통신 종류, 원소 수, 자료형, 기준 랭크, 합산 연산자, 버퍼 역할)` 튜플들을 해시값으로 압축한다. 0–4번과 6–7번 랭크의 요약값은 `H812`인데 5번 랭크만 `H811-end`로 끝난다. 해시 불일치를 발견하면 해시 뒤에 숨지 않고 처음으로 달라진 튜플과 목록 길이를 펼쳐서 확인한다. 민감한 원시 포인터 주소 대신 할당 세대와 원소 범위를 넣어 계산하며, 해시 충돌 가능성에 정합성을 맡기지 않고 빠른 진단 요약용으로만 쓴다.
+
+애플리케이션 제어 입력도 보존식을 맞춘다. `B4421` 배치 명세서가 0–7번 모든 랭크에 똑같은 해시값으로 전달됐고 선택된 요청 집합과 텐서 모양까지 같다면 스케줄러 브로드캐스트 어긋남 가설은 기각된다. 5번 랭크의 커넥터 콜백 결과가 자기 혼자만 보는 지역 변수를 바꾼 직후 집합 통신 목록만 짧아졌다는 순서를 확인한다. 만약 배치 명세서 자체부터 랭크마다 달랐다면 최초 분기 지점은 더 위쪽인 브로드캐스트·직렬화 책임자로 올라간다.
+
+프리필·디코드 콜백 처리 스레드와 모델 실행 스레드가 분리되어 있다면 스레드 간 인과 인계 지점도 명시한다. 콜백 스레드가 `R71` 반입 비동기 객체를 오류 종료로 바꾼 시각과, 5번 랭크 반복 실행 스레드가 그 값을 읽어 소비한 시각을 함께 적는다. 그리고 그 콜백 오류가 원래 어떤 경로로 나머지 일곱 랭크에 전파됐어야 하는지 설계상 소유자를 찾는다. 두 스레드의 시각 기록이 비슷하게 겹치더라도 공유 상태 세대 번호와 깨우기 연결 고리가 확인되어야 인과관계를 주장할 수 있다.
+
+CUDA 스트림 대조표에는 호스트 작업이 존재하는 일곱 랭크에 대해 `생산자 이벤트, 대기 충족, NCCL 시작, NCCL 완료 이벤트, 소비자 대기`를 채운다. 일곱 랭크의 NCCL 시작이 모두 참이어도 동료 한 명이 빠졌기 때문에 집합 통신 자기 쪽 완료는 거짓으로 남는다. 이때 5번 랭크 행에는 무성의하게 `해당 없음(N/A)`이라고 적는 대신 `호스트 작업 미생성(host-task-not-created)`이라고 정확히 적어야 스트림 의존성 문제와 애플리케이션 건너뛰기를 혼동하지 않는다.
+
+중개 스레드 대조표 역시 작업이 생성되어 있음을 전제로 읽는다. 4번 랭크의 2번 채널 송신 중개 스레드가 5번 랭크의 수신을 기다리며 폴링 횟수만 계속 올리고 있는 것은 중개 루프 고장이 아니다. 5번 랭크 쪽에 짝이 맞는 수신 연산이 아예 없으니 진행 루프가 아무리 부지런히 돌아도 존재하지 않는 작업을 대신 만들어 낼 수는 없다. CPU 사용률이나 생존 신호가 멀쩡해도 연결선 종료는 거짓일 수 있고, 반대로 생존 신호가 조금 느려졌더라도 미생성 작업의 근본 원인이 되지는 않는다.
+
+네트워크 카드 오류 카운터를 근거로 쓰려면 물리 인터페이스 대응 관계부터 증명해야 한다. 4번·5번 랭크가 선택한 전송 방식, 네트워크 카드 장치와 포트 번호, 큐 쌍(queue pair)이나 소켓 경로, 오류 카운터 집계 범위를 한 튜플로 묶어 확인한다. `MRH-71`에서 오류 숫자가 올라간 카드는 `NIC1`이었는데 정작 `C17` 통신 그룹이 사용하던 카드는 `NIC0`였다. 시간대가 비슷하다는 이유만으로 네트워크 고장을 범인으로 지목한 전형적인 오진이다. 앞서 본 모의 시험 B에서는 실제로 사용 중인 `NIC0` 연결선을 일부러 끊어 이 인터페이스 대조 검사가 진짜 물리 장애를 정확히 잡아내는지 교차 확인한다.
+
+랭크 속도 편차를 판정할 때도 절대 시각 차이보다 순서가 있는 진행 상태를 본다. 5번 랭크가 `811`번 직후 애플리케이션 오류 종료 상태로 들어갔고 `812`번 대기 중 상태가 전혀 없다면 한없이 기다려 줄 이유가 없다. 반대로 모의 시험 E에서는 5번 랭크의 반복 상태가 `실행 중(RUNNING)`이고 잠시 뒤 실제 접수가 관측된다. 감시 타이머 임계값을 동적으로 늘릴지 고민하기 전에 늦어진 랭크가 실제로 걸어오고 있는 중인지 이미 멈춰 끝났는지부터 가려야 한다.
+
+집합 통신 불일치를 조기에 잡아내는 안전 실패 검증기(fail-fast validator)는 검증기 자체가 또 다른 집합 통신 대기 고리를 만들지 않도록 설계한다. 별도 제어 평면에서 호출 순서 메타데이터를 대조할 때는 검증기 자체의 시간 초과와 장애 격리 범위를 둔다. 평소 실행 경로 부담을 재어 표본 추출 방식으로 가볍게 돌리더라도, 오류 주입 및 배포 검증 시험에서는 전수 검사를 켠다. 검증기가 먼저 멈춰 원래 집합 통신보다 앞서 서버를 얼려 버리면 관측 도구가 새로운 장애 원인이 되기 때문이다.
+
+애플리케이션 계층의 합의된 중단 역시 모든 랭크가 같은 종료 지점에 모이는 것이 이상적이지만, 이미 죽거나 먹통이 된 랭크의 대답을 영원히 기다릴 수는 없다. 조정자 세대 번호와 응답 마감 시간, 응답이 확인된 구성원 집합, 무응답 랭크의 처분 결과를 기록한다. 무응답 랭크에 격리 차단막(fence)을 친 뒤 `C17` 세대를 폐기하고, 살아남은 랭크들이 `C17` 시절 버퍼를 새 `C18` 요청에 절대 재사용하지 못하게 막는다.
+
+CUDA 장치 작업 중단의 결과도 단순한 `성공(true)` 불리언 값 하나가 아니다. 아직 출발하지 않은 실행 계획, 한창 GPU에서 돌고 있는 커널, 자기 쪽은 끝났으나 상대편이 확인하지 못한 작업, 소비자 이벤트를 기다리는 대기자가 저마다 다른 찌꺼기 상태를 남긴다. 중단 API가 반환된 뒤 각 부류가 완전히 끝났는지, 아니면 드라이버나 프로세스 종료에 기대어 회수되는지 코드와 런타임 산출물로 명시하고, 상태가 불분명한 작업의 버퍼는 빈 공간 목록으로 돌려보내지 않는다.
+
+중개 스레드와 전송 계층 뒷정리 역시 참조 횟수 보존식으로 검산한다. `생성된 C17 연산 핸들 총수 = 정상 완료 + 실패 종료 + 격리 보관` 등식이 딱 맞아야 한다. 네트워크 카드에 등록된 메모리 버퍼는 그 버퍼를 참조하는 마지막 연산이 완전 종료된 뒤에야 등록 해제 및 재사용한다. 송신 측 완료만 보고 수신 측의 뒤늦은 메모리 쓰기 가능성을 지워 버리지 않으며, 장애 주입 뒤 재전송 물리 바이트와 고아 객체 체류 나이가 유한한 상한 안으로 수렴하는지 확인한다.
+
+프리필·디코드 뒷정리 보존식은 `생성된 R71 상태 총수 = 입장 허가 + 실패 종료 + 취소 완료 + 격리 보관`이다. `K17` 객체는 반입 검증 실패로 거부됐으므로 입장 허가 칸에 절대 들어가지 않는다. `T71` 전송 바이트가 모두 도착했더라도 `K17`의 조회 가시성과 스케줄러 입장은 모두 거짓(`false`)이어야 하며, 뒤이은 재시도 `R72 / K18`이 성공했다고 해서 앞서 실패한 `R71`을 성공으로 덮어쓰지 않는다. 두 세대의 할당기와 요청 참조를 각각 독립적으로 회수한다.
+
+새 통신 그룹 `C18`로 재합류하기 전에는 4중 관문(four-way gate)을 통과시킨다.
+1. **구성원 관문**: 0–7번 랭크의 프로세스·장치 대응 관계와 새 통신 그룹 환생 번호 일치
+2. **스트림 관문**: 현재 생산자·소비자 이벤트 세대 번호 일치
+3. **호출 목록 관문**: 정상·빈 배치·오류 주입 모의 시험에서 여덟 랭크의 호출 순서 튜플 완전 일치
+4. **커넥터 관문**: 프리필·디코드 반입 검증 실패가 개별 랭크 이탈 없이 전역 합의 결정으로 변환되는지 확인
+
+네 관문 중 단 하나라도 실패하면 실전 사용자 요청 입장을 열지 않는다.
+
+재합류 직후 첫 집합 통신 확인도 아주 자그마한 상태 확인용 패킷 하나만 통과시키고 끝내지 않는다. 실제 서비스와 비슷한 원소 수와 자료형, 그룹 호출, 빈 로컬 일감, 커넥터 오류 분기를 고루 섞어 시험한다. 아주 작은 전체 합산 하나가 성공했다고 해서 `MRH-71`의 조건부 건너뛰기 버그 경로까지 검증된 것은 아니기 때문이다. 첫 100회 반복 동안 랭크별 호출 해시 요약과 완료 전선을 대조한 뒤에야 계측 표본 추출률을 평상시 수준으로 낮춘다.
+
+복구 성능 관문 역시 평균 처리량 숫자 하나만 보지 않는다. `C18` 집합 통신 상위 1% 꼬리 지연(`p99`), 프리필·디코드 반입 `p99`, 첫 토큰 지연과 토큰 간 지연, 중개 스레드 재전송 바이트, 랭크 속도 편차, 호출 검증기 부하를 모두 기준선과 비교한다. 만약 예비 네트워크 경로로 우회했다면 줄어든 대역폭 한계를 명시하고, 커넥터 실패 트래픽에서 빠른 실패 응답 지연과 무관한 이웃 요청들의 유효 처리량도 함께 확인한다.
+
+거짓 복구(false recovery)의 대표적인 반례는 5번 랭크 프로세스만 재시작해 프로세스 종료 과정에서 우연히 `C17` 잔재를 날려 버리는 경우다. 당장 토큰 출력은 다시 나오겠지만 다른 일곱 랭크의 옛 중개 연산이나 `K17`의 낡은 콜백이 살아남아 시한폭탄이 될 수 있다. `C18` 세대 차단막과 옛 찌꺼기 완전 종료 증거가 없다면 재시작 성공은 임시 확산 차단일 뿐 완전 복구가 아니다. 같은 IP 주소, 같은 PID, 같은 랭크 번호를 다시 썼다고 해서 같은 신분이 되는 것은 아니다.
+
+거짓 원인 지목(false root-cause)의 반례는 네트워크 카드 오류가 잠잠해진 직후 우연히 장애도 사라진 경우다. 롤백 과정에서 커넥터 어댑터, 통신 그룹, 물리 네트워크 경로를 한꺼번에 바꿨다면 그중 어느 처치가 실제로 먹혔는지 알 길이 없다. `MRH-71` 재현 시험에서는 네트워크 물리 경로를 그대로 고정한 채 오직 5번 랭크의 분기 코드만 고쳐 복구가 재현되는지 확인하고, 거꾸로 진짜 물리 연결선 장애 시험에서는 분기 코드 수정만으로 문제가 풀리지 않아야 인과가 입증된다.
+
+프리필·디코드 거짓 복구의 반례는 귀찮은 반입 검증 기능을 아예 꺼 버려서 `R71`을 디코드 배치에 억지로 밀어 넣는 것이다. 이렇게 하면 집합 통신 개수는 맞아떨어져 멈춤은 사라지겠지만, 배치나 세대가 틀린 엉터리 KV 캐시를 읽어 조용히 오답을 뿜어내게 된다. 언제나 정답 검증 기준과 잘못된 배치 거부 능력을 생존성 관문보다 앞자리에 두어야 한다. 전역 건너뛰기나 안전한 중단이 오염된 데이터를 그냥 쓰는 것보다 조금 느리더라도 유일하게 올바른 복구다.
+
+최초 분기 이탈 책임자를 기록할 때는 직접 방아쇠(direct trigger)와 구조적 결합 결함(design coupling)을 나누어 적는다. 직접 방아쇠는 5번 랭크의 `R71` 반입 검증 실패이고, 최초로 갈라진 제어 경계는 5번 랭크의 조기 반환문이며, 구조적 설계 결함은 한 랭크의 로컬 커넥터 결과가 텐서 병렬 전체의 집합 통신 참여 여부를 뒤바꿀 수 있게 엮어 놓은 결합이다. 나머지 NCCL 동료들과 3번 랭크 감시 타이머는 피해자이자 관측 책임자다. 이렇게 역할을 정확히 갈라 놓아야 코드를 고칠 저장소와 운영 대응 호출 대상이 헷갈리지 않는다.
+
+사고 발생 첫 15분 점검표는 간결하다. **1분**에 통신 그룹·랭크·세대 번호를 동결하고, **3분**에 '랭크 × 호출 목록' 대조표를, **5분**에 '호스트 작업·장치 시작' 대조표를, **8분**에 채널·중개 연결선을, **10분**에 프리필·디코드 전송·확정 상태를 채운다. 값이 처음으로 어긋나는 가장 위쪽 열을 찾은 뒤 그 위아래 한 단계씩을 교차 확인한다. 물론 모든 로그를 다 모을 때까지 확산 차단을 미루라는 뜻은 아니다. 위험한 신규 작업 입장과 미확인 버퍼 재사용은 발견 즉시 막는다.
+
+60분 복구 점검표는 `C17 입장 차단 → 전 랭크 중단 및 처분 확인 → K17 철회 및 격리 → C18 4중 관문 통과 → R72 검증된 재시도 → 옛 참조 횟수 보존식 정산` 순서다. 각 항목마다 담당자와 시각, 미확인 처분 건수를 남기며 미확인(`unknown`)을 함부로 `0`이나 `정리 완료`로 적어 넣지 않는다. 격리 보관 중인 버퍼가 한계 용량을 넘어서면 트래픽 입장량을 줄일지언정 안전 관문을 풀어 버리지는 않는다.
+
+90분 지속 부하 장애 주입 시간표는 `0–15분 정상 부하`, `15분 5번 랭크 커넥터 검증 실패`, `30분 단일 랭크 지연`, `45분 4번 → 5번 선택 연결선 절단`, `60분 CUDA 이벤트 기록 누락`, `75분 취소 + 뒤늦은 T71 완료` 순서로 주입한다. 다섯 장애가 애플리케이션, 스트림, 호스트 작업, 네트워크 연결선, 분리 서빙 확정 열에서 저마다 다른 최초 빈칸을 만들어야 하며, 앞선 장애 복구 뒤에 남은 찌꺼기가 다음 장애 판정을 오염시키지 않아야 한다.
+
+지속 부하 최종 판정표는 감시 타이머가 울리기 전 호출 불일치 조기 탐지, 오염된 KV 입장 `0건`, 세대 교차 덮어쓰기 `0건`, `C17` 참조 수렴, `C18` 전체 구성원 유지, 랭크 속도 편차 상한 준수, 성능 기준선 통과를 확인한다. 오류 로그가 `0줄`인 것이 목표가 아니다. 일부러 주입한 장애는 정확한 책임자와 처분 코드로 또렷이 탐지되어야 하며, 경보음을 조용히 만들려고 시간 초과를 늘리거나 로그를 숨기는 조치는 즉시 불합격이다.
+
+따라서 `MRH-71`을 닫는 최종 한 문장은 두루뭉술한 "NCCL 네트워크 멈춤 사고"가 아니다. 다음과 같이 또렷하게 적는다.
+> "`R71` 반입 검증 실패를 처리하던 5번 랭크의 애플리케이션 분기가 텐서 병렬 공통 집합 통신인 `seq812`를 단독으로 건너뛰었고, 나머지 동료 랭크들이 기다리다 3번 랭크 감시 타이머가 최초 신고했다. `C17`과 `K17`을 각 소유 책임자 아래 중단·격리 차단하고 전역 합의 어댑터로 호출 목록 불변식을 복구했으며, `C18 / R72` 지속 부하 시험에서 제어·스트림·전송·분리 서빙 종료 상태를 모두 닫았다."
+
+소스 코드 근거 표에는 각 코드가 증명할 수 있는 주장 범위도 함께 적는다. NCCL `enqueue.cc` 소스는 작업과 실행 계획 생성 경계를, `proxy.cc` 루프 소스는 이미 존재하는 연산의 진행 경계를 보여 줄 뿐이다. 이 코드들만으로는 5번 랭크가 왜 조기 반환했는지나 특정 네트워크 카드가 고장 났는지를 증명할 수 없다. 프레임워크 콜백 호출자 코드, 런타임 랭크 대조표, 장애 주입 시험이 나머지 빈칸을 메운다. 정적 코드에서 이끌어 낸 사실과 실제 런타임에서 관측한 사실을 같은 확신 등급으로 뒤섞지 않는다.
+
+멈춰 선 애플리케이션의 대기 호출 스택을 떠낼 때도 프로세스를 잠시 얼리는 동작 자체가 생존성을 흔들 수 있음을 기록한다. 짧은 합의 스냅샷, 이미 남긴 감시 타이머 산출물, 실행을 막지 않는 비차단(non-blocking) 상태 덤프를 우선 쓰고, 디버거 연결 비용은 카나리에서 미리 측정한다. 디버거가 한 프로세스를 붙잡아 세운 바람에 모든 랭크가 연쇄 시간 초과에 걸렸다면 원래의 최초 분기와 관측 도구의 부작용을 분리해야 한다. 증거 수집이 또 다른 집합 통신 불일치를 만들어서는 안 된다.
+
+랭크 대조표의 상태 가짓수는 유한하게 묶되 개별 요청 ID를 모니터링 지표 라벨로 내보내지 않는다. 통신 그룹 세대, 랭크 번호, 유한한 전선 상태 정도만 시계열 지표에 두고 구체적인 반복 번호·요청·호출 튜플은 사건 추적 기록에 담는다. 평상시에는 해시 요약 불일치 건수와 전진 편차 폭만 가볍게 집계하다가 불일치가 감지된 순간 짧은 고해상도 기록 창을 보존하면, 관측 비용을 아끼면서도 오류 분기의 최초 튜플을 놓치지 않는다.
+
+프리필·디코드 분리 서빙과 텐서 병렬이 서로 다른 제어 평면을 쓴다면 실패 전파 순서도 문서로 못 박아 둔다. 커넥터 요청 중단이 텐서 병렬 반복 단계의 합의 결정으로 번역되고, 거꾸로 텐서 병렬 통신 그룹 중단이 커넥터 원격 할당 해제를 요청할 수는 있지만 어느 한쪽이 다른 쪽의 완전 종료를 자동으로 보증하지는 않는다. 복구 과정에서 한 책임자가 다른 책임자의 응답을 영원히 기다리는 교착 고리가 생기지 않도록 잠금(lock)·콜백 순서와 멱등적 종료 처리를 모의 시험으로 검증한다.
+
+정상 종료 보존식은 반드시 숫자로 남긴다. 예를 들어 `C17 랭크 8개 중 중단 확인 응답 8, 접수된 작업 7, 자기 쪽 완료 0, 실패 종료 7, 격리 보관 0`처럼 세부 항목의 합을 맞춘다. `R71 객체 1개는 검증 실패 1·가시성 0이며 T71 핸들은 종료 4, 새 세대 C18은 랭크 8개 중 준비 완료 8·첫 100회 연산 호출 요약 불일치 0·R72 가시성 1`처럼 적으면 "전부 깨끗이 정리됨"이라는 말보다 누락된 한 조각을 훨씬 쉽게 찾아낼 수 있다.
+
+롤백 결정 기록에는 안전을 위해 어떤 성능을 양보했는지도 함께 적는다. 이전 `G16` 어댑터가 커넥터 검증 실패 한 건만 만나도 텐서 병렬 배치 전체를 중단시켜 무고한 동승 요청들까지 재시도하게 만든다면, 생존성과 정합성은 검증된 안전 상태지만 가용성 비용을 치르는 셈이다. 이후 영구 수정에서는 문제가 된 요청 하나만 배치에서 안전하게 발라낼 수 있는지 후속 과제로 개선한다. 당장 불을 끄는 긴급 롤백과 최종 최적 설계를 똑같은 완료 조건으로 혼동하지 않는다.
+
+사건을 닫기 전 마지막 검토 질문은 네 가지다.
+1. 어느 랭크의 몇 번째 호출이 처음으로 달랐는가?
+2. 짝이 맞는 CUDA·NCCL 작업이 생성됐다면 어느 연결선에서 전진이 멈췄는가?
+3. 프리필·디코드 바이트 전송과 사용 가능한 규약 확정 가운데 무엇을 기다렸는가?
+4. 중단과 재합류 뒤 옛 세대가 새 버퍼나 요청을 절대 덮어쓸 수 없는가?
+
+`MRH-71` 사건 기록철이 이 네 질문에 고정된 소스 코드와 런타임 증거로 답할 때만 비로소 사건을 종결한다. 그리고 사건 종결 뒤 첫 정기 장애 훈련에서도 똑같은 다섯 가지 장애를 다시 주입해 본다. 버전이 올라가면서 콜백·스트림·전송 책임 코드가 자리를 옮겼다면 옛 종결 판정을 그대로 물려받지 않고, 새 코드 위에서도 호출 순서 불변식과 세대 차단막이 굳건한지 다시 증명한다.
+
+**왜 경보를 울린 신고 랭크가 진짜 범인이 아닐 수 있는가?** 집합 통신은 여덟 주자가 약속된 순서대로 모두 들어와야 바통이 넘어가는 구조이므로, 가장 먼저 시간 초과를 외친 랭크는 단지 '기다림이 한계를 넘었다'는 사실을 관측했을 뿐일 수 있다. 다른 랭크의 애플리케이션 분기 이탈, 앞선 통신 튜플 불일치, 혹은 프리필·디코드 반입 검증 실패가 먼저 궤도를 벗어났다면 나머지 동료들은 NCCL 내부에서 영문도 모른 채 발이 묶인다. 그래서 사고 비용과 근본 원인은 빨간 오류 로그가 찍힌 줄이 아니라, 랭크별 마지막 완료·접수 연산과 연결 위상의 '최초 불일치 지점'에서 찾아야 한다.
+
+## 71.13 마지막 회고: 먼저 소리친 랭크가 아니라 끊어진 연결 고리를 고친다
 
 ### 71.13.1 D71을 닫는 한 문장
 
-D71은 Rank 3의 watchdog 문자열로 닫히지 않는다. Rank 5가 sequence에 진입하지 않았는지, 모든 rank가 enqueue한 뒤
-peer edge가 멈췄는지, P/D import가 scheduler control flow를 갈랐는지를 matrix와 falsifier로 판정해야 한다. Abort 뒤
-old generation의 late writer가 없고 full membership·cache generation·performance가 soak window를 통과해야 재가입이
-완료된다.
+`D71` 사건은 3번 랭크가 뱉어 낸 감시 타이머 경고 문구 한 줄로 닫히지 않는다. 5번 랭크가 애초에 통신 순번에 들어오지 않았는지, 여덟 랭크가 모두 대기열에 올린 뒤 특정 동료 연결선이 멈췄는지, 아니면 프리필·디코드 반입 상태가 스케줄러 제어 흐름을 갈라놓았는지를 대조표와 반증 시험으로 가려내야 한다. 나아가 중단 뒤 옛 세대의 지연 기록자가 단 한 건도 없고, 전체 구성원 합류·캐시 세대·성능 기준이 지속 부하 창을 통과해야만 비로소 재합류가 완료된다.
 
-종료 보고에는 신고 rank와 최초 끊어진 edge를 별도 열로 남긴다. Ordered call 불일치라면 누락된 rank·sequence가 terminal evidence이고, transport stall이라면 matching enqueue 뒤 마지막으로 전진한 channel/peer step이 evidence다. P/D 분기라면 import readiness가 collective 진입 권한을 바꾼 최초 시각을 기록한다. 세 경우는 같은 watchdog 문구를 만들 수 있어도 재발 방지 owner가 다르다.
+종결 보고서에는 언제나 '경보 신고 랭크'와 '최초로 끊어진 경계'를 별도 열로 나란히 남긴다. 호출 순서 불일치라면 빠진 랭크와 순번이 결정적 증거이고, 전송 정체라면 일치하는 대기열 등록 뒤 마지막으로 전진한 채널·동료 단계가 증거다. 프리필·디코드 분기 사고라면 반입 준비 여부가 집합 통신 진입 여부를 갈라놓은 최초 시각을 적는다. 세 사고는 똑같은 감시 타이머 경고 문구를 뿜어낼 수 있어도 재발을 막아야 할 코드 책임자가 완전히 다르다.
 
-## 71.14 참고: 명령·fault injection·운영 복구 카탈로그
+## 71.14 참고: 명령·장애 주입·운영 복구 카탈로그
 
-### 71.14.1 한 edge를 깨고 residue까지 회수한다
+### 71.14.1 한 연결 고리를 깨뜨리고 찌꺼기 자원까지 남김없이 회수한다
 
-Fault run의 성공은 watchdog이 울렸다는 사실이 아니라 예상한 matrix cell에서만 진행이 멈추고 classifier가 같은
-producer·consumer edge를 선택하는 것이다. 다른 edge가 먼저 멈추면 injection 자체가 invalid하다. Recovery run은 그
-cell의 진행 재개와 old-generation terminal release를 모두 보여야 한다.
+장애 주입 실행의 성공 기준은 "감시 타이머 경보가 울렸다"는 사실이 아니다. 우리가 처음에 겨냥한 대조표의 바로 그 칸에서만 전진이 멈추고, 사건 분류기가 정확히 같은 생산자·소비자 연결 고리를 지목할 때만 성공이다. 만약 의도하지 않은 다른 연결선이 먼저 멈춰 섰다면 장애 주입 시험 자체가 무효다. 뒤이어 실행하는 복구 시험은 멈췄던 바로 그 칸의 전진이 다시 살아나는 모습과 옛 세대 자원의 완전한 반납 두 가지를 빠짐없이 보여 주어야 한다.
 
-회귀는 baseline, single-edge fault, abort, rejoin, soak 순서다. Baseline operation list와 edge progress가 안 맞으면 fault를
-넣지 않는다. Manifest는 rank map, communicator/channel plan, CUDA stream/capture, P/D endpoints, collective/payload mix와
-arrival burst를 가진다. 평균 traffic만 같게 하지 않는다.
+회귀 검증의 순서는 언제나 `기준선 정상 확인 → 단일 경계 장애 주입 → 작업 중단 → 재합류 → 지속 부하 시험`으로 고정한다. 기준선 실행에서 연산 호출 목록과 연결선 전진이 어긋나는 상태라면 아예 장애를 주입하지 않는다. 시험 명세서에는 랭크 배치 지도, 통신 그룹·채널 계획, CUDA 스트림·그래프 갈무리 여부, 프리필·디코드 종단점, 집합 통신 종류와 데이터 크기 배합, 요청이 한꺼번에 몰려드는 도착 급증 무늬를 모두 적는다. 단순히 시간당 평균 트래픽 양만 비슷하게 맞추는 것으로는 충분하지 않다.
 
-Rank oracle은 ranks 0~7의 ordered `(comm,seq,kind,count,dtype,root)` tuples를 비교한다. One-rank branch fixture는 rank5
-tuple 하나를 제거하고 first validator가 entry edge를 가리키는지 본다. Shape fixture는 BF16 4,194,304와 rank5
-8,388,608 elements를 넣어 element/bytes 혼동 없이 fail-fast 또는 actual API args를 복원한다.
+랭크 호출 순서 판정기는 0–7번 모든 랭크가 부른 `(통신 그룹, 순번, 통신 종류, 원소 수, 자료형, 기준 랭크)` 순서 튜플을 일대일로 대조한다. 단일 랭크 분기 이탈 시험에서는 5번 랭크의 튜플 하나를 일부러 빼 버린 뒤, 첫 번째 검증기가 정확히 진입 경계를 가리키는지 본다. 모양 불일치 시험에서는 `BF16` 원소 `4,194,304`개 자리에 5번 랭크만 `8,388,608`개를 넘기게 만들어, 원소 개수와 바이트 단위를 혼동하지 않고 실행 전에 즉시 안전 실패하거나 실제 API 호출 인자를 복원해 내는지 확인한다.
 
-Stream fixture는 rank2 event record를 생략한다. Expected는 host submitted, device-start absent, proxy edge not-created다.
-Fresh event, capture bypass, synchronize controls가 ordering/capture/concurrency 가설을 나눈다. Reporter가 rank6이어도 first
-edge는 rank2 producer record다.
+스트림 의존성 시험에서는 2번 랭크의 생산자 이벤트 기록만 쏙 생략한다. 이때 반드시 나타나야 할 기대 관측은 `호스트 접수 완료, 장치 작업 시작 없음, 중개 스레드 연결선 미생성`이다. 여기에 매번 새 이벤트를 발급하는 실험군, 그래프 갈무리를 우회하는 실험군, 강제 동기화 대조군을 차례로 대조해 순서 고리 누락·그래프 갈무리·병렬성 가설을 깨끗이 가른다. 감시 타이머 경보가 6번 랭크에서 먼저 울렸더라도 첫 미완료 경계는 흔들림 없이 2번 랭크의 생산자 이벤트 기록을 가리켜야 한다.
 
-Peer fixture는 seq900 channel2 rank4→5를 step31에 고정하고 others는 step64로 진행한다. Receiver no-post, sender stall,
-proxy starvation을 별 injections로 만들어 matrices가 달라야 한다. Alternate path는 payload/segments를 맞춘다. Proxy
-starvation은 multiple edges의 polling cadence가 함께 느려질 것을 예측한다.
+동료 연결선 시험에서는 `900`번 순번의 2번 채널 `4번 → 5번` 연결선만 31번 단계에 묶어 두고 나머지 채널들은 64번 단계까지 끝내게 만든다. 수신 측 버퍼 미등록, 송신 측 정체, 호스트 중개 스레드의 CPU 기아를 각각 별개의 장애로 주입했을 때 서로 뚜렷이 구별되는 대조표 무늬가 나와야 한다. 예비 우회 경로 시험은 원래 연결선과 똑같은 데이터 크기와 조각 수를 맞추어 비교하며, 중개 스레드 기아 시험에서는 한 연결선이 아니라 여러 연결선의 상태 확인 주기가 다 함께 느려진다는 예측이 맞아떨어지는지 확인한다.
 
-Bootstrap fixture는 connection success 뒤 room credits 0, 4초 후 release다. Connect retry는 0이고 first edge는 room
-offer다. Connect failure는 room state에 도달하지 않는다. 같은 timeout string이 다른 owner를 내야 한다. Import fixture는
-8GiB completion 뒤 stale generation reject와 fresh-generation lost-wake를 분리한다.
+초기 연결(bootstrap) 시험은 소켓 연결이 성립한 직후 원격 방 여유권을 `0`으로 묶어 두었다가 `4초` 뒤에 풀어 준다. 이때 소켓 연결 재시도 횟수는 `0회`이고 첫 미완료 경계는 정확히 '방 제안(room offer)'으로 찍혀야 한다. 반대로 소켓 연결 자체를 끊어 놓은 시험에서는 아예 방 요청 단계에 발도 딛지 못해야 하며, 겉으로 똑같은 시간 초과 문구가 찍히더라도 서로 다른 코드 책임자를 내놓아야 한다. 반입 시험 역시 `8 GiB` 물리 전송이 끝난 뒤 낡은 세대 번호 거부로 멈춘 경우와 정상 세대에서 스케줄러 깨우기 신호만 증발한 경우를 또렷이 분리한다.
 
-Cancel fixture는 R20 cancel 3000ms, R21 allocate 3050ms, old completion 3200ms, new completion 3300ms다. At 3200ms R21
-state는 불변이고 R20 resource만 release된다. Duplicate callbacks도 idempotent해야 한다. NIC flap fixture는 C7 abort/
-cleanup 뒤 one peer E7-cache negative rejoin과 all-E8 positive rejoin을 비교한다.
+취소 경합 시험은 `R20 취소 3,000 ms, R21 새 할당 3,050 ms, 옛 전송 완료 3,200 ms, 새 전송 완료 3,300 ms` 시간선으로 구성한다. `3,200 ms`에 옛 완료 콜백이 도착하는 순간 새 요청 `R21`의 상태는 털끝 하나 흔들리지 않아야 하고 오직 옛 `R20`의 자원만 반납되어야 하며, 중복 콜백이 날아와도 멱등적으로 한 번만 처리되어야 한다. 네트워크 카드 흔들림 시험은 `C7` 중단과 뒷정리를 마친 뒤 동료 하나에만 옛 `E7` 종단점 캐시를 남겨 입장이 차단되는 역방향 시험과 전원 `E8`로 합의해 정상 합류하는 정방향 시험을 나란히 대조한다.
 
-Telemetry fixture는 RAS/control만 멈추는 run과 data edge만 멈추는 run을 나눈다. 첫 run에서 application commit이 계속되고
-둘째에서 RAS heartbeat가 살아도 data seq가 고정돼야 한다. Control plane을 data truth로 쓰는 classifier는 fail한다.
+계측 평면 분리 시험은 RAS 제어망만 멈추는 실행과 실제 데이터 연결선만 멈추는 실행을 두 갈래로 나눈다. 첫 번째 실행에서는 제어망이 조용해져도 애플리케이션의 토큰 출력 확정이 멈추지 않고 이어져야 하고, 두 번째 실행에서는 RAS 생존 신호가 멀쩡히 살아 있어도 데이터 통신 순번이 제자리에 얼어붙어야 한다. 제어 평면의 상태를 데이터 평면의 진실로 착각하는 허술한 분류기는 이 시험에서 바로 걸러진다.
 
-Residue는 generation lifecycle로 센다. Created/outstanding/terminal-released가 plans, events, proxy ops, transports,
-registrations, rooms, credits, blocks와 callbacks에 맞는지 본다. 정상 pools는 leak로 세지 않고 C7 ownership이 C8 soak 뒤
-남는지 본다.
+찌꺼기 자원은 언제나 세대별 생애주기로 정산한다. 실행 계획, CUDA 이벤트, 중개 연산, 전송 요청, 메모리 등록, 초기 연결 방, 여유권, 블록, 콜백마다 `생성 건수 = 현재 진행 중 + 최종 반납 종료`가 맞는지 세되, 평상시 성능을 위해 상주하는 재사용 풀은 누수로 치지 않고 옛 `C7` 소유 자원이 새 `C8` 지속 부하 시험이 끝난 뒤에도 남아 있는지를 본다.
 
-Performance는 path disable이나 global synchronize로 correctness만 통과시키지 않는다. Matched collective/P/D p99, token
-throughput, TTFT/ITL, physical/logical bytes, retry와 CPU proxy cost를 baseline과 비교한다. Loss가 approved containment인지
-permanent regression인지 표시한다.
+성능 관문 역시 물리 경로를 꺼 버리거나 전역 강제 동기화를 걸어 정합성만 억지로 통과시키는 눈속임을 허용하지 않는다. 동일한 부하 조건에서 집합 통신과 분리 서빙의 `p99` 지연, 초당 토큰 처리량, `TTFT`와 `ITL`, 물리 전송 바이트 대 논리 데이터 비율, 재전송 횟수와 호스트 중개 스레드의 CPU 사용량을 기준선과 맞비교한다. 만약 성능 손실이 생겼다면 승인된 임시 확산 차단 조치인지 영구적인 성능 회귀인지 분명하게 꼬리표를 붙인다.
 
-Verdict는 supported/rejected/unknown/invalid다. Mixed generations, missing rank coverage, clock uncertainty와 workload mismatch는
-invalid/unknown이다. Hang 미재현만 fix pass로 바꾸지 않는다. 이 장의 숫자는 teaching oracle이며 runtime production
-claim이 아니다.
+최종 판정 등급은 `뒷받침됨(supported) / 기각됨(rejected) / 미확인(unknown) / 무효(invalid)` 네 가지뿐이다. 세대가 뒤섞였거나 일부 랭크 관측이 빠졌거나 시계 오차와 부하 불일치가 끼어들었다면 정직하게 미확인이나 무효로 처리하며, 단순히 "이번에는 멈춤이 다시 안 나타남"이라는 결과만 보고 수정 통과로 둔갑시키지 않는다. 아울러 이 장 본문에 적힌 구체적 숫자들은 판정 논리를 또렷이 전달하기 위한 교육용 기준 예시(teaching oracle)이지 특정 상용 클러스터의 고정 성능 보증값이 아니다.
 
-Reviewer는 raw matrix에서 first edge를 독립 선택한다. 합의가 안 되면 composite edge와 missing observation owner를 둔다.
-Final packet은 collective rank5-entry branch와 P/D import branch를 별로 닫고 shared scheduler evidence가 있을 때만 하나의
-causal tree로 합친다.
+검토 단계에서는 두 명의 검토자가 아무런 사전 해설 없이 원시 대조표만 보고 각자 독립적으로 첫 미완료 경계를 골라 본다. 두 사람의 선택이 엇갈리면 복합 경계로 표시하고 빠진 관측을 채울 책임자를 지정한다. 최종 제출 묶음은 집합 통신의 '5번 랭크 진입 가지'와 프리필·디코드의 '반입 대기 가지'를 따로 닫으며, 두 사건을 잇는 공유 스케줄러 증거가 직접 확인될 때만 하나의 인과 나무로 합친다.
 
-운영 dossier의 첫 15분은 재시작부터 하지 않는다. New work admission을 안전하게 차단하고 reporter/communicator/ranks를
-고정한다. 각 rank last three operation tuples, process health와 async error, stream events, proxy/channel steps, P/D inflight를
-bounded packet으로 수집한다. Capture가 hot path를 더 막는다면 snapshot priority를 정한다.
+현장 운영 기록철의 첫 15분은 당황해서 재시작 버튼부터 누르는 것으로 시작하지 않는다. 먼저 신규 작업이 들어오는 문을 안전하게 잠그고 경보 신고자·통신 그룹·랭크 세대를 그대로 동결한다. 그다음 각 랭크의 직전 연산 튜플 세 개(`N-2, N-1, N`), 프로세스 생존 상태와 비동기 오류, 스트림 이벤트, 중개·채널 진행 단계, 비행 중인 분리 서빙 전송 목록을 정해진 크기의 가벼운 묶음으로 떠낸다. 만약 상태 수집 자체가 핵심 경로를 더 막을 위험이 있다면 가벼운 비차단 스냅샷부터 우선순위를 매긴다.
 
-첫 분기는 operation list다. One rank tuple가 작거나 metadata가 다르면 control/shape divergence, all matching submitted인데
-one no-start면 stream/launch, all started인데 peer edge no-progress면 channel/proxy/transport로 간다. Collective list가 정상이지만
-P/D request만 import wait면 separate protocol branch다.
+현장 조사의 첫 번째 갈림길은 언제나 연산 호출 목록이다. 한 랭크의 마지막 순번이 유독 작거나 원소 수·자료형 메타데이터가 다르면 제어 흐름·모양 분기 조사로 간다. 여덟 랭크 모두 똑같이 호스트 접수를 마쳤는데 한 랭크만 장치 작업 시작이 없으면 CUDA 스트림·실행 의존성 조사로 간다. 여덟 랭크 모두 장치 시작까지 마쳤는데 특정 동료 연결선만 전진이 없으면 채널·중개 스레드·전송 경로 조사로 내려간다. 집합 통신 호출 목록은 끝까지 멀쩡한데 분리 서빙 요청만 반입 대기에 묶여 있다면 별도의 프리필·디코드 규약 가지로 떼어 내어 조사한다.
 
-Rank table은 latest value만 보지 않고 seq N-2,N-1,N 세 rows를 둔다. N-1까지 commit됐는지 확인하면 communicator가 처음부터
-broken인지 특정 transition에서 갈렸는지 알 수 있다. Rank restart가 섞이면 sequence 값이 비슷해도 generation이 달라
-같은 row로 merge하지 않는다.
+랭크 상태 표에는 맨 마지막 한 줄만 적지 않고 `N-2, N-1, N` 세 행을 나란히 적는다. 직전인 `N-1`번 순번까지 여덟 랭크가 모두 무사히 규약 확정을 마쳤는지 확인해야 통신 그룹이 처음 맺어질 때부터 깨져 있었는지, 아니면 특정 반복 단계 전환 순간에 비로소 갈라졌는지 한눈에 가려낼 수 있기 때문이다. 도중에 재시작된 랭크가 섞여 있다면 순번 숫자가 비슷해 보여도 세대 번호가 전혀 다르므로 절대 같은 행으로 합쳐 적지 않는다.
 
-Edge table은 sender와 receiver evidence를 한 row에 놓는다. Sender submit/local complete만 있고 peer observed absent면 receiver
-post/transport/ack 후보가 남는다. Peer observed 뒤 protocol commit absent면 downstream consumer/import/scheduler다. One-sided
-log로 network fault를 확정하지 않는다.
+연결선 대조표에는 반드시 송신 측 증거와 수신 측 증거를 한 행에 나란히 놓는다. 송신 제출과 송신 측 완료만 찍혀 있고 상대편 수신 확인이 비어 있다면 수신 버퍼 미등록·물리 전송·확인 응답 유실 세 가지 후보가 남는다. 상대편 수신 확인까지 찍혔는데 양쪽 규약 확정이 비어 있다면 그 아래쪽인 소비자 스트림·반입 검증·스케줄러 깨우기를 살핀다. 어느 한쪽 서버의 일방적인 로그만 보고 네트워크 고장을 확정하지 않는다.
 
-Timeout decision은 remaining deadline, operation state, shared scope와 cleanup capability를 고려한다. Submitted-only plan을
-cancel할 수 있는지, started collective가 communicator abort를 요구하는지, P/D transport가 request-local discard 가능한지
-source/backend contract를 확인한다. Operator kill은 최종 fencing일 수 있지만 residue/rejoin plan과 함께 실행한다.
+시간 초과 시 어떻게 처분할지 결정할 때는 남은 요청 마감 시간, 연산의 현재 진행 단계, 공유 자원 파급 범위, 백엔드의 뒷정리 지원 능력을 함께 저울질한다. 아직 호스트에 접수만 된 실행 계획을 조용히 취소할 수 있는지, 이미 GPU에서 출발한 집합 통신이라 통신 그룹 전체 중단이 불가피한지, 분리 서빙 전송을 해당 요청 안에서만 버릴 수 있는지 코드 계약을 확인한다. 운영자가 프로세스를 강제 종료(`kill`)하는 조치는 최후의 격리 수단이 될 수 있지만 반드시 찌꺼기 회수 및 재합류 계획과 한 묶음으로 실행해야 한다.
 
-Abort propagation matrix는 coordinator, ranks, CUDA work, proxy, transport, P/D sender/receiver와 scheduler rows를 가진다.
-각 row에 issue, acknowledgement, terminal disposition과 resource release를 둔다. `process exited`는 remote DMA/peer callback가
-없다는 충분한 증거가 아닐 수 있어 endpoint fencing/generation guard를 확인한다.
+중단 전파 대조표에는 중앙 조정자, 각 랭크, CUDA 장치 작업, 호스트 중개 스레드, 전송 계층, 분리 서빙 송수신기, 스케줄러 행을 두고 각각에 대해 `중단 명령 발행 · 확인 응답 수신 · 최종 처분 상태 · 자원 반납 완료` 네 칸을 채운다. 단순히 '프로세스가 종료됨(`process exited`)'이라는 기록 한 줄만으로는 원격 네트워크 카드의 직접 메모리 쓰기(`DMA`)나 상대편 콜백까지 완전히 멈췄다고 장담할 수 없는 백엔드가 많으므로 종단점 격리 차단과 세대 번호 방어막을 끝까지 확인한다.
 
-Residue collection은 broad memory free graph보다 incident ownership을 본다. C7 plans/events/proxy ops, T20 transfers, A4 rooms,
-R20 callbacks가 terminal인지 확인한다. Persistent pool C8 objects는 정상이다. Outstanding count가 restart마다 누적되면 leak이며
-steady constant면 pool일 수 있다.
+찌꺼기 자원 수거 단계에서는 서버 전체의 뭉뚱그린 빈 메모리 그래프를 쳐다보는 대신 사고가 난 세대의 소유권을 정밀 추적한다. 옛 `C7` 세대의 실행 계획·이벤트·중개 연산, 옛 `T20` 전송, 옛 `A4` 초기 연결 방, 옛 `R20` 콜백이 빠짐없이 완전 종료 상태인지 확인한다. 반면 새 세대 `C8`이 정상 서빙을 위해 띄워 둔 상주 재사용 풀 객체들은 누수가 아닌 정상 자산이다. 재시작과 복구가 반복될 때마다 미결 객체 수가 계단처럼 차곡차곡 쌓이면 진짜 누수이고, 일정한 수평선을 유지하면 정상 상주 풀이다.
 
-Rejoin readiness는 process liveness, communicator agreement, transport endpoint/registration, P/D cache/descriptor와 work admission
-다섯 gates다. 네 gates만 통과한 partial ready를 traffic router가 사용하지 않게 한다. First collective와 first P/D request를
-synthetic small work로 protocol commit까지 검증한 뒤 normal load를 연다.
+재합류 준비 완료 판정은 ① 프로세스 생존, ② 통신 그룹 전체 합의, ③ 전송 종단점 및 메모리 등록, ④ 분리 서빙 캐시·기술자 세대 일치, ⑤ 작업 입장 허가의 다섯 관문으로 이루어진다. 다섯 중 네 관문만 통과한 어설픈 반쪽 준비 상태에 앞단 라우터가 성급히 실전 트래픽을 흘려보내지 못하게 잠가 두어야 하며, 첫 집합 통신과 첫 분리 서빙 요청을 자그마한 모의 작업으로 양쪽 규약 확정까지 통과시킨 뒤에야 정상 부하 문을 연다.
 
-Traffic ramp는 1%, 10%, full에서 sequence skew, edge age, retry/physical bytes, stale generation rejects와 application latency를
-본다. Ramp percentage가 낮아 faulty peer/path를 밟지 않았다면 not-exercised다. Required topology edges와 P/D endpoints가
-실제로 사용됐는지 확인한다.
+실전 트래픽을 다시 늘려 갈 때도 `1% → 10% → 100%` 단계마다 순번 어긋남, 연결선 체류 나이, 재전송·물리 바이트 비율, 낡은 세대 거부 건수, 애플리케이션 체감 지연을 꼼꼼히 살핀다. `1%` 구간에서 트래픽이 너무 적어 정작 문제가 됐던 동료 연결선이나 물리 경로를 한 번도 밟지 않았다면 그것은 '통과'가 아니라 '미검증'이므로 필수 연결선과 종단점이 실제로 사용됐는지 확인한다.
 
-Soak window는 expected hang onset 40분보다 길고 workload가 collective/P/D paths를 충분히 exercise해야 한다. 시간만 60분
-채우는 것이 아니다. Operation counts, payload bands, cancellations와 one controlled endpoint transition의 coverage를 쓴다.
-No hang만 아니라 no residue slope와 performance envelope를 요구한다.
+지속 부하 시험 창 역시 처음에 장애가 터지기까지 걸렸던 `40분`보다 넉넉하게 길게 잡아야 하며, 단순히 시계로 `60분`을 채우는 데 그치지 않고 누적 연산 횟수, 작은 크기부터 큰 크기까지의 데이터 구간, 요청 취소, 통제된 종단점 전환 1회가 모두 포함되도록 설계한다. 멈춤이 안 터지는 것은 기본이고 찌꺼기 증가 기울기 `0`과 성능 기준선 통과를 동시에 요구한다.
 
-Competing hypothesis audit에서 rejected row 하나를 evidence 없이 다시 주장해 본다. Rank5 entry evidence가 없다면 NIC error로
-collective branch를 설명할 수 없고, P/D import complete 뒤 wake missing은 transport bandwidth로 설명할 수 없다. Card가
-이 반박을 재현하지 못하면 source/observations가 부족하다.
-
-소스 갱신 audit는 NCCL task scheduling/launch, proxy loop/RAS semantics와 framework P/D accounting/call sites를 diff한다.
-Symbol 이름이 같아도 completion endpoint나 generation checks가 바뀌면 packet revision을 올린다. Old/new binaries가 mixed인
-window는 semantic comparison에서 제외한다.
-
-환경 변경은 option catalog가 아니라 causal mutation으로 기록한다. Path disable은 chosen peer edges와 available bandwidth를,
-global sync는 stream overlap을, timeout change는 detection/recovery window와 outstanding resource lifetime을 바꾼다. Downstream
-state와 collateral prediction이 없는 option tweak는 mitigation으로 승인하지 않는다.
-
-Performance 회복도 survivor bias를 본다. Hung/cancelled requests가 histogram에서 빠지면 remaining p99가 좋아질 수 있다.
-Submitted/admitted/committed/cancelled counts, useful tokens와 attempt/physical work를 함께 본다. Aggressive fail-fast가 queue를
-깨끗하게 만들어도 logical success/goodput가 떨어지면 비용이다.
-
-Security와 privacy는 distributed packet에도 적용한다. Buffer contents, raw pointers, endpoint credentials와 request identities를
-dump하지 않는다. Generation-scoped opaque IDs, counts, dtype/shape, channel/step과 bounded reasons로 first edge를 재현한다.
-Temporary detailed dumps는 access/expiry를 가진다.
-
-최종 sign-off는 reporter team이 아니라 semantic edge와 cleanup/rejoin owners가 한다. Control divergence owner, communicator/
-stream owner, transport/P/D owner와 platform telemetry owner가 자신에게 해당하는 falsifier/termination을 승인한다. Downstream
-watchdog owner만 승인해 사건을 닫지 않는다.
-
-72장 handoff question은 `왜 NCCL이 멈췄나`가 아니다. `동일 control tuple에서 rank2 event generation 수정이 device-start를
-복구하는가`, `same payload에서 receiver post 복구가 channel2 step31을 진행시키는가`, `generation-matched import wake가
-runnable conservation을 회복하는가`처럼 한 causal edge를 가진다.
-
-소스 감사는 세 층을 교차한다. NCCL enqueue source는 task가 plan/channel work가 되는 host boundary, proxy loop는 host-side
-progress scheduling, RAS files는 control/RAS timeout state다. Framework source는 request token accounting과 P/D phase/metric
-observation이다. Runtime collective call site와 connector implementation이 있어야 actual D71 path를 증명한다. Metric family
-definition을 transport ack나 protocol commit으로 승격하지 않는다.
-
-NCCL source pin은 v2.30.7-1 commit `73cf112295c33aee2b895f329f592f2a9b4b0f97`다. `enqueue.cc` work planning
-L576-L853, `proxy.cc` progress L1760-L1810, `rasnet.cc` timeout L714-L815, `ras_internal.h` RAS collective state L229-L266를
-각 주장 바로 옆에서 사용한다. 파일 전체나 mutable branch를 근거로 쓰지 않는다.
-
-vLLM pin은 v0.27.1 `6e448d0ea9bf3d88d898b65449ca6dc2aec170ac`다. Logger handoff L1140-L1149는 metric 전달,
-Stats L300-L342는 computed/local/external token accounting이다. Connector-specific send/receive completion semantics를 이 두
-spans에서 추정하지 않는다. D71 implementation packet에는 selected connector의 exact class/call site를 추가 관측 항목으로
-남긴다.
-
-SGLang pin은 v0.5.18 `71de97b264b04dcd514cf904003028aefe9775c8`다. ReqTimeStats L596-L623와 duration
-L1010-L1040은 phase timestamps/calculation, collector L484-L522는 metric observation이다. Bootstrap room, allocation,
-backend completion과 import/wake 내부 subedges가 직접 노출되지 않으면 unknown interval로 보존한다.
-
-소스에서 도출한 fact와 intent inference도 나눈다. Work가 channel queue에 배치되고 proxy loop가 polling한다는 것은 code fact다.
-왜 특정 channel count/algorithm을 선택했는지는 runtime selection과 official rationale가 없으면 의도라고 쓰지 않는다.
-D71의 first edge는 source 구조와 runtime matrix의 결합에서 나온 inference다.
-
-Exact source span이 upgrade에서 이동하면 line number만 기계 갱신하지 않는다. Symbol predicate, state mutation, error/cleanup
-path가 같은지 diff한다. Work plan storage, launch, proxy state 또는 connector completion contract가 바뀌면 incident packet
-schema와 falsifiers도 revision한다.
-
-Evidence coverage table은 rank tuples 8/8, stream events 7/8, peer edges 95%, P/D stages 6/7처럼 분모를 가진다. Coverage가
-없는 cell은 0이 아니다. Rank5 entry가 missing일 때 not-entered와 telemetry-lost hypotheses를 동시에 유지하고 independent
-framework branch evidence로 좁힌다.
-
-Clock table은 rank host clocks, GPU timeline domains, proxy host, P/D endpoints와 uncertainty를 가진다. Same-domain durations를
-우선하고 cross-host timestamps는 interval bounds로 사용한다. Sequence/step ordering과 wall-clock duration을 같은 숫자로
-섞지 않는다.
-
-Operation conservation은 ranks가 동일 ordered collective list를 가져야 한다는 control invariant다. Edge conservation은
-required channel works가 terminal local/peer states를 가져야 한다. P/D conservation은 published request가 inflight/importing/
-runnable/terminal 중 하나이고 resources가 single owner를 갖는다는 invariant다. Closure는 세 invariants를 각각 검증한다.
-
-Abort conservation은 every admitted operation이 committed 또는 aborted-terminal이고 every owned resource가 current owner 또는
-released다. `process died`를 terminal disposition으로 대신하지 않는다. Peer/device/network late activity와 remote allocations가
-남을 수 있다. Fencing과 generation guard 뒤 resource ledger를 닫는다.
-
-Rejoin conservation은 new membership의 required ranks/edges가 same generation을 보고 old generation이 work-admission에서
-배제되는 것이다. Partial ready가 timeout 뒤 자동 full-ready로 승격되지 않는다. Explicit acknowledgements와 first committed
-operations가 필요하다.
-
-Performance explanation은 correctness repair가 어떤 cost edge를 바꿨는지 쓴다. Global sync는 overlap, path disable은 bandwidth/
-redundancy, lower batch는 collective payload/throughput, retry cap은 availability를 바꾼다. 결과가 좋아도 predicted mutation이
-관측되지 않으면 traffic change 가능성을 남긴다.
-
-Final D71 assertion은 두 branches다. Collective branch는 rank5 seq812 entry absent가 independent control trace로 supported될 때
-rank5 control owner다. P/D branch는 transfer complete 뒤 generation-valid import/wake가 absent일 때 connector/import owner다.
-Rank5 scheduler dependency가 두 edges를 연결했다는 evidence가 있을 때만 shared root로 합친다.
-
-Closure statement는 `Rank3 watchdog`이 아니라 `C7 seq812 rank5 runner→collective entry 수정; all-rank ordered tuples and
-C8 rejoin soak passed; P/D K71 import→wake generation guard passed; C7 late writers/residue zero`처럼 쓴다. Evidence가
-unknown이면 statement도 unknown boundary를 보존한다.
-
-사건 1 종료 row는 all ranks의 last 100 operation tuples와 empty/uneven fixtures를 검사한다. Sequence skew가 0이어도 metadata
-tuple mismatch가 있으면 fail이다. Rank exception/early-exit가 peers abort로 전파되고 C7 outstanding이 terminal이어야 한다.
-Fix 뒤 validator overhead, token throughput과 collective p99가 baseline envelope를 만족한다.
-
-사건 2 종료 row는 every required channel/peer edge의 last step age와 useful/physical bytes를 본다. Alternate path containment
-동안 original path는 quarantined이고 old transport requests가 late ack/write를 만들지 않는다. Path restore 뒤 retry slope,
-error counters와 payload-band p99가 안정돼야 한다.
-
-사건 3 종료 row는 producer generation→event record→wait satisfied→collective start→completion event→consumer ordering을 ranks
-모두에서 확인한다. Eager/capture, empty/cancel과 replay generation fixtures가 correctness sentinel을 통과한다. Global sync가
-남아 overlap/throughput을 희생하면 containment이지 final이다.
-
-사건 4 종료 row는 connection established와 room allocation latency를 별 SLO로 둔다. Capacity full 뒤 releases가 credits/rooms를
-복구하고 late offers가 stale rejected/released된다. Large/small allocation fairness와 remote KV/cache collateral을 통과한다.
-Timeout boundary race에서 imported와 terminal 둘 다 되지 않는다.
-
-사건 5 종료 row는 physical transfer, peer observation, layout/generation validation, import, wake, runnable과 selected를 잇는다.
-Wrong TP slice/stale descriptor/import OOM/duplicate callback가 correct terminal owner를 가진다. Accepted external tokens와 block/
-request conservation, TTFT/throughput이 정상이다.
-
-사건 6 종료 row는 cancel phases 네 곳에서 old callback reorder를 검사한다. New attempt buffer/status/KV/queue는 불변이고 old
-resources는 release된다. Outstanding attempts와 physical/useful bytes ratio가 bounded하며 communicator-wide abort collateral과
-cancellation latency가 승인된다.
-
-사건 7 종료 row는 flap마다 C-old abort, endpoint/register cleanup, C-new membership agreement, first collective/P-D commit을
-검사한다. Ten repeats에서 generation-owned resource slope가 0이고 partial peer cache가 admission 전에 reject된다. Warm soak의
-sequence skew, latency와 throughput이 정상이다.
-
-사건 8 종료 row는 RAS/control과 data states를 독립적으로 fault한다. Data progress가 있을 때 control loss를 service hang으로,
-heartbeat가 있을 때 stuck edge를 healthy로 분류하지 않는다. Telemetry coverage/drop/clock과 data abort/rejoin gates가 각각
-closed이고 temporary dumps가 expiry된다.
-
-Minimum packet이 부족한 운영 상황에서는 safe containment를 택하되 root cause를 확정하지 않는다. Unknown rank state에서
-buffer reuse나 partial rejoin보다 admission stop, generation fencing과 full drain이 안전하다. 비용은 availability/latency로
-기록한다. 안전 조치는 증거 없는 원인 서술 권한을 주지 않는다.
-
-Timeout budget은 단계 합으로 검토한다. Request deadline 10s인데 collective watchdog 60s라면 request가 떠난 뒤 communicator
-work가 50s 더 남을 수 있다. Transport retry 30s가 두 번이면 watchdog과 경쟁한다. 각 timer owner와 outstanding-resource
-lifetime을 맞추고, 짧게 했을 때 false abort와 길게 했을 때 residue/capacity 비용을 측정한다.
-
-Abort acknowledgement도 delivery될 수 있다. Coordinator가 rank ack를 못 받았다고 rank가 abort하지 않은 것인지 ack path가
-깨진 것인지 분리한다. Device/proxy/transport terminal evidence와 process fencing으로 bound한다. Ack timeout 뒤 rank number를
-즉시 재사용하지 않는다.
-
-Peer-observed 완료는 required peers의 범위가 algorithm/protocol에 따라 다르다. Every rank가 every byte를 직접 관측해야
-한다고 요구하지 않고 chosen plan의 necessary edges와 final collective semantics를 사용한다. 반대로 local completion 한
-rank만으로 global result를 commit하지 않는다.
-
-P/D와 NCCL shared path 가설은 time correlation보다 resource/edge contention prediction을 낸다. P/D physical retries가 증가할
-때 same NIC/channel collective edge age가 늘고 P/D bypass 또는 isolated path에서 collective가 회복해야 한다. Rank5 not-entry
-pattern에는 shared path가 direct explanation이 아니다.
-
-Scheduler coupling 가설은 P/D import-wait request가 rank5 iteration control을 막아 collective call list를 갈라놓을 것을
-예측한다. Rank5가 다른 runnable batch에서 collectives를 계속 호출하면 global coupling은 약해진다. Blocked request set,
-iteration tuple와 collective entry를 join한다.
-
-Closure reviewer는 restart-only counterfactual을 거절한다. Restart가 communicator, stream events, proxy, path, endpoint,
-allocator/cache와 request queues를 모두 바꿨기 때문이다. 최소 one-edge fixture가 pre-fix pattern을 재현하고 post-fix에서
-사라져야 causal confidence를 올린다.
-
-마지막 audit은 여덟 사건마다 situation, last-progress matrix, exact source edge, competing hypotheses/falsifier, reporter와
-semantic owner, abort/cleanup, rejoin/termination이 있는지 본다. 환경변수나 network 장비 설명으로 빈 owner cell을 채우지
-않는다. 어느 사건이 timeout 연장이나 restart success로 끝나면 장은 미완료다.
-
-D71의 final first-edge 판정은 세 증거 조합으로 닫는다. Framework iteration packet에서 rank5가 blocked P/D request를
-처리한 뒤 collective call branch에 도달하지 않았고, NCCL operation list에서도 C7 seq812 rank5 tuple가 없으며, rank5
-telemetry coverage가 해당 interval에 충분해야 `runner→collective submit`을 supported로 쓴다. 셋째 coverage가 없으면
-not-entered와 lost telemetry를 unknown 경쟁으로 남긴다.
-
-Rank3 reporter의 seq812 plan/work와 peer waits는 peers가 collective를 기대했다는 증거다. 이것만으로 rank5가 network에서
-lost됐다고 하지 않는다. Rank5 matching task/plan이 발견되면 control divergence를 reject하고 device-start/stream matrix로
-한 단계 이동한다. Device start까지 있으면 channel/peer matrix로 이동한다. Investigation boundary는 evidence가 나타날 때만
-downstream으로 내려간다.
-
-P/D K71 branch는 sender local completion, receiver observation과 generation-valid import를 순서대로 요구한다. Receiver가
-bytes를 관측했으나 descriptor generation A4≠A5로 reject했다면 transfer hang이 아니라 stale owner다. A5 validation과 import
-complete 뒤 wake가 없으면 import→scheduler edge다. Metrics의 transfer latency 상승은 후보 window를 정할 뿐 edge를
-결정하지 않는다.
-
-두 branches의 causal 연결은 rank5 scheduler control을 통해서만 주장한다. K71 blocked state가 rank5 iteration 4021을
-중단해 seq812 call을 skip한 source/trace가 있으면 P/D가 upstream이다. Scheduler가 blocked request를 deferred하고 다른
-batches에서 seq812를 호출했어야 한다면 lost entry는 별 bug다. 동시 발생과 shared NIC만으로 하나로 합치지 않는다.
-
-Abort propagation은 C7 admission closed를 첫 mutation으로 한다. Coordinator abort issue 뒤 rank-local new task creation을
-막고, already planned/device/proxy/transport works의 terminal disposition을 수집한다. P/D request cancel은 connector/import/
-scheduler로 separately 전파한다. C7 collective abort가 모든 P/D rooms를 자동 해제한다고 가정하지 않는다.
-
-Residue gate는 snapshot count가 아니라 ownership generations를 검사한다. C7 work plans/events/proxy ops/transports와 P/D
-R20/A4 rooms/blocks/callbacks가 committed 또는 aborted-released여야 한다. Pool total이 일정해도 stale objects가 current free
-list에 섞이면 fail이다. Conversely persistent C8 pool은 leak가 아니다. Object generation과 terminal state가 분모다.
-
-Fencing gate는 ack를 못 낸 old rank가 C8 buffer나 endpoint로 접근하지 못하게 한다. Process kill만으로 peer NIC/device
-completion이 즉시 사라진다고 가정하지 않는다. Backend contract에 맞는 endpoint revoke, registration generation과 buffer
-quarantine를 사용하고 late completion fixture에서 new state 불변을 확인한다.
-
-Rejoin은 C8 membership 합의 후 small correctness operation, representative collective payload, P/D bootstrap/transfer/import와
-decode commit 순으로 진행한다. Small op 성공만으로 large/segmented path와 P/D generation을 exercise했다고 하지 않는다.
-Traffic ramp마다 required channel/peer/path coverage를 기록한다.
-
-Soak clock은 last old-generation terminal과 full representative admission 중 늦은 시점에서 시작한다. Restart 시각부터 세면
-cleanup/ramp 시간을 soak로 잘못 포함한다. Expected 40-minute onset보다 긴 window에서 sequence skew, edge age, retry ratio,
-stale rejects, residue slope와 service SLO를 본다. Relevant path 미사용 window는 not-exercised다.
-
-Performance gate가 실패하면 correctness fix를 rollback하기보다 containment와 optimization을 구분한다. Minimal safe fencing/
-generation check는 유지하고 global sync/path disable 같은 broad workaround를 좁힌다. Correctness guardrail 제거로 throughput을
-회복하지 않는다. Cost owner와 follow-up experiment를 dossier에 남긴다.
-
-Last-progress packet의 보존 기간은 failure 재발 주기보다 길되 raw data를 최소화한다. Communicator/operation generations,
-bounded tensor metadata, channel/step, state transitions와 relative timestamps는 남기고 buffer contents, credentials와 raw
-request identity는 제외한다. Rank crash가 packet을 지우지 않도록 bounded external sink나 crash-safe snapshot을 검토하되
-hot-path latency를 canary에서 측정한다.
-
-Operator runbook은 증상별 첫 query보다 mutation 금지선을 먼저 둔다. Generation unknown 상태에서 buffer/room reuse, partial
-rank rejoin, collective retry와 traffic full ramp를 금지한다. Safe admission stop과 fencing 뒤 evidence를 수집한다. 조사 속도를
-이유로 correctness ownership을 넘기지 않는다.
-
-Recovery automation은 same incident classifier 결과를 입력으로 받아야 한다. Sequence mismatch는 all-rank abort/drain,
-single path stall은 supported scope의 isolation, P/D stale import는 request/generation terminal처럼 actions가 다르다. Unknown을
-가장 공격적인 partial repair로 보내지 않고 full safe drain 또는 human gate를 사용한다.
-
-자동화 자체도 idempotent해야 한다. Abort/revoke/release/rejoin 요청이 중복돼도 current generation owner를 두 번 free하거나
-두 communicators에 traffic을 열지 않는다. Recovery operation ID와 expected old/new generations를 기록하고 stale automation
-callback를 reject한다.
-
-D71을 닫은 뒤에도 reporter Rank3 log는 유용한 detection evidence로 남는다. 다만 root cause field에는 first incomplete
-edge와 confidence를 쓴다. 이 구분이 다음 incident에서 “먼저 소리 낸 rank를 재시작”하는 반복 대응을 막는다.
+경쟁 가설 감사 단계에서는 이미 기각해 둔 가설 행 하나를 일부러 다시 집어 들고 증거 없이 반론을 펴 본다. 5번 랭크가 통신에 들어왔다는 증거가 없는 상태에서 네트워크 카드 오류만으로 집합 통신 분기 이탈을 설명할 수는 없으며, 바이트 반입이 다 끝난 뒤 깨우기 신호만 빠진 현상을 네트워크 대역폭 부족으로 설명할 수도 없다. 우리가 작성한 사건 카드가 이 억지 반론을 그 자리에서 즉시 논파하지 못한다면 아직 소스 근거와 런타임 관측이 모자란 것이다.
+
+새 버전으로 엔진이나 라이브러리를 업그레이드할 때는 NCCL 작업 스케줄링·실행 경로, 중개 루프·RAS 제어 규약, 프레임워크의 분리 서빙 토큰 회계와 호출 지점의 코드 변경분을 비교한다. 함수 심벌 이름은 그대로여도 완료 판정 시점이나 세대 번호 검사 로직이 바뀌었다면 사건 기록 묶음의 판본을 올리고, 구버전과 신버전 바이너리가 한 클러스터에 섞여 돌던 과도기 시간 창은 의미 비교 통계에서 제외한다.
+
+환경 변수나 설정값을 바꿀 때도 단순한 옵션 메모가 아니라 '어떤 인과적 상태를 바꾸는 개입인지'로 기록한다. 물리 경로 하나를 끄면 선택되는 동료 연결선과 가용 대역폭이 바뀌고, 전역 동기화를 켜면 스트림 연산 겹침이 사라지며, 타이머 숫자를 바꾸면 장애 탐지·복구 시간 창과 미결 자원이 메모리를 붙잡고 있는 수명이 바뀐다. 하류 상태가 어떻게 변하고 어떤 반대급부를 치르는지 예측조차 적혀 있지 않은 주먹구구식 옵션 변경은 완화 조치로 승인하지 않는다.
+
+성능이 회복됐다는 보고를 읽을 때도 생존자 편향(survivor bias)의 함정을 조심해야 한다. 멈춰 섰거나 중간에 취소된 느린 요청들이 지연 시간 히스토그램 집계에서 통째로 빠져나가 버리면, 운 좋게 살아남은 나머지 요청들의 `p99` 숫자는 사고 전보다 오히려 더 빨라진 것처럼 보일 수 있다. 반드시 `접수 · 입장 · 확정 · 취소` 요청 건수와 유효 출력 토큰 수, 재시도에 쓰인 물리 작업량을 한자리에 놓고 읽어야 한다. 너무 공격적인 조기 실패 정책이 대기열은 늘 깨끗하게 비워 놓아도 실제 사용자가 받아 가는 성공 응답률을 깎아 먹는다면 그 역시 비싼 비용이다.
+
+보안과 개인정보 보호 원칙은 분산 장애 조사 묶음에도 예외 없이 적용된다. 텐서 버퍼의 실제 내용물, 원시 메모리 포인터 주소, 종단점 접속 인증키, 고객 요청 원문 ID는 절대 덤프하지 않는다. 해당 실행 세대 안에서만 쓰이는 불투명 식별자, 원소 개수, 자료형과 모양, 채널·단계 번호, 유한하게 정의된 사유 코드만으로도 첫 미완료 경계를 완벽히 재현할 수 있으며, 부득이하게 떠낸 임시 상세 덤프에는 엄격한 접근 권한과 자동 만료 시한을 걸어 둔다.
+
+사건 종결의 최종 서명은 경보를 울린 감시 타이머 담당 팀이 단독으로 하지 않는다. 제어 흐름 분기 책임자, 통신 그룹·스트림 책임자, 전송·분리 서빙 책임자, 플랫폼 계측 책임자처럼 실제 의미상 원인 경계와 뒷정리·재합류를 맡은 소유자들이 각자 영역의 반증 시험 통과와 찌꺼기 소멸을 직접 확인해 승인한다. 하류에서 경보만 받은 감시 타이머 소유자 혼자 서명해 사건을 덮어 버리는 일은 없어야 한다.
+
+그렇게 정리를 마치면 다음 72장의 실험 단계로 넘기는 인계 질문은 더 이상 두루뭉술한 "왜 NCCL이 멈췄을까?"가 아니다. "`동일한 제어 튜플에서 2번 랭크의 이벤트 세대 버그만 고치면 장치 작업 시작이 되살아나는가?`", "`똑같은 데이터 크기에서 수신 버퍼 등록만 복구하면 2번 채널 31번 단계가 막힘없이 전진하는가?`", "`세대 번호가 일치하는 반입 깨우기 신호를 넣으면 실행 가능 대기열 보존식이 완벽히 회복되는가?`"처럼 딱 하나의 인과 고리를 정조준하는 날카로운 실험 질문이 된다.
+
+이 장 전체의 소스 코드 감사는 세 층의 고정 기준점을 교차해 지탱한다. 첫째, NCCL 고정 기준점은 `v2.30.7-1` 커밋 `73cf112295c33aee2b895f329f592f2a9b4b0f97`이다. `enqueue.cc`의 작업 계획(`L576-L853`), `proxy.cc`의 호스트 진행 루프(`L1760-L1810`), `rasnet.cc`의 제어망 시간 초과(`L714-L815`), `ras_internal.h`의 RAS 집합 통신 상태(`L229-L266`)를 각 주장 바로 옆에 고정해 인용하며 파일 전체나 시시각각 변하는 브랜치 이름을 근거로 삼지 않는다.
+
+둘째, vLLM 고정 기준점은 `v0.36.0` 커밋 `770a0d5eab903ce8c34f7fd24334cb190dabae94`이다. `loggers.py`의 지표 전달(`L1209-L1218`)과 `stats.py`의 직접 계산·로컬·외부 토큰 보존 회계(`L455-L501`)를 관측 경계로만 인용하며, 개별 전송 커넥터의 세부 송수신 완료 규약을 이 통계 코드에서 억지로 추정하지 않는다. 실제 `D71` 구현 기록에는 현장에서 선택된 커넥터 클래스와 호출 지점을 추가 관측 항목으로 정직하게 비워 둔다.
+
+셋째, SGLang 고정 기준점은 `v1.0.1` 커밋 `48602b700b00aab999a28a1925c8012bec4c604a`이다. 요청 수명과 시각 객체를 `schedule_batch.py`에서 분리해 담는 `python/sglang/srt/managers/req.py`(`ReqTimeStats` `L101`, `Req` `L315`), `observability/req_time_stats.py`의 분리 서빙 시각 필드(`L687-L715`)와 구간 소요 시간 계산(`L1111-L1141`), `metrics_collector.py`의 전송 지표 수집(`L707-L735`)을 단계별 시간선 근거로 삼되, 초기 연결 방·원격 할당·백엔드 완료·반입 깨우기의 세부 내부 경계가 직접 노출되지 않는 구간은 억지로 지어내지 않고 미확인 구간으로 보존한다.
+
+코드에서 곧장 읽히는 사실과 설계 의도에 대한 추론도 깨끗이 가른다. 작업이 채널 대기열에 놓이고 중개 루프가 이를 폴링한다는 것은 코드에 적힌 명백한 사실이다. 반면 런타임이 왜 하필 특정 채널 개수나 특정 고리·트리 알고리즘을 골랐는지는 런타임 선택 기록과 공식 설계 근거가 없는 한 함부로 '설계 의도'라고 단정해 적지 않는다. `D71`의 첫 미완료 경계 판정은 정적 코드 구조와 런타임 대조표를 결합해 이끌어 낸 논리적 추론이다. 이후 버전 업그레이드로 코드 줄 번호가 밀렸을 때도 줄 숫자만 기계적으로 고치지 않고 조건식·상태 변경·오류 뒷정리 경로가 그대로인지 다시 비교해 반증 시험 판본을 갱신한다.
+
+증거 수집 범위 표에는 `랭크 튜플 8/8, 스트림 이벤트 7/8, 동료 연결선 95%, 분리 서빙 단계 6/7`처럼 반드시 전체 분모를 함께 적는다. 수집 범위가 비어 있는 칸은 `0`이 아니다. 5번 랭크의 진입 기록이 빠져 있을 때는 '애초에 진입하지 않음'과 '진입했으나 계측 기록만 유실됨' 두 가설을 나란히 살려 두고 독립적인 프레임워크 분기 추적으로 범위를 좁힌다. 시계 대조표 역시 각 랭크 호스트 시계, GPU 타임라인, 중개 호스트, 분리 서빙 종단점의 오차 범위를 명시해 같은 시계 영역 안의 소요 시간을 우선 쓰고 서버 간 벽시계 시각은 상하한 구간으로만 활용한다.
+
+사건을 완전히 닫으려면 다섯 가지 보존식이 모두 맞아떨어져야 한다. ① **연산 보존식**: 모든 랭크가 똑같은 순서의 집합 통신 목록을 가진다. ② **연결선 보존식**: 필수 채널 작업들이 모두 자기 쪽·상대편 종료 상태에 도달한다. ③ **분리 서빙 보존식**: 발행된 모든 요청이 비행 중·반입 중·실행 가능·최종 종료 중 정확히 한 상태에 놓이고 모든 자원이 단일 소유자를 가진다. ④ **중단 보존식**: 입장한 모든 연산이 확정 또는 중단 종료되고 모든 소유 자원이 현 소유자에게 남거나 완전히 반납된다('프로세스 사망'으로 종료 처분을 대신하지 않는다). ⑤ **재합류 보존식**: 새 구성원의 모든 필수 랭크·연결선이 똑같은 새 세대를 바라보고 옛 세대는 작업 입장에서 완전히 배제되며 시간 초과 뒤 반쪽 준비 상태가 자동 승격되지 않는다.
+
+성능 변화 설명 역시 정합성 수리가 어느 비용 연결선을 건드렸는지로 서술한다. 전역 동기화는 연산 겹침을, 경로 비활성화는 대역폭과 이중화를, 배치 축소는 집합 통신 효율을, 재시도 상한은 가용성을 바꾼다. 숫자가 좋아졌더라도 예측한 내부 변화가 관측되지 않으면 외부 트래픽 변화 가능성을 열어 둔다. 최종 `D71` 단언문과 여덟 사건별 종결 점검표(사건 1의 최근 100회 튜플·빈 배치·조기 종료 전파 검증부터 사건 8의 RAS 제어망·데이터 평면 독립 장애 주입 및 임시 덤프 만료 확인까지)를 빠짐없이 채우고, 최소 기록 묶음이 부족한 긴박한 현장에서는 성급한 원인 단정 없이 '입장 중단 · 세대 격리 차단 · 전체 배출'이라는 안전 조치를 먼저 택한다.
+
+아울러 단계별 시간 초과 예산의 합(예: 사용자 요청 마감은 `10초`인데 집합 통신 감시 타이머가 `60초`면 고객이 떠난 뒤에도 통신 그룹 작업이 `50초`나 더 남고 `30초`짜리 전송 재시도 두 번이 타이머와 경합하는 구조), 중단 확인 응답 자체의 전달 유실 가능성, 알고리즘마다 다른 필수 동료 확인 범위, 공유 네트워크 경로 경합 예측과 스케줄러 결합 예측, 재시작 단독 반사실의 거절 규율까지 모두 점검한다.
+
+이로써 `D71`의 최종 첫 미완료 경계 판정은 ① 프레임워크 반복 기록의 5번 랭크 분기 미도달, ② NCCL 연산 목록의 `C7 seq812` 5번 랭크 튜플 부재, ③ 해당 시간 구간의 충분한 5번 랭크 계측 수집 범위라는 세 조각이 모두 맞물릴 때 비로소 `실행기 → 집합 통신 접수`로 확정된다. 운영 수칙의 맨 첫 줄에는 조회 명령어보다 **'세대 미확인 상태에서 버퍼·방 재사용, 반쪽 재합류, 집합 통신 재시도, 트래픽 전면 개방 절대 금지'**라는 변경 금지선을 새겨 두고, 복구 자동화 또한 같은 분류기 결과를 입력받아 멱등적이고 세대 안전하게만 움직이게 묶는다. 사건이 완전히 닫힌 뒤에도 3번 랭크의 감시 타이머 로그는 고마운 탐지 증거로 남지만, 근본 원인 칸에는 언제나 **'최초로 끊어진 연결 경계와 확신 수준'**을 적는다. 이 원칙 하나가 다음번 장애에서 "가장 먼저 소리친 랭크부터 재시작하고 보자"는 헛된 다람쥐 쳇바퀴를 멈춰 세운다.

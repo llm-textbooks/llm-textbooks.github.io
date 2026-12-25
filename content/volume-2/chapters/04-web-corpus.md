@@ -1,8 +1,13 @@
 # 4장. 웹 코퍼스 제조
 
-이 장의 출발점은 웹 주소가 아니라 원본 객체다. 원본 객체에서 문서를 추출하고, 필터와 중복 제거를 거쳐 보존 문서를 정한 뒤, 혼합 비율을 붙여 token shard와 packed sample을 만든다. 학습기가 그 sample을 실제로 뽑아 갱신에 사용해야 비로소 checkpoint에 영향을 준다. 따라서 이 장의 핵심 질문은 “무엇을 모았는가”보다 “어느 변환을 거친 무엇이 실제 손실에 기여했는가”다.
+> **이 장의 킥** — 코퍼스 정제의 진짜 질문은 “몇 테라바이트를 모았는가”가 아니라 **“어떤 추출·필터·중복 제거(MinHash·Bloom)를 통과한 어느 문서 조각이 실제 손실 계산에 들어갔고, 삭제·오염 발견 시 어느 체크포인트까지 역추적할 수 있는가”**이다.
+>
+> - **왜 읽는가:** 과도한 품질 필터로 코드·다국어 문서를 통째로 날리거나, 평가 벤치마크 유출(contamination)과 삭제 요청(tombstone) 앞에서 어느 모델을 폐기해야 할지 몰라 발이 묶이는 데이터 사고를 예방한다.
+> - **읽기 가이드:** **꼭 읽을 때** — 사전학습·도메인 연속학습용 원시 코퍼스를 직접 정제·중복 제거하거나 벤치마크 오염 감사를 설계할 때 정독한다. · **건너뛰어도 될 때** — 이미 정제된 소규모 대화 데이터셋으로 파인튜닝만 수행한다면 5장(토크나이저·채팅 템플릿)부터 시작해도 충분하다.
 
-이 흐름을 한 줄로 쓰면 `raw object → extracted document → policy decision → dedup survivor → mixture eligibility → token/shard span → packed sample → UpdateID → CheckpointID`다. 앞 단계의 출력은 다음 단계의 입력이면서 동시에 감사 좌표다. 5장은 `DocumentID`와 byte span을 token offset으로 바꾸고, 6장은 mixture와 packing이 만든 계획 확률을 실제 소비 질량으로 바꾼다. 24장은 benchmark contamination을 발견했을 때 이 사슬을 역으로 타고 영향받은 `CheckpointID`를 찾는다.
+이 장의 출발점은 인터넷 주소(URL) 한 줄이 아니라 수집기가 받아 온 원본 바이트 덩어리(raw object)다. 강물을 퍼 올렸다고 곧바로 식수가 되지 않듯, 웹 페이지에서 광고와 메뉴판을 걷어 내 본문만 발라내고(추출), 품질·언어·개인정보 필터와 중복 제거 여과기를 통과시켜 살아남은 문서를 고른 뒤, 도메인 혼합 비율에 맞춰 토큰 조각과 학습 묶음(packed sample)으로 담아내야 한다. 그리고 마지막으로 학습기가 그 묶음을 실제로 꺼내 가중치 업데이트에 반영해야 비로소 체크포인트 안에 그 데이터의 흔적이 새겨진다. 따라서 이 장을 관통하는 진짜 질문은 “인터넷에서 데이터를 얼마나 많이 긁어모았는가”가 아니라 **“어떤 정제 과정을 거친 어떤 조각이 실제로 손실(loss) 계산에 들어가 모델을 움직였는가”**이다.
+
+이 여정을 한 줄의 계보로 적으면 `raw object → extracted document → policy decision → dedup survivor → mixture eligibility → token/shard span → packed sample → UpdateID → CheckpointID`가 된다. 앞 단계의 산출물은 뒷 단계의 재료인 동시에, 나중에 문제가 생겼을 때 거슬러 올라갈 영수증 번호다. 5장은 여기서 넘긴 `DocumentID`와 바이트 구간을 토큰 위치표(offset)로 바꾸고, 6장은 계획표에 적힌 데이터 혼합 비율이 실제 학습에서 몇 퍼센트의 기울기 질량으로 실현되는지 계산한다. 24장은 평가 시험지 유출(benchmark contamination)이 의심될 때 이 영수증 사슬을 거꾸로 추적해 어느 `CheckpointID`까지 오염되었는지 판정한다.
 
 독자는 이후의 모든 절을 같은 네 질문으로 읽으면 된다. 첫째, 관찰된 값은 문서 수·byte·token·sample·loss-bearing token 가운데 무엇을 셌는가. 둘째, 그 값이 달라질 수 있는 최초의 상태 전이는 어디인가. 셋째, 원인을 하나씩 떼어 내는 paired replay나 고장 주입은 무엇인가. 넷째, 어느 manifest·checksum·decision record가 판정을 닫는가. “품질이 좋아졌다”, “중복이 줄었다”, “삭제했다”는 문장은 이 네 질문에 답하기 전에는 결과가 아니라 가설이다.
 
@@ -84,15 +89,15 @@ DCLM은 quality classifier accuracy만 보지 않고 고정 training/evaluation 
 
 ### 4.1.2 최초 수집부터 exact/fuzzy identity를 준비한다
 
-exact hash는 동일 bytes만 잡는다. normalization 뒤 hash는 공백과 boilerplate 변형을 더 잡지만 normalization revision이 바뀌면 집합도 달라진다. MinHash LSH의 후보 확률은 similarity `s`, band 수 `b`, band당 row `r`에서 `1-(1-s^r)^b`다. 이는 hard threshold가 아니다. 후보 생성 뒤 실제 similarity 판정과 survivor 선택 규칙이 필요하다.
+글자 하나 안 틀리고 바이트까지 완전히 똑같은 복제본은 단순 해시(exact hash) 한 번으로 쉽게 잡아낸다. 공백이나 유니코드 표기를 통일(normalization)한 뒤 해시를 뜨면 줄바꿈이나 상단 배너만 조금 바뀐 변형까지 더 잡을 수 있지만, 정규화 규칙 버전이 바뀌면 중복으로 묶이는 집합 자체도 함께 달라진다. 진짜 난관은 문장 몇 줄만 살짝 고친 ‘거의 똑같은 문서(near duplicate)’다. 문서가 수십억 개일 때 모든 쌍을 일일이 대조하려면 비교 횟수가 제곱으로 폭발해 슈퍼컴퓨터로도 끝낼 수 없다. 이때 쓰는 영리한 지름길이 **MinHash LSH(지역 민감 해싱)**다. 각 문서를 짧은 글자 조각(shingle) 집합으로 바꾼 뒤 여러 번 무작위 번호표를 매겨 가장 작은 번호들만 뽑아 요약 지문(MinHash signature)을 만들고, 이 지문을 `b`개의 서랍장(band)에 `r`줄씩 나누어 넣는다. 두 문서의 실제 겹침 비율(유사도)이 `s`일 때 적어도 한 서랍장 안에서 딱 마주쳐 ‘비교 후보’로 뽑힐 확률은 `1-(1-s^r)^b`라는 부드러운 S자 곡선을 그린다. 주의할 점은 이 공식이 칼로 무 자르듯 자르는 절대 기준선(hard threshold)이 아니라는 사실이다. 서랍장에서 마주친 후보 쌍을 실제로 다시 대조하고, 한 무리로 묶인 문서들 가운데 누구를 대표 생존자(survivor)로 남길지 규칙을 정해야 비로소 중복 제거가 끝난다.
 
-Bloom filter는 compact membership test지만 false positive가 있다. 데이터 오염 제거에 쓰면 깨끗한 문서도 탈락할 수 있다. bit 수, hash 수, 삽입 수와 예상 false-positive rate를 기록한다.
+블룸 필터(Bloom filter)는 아주 작은 비트 배열만으로 “이 조각을 전에 본 적이 있는가?”를 초고속으로 확인하는 초소형 출입 명부다. 한 번 등록한 조각을 못 본 척 놓치는 일(거짓 음성, false negative)은 없지만, 비트 칸이 겹치다 보니 등록한 적 없는 멀쩡한 조각을 “이미 등록됨!”이라고 억울하게 지목하는 오판(거짓 양성, false positive)이 일정 확률로 생긴다. 만약 평가 시험지 오염 제거에 블룸 필터를 쓰면 이 오판 확률만큼 아무 죄 없는 깨끗한 학습 문서가 함께 버려질 수 있으므로, 비트 배열 크기·해시 함수 개수·삽입 원소 수와 예상 오판율을 반드시 기록해 두어야 한다.
 
 **Exact key를 명시한다.** raw bytes SHA, Unicode-normalized text SHA, whitespace-canonical SHA, URL key는 다른 중복 정의다. raw exact는 banner 차이를 놓치고 강한 normalization은 code indentation이나 숫자를 합칠 수 있다. key function revision과 survivor policy를 분리한다.
 
 **MinHash 유도.** shingle 집합 A/B의 Jaccard는 `J=|A∩B|/|A∪B|`다. random permutation 아래 두 집합의 최소 원소가 같을 확률은 합집합 최소가 교집합에 속할 확률과 같아 J다. r개 hash가 모두 같은 band 확률은 `s^r`, b개 band 중 하나라도 같은 후보 확률은 `1-(1-s^r)^b`다.
 
-FineWeb의 `b=14,r=8`은 hard cutoff가 아니다. candidate 생성 뒤 pair 판정, connected component, survivor 선택이 남는다. A~B와 B~C가 연결되면 A/C similarity가 낮아도 같은 cluster가 될 수 있다.
+FineWeb의 `b=14,r=8`은 hard cutoff가 아니다. candidate 생성 뒤 pair 판정, connected component, survivor 선택이 남는다. `A–B`와 `B–C`가 연결되면 A/C similarity가 낮아도 같은 cluster가 될 수 있다.
 
 | artifact | 역할 | 필수 필드 |
 |---|---|---|
@@ -127,7 +132,7 @@ benchmark 문자열과 비슷한 문서를 제거했다는 것만으로 contamin
 
 Canonical chain은 `RawRecordID→ExtractedDocumentID→NormalizedDocumentID→DedupCluster/Survivor→TokenSegment(shard,offset,length)→PackedSampleID→BatchDrawID→UpdateID→CheckpointID`다. 각 edge는 transform revision과 input/output checksum을 갖는다.
 
-**Tombstone.** 삭제 요청을 검증하면 먼저 `RevocationID`를 만들고, 대상 identity를 “다음 세대에서 소비해서는 안 되는 상태”로 바꾼다. tombstone은 payload를 대신하는 빈 파일도, 이미 일어난 학습을 취소하는 마법도 아니다. raw/normalized ID를 resolve하고 dedup loser→survivor와 mirror 관계를 따라가며, 다음 corpus release에서 제외한다. 이어 token/packed shard와 mixture capacity를 새 generation으로 만들고, 영향받은 checkpoint·adapter·quantized descendant를 표시한다. 이때 storage 삭제, 향후 loader 차단, 기존 model 대응은 서로 다른 완료 상태다. parameter에 흡수된 정보를 파일 하나를 지웠다는 이유로 제거했다고 주장하지 않는다.
+**Tombstone.** 저작권이나 개인정보 삭제 요청이 접수되어 타당성이 확인되면, 가장 먼저 삭제 사건 번호(`RevocationID`)를 발급하고 해당 문서를 “다음 세대 데이터셋부터는 절대 학습에 꺼내 쓰면 안 되는 금지 상태(tombstone)”로 표시한다. 도서관 서가에서 문제 된 책 한 권을 치운다고 해서 이미 지난주에 그 책을 읽고 내용을 머릿속에 외운 사람의 기억까지 저절로 지워지지 않는 것과 같다. tombstone 표시는 원본 바이트를 0으로 덮어쓰는 빈 파일도 아니고, 이미 지나간 학습 스텝을 없던 일로 되돌리는 타임머신도 아니다. 먼저 원본·정규화 문서 ID를 찾고, 중복 제거에서 탈락한 문서가 가리키던 대표 생존자(survivor)와 미러 사본까지 줄줄이 따라가 다음 코퍼스 배포판에서 모두 빼낸다. 그다음 토큰 샤드와 패킹 묶음을 새 세대로 다시 찍어 내고, 이미 그 문서를 읽고 학습해 버린 체크포인트·어댑터·양자화 파생 모델에는 영향 표시를 남긴다. 즉 **저장소 파일 삭제**, **앞으로의 데이터로더 유입 차단**, **이미 학습된 모델에 대한 후속 조치**는 서로 다른 세 가지 완료 상태다. 디스크에서 파일 하나를 지웠다고 해서 수십억 개 파라미터 속에 스며든 흔적까지 깨끗이 사라졌다고 말해서는 안 된다.
 
 | 대상 | 즉시 조치 | 재생성 | 보장하지 못함 |
 |---|---|---|---|

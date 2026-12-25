@@ -1,23 +1,25 @@
-# 77장. 증상에서 커널까지 되돌아가는 네 스택 소스 atlas
+# 77장. 증상에서 커널까지 되돌아가는 네 스택 소스 코드 지도(source atlas)
 
-새 장애를 만났을 때 저장소 첫 화면에서 `api`, `scheduler`, `worker`, `kernels` 디렉터리를 차례로 여는 습관은 거의 도움이 되지 않는다. 같은 이름의 class가 legacy·CPU·test 경로에 있고, wrapper가 실제 backend를 숨기며, request lifetime이 process 경계를 넘기 때문이다. 이 장의 atlas는 “파일이 어디 있나”가 아니라 “누가 어떤 입력 상태를 소비해 무엇을 바꾸며, 다음 consumer와 관측점은 무엇인가”를 반환한다.
+> **이 장의 킥** — 낯선 서빙 장애 앞에서 저장소 첫 화면의 `api`·`scheduler`·`worker`·`kernels` 폴더를 1번부터 뒤지는 습관을 버리고, vLLM·SGLang·`llama.cpp`·`Transformers` 네 노선을 꿰뚫는 7개 환승역과 25행 수직 실행 지도에서 증상에 맞는 **출발 행(entry row)**으로 곧장 진입하면 수십만 줄 코드 속에서도 15분 안에 문제 구간을 포위할 수 있다.
+>
+> - **왜 읽는가:** 옛날 잔재 코드·CPU 시험용 클래스·파이썬 래퍼에 속아 엉뚱한 파일을 몇 시간씩 해독하는 삽질을 끝내고, 입력 상태가 누구 손에서 어떻게 바뀌어 다음 소비자와 PyTorch/CUDA·NCCL/NIXL 경계로 넘어가는지 즉시 찾아내는 실전 탐색 지도를 손에 넣기 위해서다.
+> - **읽기 가이드:** **꼭 읽을 때** — 지연 시간 폭증·메모리 부족(OOM)·조용한 오답·통신 교착 같은 현상만 눈앞에 있고 네 서빙 스택 중 어디부터 코드를 열어야 할지 막막할 때 77.1절과 77.13절부터 정독한다 · **건너뛰어도 될 때** — 이미 조사할 스택 하나가 정해져 당장 함수별 호출 사슬만 확인하면 된다면 77.9절(vLLM)·77.10절(SGLang)·77.11절(`llama.cpp`)·77.12절(`Transformers`)의 25행 지도표로 바로 점프해도 좋다.
 
-Source는 vLLM `6e448d0ea9bf3d88d898b65449ca6dc2aec170ac`, SGLang `71de97b264b04dcd514cf904003028aefe9775c8`, llama.cpp `bb4caa7540188872173c44d161602d9271386413`, Transformers `550d7b3834670483a4df436541272c055dc364bf`에 고정한다.
+처음 보는 서빙 장애를 만났을 때 깃허브 저장소 첫 화면을 열고 `api`, `scheduler`, `worker`, `kernels` 디렉터리를 위에서부터 차례대로 클릭해 여는 습관은 현장에서 거의 도움이 되지 않는다. 똑같은 이름의 클래스가 구버전 잔재(legacy)·CPU 전용·단위 테스트 경로에 겹쳐 들어 있고, 겉에 씌운 래퍼(wrapper)가 실제 연산 백엔드를 감추고 있으며, 요청 하나의 수명 주기가 프로세스 경계를 훌쩍 뛰어넘기 때문이다.
 
-73장의 15분 지도와 74장의 option trace는 한 사건을 끝내는 tutorial artifact다. 이 장이 소유하는 것은 그 결과를 복사한 장문 call graph가 아니라, 증상과 owner 질문으로 네 stack의 재진입 좌표를 찾는 검색 인터페이스다. 같은 함수가 보여도 앞의 두 장은 실행 증명에, 이 장은 다음 조사에서 경로를 재발견하는 데 쓴다.
+복잡하게 얽힌 대도시 지하철망을 떠올려 보자. 네 개의 서로 다른 철도 운영사 노선—**vLLM**, **SGLang**, **`llama.cpp`**, **`Transformers`**—이 저마다 다른 역 이름과 열차 편성 규칙을 쓰고 있을 때, 비상 출동한 수리반에게 필요한 것은 모든 역의 상가 안내 책자가 아니라 **네 노선이 공통으로 거치는 7개 핵심 환승역과 증상별 급행 진입구가 그려진 비상 환승 지도**다. 그래서 이 장의 **소스 코드 지도(source atlas)**는 단순히 "그 파일이 어디 있나?"를 알려 주는 데 그치지 않고, **"누가(담당 주체) 어떤 입력 상태를 받아 무엇을 고쳐 놓고(상태 변경), 다음 소비자와 관측 지점으로 무엇을 넘기는가?"**를 돌려준다.
 
-이 장을 100개 symbol의 선형 목록으로 읽지 않는다. 첫 독자는 77.1의 일곱 좌표와 77.2~77.8의
-input→mutation→output mental model을 익힌 뒤 77.13의 증상 역색인으로 건너가면 된다. 77.9~77.12의 네
-vertical path는 사건에서 stack 하나가 정해졌을 때 펼치는 reference atlas이고, 77.14는 release가 바뀌었을
-때 좌표를 재생성하는 workbook이다. Commit과 line은 설계 설명의 주인공이 아니라 잘못된 owner·ABI·cleanup
-판단을 막는 대표 확인점이다. 이 독서 경로가 tutorial과 검색용 reference를 분리해, 독자가 먼저 질문을
-만들고 필요한 6~12개 행만 고르게 한다.
+이 장에서 해부하는 모든 소스 코드는 vLLM `770a0d5eab903ce8c34f7fd24334cb190dabae94`, SGLang `48602b700b00aab999a28a1925c8012bec4c604a`, `llama.cpp` `bb4caa7540188872173c44d161602d9271386413`, `Transformers` `550d7b3834670483a4df436541272c055dc364bf` 네 개의 불변 커밋에 단단히 고정한다.
 
-## 77.1 atlas를 검색 결과가 아니라 실행 좌표로 읽는다
+앞선 73장의 '15분 코드 지도'와 74장의 '옵션 추적 지도'는 사건 하나를 처음부터 끝까지 매듭짓는 입문 실습 기록물이었다. 이 장이 맡는 고유한 몫은 그 결과를 길게 베껴 놓은 호출 그래프가 아니라, 현장의 증상과 담당 주체 질문을 열쇠 삼아 네 기술 스택의 정확한 **재진입 좌표**를 찾아내는 검색 인터페이스다. 똑같은 함수 이름이 등장하더라도 앞의 두 장은 한 사건의 실행 증명에 쓰고, 이 장은 다음번 새로운 조사에서 실행 경로를 재발견하는 나침반으로 쓴다.
 
-### 77.1.1 한 행의 최소 질문
+따라서 이 장을 100개 심벌(네 스택 × 각 25행)의 일직선 목록으로 외우듯 읽지 않는다. 처음 읽는 독자는 77.1절의 일곱 공통 좌표와 77.2–77.8절의 `입력 → 상태 변경 → 출력` 사고방식을 익힌 뒤 곧장 77.13절의 증상별 역색인으로 건너가면 된다. 가운데 놓인 77.9–77.12절의 네 수직 실행 경로는 실제 사건에서 조사할 스택 하나가 정해졌을 때 펼쳐 보는 참고 지도이고, 77.14절은 새 배포판이 나와 줄 번호가 밀렸을 때 좌표를 스스로 재생성하는 실습장이다. 커밋 해시와 줄 번호는 설계 설명의 주인공이 아니라 잘못된 담당 주체·이진 호환 규약(ABI)·뒷정리 판단을 막아 주는 대표 확인 말뚝이다. 이 독서 경로가 입문 학습과 검색용 참고 도감을 분리해 주어, 독자가 먼저 날카로운 질문을 세운 뒤 지금 꼭 필요한 6–12개 행만 골라 읽게 돕는다.
 
-한 행은 coordinate, symbol과 link로 끝나지 않는다. Owner가 받는 input contract, mutation/transition, output contract, next consumer, lifetime/async edge, effective predicate와 observation을 가진다. `Scheduler`라는 class 이름만 있으면 request가 언제 waiting에서 selected로 바뀌는지 알 수 없다.
+## 77.1 소스 코드 지도를 단순 검색 결과가 아니라 '실행 좌표'로 읽는다
+
+### 77.1.1 지도 한 행이 담아야 할 최소 질문
+
+지도의 한 행은 좌표 이름, 심벌 이름, 링크 주소 세 개로 끝나지 않는다. 그 자리를 지키는 담당 주체가 받아들이는 입력 계약, 내부에서 일으키는 상태 변경이나 전이, 밖으로 내놓는 출력 계약, 바통을 이어받는 다음 소비자, 프로세스나 스트림을 가로지르는 수명 주기·비동기 경계, 실제 선택 조건식(predicate), 그리고 눈으로 확인할 관측 지점을 모두 가진다. 파일 검색으로 `Scheduler`라는 클래스 선언 줄만 찾아 놓아서는 대기열에 있던 요청이 도대체 어느 순간 어떤 조건으로 실행 대열에 뽑히는지 알 도리가 없다.
 
 ```yaml
 coordinate: queue_transition
@@ -32,598 +34,531 @@ observability: [queued event, scheduled timestamp, token counts]
 re_search_keys: [num_scheduled_tokens, SchedulerOutput]
 ```
 
-### 77.1.2 실선·후보·빈칸
+### 77.1.2 확정된 실선·가능성 후보선·정직한 빈칸
 
-Direct call, state mutation과 concrete object construction은 실선이다. Import, registry와 base class는 후보선이다. Native launcher나 completion owner를 못 찾으면 bounded gap이다. 그림을 완성하려고 wrapper 이름을 kernel로 바꾸지 않는다.
+직접적인 함수 호출, 명확한 상태 변경, 구체적인 객체 생성이 확인된 마디만 **실선**으로 긋는다. 단순 모듈 불러오기(`import`), 후보 등록부(registry), 추상 부모 클래스는 아직 실행이 확정되지 않은 **후보 점선**이다. 바닥의 네이티브 커널 런처나 비동기 완료 확인 주체를 이 저장소 안에서 끝내 찾지 못하면 **범위가 정해진 공백(bounded gap)**으로 남긴다. 그림을 보기 좋게 완성하려는 욕심에 파이썬 래퍼 이름을 실제 GPU 커널인 것처럼 바꾸어 적지 않는다.
 
-### 77.1.3 공통 일곱 좌표
+### 77.1.3 네 스택을 관통하는 일곱 개의 공통 환승 좌표
 
 ```mermaid
 flowchart LR
-  I[identity/normalization] --> Q[queue/scheduler]
-  Q --> R[runner/model input]
-  R --> L[layer/representation]
-  L --> C[cache/state]
-  C --> S[selector/graph/native]
-  S --> O[logits/output/completion]
+  I["1. 요청 신원 / 정규화"] --> Q["2. 대기열 / 스케줄러"]
+  Q --> R["3. 실행기 / 모델 입력 준비"]
+  R --> L["4. 모델 층 / 가중치 표현"]
+  L --> C["5. KV 캐시 / 내부 상태"]
+  C --> S["6. 백엔드 선택기 / 그래프 / 네이티브"]
+  S --> O["7. 로짓 / 출력 확정 / 완료 정리"]
 ```
 
-네 stack은 이 좌표의 구현이 같지 않다. Transformers classic generate에는 service admission queue가 없고 llama.cpp backend scheduler는 HTTP request admission owner가 아니다. 의미 좌표만 공유하고 owner 차이를 보존한다.
+네 기술 스택은 이 일곱 좌표의 실제 구현이 서로 같지 않다. `Transformers`의 기본 `generate` 루프에는 여러 사용자의 요청을 줄 세우는 서비스 반입 대기열이 아예 없고, `llama.cpp`의 백엔드 스케줄러는 HTTP 요청 반입을 결정하는 담당 주체가 아니다. 우리는 일곱 칸의 의미 좌표만 공통 잣대로 공유할 뿐 각 스택의 소유 구조 차이를 있는 그대로 보존한다.
 
-Crosswalk를 실제 질문으로 펼치면 다음과 같다.
+이 교차 대조표(crosswalk)를 실제 현장 질문으로 펼치면 다음과 같다.
 
-표의 비교 축은 class 이름의 일치가 아니라 같은 의미 좌표를 어느 owner와 lifetime이 맡는가다. 대표 행은
-`scheduler`다. vLLM/SGLang은 service iteration을 소유하지만 llama.cpp는 slot admission과 backend split이
-나뉘고 Transformers classic loop에는 multi-tenant admission queue가 없다. 따라서 네 열에 억지로 같은
-`Scheduler`를 채우지 않는다. `not owned here`를 보존해야 fairness 문제를 model loop에서 찾는 오진을 막는다.
+아래 표의 비교 축은 클래스 이름의 겉모양 일치가 아니라 **똑같은 의미 좌표를 어느 담당 주체와 수명 주기가 맡는가**다. 가장 눈여겨볼 대표 행은 두 번째 줄인 `스케줄러`다. vLLM과 SGLang은 서버가 한 걸음(iteration) 내디딜 때마다 처리할 조각을 고르는 서비스 스케줄러를 직접 소유하지만, `llama.cpp`는 서버 슬롯 반입과 텐서 그래프 백엔드 분할이 두 층으로 나뉘어 있고, `Transformers` 기본 루프에는 다중 고객 반입 대기열 자체가 없다. 따라서 네 열에 억지로 똑같은 `Scheduler`를 채워 넣지 않는다. `"이 계층이 소유하지 않음"`이라는 빈칸을 그대로 보존해야 다중 사용자 공평성 문제를 엉뚱하게 모델 추론 루프 안에서 뒤지는 오진을 막을 수 있다.
 
-| 좌표 | vLLM | SGLang | llama.cpp | Transformers | 의미 차이 |
+| 공통 좌표 | vLLM | SGLang | `llama.cpp` | `Transformers` | 핵심 소유 구조 차이 |
 |---|---|---|---|---|---|
-| identity | engine request/incarnation | `rid`+IPC request | task/slot→seq IDs | input sequence/local state | server identity 유무 |
-| scheduler | token-budget continuous scheduler | request+ScheduleBatch | slot batch와 backend scheduler 분리 | classic loop, service queue 없음 | iteration owner가 다름 |
-| runner input | persistent GPU input batch | ForwardBatch/phase buffers | ubatch/ggml graph params | prepared model inputs/cache position | tensor화 시점이 다름 |
-| representation | loader/repack/parallel params | pool+kernel-specific params | GGUF/ggml type blocks | model parameter/quant integration | packed ABI 호환 아님 |
-| cache | block/page manager+connector | radix/pools/P-D state | context sequence cells | Cache object | address/lifetime model 다름 |
-| selector/native | backend+graph+custom op | phase runner+Triton/CUDA/JIT | ggml op→CUDA backend | attention callable→framework | native ownership 경계 다름 |
-| output | sampler→output processor/collector | sampler→batch result→tokenizer | logits→sampler→slot response | processor/sample→streamer | visible commit owner 다름 |
+| 1. 요청 신원 | 엔진 요청 객체 및 실행 회차 | `rid` + 프로세스 간 통신 요청 | 작업/슬롯 → 시퀀스 ID | 입력 시퀀스 텐서 및 지역 상태 | 서버 수준 요청 신원 유무 |
+| 2. 스케줄러 | 토큰 예산 기반 연속 스케줄러 | 요청 상태 + `ScheduleBatch` | 슬롯 배치와 백엔드 스케줄러 분리 | 기본 반복 루프 (서비스 대기열 없음) | 한 걸음(iteration) 결정 주체가 다름 |
+| 3. 실행기 입력 | GPU 상주 영구 입력 배치 | `ForwardBatch` / 단계별 버퍼 | `ubatch` / `ggml` 그래프 매개변수 | 준비된 모델 입력 및 캐시 위치 | 물리 텐서로 굳어지는 시점이 다름 |
+| 4. 가중치 표현 | 로더·재배열·병렬 분할 가중치 | 메모리 풀 + 커널 맞춤 매개변수 | `GGUF` / `ggml` 양자화 블록 | 표준 모델 파라미터 / 양자화 연동 | 압축 메모리 배치 ABI가 서로 호환 안 됨 |
+| 5. 캐시 상태 | 블록·페이지 관리자 + 외부 연결기 | 기수 트리(radix)·풀·P/D 상태 | 문맥 시퀀스 셀 메모리 | `Cache` 객체 | 주소 지정 및 수명 모델이 다름 |
+| 6. 선택기 / 네이티브 | 백엔드 + 그래프 + 사용자 정의 연산자 | 단계별 실행기 + Triton/CUDA/JIT | `ggml` 연산자 → CUDA 백엔드 | 어텐션 호출 함수 → 하위 프레임워크 | 네이티브 기계어 소유 경계가 다름 |
+| 7. 출력 확정 | 샘플러 → 출력 처리기 / 수집기 | 샘플러 → 배치 결과 → 토크나이저 | 로짓 → 샘플러 체인 → 슬롯 응답 | 로짓 처리기 / 샘플링 → 스트리머 | 사용자에게 글자가 확정되는 주체가 다름 |
 
-Identity 좌표를 검색할 때는 raw external ID가 어느 mutation을 통과해 internal lifetime key가 되는지 묻는다. vLLM에서는 `EngineCoreRequest.request_id`, parallel child/wave와 output collector state를 분리한다. SGLang에서는 tokenizer process의 `rid`와 scheduler-side `Req`를 IPC receive로 잇는다. Llama.cpp에서는 slot ID가 ubatch sequence IDs와 output indices로 변환되는 join이 핵심이다. Transformers는 외부 request manager가 없는 scoped core라 input IDs와 cache state가 local identity다. 네 열을 모두 `request_id`라고 쓰면 cancellation과 metrics join이 틀린다.
+1번 **요청 신원 좌표**를 검색할 때는 외부에서 들어온 원래 요청 ID가 어느 상태 변경을 통과해 내부 수명 열쇠로 탈바꿈하는지 묻는다. vLLM에서는 `EngineCoreRequest.request_id`, 병렬 자식 요청·웨이브, 출력 수집기 상태를 분리한다. SGLang에서는 토크나이저 프로세스의 `rid`와 스케줄러 쪽 `Req` 객체를 프로세스 간 통신(IPC) 수신 지점으로 잇는다. `llama.cpp`에서는 서버 슬롯 번호가 마이크로배치(`ubatch`) 시퀀스 ID와 출력 인덱스로 바뀌는 연결 고리가 핵심이다. `Transformers`는 외부 요청 관리자가 없는 코어 라이브러리이므로 입력 토큰 ID 텐서와 캐시 상태 자체가 지역 신원이 된다. 네 열을 모두 뭉뚱그려 `request_id`라고만 적으면 요청 취소와 관측 지표 결합이 송두리째 틀어진다.
 
-Scheduler 좌표의 input은 “requests” 하나가 아니다. vLLM은 waiting/running requests, computed-token counters, token/encoder/KV budgets를 읽어 iteration plan을 만든다. SGLang은 request/cache match와 phase별 batch policy를 읽어 `ScheduleBatch`를 만든다. Llama.cpp server slot scheduler와 ggml backend split scheduler는 서로 다른 rows다. Transformers classic generate는 unfinished mask와 per-step kwargs가 loop state이고 multi-tenant fairness를 소유하지 않는다.
+2번 **스케줄러 좌표**의 입력은 막연한 "요청 목록" 하나가 아니다. vLLM은 대기·실행 대열의 요청들, 이미 계산된 토큰 카운터, 토큰·인코더·KV 예산을 읽어 이번 한 걸음의 실행 계획을 짠다. SGLang은 접두사 캐시 일치 결과와 단계별 배치 정책을 읽어 `ScheduleBatch`를 만든다. `llama.cpp`에서는 HTTP 서버의 슬롯 스케줄러와 `ggml` 백엔드 분할 스케줄러를 서로 다른 행으로 다루어야 하며, `Transformers` 기본 생성 루프는 미완료 마스크와 단계별 인자 사전(`model_kwargs`)만 갱신할 뿐 다중 사용자 사이의 공평성 교통정리는 소유하지 않는다.
 
-Runner-input 좌표는 logical work가 physical metadata로 바뀌는 변환을 잡는다. `8192 tokens`가 prompt total, scheduled chunk, padded rows 또는 query rows 중 무엇인지 적는다. Positions, cache location/page table, sequence lengths, adapter set, grammar, multimodal와 graph static buffer content를 각 producer에 붙인다. Same shape라도 buffer generation과 stream ordering이 다르면 다른 runtime state다.
+3번 **실행기 입력 좌표**는 논리적인 작업 계획이 GPU가 읽을 물리적 메타데이터로 바뀌는 변환 순간을 포착한다. 흔히 말하는 `'8,192 토큰'`이라는 숫자가 전체 프롬프트 길이인지, 이번 걸음에 잘라 낸 청크인지, 패딩된 행 수인지, 어텐션 질의 행 수인지 단위를 분명히 적는다. 위치 번호, 캐시 물리 위치·페이지 테이블, 시퀀스 길이, 어댑터 묶음, 문법 제약, 멀티모달 데이터, 쿠다 그래프 고정 버퍼 내용을 각각의 생산자에 이어 붙인다. 텐서 모양이 똑같더라도 버퍼 세대 번호와 스트림 실행 순서가 다르면 전혀 다른 런타임 상태다.
 
-Representation 좌표는 파일 format에서 끝나지 않는다. Checkpoint-native bytes가 shard, transpose, repack과 scale permutation을 거쳐 selected consumer pointer가 되는 변환 generation을 기록한다. Llama.cpp GGUF Q4 block과 vLLM/SGLang GPTQ-Marlin packed word는 이름이 4-bit여도 호환되지 않는다. Transformers quant integration이 model을 load했다는 사실도 external serving kernel의 repack ABI를 증명하지 않는다.
+4번 **가중치 표현 좌표**는 디스크 파일 형식 확인에서 끝나지 않는다. 원본 체크포인트 바이트가 병렬 분할(shard), 전치(transpose), 재배열(repack), 양자화 배율 축 치환을 거쳐 최종 선택된 커널 포인터에 닿기까지의 변환 세대를 기록한다. `llama.cpp`의 `GGUF` `Q4` 블록과 vLLM/SGLang의 `GPTQ-Marlin` 압축 워드는 둘 다 겉이름이 4비트 양자화여도 메모리 배치가 완전히 달라 호환되지 않는다. `Transformers`의 양자화 연동 모듈이 가중치를 무사히 적재했다는 사실 역시 외부 서빙 엔진 커널의 재배열 이진 규약까지 증명해 주지는 않는다.
 
-Cache 좌표에는 spec/sizing, allocation/index, write, lookup/share, pin/refcount, evict/preempt와 free/reset이 있다. Prefix tree match는 device bytes readiness와 다르고, P/D transfer complete는 D-side import/validation commit과 다르다. Full, sliding-window, MLA와 recurrent state는 page/address model이 다르다. `cache hit` 한 boolean으로 합치지 않는다.
+5번 **캐시 좌표**에는 용량 산정 규격, 할당·색인, 데이터 쓰기, 조회·공유, 참조 횟수 잠금(`pin/refcount`), 퇴거·선점, 최종 반납·초기화의 전 과정이 들어간다. 접두사 트리에서 앞부분 토큰 열이 일치했다는 사실은 GPU 메모리에 바이트 준비가 끝났다는 뜻과 다르고, P/D 분리에서 네트워크 전송 완료는 수신 서버(D) 쪽 반입·유효성 검증 확정과 다르다. 전체 어텐션, 슬라이딩 윈도, `MLA`, 순환(recurrent) 상태는 페이지와 주소 모델이 제각각이므로 `"캐시 적중 = 참"` 한 칸으로 합치지 않는다.
 
-Selector 좌표는 requested, eligible, constructed, selected와 executed를 나눈다. Package가 설치됐고 registry에 class가 있어도 shape/dtype/SM/phase predicate에서 reject될 수 있다. Graph key selection은 attention backend selection과 별 decision이다. Representation conversion 뒤 fallback이 생기면 fallback consumer가 converted layout을 읽을 수 있는지도 selector row에 붙인다.
+6번 **선택기 좌표**는 `사용자가 요청한 것(requested) → 지원 조건을 충족한 후보(eligible) → 메모리에 생성된 객체(constructed) → 이번 요청에 채택된 경로(selected) → 실제 실행된 커널(executed)` 다섯 단계를 나눈다. 패키지가 잘 깔려 있고 등록부에 클래스가 있어도 텐서 모양·자료형·`SM`·실행 단계 조건식에서 거절될 수 있다. 쿠다 그래프 열쇠 선택은 어텐션 백엔드 선택과 별개의 결정이며, 가중치를 재배열해 놓은 뒤 우회 경로(fallback)로 빠질 때 우회 소비자가 변환된 메모리 배치를 올바로 읽을 수 있는지도 이 선택기 행에 함께 붙여 둔다.
 
-출력 좌표는 device enqueue→completion observation→host-visible logits→selected/accepted token→detokenized text→client commit을 나눈다. Sampling path가 probability 전체를 materialize하지 않을 수 있고 TP vocab logits가 local/global인지도 다르다. TTFT는 이 chain의 어느 timestamp를 쓰는지 명시한다. Client disconnect 뒤 output이 늦게 돌아오면 abort fence와 cleanup owner를 연다.
+7번 **출력 좌표**는 `장치 스트림 투입(enqueue) → 연산 완료 확인 → 호스트가 읽을 수 있는 로짓 → 선택·수락된 토큰 → 역토큰화된 텍스트 → 클라이언트 전송 확정`의 여섯 마디를 나눈다. 샘플링 경로에 따라 전체 소프트맥스 확률 텐서를 메모리에 아예 만들지 않을 수도 있고, 텐서 병렬 어휘 로짓이 랭크별 지역 조각인지 전역 합산본인지도 다르다. 첫 토큰 지연 시간(TTFT) 지표가 이 사슬의 어느 타임스탬프를 찍는지 명시하며, 클라이언트가 연결을 끊은 뒤 계산 결과가 뒤늦게 돌아올 때는 중단 차단막과 뒷정리 주체를 열어 확인한다.
 
 ```mermaid
 flowchart TD
-  X[질문 또는 symptom] --> C{공통 좌표 선택}
-  C --> P[project owner row]
-  P --> M[input→mutation→output]
-  M --> E{effective predicate 확인}
-  E --> N[next consumer/native boundary]
-  N --> O[observation/falsifier]
-  O --> G{gap?}
-  G -->|yes| B[bounded re-search key]
-  G -->|no| A[confirmed vertical segment]
+  X["현장 질문 또는 이상 증상"] --> C{"7개 공통 좌표 중 진입점 선택"}
+  C --> P["해당 스택의 담당 주체 행 열기"]
+  P --> M["입력 → 상태 변경 → 출력 확인"]
+  M --> E{"실제 선택 조건식(predicate) 점검"}
+  E --> N["다음 소비자 / 네이티브 기계어 경계 추적"]
+  N --> O["관측 지점 및 반증 조건 대조"]
+  O --> G{"미확인 공백이 남았는가?"}
+  G -->|예| B["범위가 좁혀진 재검색 열쇠 기록"]
+  G -->|아니오| A["검증 완료된 수직 실행 구간 확정"]
 ```
 
-Atlas 검색 terminal은 root cause가 아니라 confirmed vertical segment다. 예컨대 “long prefill은 scheduler에서 8,192 logical rows로 선택되고 runner에서 8,256 graph bucket으로 변환되며 effective graph mode result는 관측되지 않는다”면 first gap이 selector result로 좁아졌다. Kernel directory 전체를 열지 않고 selected result consumer부터 이어갈 수 있다.
+지도 검색의 1차 종착점은 곧바로 최종 근본 원인을 단정하는 것이 아니라 **확인된 수직 실행 구간을 확정하는 것**이다. 예컨대 "긴 문맥 사전 채우기가 스케줄러에서 `8,192`개 논리 행으로 뽑혔고 실행기에서 `8,256`개 그래프 버킷으로 패딩되는 것까지 확인했는데 실제 그래프 모드 선택 결과는 관측되지 않는다"면, 첫 번째 공백은 '선택기 결과' 한 점으로 좁혀졌다. 커널 폴더 전체를 뒤질 필요 없이 선택 결과를 받아먹는 바로 다음 소비자부터 이어 가면 된다.
 
-## 77.2 요청 identity·normalization 역색인
+## 77.2 1번 좌표 역색인: 요청 신원과 입력 정규화
 
-### 77.2.1 vLLM과 SGLang server ingress
+### 77.2.1 vLLM과 SGLang의 서버 입구(ingress)
 
-vLLM [`AsyncLLM.add_request`](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/v1/engine/async_llm.py#L283-L418)는 protocol/rendered input을 `EngineCoreRequest`와 output collector에 연결한다. Input argument ID와 request 객체 ID가 다를 때 어느 쪽을 진실로 삼는지, streaming input branch와 abort owner를 기록한다. 다음 검색 key는 `EngineCoreRequest`, core client `add_request_async`와 output processor다.
+vLLM의 [`AsyncLLM.add_request`](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/v1/engine/async_llm.py#L442-L611)는 외부 프로토콜 입력과 렌더링된 프롬프트를 내부 `EngineCoreRequest` 및 출력 수집기에 연결한다. 함수 인자로 넘어온 요청 ID와 내부 요청 객체 ID가 다를 때 어느 쪽을 기준 진실로 삼는지, 스트리밍 입력 분기와 중단 담당 주체가 누구인지 기록한다. 이어서 따라갈 다음 검색 열쇠는 `EngineCoreRequest`, 코어 클라이언트의 `add_request_async`, 출력 처리기다.
 
-SGLang [`GenerateReqInput`](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/managers/io_struct.py#L160-L280)과 [`TokenizerManager`](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/managers/tokenizer_manager.py#L386-L470)는 public input, tokenization과 scheduler process handoff를 나눈다. `rid`와 serialized receive를 이어야 한다. ZMQ send 성공은 scheduler admission이 아니다.
+SGLang의 [`GenerateReqInput`](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/managers/io_struct.py#L232-L385)과 [`TokenizerManager`](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/managers/tokenizer_manager.py#L772-L877)는 외부 공개 입력 검증, 토큰화, 스케줄러 프로세스로의 바통 전달을 두 프로세스로 나눈다. 반드시 `rid`와 직렬화된 소켓 수신 지점을 실선으로 이어야 하며, ZMQ 소켓 송신이 성공했다는 사실은 아직 스케줄러 반입 완료가 아니다.
 
-### 77.2.2 llama.cpp task에서 ubatch로
+### 77.2.2 `llama.cpp`의 작업(task)에서 마이크로배치(`ubatch`)까지
 
-llama.cpp server request identity는 core graph node까지 그대로 전파된다고 가정하지 않는다. Server task/slot에서 `llama_batch`와 sequence IDs로 변하는 join을 찾는다. [`llama_context` graph reserve](https://github.com/ggml-org/llama.cpp/blob/bb4caa7540188872173c44d161602d9271386413/src/llama-context.cpp#L2420-L2448)는 `llama_ubatch`와 graph params를 소비해 graph를 만든다. Atlas identity 행은 task/slot→ubatch token range/sequence IDs까지만 실선으로 둔다.
+`llama.cpp`에서는 HTTP 서버 요청 신원이 코어 텐서 그래프 노드까지 꼬리표처럼 그대로 전파된다고 가정하지 않는다. 서버 작업과 슬롯 상태가 어느 지점에서 `llama_batch` 배열과 시퀀스 ID들로 변하는지 연결 마디를 찾아야 한다. 코어의 [`llama_context` 그래프 예약 경로](https://github.com/ggml-org/llama.cpp/blob/bb4caa7540188872173c44d161602d9271386413/src/llama-context.cpp#L2420-L2448)는 이미 잘린 `llama_ubatch`와 그래프 매개변수를 소비해 연산 그래프를 조립한다. 따라서 지도 신원 행은 `작업/슬롯 → ubatch 토큰 구간 및 시퀀스 ID`까지만 실선으로 긋는다.
 
-### 77.2.3 Transformers generation input
+### 77.2.3 `Transformers`의 생성 루프 입력
 
-Transformers [`GenerationMixin.generate`](https://github.com/huggingface/transformers/blob/550d7b3834670483a4df436541272c055dc364bf/src/transformers/generation/utils.py#L2261-L2400)는 inputs, generation config와 model kwargs를 generation mode로 보낸다. HTTP request ID가 core contract가 아니다. Input IDs, attention mask, cache position과 unfinished sequence가 local lifetime 좌표다.
+`Transformers`의 [`GenerationMixin.generate`](https://github.com/huggingface/transformers/blob/550d7b3834670483a4df436541272c055dc364bf/src/transformers/generation/utils.py#L2261-L2400)는 입력 텐서, 생성 설정(`GenerationConfig`), 추가 모델 인자들을 받아 디코딩 방식별 루프로 보낸다. 여기서는 HTTP 요청 ID가 코어 계약이 아니며, 입력 토큰 ID 열, 어텐션 마스크, 캐시 위치 번호, 미완료 시퀀스 플래그가 곧 지역 수명 좌표가 된다.
 
-Normalization atlas는 token IDs만 보지 않는다. Maximum new tokens, stop strings/IDs, sampling temperature, logprob, grammar/structured constraint, adapter selection과 multimodal placeholders가 어느 owner에서 final form이 되는지 기록한다. Raw protocol `null`, omitted와 explicit default가 normalization 뒤 같은지 구분한다. Per-request option이 model/server default를 override하는 precedence도 mutation이다.
+입력 정규화 지도는 정수 토큰 ID 열만 확인하고 멈추지 않는다. 최대 생성 토큰 수, 멈춤 문자열과 멈춤 토큰 ID, 샘플링 온도, 로그 확률 요청 수, 문법·구조화 출력 제약, 어댑터 선택, 멀티모달 자리표시자가 어느 담당 주체에서 최종 형태로 확정되는지 기록한다. 원본 프로토콜의 `null`, 필드 생략, 명시적으로 적은 기본값이 정규화를 거친 뒤 똑같은 값으로 수렴하는지 구분하며, 요청별 옵션이 모델·서버 기본값을 덮어쓰는 우선순위 규칙 역시 엄연한 상태 변경으로 다룬다.
 
-Chat template와 tokenizer revision은 model weights와 독립 identity다. Same model digest라도 template가 system/user role separator와 generation prompt를 바꾸면 final IDs가 달라진다. Atlas row는 template resource/digest, tokenizer config/vocab, special token insertion과 truncation owner를 가리킨다. `tokenizer.encode`라는 함수 이름 하나로 충분하지 않다.
+대화 템플릿과 토크나이저 리비전은 모델 가중치와는 독립된 별개의 신원이다. 똑같은 모델 가중치 해시 지문이라도 템플릿이 시스템·사용자 역할 구분자나 응답 시작 표지를 바꾸면 최종 토큰 ID 열이 완전히 달라진다. 따라서 지도 행은 단순히 `tokenizer.encode`라는 함수 이름 하나만 적지 않고 템플릿 원본 파일 지문, 토크나이저 설정·어휘집, 특수 토큰 자동 삽입 규칙, 길이 잘라내기(truncation) 담당 주체를 모두 가리켜야 한다.
 
-Streaming input에서는 identity가 session lifetime을 가질 수 있다. VLLM scheduler admission은 existing request ID를 streaming update로 취급할 수 있고 SGLang tokenizer side에도 response/abort state가 있다. New prompt chunk가 기존 KV/state에 이어지는지, finished sentinel과 abort가 어떤 incarnation을 닫는지 본다. Duplicate ID를 단순 오류로 가정하지 않는다.
+스트리밍 입력 모드에서는 요청 신원이 단발성이 아니라 여러 차례 이어지는 세션 수명을 가질 수 있다. vLLM 스케줄러 반입부는 이미 존재하는 요청 ID가 들어오면 스트리밍 추가 갱신으로 취급할 수 있고, SGLang 토크나이저 프로세스 쪽에도 응답·중단 상태가 따로 살아 있다. 새로 들어온 프롬프트 조각이 기존 KV 상태에 어떻게 이어지는지, 종료 표지(sentinel)와 중단 신호가 어느 실행 회차를 닫는지 살피며 중복 ID를 무조건 단순 오류로 예단하지 않는다.
 
-관측은 raw request를 metric label로 넣지 않고 sampled request ledger로 둔다. Client ID, attempt, internal request/wave, sequence/slot, P/D transfer ID와 output stream ID를 별 columns로 유지한다. Join 규칙을 source mutation과 IPC message에 붙인다. Identity collision은 잘못된 queue time, wrong backend event와 late output을 같은 request에 합칠 수 있다.
+관측 장부는 고유 요청 ID를 시계열 지표 라벨에 직접 넣지 않고 표본 추출한 요청 장부(sampled request ledger)로 따로 둔다. 클라이언트 ID, 재시도 번호, 내부 요청·웨이브 번호, 시퀀스·슬롯 번호, P/D 전송 ID, 출력 스트림 ID를 별도 열로 유지하고 코드 속 상태 변경 및 프로세스 간 메시지에 결합 규칙을 붙인다. 신원 열쇠가 충돌하면 엉뚱한 요청의 대기 시간, 다른 백엔드 이벤트, 뒤늦게 돌아온 남의 출력을 한 요청 기록에 잘못 합치는 참사가 벌어진다.
 
-첫 반증은 final token IDs와 normalized constraints다. Healthy/failing이 다르면 model layer와 kernel을 열기 전에 normalization에서 멈춘다. 같다면 input coordinate를 닫고 scheduler/runner로 이동한다. 이 stop rule이 atlas를 실행 순서로 만든다.
+이 좌표의 첫 번째 반증 기준은 **최종 토큰 ID 열과 정규화된 제약 조건**이다. 정상 요청과 실패 요청이 이 단계에서 이미 다르다면 신경망 층이나 CUDA 커널을 열기 전에 정규화 단계에서 즉시 멈춘다. 완전히 똑같다면 1번 입력 좌표를 깨끗이 닫고 다음 스케줄러·실행기 좌표로 내려간다. 이 멈춤 규칙이 지도를 살아 있는 수사 순서로 만들어 준다.
 
-## 77.3 queue·scheduler·batch 역색인
+## 77.3 2번 좌표 역색인: 대기열·스케줄러·배치 구성
 
-### 77.3.1 vLLM token-budget transition
+### 77.3.1 vLLM의 토큰 예산 기반 상태 전이
 
-[`Scheduler.add_request`](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/v1/core/sched/scheduler.py#L2213-L2235)는 new request를 waiting queue와 request map에 넣거나 streaming session update를 처리한다. [`Scheduler.schedule`](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/v1/core/sched/scheduler.py#L439-L625)는 고정 prefill/decode queue가 아니라 `num_tokens_with_spec-num_computed_tokens`와 token budget으로 work를 고른다.
+[`Scheduler.add_request`](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/v1/core/sched/scheduler.py#L3447-L3469)는 새 요청을 대기열과 요청 사전에 넣거나 스트리밍 세션 갱신을 처리한다. 이어지는 [`Scheduler.schedule`](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/v1/core/sched/scheduler.py#L802-L1014)은 고정된 사전 채우기 전용 큐나 디코딩 전용 큐를 따로 두는 대신, `num_tokens_with_spec - num_computed_tokens`(남은 미계산 토큰 수)와 토큰 예산으로 이번 걸음의 작업량을 고른다. 이때 스케줄러가 내놓는 출력은 아직 GPU 텐서가 아니라 파이썬 계획 객체인 `SchedulerOutput`이다.
 
-Output은 GPU tensor가 아니라 `SchedulerOutput`이다.
+### 77.3.2 SGLang의 요청 수명과 한 걸음 배치(`ScheduleBatch`)
 
-### 77.3.2 SGLang request lifetime과 ScheduleBatch
+SGLang의 [`ScheduleBatch`](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/managers/schedule_batch.py#L516-L619)는 요청 하나의 전체 생애가 아니라 **한 반복 걸음(iteration) 동안 함께 묶인 배치 상태**다. 대기 중인 요청, 실행 중인 배치, 사전 채우기/디코딩 역할, 메모리 압박 시 재대기·후퇴(requeue/retract)를 명확히 가른다. 모호한 `'배치 크기'`라는 말 대신 요청 개수, 스케줄러가 배정한 토큰 행 수, 패딩된 행 수, 활성 캐시 단위를 각각 기록한다.
 
-[`ScheduleBatch`](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/managers/schedule_batch.py#L2002-L2090)는 request 전체 lifetime이 아니라 한 iteration의 batch state다. Waiting request, running batch, prefill/decode role과 requeue/retract를 분리한다. `batch size` 대신 request count, scheduled token rows, padded rows와 active cache units를 기록한다.
+### 77.3.3 `llama.cpp`와 `Transformers`의 서로 다른 추상화
 
-### 77.3.3 llama.cpp와 Transformers의 다른 추상화
+`llama.cpp`에서 HTTP 서버 슬롯 배칭과 `ggml` 백엔드 그래프 스케줄링은 서로 완전히 다른 좌표다. [`ggml_backend_sched_split_graph`](https://github.com/ggml-org/llama.cpp/blob/bb4caa7540188872173c44d161602d9271386413/ggml/src/ggml-backend.cpp#L1055-L1135)는 이미 만들어진 텐서 연산 그래프를 CPU·GPU 등 백엔드별 조각 분할과 복사 노드로 바꾼다. 한편 `Transformers`의 `_sample` 루프는 다중 요청 대기열이 아니라 매 단계의 시퀀스 텐서와 캐시 상태를 한 칸씩 갱신할 뿐이다.
 
-llama.cpp에서 server slot batching과 ggml backend graph scheduling은 다른 coordinate다. [`ggml_backend_sched_split_graph`](https://github.com/ggml-org/llama.cpp/blob/bb4caa7540188872173c44d161602d9271386413/ggml/src/ggml-backend.cpp#L1055-L1135)는 이미 만들어진 tensor graph를 backend별 split/copy로 바꾼다. Transformers `_sample` loop는 waiting queue가 아니라 per-step sequence/cache state를 갱신한다.
+대기열 지도는 큐 컨테이너 변수 선언문보다 **네 가지 상태 변경**—① 반입 및 추가, ② 실행 선택 및 인출, ③ 보류·선점·재대기, ④ 완료 및 제거—을 최우선으로 추적한다. 각 상태 변경마다 요청 상태 열거형, 타임스탬프, 예산·캐시 부수 효과, 출력 자료형을 붙인다. 구현에 따라서는 컨테이너 안에는 들어 있는데 상태 플래그가 다를 수도 있고, 별도 상태 변수 없이 어느 리스트에 들어 있는지가 곧 기준 진실인 코드도 있다.
 
-Queue atlas는 container declaration보다 네 mutation을 우선한다. Admission/add, selection/pop, deferred/preempt/requeue와 finished/remove다. 각 mutation에 request status, timestamp, budget/cache side effect와 output type을 붙인다. Container에는 있는데 status가 다를 수 있고, status assignment 없이 container membership이 truth인 구현도 있다.
+특히 **한 번의 반복 걸음(iteration)**과 **요청 하나의 전체 수명(lifetime)**을 엄격히 분리한다. 연속 스케줄러가 한 번 내놓는 계획표는 요청 전체가 아니라 이번에 잘라 낸 한 조각일 뿐이며, 똑같은 요청 하나가 청크 사전 채우기 여러 번, 디코딩 수백 번, 추측 디코딩 검증에 거듭 등장한다. SGLang의 `ScheduleBatch`나 vLLM의 `SchedulerOutput`을 '요청 1건'과 같은 말로 부르면 지연 시간과 캐시 소유권을 엉뚱하게 계산하게 된다. 지도 행에는 반복 걸음 번호, 요청 실행 회차, 배정된 작업량 단위가 함께 들어가야 한다.
 
-Iteration과 lifetime을 분리한다. Continuous scheduler의 output 한 개는 request 전체가 아니라 scheduled slice다. Same request가 prefill chunks, decode steps와 speculative verification에서 반복된다. SGLang `ScheduleBatch`와 vLLM `SchedulerOutput`을 request로 부르면 latency와 cache ownership을 잘못 계산한다. Atlas row에는 iteration ID/step, request incarnation과 scheduled work units가 필요하다.
+배치 차원 역시 뭉뚱그린 이름 대신 정확한 단위를 적는다. 참여 요청 수 `B`, 배정된 총 토큰 행 수 `T`, 어텐션 질의 행 수 `Q`, 쿠다 그래프 버킷에 맞춰 늘린 패딩 행 수 `P`, 개별 시퀀스 길이 배열, 활성 캐시 블록·슬롯 수, 텐서 병렬(TP) 랭크별 지역 배치를 나눈다. 바닥의 커널 격자(grid)가 `T`를 그대로 쓰는지 타일 개수로 한 번 더 나누어 바꾸는지 변환 생산자까지 찾는다. `batch_size = 32`라는 숫자 하나만 적어 놓으면 서로 다른 두 환경을 절대 공정하게 비교할 수 없다.
 
-Batch dimension도 이름 대신 단위를 쓴다. Request count `B`, total scheduled token rows `T`, query rows `Q`, padded graph rows `P`, sequence lengths, active cache blocks/state slots와 TP-local batch를 나눈다. Kernel grid가 `T`를 그대로 쓰는지 tile count로 바꾸는 producer를 찾는다. `batch_size=32` 한 숫자는 비교 불가능하다.
+스케줄러 관측 지점에는 단순 대기열 길이뿐 아니라 대기열에 머문 나이와 남은 총 작업량, 선택·탈락 사유, 토큰·캐시 예산 잔량, 선점·후퇴 횟수, 계획표 생성 완료 시각이 포함된다. 개별 요청 ID를 고카디널리티 지표 라벨로 넣지 않도록 표본 장부와 전체 집계를 나누며, 똑같은 대기열 길이 10건이라도 32K 긴 프롬프트 10건과 1토큰 디코딩 10건은 무게가 전혀 다름을 반영한다.
 
-Scheduler observation에는 queue depth뿐 아니라 queue age/work, selected/rejected reason, token/cache budget, preemption/retraction와 output construction timestamp가 있다. Per-request ID를 high-cardinality series로 쓰지 않고 sampled ledger와 aggregates를 나눈다. Same queue length라도 long prompt work와 decode mix가 다르면 의미가 다르다.
+이 단계의 반증 질문은 막연히 "대기 요청이 많았나?"가 아니라 **"첫 스케줄링 선택 직전까지의 대기 구간이 실제로 길어졌고, 선택 조건식의 어떤 예산이나 거절 사유가 달라졌는가?"**다. 대기 구간이 기준선과 똑같다면 첫 토큰 지연(TTFT)의 원인을 주저 없이 모델 실행기 아래로 내린다. 배정된 논리 토큰 수가 같더라도 패딩 후 실제 GPU 작업량은 달라질 수 있으므로 반드시 다음 3번 좌표를 이어서 연다.
 
-반증 질문은 “waiting이 많았나?”가 아니라 “first scheduled 전 interval이 확장됐고 selection predicate의 어떤 budget/reject reason이 달라졌나?”다. Queue interval이 같으면 TTFT를 runner 이후로 내린다. Scheduled units가 같아도 padded/device work가 다를 수 있어 다음 coordinate를 반드시 연다.
+## 77.4 3번 좌표 역색인: 모델 실행기·입력 텐서·장치 메타데이터 준비
 
-## 77.4 runner·model input·device metadata 역색인
+### 77.4.1 vLLM의 GPU 상주 영구 입력 배치
 
-### 77.4.1 vLLM persistent input batch
+[`GPUModelRunner.execute_model`](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/v1/worker/gpu/model_runner.py#L1918-L2020)은 `SchedulerOutput`을 건네받아 KV 전송 선점을 처리하고 입력 준비 동기화 구간 안에서 상태를 갱신한다. 그 안의 [`add_requests`와 `update_requests`](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/v1/worker/gpu/model_runner.py#L1363-L1459)가 `InputBatch` 위에서 요청 추가·제거와 영구 배치 세대를 관리하는 핵심 기준점이다.
 
-[`GPUModelRunner.execute_model`](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/v1/worker/gpu_model_runner.py#L4165-L4234)는 `SchedulerOutput`을 받아 KV transfer preemption을 처리하고 input-prep synchronization 안에서 state를 갱신한다. [`_update_states`](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/v1/worker/gpu_model_runner.py#L1192-L1325)는 add/remove와 persistent batch generation의 핵심 anchor다.
+텐서 모양 행에는 요청 전체 길이, 이번에 배정된 토큰 수, 패딩된 행 수, 위치 번호, 슬롯·페이지 테이블, 그래프 버킷 크기를 각각 별도 단위로 적고 코드 속 `num_tokens`라는 변수 이름을 단위 확인 없이 그대로 베껴 쓰지 않는다. 비동기 호스트→장치 입력 복사와 쿠다 그래프 재생이 서로 다른 스트림에서 돈다면 두 스트림을 잇는 이벤트 차단막을 수명 주기 연결선으로 넣는다.
 
-Shape 행에는 request total, scheduled tokens, padded rows, positions, slot/page table과 graph bucket을 별 단위로 쓴다. Same `num_tokens` 이름을 복사하지 않는다. Async input copy와 graph replay가 다른 stream이면 event/fence를 lifetime edge로 넣는다.
+### 77.4.2 SGLang의 `ForwardBatch`와 단계별 구체 실행기
 
-### 77.4.2 SGLang ForwardBatch와 phase runner
+SGLang에서는 모델 실행기가 `ScheduleBatch`로부터 토큰 위치 번호, 캐시 물리 주소, 어텐션 메타데이터, 어댑터 상태를 빚어내는 생산자를 찾는다. 추상 부모 클래스가 아니라 실제 고정 버퍼와 그래프 갈무리를 직접 소유하는 구체 클래스인 [`DecodeCudaGraphRunner`](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/model_executor/runner/decode_cuda_graph_runner.py#L259-L357)와 [`PrefillCudaGraphRunner`](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/model_executor/runner/prefill_cuda_graph_runner.py#L480-L620)를 기준점으로 삼는다.
 
-SGLang model runner가 `ScheduleBatch`로부터 positions, cache location, attention metadata와 adapter state를 만드는 producer를 찾는다.
+### 77.4.3 `llama.cpp`의 그래프 입력과 `Transformers`의 캐시 위치
 
-[`DecodeCudaGraphRunner`](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/model_executor/runner/decode_cuda_graph_runner.py#L200-L290)와 [`PrefillCudaGraphRunner`](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/model_executor/runner/prefill_cuda_graph_runner.py#L245-L340)는 base class가 아닌 concrete buffer/capture owner다.
+`llama.cpp`의 `graph_params`는 마이크로배치(`ubatch`), 그래프 종류, 백엔드 스케줄러, LoRA 어댑터, 메모리 문맥, 출력 개수를 그래프 조립기에 넘긴다. `Transformers`의 [`prepare_inputs_for_generation`](https://github.com/huggingface/transformers/blob/550d7b3834670483a4df436541272c055dc364bf/src/transformers/generation/utils.py#L519-L610)은 아직 처리하지 않은 입력 토큰 조각, 현재 캐시 위치 번호, 위치 ID, 마스크를 모델 `forward` 계약에 맞는 사전으로 빚어낸다. 두 스택 모두에는 별도의 `'ModelRunner'` 클래스가 없으므로 억지로 없는 이름을 지어내지 않는다.
 
-### 77.4.3 llama.cpp graph inputs와 Transformers cache position
+실행기 입력 지도에서는 **CPU가 짠 실행 계획표**와 **실제 GPU 장치 메모리에 채워진 텐서 내용물**을 분리한다. 스케줄러와 배치 조립기가 만든 출력은 아직 파이썬·C++ 객체와 정수 메타데이터일 뿐이다. 입력 준비 어댑터가 그 계획을 받아 토큰 ID, 위치 번호, 시퀀스 길이, 슬롯·페이지 테이블, 어댑터·문법 인덱스를 호스트 배열과 GPU 텐서로 실체화한다. `SchedulerOutput` 자체를 곧바로 GPU 텐서라고 적어 버리면 이 중요한 변환 생산자를 시야에서 놓치게 된다.
 
-llama.cpp `graph_params`는 ubatch, graph type, backend scheduler, LoRA, memory context와 output count를 graph builder에 넘긴다. Transformers [`prepare_inputs_for_generation`](https://github.com/huggingface/transformers/blob/550d7b3834670483a4df436541272c055dc364bf/src/transformers/generation/utils.py#L519-L610)는 unprocessed input slice, cache position, position IDs와 mask를 model forward contract로 만든다. 둘 모두 “model runner” class를 억지로 만들지 않는다.
+영구 배치와 쿠다 그래프 고정 버퍼는 매 반복 걸음마다 메모리를 새로 할당하지 않는다. 기존 슬롯 배열 안에서 새 요청 추가, 빈칸 당겨 채우기(compact), 자리 맞바꾸기(swap), 완료 요청 제거가 일어나며 고정 주소 버퍼는 메모리 주소를 그대로 유지한 채 그 안의 숫자 내용물만 갈아 끼운다. 따라서 지도에는 **버퍼 주소 세대**와 **버퍼 내용물 세대**, 그리고 실제 유효한 행 범위·마스크를 따로 적어야 한다. 메모리 주소가 멀쩡하다고 해서 그 안의 숫자가 이번 요청의 값이라는 보장은 없다.
 
-Runner-input atlas에서 CPU plan과 device content를 분리한다. Scheduler/batch output은 Python/C++ objects와 integer metadata일 수 있다. Input adapter가 token IDs, positions, sequence lengths, slot/page tables, adapter/grammar indices를 host arrays와 device tensors로 materialize한다. `SchedulerOutput`을 tensor라고 쓰면 이 producer를 잃는다.
+비동기 메모리 복사(`H2D`)는 파이썬 코드에서 호출 줄이 먼저 실행되었다는 사실만으로 GPU가 읽을 때 복사가 끝났음(happens-before)을 증명하지 못한다. 복사를 수행한 생산자 스트림, 이벤트 기록(`record_event`), 소비자 스트림의 대기(`wait_event`), 혹은 동일 스트림 순차 실행 보증을 코드에서 직접 찾아야 한다. 호스트 쪽 고정 메모리(pinned buffer) 역시 GPU의 비동기 DMA 읽기가 완전히 끝나기 전에 다음 걸음 값으로 덮어쓰면 안 되므로 `copy_` 호출과 모델 `forward` 사이의 완료 보장 주체를 수명 주기 행에 적어 둔다.
 
-Persistent batch는 매 iteration 새 allocation이 아닐 수 있다. Request index/slot map에 add, compact, swap와 remove가 일어나고 static CUDA graph buffers는 주소를 유지한 채 content만 바뀐다. Atlas에는 buffer address generation과 content generation, valid bounds/mask를 따로 둔다. 주소가 같아도 stale content일 수 있다.
+어댑터, 문법 제약, 멀티모달 메타데이터는 곁다리 부가 정보가 아니다. 실제 실행되는 신경망 갈래, 그래프 조회 열쇠, 로짓 점수 변형을 송두리째 바꾸어 놓는다. 앞선 요청이 완료되거나 취소된 뒤 영구 슬롯에 남아 있던 이 메타데이터를 누가 깨끗이 지우고 새 세대 값을 써넣는지도 실행기 뒷정리 항목에 반드시 넣는다.
 
-Async copy는 함수 호출 순서만으로 happens-before를 증명하지 않는다. Producer stream, record event, consumer wait 또는 same-stream ordering을 찾는다. Host pinned buffer도 async DMA가 끝나기 전에 재사용하면 안 된다. `copy_` 호출과 model forward 사이에 어떤 completion owner가 있는지 lifetime row로 둔다.
+모양 장부의 종착점은 논리 단위에서 물리 단위로 이어지는 변환 사슬이다. `프롬프트 총길이 → 스케줄러 배정 청크 → 준비·패딩된 행 수 → 어텐션 질의·KV 길이 → 커널 타일 및 격자 크기`로 이어지는 각 화살표마다 변환 생산자를 붙이고, 아직 단위를 확인하지 못한 마디는 추측하지 않고 다음 소비자의 필드 참조를 재검색 열쇠로 남긴다.
 
-Adapter, grammar와 multimodal metadata는 부가 정보가 아니다. Effective model path, graph key와 logits mutation을 바꿀 수 있다. Request가 finish/cancel된 뒤 persistent slot에서 이 metadata를 누가 지우고 new generation을 쓰는지도 runner cleanup에 포함한다.
+## 77.5 4번 좌표 역색인: 모델 신경망 층과 가중치 데이터 표현
 
-Shape ledger의 terminal은 logical→physical conversion chain이다. Prompt total→scheduled chunk→prepared/padded rows→attention query/KV lengths→kernel tile/grid의 각 arrow에 producer를 붙인다. Unit이 unknown이면 추정하지 않고 next consumer field reference를 re-search key로 남긴다.
+### 77.5.1 아키텍처 이름 해석에서 구체 신경망 층까지
 
-## 77.5 model layer·weight representation 역색인
+올바른 검색 질문은 막연히 "Llama 모델 파일이 어디 있나?"가 아니라 **"모델 설정의 아키텍처 문자열이 어떤 구체 모델 클래스와 디코더 층을 조립하고, 체크포인트 가중치 이름을 어느 파라미터에 꽂아 넣는가?"**다. `임베딩 → 정규화 → QKV 투영 및 어텐션 → 출력 투영 → MLP / 전문가 혼합(MoE) / 순환 상태 → 최종 정규화 및 어휘 투영(LM head)`을 모델 고유 분기로 잇는다. Qwen의 `MLA`, Gemma의 슬라이딩·전체 혼합 어텐션, 상태 공간 하이브리드 모델을 흔한 표준 디코더 그림 하나로 덮지 않는다.
 
-### 77.5.1 architecture resolution에서 layer까지
+### 77.5.2 압축·병렬 분할·양자화된 가중치 표현
 
-검색 질문은 “Llama model 파일은?”보다 “config architecture가 어떤 concrete model class와 decoder layer를 만들고 weight names를 어디에 매핑하는가?”다. Embedding→layer norm→QKV/attention→output projection→MLP/MoE/recurrent state→final norm/LM head를 model-specific branch로 잇는다. Qwen MLA, Gemma sliding/full attention과 recurrent hybrid를 일반 decoder 하나로 덮지 않는다.
+가중치 표현 행은 논리적 텐서 모양, 원본 체크포인트 인코딩, 텐서 병렬(TP) 분할 축, 비트가 묶인 워드·타일 순서, 양자화 배율·영점 축, 재배열 변환 세대, 그리고 이를 소비하는 주력 네이티브 및 우회 커널을 모두 담는다. 가중치 로더가 오류 없이 성공했다는 사실은 GPU 메모리에 바이트 공간이 할당되었다는 뜻일 뿐, 나중에 선택된 커널이 똑같은 좌표 규칙으로 그 바이트를 읽는다는 증거가 아니다.
 
-### 77.5.2 packed·sharded·quantized parameter
+### 77.5.3 네 스택의 가중치 소유 경계 교차 비교
 
-Representation 행은 logical tensor shape, checkpoint encoding, TP shard axis, packed word/tile order, scale/zero axis, conversion generation와 native/fallback consumer를 가진다. Loader 성공은 bytes가 allocation됐다는 뜻이지 selected kernel이 같은 coordinate를 읽는다는 증거가 아니다.
+vLLM과 SGLang은 서빙 전용 가중치 로더와 양자화 방식 클래스가 사용자 정의 연산자 맞춤 메모리 표현을 새로 만들어 내곤 한다. `llama.cpp`는 `GGUF` 텐서 타입과 `ggml` 양자화 블록 구조체(`type_traits`)가 물리적 메모리 배치의 주인이다. `Transformers`는 표준 모델 파라미터와 외부 양자화 연동을 제공하지만 외부 서빙 엔진의 재배열 이진 규약까지 자동으로 소유하지는 않는다. `'Q4'`나 `'FP4'`라는 겉이름이 같다는 이유로 메모리 포인터 호환성을 선언해서는 안 된다.
 
-### 77.5.3 네 stack crosswalk
+따라서 신경망 층 지도는 **보편적인 개념 층위**와 **모델별 구체 구현 층위** 두 겹으로 그린다. 보편 층위가 임베딩·정규화·투영·위치 변환·어텐션/캐시·잔차·MLP/MoE·최종 헤드의 뼈대를 잡아 준다면, 구체 행은 Qwen·Gemma·Llama·`MLA`·`SWA`·Mamba 등 실제 클래스가 어느 좌표를 어떻게 구현하고 어떤 고유 상태를 덧붙이는지 적는다. 아키텍처 이름만 보고 내부 수식과 캐시 종류를 넘겨짚지 않는다.
 
-vLLM/SGLang은 serving-specific parameter loader와 quant method가 custom op representation을 만들 수 있다. llama.cpp는 GGUF tensor type과 ggml quant block traits가 physical layout owner다. Transformers는 standard model parameter와 quant integration을 제공하지만 external serving engine의 repack ABI를 자동 소유하지 않는다. Q4/FP4라는 이름으로 pointer compatibility를 선언하지 않는다.
+가중치 추적은 체크포인트 키 이름 매핑에서 출발한다. 원본 파일의 텐서 이름이 모델 파라미터, TP 분할 조각, 전문가별 지역 파라미터로 꽂히는 로더 코드를 찾는다. `Q/K/V`를 한 덩어리로 합친 투영층이나 `gate + up` 통합 투영층은 원본 텐서 여러 개를 잘라 한 파라미터의 부분 구간에 복사해 넣으며, MoE 가중치는 여기에 전문가 축과 TP 축을 함께 얹는다. 적재된 파라미터의 겉 모양(`shape`)만 맞아도 조각을 꽂아 넣은 슬라이스 좌표 순서가 뒤바뀌면 엉뚱한 행렬이 된다.
 
-Layer atlas는 generic Transformer 그림과 concrete model을 두 층으로 둔다. Generic coordinate는 embedding, normalization, attention projections, positional transform, attention/cache, output projection, residual, MLP/MoE와 final head다. Concrete row는 Qwen/Gemma/Llama/MLA/SWA/Mamba 등 실제 class가 어느 좌표를 구현하고 어떤 state를 추가하는지 쓴다. Architecture 이름만으로 layer 수식과 cache type을 추정하지 않는다.
+양자화 표현 행에는 **논리적 실수값을 되살리는 역변환 복원식**을 함께 적어 둔다. 압축된 정수 워드에서 비트 조각을 뽑아내는 순서, 영점(`zero-point`) 부호 약속, 배율(`scale`)을 곱하는지 나누는지, 텐서 전체·채널별·그룹별·블록별 중 어느 축에 배율이 걸리는지, 타일 교차 배치가 어떻게 들어갔는지 기록하는 것이다. `'FP8'`이나 `'FP4'`라는 자료형 이름표 하나만으로는 배율 데이터 배치와 내부 누산기(`accumulator`) 정밀도 계약을 다 설명할 수 없다.
 
-Weight path는 name mapping에서 시작한다. Checkpoint key가 model parameter, TP shard와 expert-local parameter로 매핑되는 loader를 찾는다. Stacked QKV/gate-up projection은 여러 checkpoint tensors를 한 parameter에 slice-copy할 수 있고 expert weights는 expert/TP axes를 추가한다. Loaded parameter shape만 맞아도 slice coordinate가 틀릴 수 있다.
+가중치 변환 세대는 초기 적재가 끝난 뒤에도 새로 태어난다. Marlin 전용 타일 재배열, 배율 축 치환, `GGUF` 역양자화 타일, JIT 사전 처리 기술자는 모두 새로운 데이터 표현 담당 주체다. 디스크나 공유 메모리에 저장하는 변환 캐시 열쇠에는 모델 가중치 지문뿐 아니라 양자화 기법, 텐서 모양, 커널 ABI, 변환기 버전이 모두 들어가야 옛 변환 캐시를 새 소비자가 잘못 읽는 사고를 막는다.
 
-Quant representation에는 logical value 복원식을 함께 둔다. Packed word에서 bit code를 뽑는 order, zero-point convention, scale이 direct/inverse인지, per-tensor/channel/group/block axis와 tile interleave를 기록한다. FP8/FP4라는 dtype label만으로 scale payload와 accumulator contract를 설명할 수 없다.
+주력 네이티브 소비자와 비상 우회 소비자를 반드시 같은 행에 나란히 적어 두는 까닭은 가중치 적재가 다 끝난 뒤 요청 처리 시점에 선택이 바뀔 수 있기 때문이다. 주력 커널은 재배열된 버퍼를 읽는데 범용 우회 커널은 원본 체크포인트 배치를 기대한다면 두 커널이 하나의 포인터를 함께 쓸 수 없다. 우회 경로를 '안전한 기준선'이라 부르기 전에 표현 변환 어댑터나 이중 버퍼가 준비되어 있는지부터 확인해야 한다.
 
-Conversion generation은 loader 뒤에도 생긴다. Marlin repack, scale permutation, GGUF dequant tile와 JIT-preprocessed descriptors는 new representation owner다. Cache key에는 model artifact뿐 아니라 method, shape, source/kernel ABI와 conversion version이 필요하다. Old converted cache를 new consumer가 읽지 않도록 한다.
+수치 오차 추적 장부 역시 층 전체 출력만 비교하지 않고 `원본 체크포인트 → 병렬 분할 직후 → 재배열 역변환 → 실행기 기술자 → 첫 연산자 출력`의 다섯 지점에서 몇 개의 논리 좌표 값을 뽑아 나란히 대조한다. 재배열 역변환 단계에서 이미 값이 달라졌다면 커널 산술 코드를 뒤질 필요 없이 변환기 코드를 열면 되고, 실행기 기술자까지 똑같을 때만 네이티브 인자와 커널 내부 알고리즘을 연다.
 
-Native와 fallback consumer를 같은 row에 넣는 이유는 selection이 load 이후 바뀔 수 있기 때문이다. Native optimized path가 repacked buffer를 읽고 generic fallback이 checkpoint-native layout을 기대하면 pointer를 공유할 수 없다. Fallback을 안전 reference라고 부르기 전에 representation adapter 또는 dual buffers를 찾는다.
+## 77.6 5번 좌표 역색인: KV 캐시·접두사 공유·하이브리드 상태
 
-Value atlas는 layer output만 저장하지 않는다. Checkpoint-native, shard 후, repack inverse, runner descriptor와 first op output을 몇 logical coordinates에서 비교한다. First divergence가 repack이면 kernel을 열지 않고 converter를 본다. Representation까지 같아야 native argument/algorithm을 연다.
+### 77.6.1 vLLM의 슬롯 할당 묶음 거래(트랜잭션)
 
-## 77.6 KV·prefix·hybrid state 역색인
+[`KVCacheManager.allocate_slots`](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/v1/core/kv_cache_manager.py#L430-L710)는 접두사 캐시 적중, 신규 블록 할당, 인코더 입력 예산, 외부 전송 연결기 관련 상태를 하나의 묶음 거래로 이어 처리한다. 해시 조회 적중, 잠금·참조 횟수 증가, 스케줄링 할당, 실제 쓰기, 요청 종료 후 반납을 하나의 수명 주기 장부 위에서 함께 추적한다.
 
-### 77.6.1 vLLM allocation transaction
+### 77.6.2 SGLang의 기수 트리(radix)와 메모리 풀
 
-[`KVCacheManager.allocate_slots`](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/v1/core/kv_cache_manager.py#L344-L565)는 cache hit, new blocks, encoder inputs와 connector-related state를 allocation transaction으로 잇는다. Lookup hit, lock/refcount, scheduled allocation, write, finish/free를 같은 lifecycle ledger에서 본다.
+SGLang은 기수 트리 접두사 노드 소유권, 논리 토큰을 물리 슬롯으로 잇는 `token-to-KV` 메모리 풀, 요청·배치 메모리 상태 변경을 분리해 관리한다. 기수 트리에서 토큰 접두사가 일치했다는 사실을 곧바로 물리 KV 바이트 준비 완료와 같다고 적지 않으며, 메모리 부족으로 요청을 대기열로 후퇴(retract/preempt)시킬 때 블록 참조 횟수와 비동기 전송 잠금이 어느 시점에 정확히 풀리는지 끝까지 찾는다.
 
-### 77.6.2 SGLang radix·memory pool
+### 77.6.3 `Transformers` 캐시 객체와 `llama.cpp` 문맥 메모리
 
-SGLang은 radix prefix ownership, token-to-KV pool과 request/batch memory state의 mutation을 분리한다. Cache tree match가 physical KV readiness와 같다고 쓰지 않는다. Retract/preempt가 request를 queue로 돌려도 block/refcount와 async transfer pin이 언제 풀리는지 찾는다.
+`Transformers`의 `Cache` 객체는 기본 생성 루프와 모델 `forward`가 매 걸음 논리 위치를 전진시키는 지역 소유자이므로 다중 사용자 서빙 엔진의 블록 관리자와 동일시하지 않는다. `llama.cpp`의 시퀀스 셀과 문맥 메모리 역시 매 걸음 조립되는 `ggml` 텐서 그래프와는 별도의 긴 수명을 가진다. 네 스택 교차 비교는 `논리 토큰 위치 → 물리 상태 저장 주소 → 세대 번호 및 반납`이라는 핵심 골격만 공유한다.
 
-### 77.6.3 Transformers cache와 llama.cpp context memory
+캐시 지도의 **첫째 행은 용량 규격과 크기 산정(sizing)**이다. 모델 층마다 전체 어텐션·슬라이딩 윈도·`MLA`·순환 상태가 요구하는 원소 개수, 자료형, 페이지·블록 모양을 누가 결정하는지 살핀다. 단순히 `최대 문맥 길이 × 층 수`만 곱한 어림셈은 하이브리드 층 구성, TP 분할 소유권, 부가 메타데이터·작업 공간을 놓치기 쉽다. 또한 선택될 백엔드가 특정 캐시 메모리 배치를 강제한다면 커널 선택보다 앞선 초기 메모리 풀 할당 시점에 이미 그 배치 계약이 합의되어 있어야 한다.
 
-Transformers cache object는 classic generation loop와 model forward가 logical positions를 갱신하는 owner다. Serving engine block manager와 동일하지 않다. llama.cpp sequence cells/context memory도 ggml tensor graph와 별 lifetime을 가진다. Crosswalk는 logical token position→physical state address→generation/release만 공유한다.
+**둘째 행은 할당과 색인 변환**이다. 논리적 토큰 위치가 물리적 블록·페이지·셀·슬롯으로 바뀌는 상태 변경을 기록하며 물리 블록 번호, 바이트 오프셋 주소, 세대 꼬리표가 붙은 핸들, 페이지 테이블 색인을 엄격히 구분한다. 페이지 테이블의 행 보폭(`stride`), 항목 자료형, 한 블록에 담기는 토큰 개수 역시 모두 별개 단위이므로 `'페이지 크기'`라는 한 마디로 뭉개지 않는다.
 
-Cache atlas 첫 행은 spec와 sizing이다. Layer마다 full/sliding/MLA/recurrent state가 요구하는 elements, dtype와 page/block shape를 누가 결정하는지 본다. Nominal context length만 곱한 capacity 식은 hybrid layer, TP ownership과 metadata/workspace를 놓칠 수 있다. Effective backend가 cache layout을 제한하면 selector보다 allocation 전에 contract가 합의돼야 한다.
+**셋째 행은 실제 기록과 읽기 확정**이다. 층 번호, KV 헤드, 토큰 오프셋, 세대 번호를 함께 적는다. 접두사 해시가 일치해 논리 토큰 열이 같음이 확인되었더라도 GPU 메모리 쓰기 완료와 모든 층의 데이터 준비까지 자동 증명되지는 않는다. 특히 P/D 분리나 외부 캐시 저장소에서는 `기술자 공개 → 바이트 전송 → 수신 반입 → 유효성 검증 → 첫 소비 확정`을 쪼개어 기록하며 바이트 전송 완료 신호를 곧장 캐시 적중 준비 완료로 쓰지 않는다.
 
-Allocation/index 행은 logical token position이 physical block/page/cell/slot로 바뀌는 mutation이다. Block ID, byte address, generation-tagged handle와 page-table index를 구분한다. Table row stride, entry dtype와 block token size도 별 단위다. “page size” 하나로 합치지 않는다.
+**넷째 행은 공유·잠금·참조 횟수(`refcount`)**로, 퇴거와 취소 수사의 급소다. 여러 요청이 하나의 접두사 노드를 공유하고 있으면 원래 그 블록을 처음 만든 요청이 끝났더라도 참조 횟수가 남아 있어 해제되지 않는다. 비동기 원격 조회나 전송 고정(`pin`)이 걸려 있으면 요청이 취소된 뒤에도 전송 완료 콜백이 돌아올 때까지 블록을 퇴거시킬 수 없다. 따라서 메모리 부족(OOM)을 조사할 때는 전체 빈 공간 총합보다 잠겨서 회수하지 못하는 블록 수와 호환 가능한 메모리 풀 여유분을 먼저 본다.
 
-Write/read 행에는 layer, KV head, token offset와 generation을 둔다. Prefix hit가 logical token match를 증명해도 device write completion과 every layer readiness를 증명하지 않는다. P/D 또는 external cache는 publish/transfer/import/validation/consume commit을 분리한다. Transfer bytes 완료를 cache hit ready로 쓰지 않는다.
+**다섯째·여섯째 행은 선점 후퇴와 완전 반납 종착점**이다. 선점된 요청이 대기열로 돌아갔을 때 기존 블록들이 전부 해제되었는지, 재계산이나 스왑·연결기 상태가 남아 있는지 확인하고 뒤늦게 돌아온 철 지난 출력이 이미 선점된 요청의 계산 토큰 수나 캐시 메타데이터를 건드리지 못하도록 막는 차단막을 찾는다. 반납 종착점은 할당기 카운터 숫자가 줄어든 순간이 아니라 진행 중이던 모든 읽기·쓰기 주체가 완전히 손을 떼어 다음 세대가 덮어써도 안전한 시점이며, 장기 부하 시험(soak fixture)에서 취소·접두사 공유·P/D 전송·그래프 재생을 한데 섞어 잠긴 블록 수가 원래 기준선(`0`)으로 깨끗이 돌아오는지 확인한다.
 
-Share/lock/refcount는 eviction과 cancel의 핵심이다. Prefix node가 shared되면 owner request가 끝나도 refcount가 남을 수 있다. Async retrieve/transfer pin이 있으면 request abort 뒤 release callback까지 eviction할 수 없다. OOM은 free total보다 locked/pinned units와 compatible pool을 본다.
+## 77.7 6번 좌표 역색인: 백엔드 선택기·쿠다 그래프·네이티브 실행
 
-Preempt/retract는 request scheduler state와 cache physical state를 동시에 바꿀 수 있다. Request가 waiting으로 돌아갔다고 blocks가 모두 free인지, recompute 또는 swap/connector state가 남는지 확인한다. Late output이 preempted request의 computed-token/cache metadata를 갱신하지 않도록 fence를 찾는다.
+### 77.7.1 요청된 설정 이름에서 실제 채택된 연산 경로까지
 
-Free/reset terminal은 allocator counter가 감소한 시점이 아니라 outstanding writers/readers가 끝나고 next generation이 안전하게 reuse 가능한 시점이다. Soak fixture는 cancel, prefix sharing, P/D transfer와 graph replay를 섞어 locked population이 baseline으로 돌아오는지 본다.
+vLLM의 [`CudaGraphManager`](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/v1/worker/gpu/cudagraph_utils.py#L285-L602)는 `BatchExecutionDescriptor`로 쿠다 그래프 모드와 열쇠를 고르지만 어텐션 백엔드와 바닥의 네이티브 커널까지 혼자 결정하지는 않는다. SGLang의 구체 그래프 실행기 역시 어텐션 백엔드 인스턴스와 교체형 그래프 백엔드를 소유하지만 그 아래에서 실제로 도는 Triton·CUDA·JIT 연산자는 별도의 하위 소비자다.
 
-## 77.7 selector·graph·native launch 역색인
+`Transformers`의 [`_check_and_adjust_attn_implementation`](https://github.com/huggingface/transformers/blob/550d7b3834670483a4df436541272c055dc364bf/src/transformers/modeling_utils.py#L1799-L1912)은 사용자가 요청한 어텐션 이름, 패키지 가용성·우회 규칙, 지연 불러오기를 조율하며 모델 어텐션 `forward`가 부르는 호출 함수 너머의 PyTorch·외부 커스텀 연산자가 실제 네이티브 기계어의 주인이다.
 
-### 77.7.1 requested에서 effective로
+### 77.7.2 `llama.cpp`의 백엔드 분배와 쿠다 그래프 갱신·실행
 
-vLLM [`CudagraphDispatcher`](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/v1/cudagraph_dispatcher.py#L158-L285)는 graph mode/key를 고르지만 attention backend와 native kernel을 혼자 결정하지 않는다. SGLang concrete graph runner도 attention backend instance와 pluggable graph backend를 소유하지만 underlying Triton/CUDA/JIT op는 별 consumer다.
+[`llama_context::graph_compute`](https://github.com/ggml-org/llama.cpp/blob/bb4caa7540188872173c44d161602d9271386413/src/llama-context.cpp#L2475-L2502)는 백엔드 스케줄러에게 비동기 그래프 연산을 요청한다. 그 아래 CUDA 백엔드의 [`cudaGraphExecUpdate`](https://github.com/ggml-org/llama.cpp/blob/bb4caa7540188872173c44d161602d9271386413/ggml/src/ggml-cuda/ggml-cuda.cu#L2610-L2652)와 [`cudaGraphLaunch`](https://github.com/ggml-org/llama.cpp/blob/bb4caa7540188872173c44d161602d9271386413/ggml/src/ggml-cuda/ggml-cuda.cu#L4190-L4225)는 '기존 그래프 실행본 갱신 시도'와 '스트림 실행 투입'이라는 서로 다른 두 좌표다.
 
-Transformers [`_check_and_adjust_attn_implementation`](https://github.com/huggingface/transformers/blob/550d7b3834670483a4df436541272c055dc364bf/src/transformers/modeling_utils.py#L1799-L1912)는 requested attention, availability/fallback와 lazy import를 조정한다. Model attention forward의 callable 뒤 PyTorch/custom op가 native owner다.
+### 77.7.3 네이티브 기계어 경계의 공백을 쓰는 법
 
-### 77.7.2 llama.cpp backend dispatch와 CUDA graph
+추적 사슬은 항상 `파이썬 래퍼 → 사용자 정의 연산자 등록 규격 → C++ 디스패처 → CUDA 커널 런처 → 스트림 완료 확인` 순서로 내려간다. 우리가 고정한 저장소 소스가 하위 프레임워크 연산자 호출에서 끝난다면 `네이티브 담당 주체 = 별도 고정된 PyTorch 리비전`이라고 명확히 적는다. 후보 등록부(registry)에 이름이 올라 있다는 사실만으로 실제 실행 경로라 바꾸어 적지 않는다.
 
-[`llama_context::graph_compute`](https://github.com/ggml-org/llama.cpp/blob/bb4caa7540188872173c44d161602d9271386413/src/llama-context.cpp#L2475-L2502)는 backend scheduler에 async compute를 요청한다.
+선택기 지도는 설정값의 출처 이력에서 출발하지만 명령줄 옵션 파서를 곧바로 선택 결과로 적지 않는다. 사용자가 요청한 값, 정규화된 값, 지원 능력을 따지는 입력 변수들, 그리고 탈락 사유를 모두 기록한다. 실제 지원 능력은 패키지 설치 여부, 장치/`SM`, 자료형·양자화, 어텐션 헤드 차원, 메모리 배치, 텐서 모양, 그래프 모드, 실행 단계, 부가 기능 조합의 논리곱(AND)이다.
 
-CUDA backend의 [`cudaGraphExecUpdate`](https://github.com/ggml-org/llama.cpp/blob/bb4caa7540188872173c44d161602d9271386413/ggml/src/ggml-cuda/ggml-cuda.cu#L2610-L2652)와 [`cudaGraphLaunch`](https://github.com/ggml-org/llama.cpp/blob/bb4caa7540188872173c44d161602d9271386413/ggml/src/ggml-cuda/ggml-cuda.cu#L4190-L4225)는 update와 enqueue라는 다른 좌표다.
+메모리에 조립된 백엔드 객체와 요청마다 실제로 선택되는 실행 경로 역시 서로 다를 수 있다. 서버가 켜질 때 래퍼 객체를 미리 만들어 두었더라도 현재 들어온 요청의 텐서 모양 때문에 즉시 실행(eager) 참조 경로로 우회할 수 있고, JIT 모듈이 캐시 미적중으로 실시간 컴파일되거나 미리 구워 둔 특수화 커널이 선택될 수도 있다. 따라서 지도 관측 열에는 실제 채택된 메서드, 우회 사유, 실행 계획·열쇠, 기계어 산출물 신원을 함께 둔다.
 
-### 77.7.3 native gap을 쓰는 법
+쿠다 그래프 행은 `원본 모양 → 패딩 버킷 및 열쇠 → 그래프 모드 → 고정 주소 버퍼 → 갈무리 및 재생 수명 주기`를 잇는다. 열쇠 구성 필드에 어댑터·캐시 세대와 유효 행 경계가 들어 있는지, 만약 열쇠에 없다면 재생 직전 버퍼 내용물 갱신과 무효화가 어떻게 안전을 보장하는지 살핀다. 그래프 갈무리에 성공했다는 사실이 매번 재생할 때마다 입력 버퍼 내용이 최신이라는 증거는 아니다.
 
-Wrapper→custom op registration→C++ dispatch→CUDA launcher→stream completion 순으로 내려간다. Pinned source가 framework op에서 끝나면 `native owner=PyTorch pinned separately`라고 쓴다. Registry에 candidate가 있다는 사실을 executed path로 바꾸지 않는다.
+임시 작업 공간(`workspace`)과 실행 계획(`plan`) 역시 네이티브 이진 호환 규약(ABI)의 엄연한 일부다. 계획 단계가 자료형, 차원, 타일·분할 정책, 작업 공간 메모리 배치를 확정해 놓았다면 실제 실행부와 커널 런처도 반드시 똑같은 세대를 읽어야 한다. 바이트 크기, 메모리 정렬, 소유권, 스트림 수명을 기록하며, 작업 공간 포인터 주소가 유효하더라도 내부 배치 세대가 다르면 경고 없이 오답이 나온다.
 
-Selector atlas는 config provenance에서 시작하지만 option parser를 선택 결과로 쓰지 않는다. Requested value, normalized value, capability inputs와 reject reason을 기록한다. Capability는 package, device/SM, dtype/quant, head dimension, layout, shape, graph mode, phase와 feature composition의 conjunction이다.
+사용자 정의 연산자 등록부(custom-op registration)는 파이썬 래퍼와 C++ 호출 규격을 이어 주는 다리 기준점이다. 텐서 자료형·장치·배치, 생략 가능한 선택 인자, 별칭(alias) 허용 여부와 출력 버퍼 소유권을 구버전·신버전에서 맞대어 확인한다. 그 규격에서 출발해 네이티브 디스패처 안의 현재 `SM`·모양별 특수화 갈래를 찾고, 런처가 논리적 텐서 차원을 물리적 스레드 격자(`grid`)로 어떻게 바꾸어 쏘는지 확인한다.
 
-Constructed backend와 per-request selected path도 다를 수 있다. Server startup에서 wrapper object를 만들어도 current shape가 eager/reference fallback을 부를 수 있다. JIT module이 cache miss로 compile되거나 prebuilt specialization이 선택될 수도 있다. Atlas observation에는 effective method, fallback reason, plan/key와 artifact identity를 둔다.
+마지막으로 연산 완료(completion)는 반드시 별도 좌표로 떼어 놓는다. 호스트에서 CUDA 커널 런치나 집합 통신 투입 함수가 반환되었더라도 실제 계산 작업은 아직 GPU 스트림 위에 남아 있다. 쿠다 이벤트 대기, 스트림 동기화, 결과 텐서를 소비하는 종속 연산자, 비동기 오류 보고자를 찾아 연결해야 한다. 출력 버퍼나 고정 입력 슬롯을 도대체 어느 시점부터 안전하게 재사용할 수 있는지가 선택기·네이티브 지도의 최종 종착점이다.
 
-Graph row는 raw shape→bucket/key→mode→static buffers→capture/replay lifecycle이다. Key fields에 adapter/cache generation과 active bounds가 있는지, key에 없으면 content refresh/invalidation이 어떻게 안전한지 본다. Capture 성공은 every replay input content가 current라는 증거가 아니다.
+## 77.8 7번 좌표 역색인: 로짓·샘플링·출력 전달·뒷정리 완료
 
-Workspace/plan은 native ABI 일부다. Plan이 dtype, dimensions, tile/split과 workspace layout을 고정하면 run과 launcher가 같은 generation을 읽어야 한다. Bytes, alignment, ownership과 stream lifetime을 기록한다. Workspace pointer가 valid해도 layout generation이 다르면 오답이다.
+### 77.8.1 어휘 로짓(logits)의 소유권
 
-Custom-op registration은 Python wrapper와 C++ schema를 연결하는 anchor다. Tensor dtype/device/layout, optional args, alias/output ownership을 old/new와 맞춘다. From schema, native dispatcher에서 current SM/shape specialization을 찾고 launcher의 logical dimension→grid mapping을 확인한다.
+마지막 층 은닉 상태가 어휘 투영층(`LM head`)을 통과해 텐서 병렬(TP) 지역 조각 로짓이 되는지 전역 합산 로짓이 되는지 지점을 찾는다. 그 위로 로짓 처리기, 문법 마스크, 반복·빈도 페널티, 온도, `top-k`/`top-p` 필터링과 샘플링 적용 순서를 상태 변경 사슬로 적는다. 모든 경로가 전체 어휘 크기의 소프트맥스 확률 텐서를 메모리에 다 실체화한다고 가정하지 않는다.
 
-Completion은 별 coordinate다. CUDA launch/collective enqueue가 return해도 work는 stream에 남는다. Event/sync/dependent tensor consumer와 async error reporter를 찾는다. Output buffer나 static input slot을 언제 reuse하는지가 selector/native atlas terminal이다.
+### 77.8.2 선택된 토큰에서 고객 화면 확정까지
 
-## 77.8 logits·sampling·output·completion 역색인
+샘플러에서 뽑힌 토큰은 역토큰화기와 스트리머·출력 수집기로 이동한다. 호스트 텐서 준비 완료, 토큰 최종 수락, 역토큰화된 문자열 조립, 클라이언트 네트워크 스트림 쓰기는 모두 서로 다른 확정(commit) 단계다. 우리 `TTFT` 지표의 타임스탬프 생산자가 정확히 어느 단계인지 지도 관측 열에 분명히 적어 둔다.
 
-### 77.8.1 logits ownership
+### 77.8.3 요청 중단(abort)·뒷정리와 뒤늦게 도착한 출력 차단
 
-Final hidden이 LM head를 지나 TP-local 또는 global logits가 되는 지점을 찾는다. Logits processor, grammar mask, repetition/penalty, temperature, top-k/top-p와 sampling 순서를 state mutation으로 쓴다. 모든 path가 full probability tensor를 materialize한다고 가정하지 않는다.
+vLLM의 [`Scheduler.update_from_output`](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/v1/core/sched/scheduler.py#L2627-L2722)은 철 지난 출력이나 완료된 출력을 대조·정리하는 기준점이고, [`_free_request`](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/v1/core/sched/scheduler.py#L3577-L3638)는 캐시 블록과 외부 연결기를 해제하는 기준점이다. 다른 세 스택에서도 스트림 투입 반환과 뒷정리 완료 종착점을 엄격히 분리한다.
 
-### 77.8.2 selected token에서 visible commit까지
+로짓 지도는 먼저 어휘집 소유권부터 기록한다. 텐서 병렬 어휘가 랭크별 지역 조각인지 수집(`all-gather`) 후 전역 텐서인지, `LM head`와 로짓 처리기 사이의 자료형·모양은 무엇인지 적는다. 사용자가 상위 로그 확률(`logprobs`) 반환을 요청하면 추가 수집 통신이나 전체 정규화가 깨어날 수 있으므로, 마지막 은닉 상태 모양만 보고 샘플링 단계의 연산·통신 비용을 어림짐작하지 않는다.
 
-Selected token은 detokenizer와 streamer/output collector로 이동한다. Host tensor availability, token accepted, detokenized text와 client-visible stream write는 다른 commit 단계다. TTFT timestamp producer가 어느 단계인지 atlas observation 열에 둔다.
+처리기와 제약 조건이 가해지는 **순서**는 곧 출력의 수학적 의미다. 반복·빈도 페널티, 금지어, 최소 생성 길이, 문법 마스크, 온도 조절, `top-k`/`top-p`가 어떤 점수 표현 위에 어떤 순서로 가해지는지 찾는다. 특히 문법 상태 기계는 최종 수락된 토큰 뒤에만 전진해야 하므로 추측 디코딩의 임시 제안 토큰과 확정 출력의 담당 주체를 구분한다.
 
-### 77.8.3 abort·cleanup과 late output
+샘플링 단계 역시 전체 소프트맥스 확률 행렬을 반드시 메모리에 저장하지 않을 수 있다. 융합 `top-k`/`top-p` 커널, 지수 노이즈(`Gumbel-max`) 기법, 단순 최댓값(`argmax`) 경로는 중간 데이터 표현과 난수 생성기(`RNG`) 상태 소비가 서로 다르다. 따라서 결정론적 재현 시험대는 난수 시드뿐 아니라 배치 내 요청 순서, 난수 소비 횟수, 실제 선택된 백엔드까지 함께 고정해야 한다.
 
-vLLM [`Scheduler.update_from_output`](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/v1/core/sched/scheduler.py#L1670-L1745)은 stale/finished output reconciliation anchor고 [`_free_request`](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/v1/core/sched/scheduler.py#L2300-L2349)는 cache/connector release anchor다. 다른 stack에서도 enqueue 반환과 cleanup terminal을 분리한다.
+뽑힌 토큰 하나가 곧장 클라이언트 출력이 되는 것도 아니다. 추측 디코딩 검증에서는 수락·기각 판정이 따르고, 역토큰화기는 아직 멀티바이트 UTF-8 글자가 완성되지 않은 바이트 조각을 잠시 보류할 수 있다. 이어서 스트리머·출력 처리기가 종료 사유, 로그 확률, 텍스트 증분(delta)을 조립하며, 클라이언트 수신이 밀려 네트워크 쓰기에 역압력이 걸리면 **모델 내부의 토큰 생성 간격(`model ITL`)**과 **고객 전달 간격(`delivery ITL`)**을 분리해 측정해야 한다.
 
-Logits atlas는 vocab ownership부터 쓴다. Tensor-parallel vocabulary가 rank-local shard인지 gather/reduce 후 global인지, LM head와 logits processor 사이 dtype/shape를 기록한다. Requested logprobs가 additional gather/normalization을 만들 수 있다. Final hidden shape만 보고 sampling cost를 추정하지 않는다.
+요청 중단 뒤의 출력은 앞단 상태와 코어 스케줄러·캐시 상태 양쪽에서 모두 닫혀야 한다. 앞단 수집기가 이미 닫혔어도 코어 GPU 연산이 남아 있을 수 있고, 코어 요청 객체가 해제되었어도 원격 KV 전송이나 스트림 콜백이 뒤늦게 도착할 수 있다. 실행 회차·세대 번호 검사로 뒤늦은 결과를 폐기하고 모든 자원이 종료 지점에 닿은 뒤에야 슬롯을 재사용하는지 확인하며, 모델 출력 준비·샘플링 완료·토큰 수락·역토큰화 완료·네트워크 쓰기 시각을 별도 이벤트로 나누어 `request_latency` 지표 하나가 실제로 어느 두 시점을 재는지 코드 기록 지점으로 검증한다.
 
-Processor/constraint mutation 순서는 의미다. Repetition/frequency penalties, bad words, min length, grammar mask, temperature와 top-k/top-p가 어느 score representation에 어떤 순서로 적용되는지 찾는다. Grammar state는 accepted token 뒤 update되므로 speculative proposal과 accepted output의 owner를 구분한다.
+## 77.9 참고 지도 1 — vLLM 25행 수직 실행 경로
 
-Sampling은 full softmax 확률을 반드시 저장하지 않을 수 있다. Fused top-k/top-p, exponential noise 또는 argmax path는 intermediate representation과 RNG state가 다르다. Deterministic fixture는 seed뿐 아니라 batch ordering, RNG consumption과 selected backend를 고정한다.
+### 77.9.1 서버 입구에서 스케줄러 출력까지
 
-Selected token도 즉시 client output이 아니다. Speculative verification에서 accept/reject가 있고 tokenizer는 incomplete byte sequence를 보류할 수 있다. Streamer/output processor가 finish reason, logprobs와 text delta를 조합한다. Client write가 backpressure로 늦으면 model ITL과 delivery ITL을 분리한다.
+`AsyncLLM.add_request → 코어 클라이언트 메시지 → EngineCore.add_request → Scheduler.add_request / schedule → SchedulerOutput`을 실선으로 잇는다. 각 화살표에 구체 요청 타입, 프로세스 간 바통 전달, 상태 변경을 붙이며 구버전 V0 엔진이나 타사 장치 경로는 범위 밖으로 둔다.
 
-Abort 후 output은 frontend state와 scheduler/cache state 양쪽에서 닫혀야 한다. Collector가 closed여도 core work가 남을 수 있고 core request가 free돼도 remote transfer/stream callback이 늦게 올 수 있다. Incarnation/generation check로 late result를 폐기하고 all resources가 terminal에 도달한 뒤 slot을 reuse한다.
+### 77.9.2 모델 실행기에서 네이티브 연산자 경계까지
 
-Output observation에는 model output ready, sample complete, token accepted, detokenization complete와 network write timestamp를 별 events로 둔다. 하나의 `request_latency` metric이 어느 pair를 재는지 source recording site로 확인한다.
+`SchedulerOutput → GPUModelRunner.add_requests·update_requests / execute_model → 모델 forward → 어텐션/양자화 선택기 → CudaGraphManager.dispatch → 선택된 사용자 정의 연산자`다. 그래프 모드와 어텐션 백엔드를 하나의 선택기로 합치지 않고, 위치 번호·페이지 테이블·어댑터 세대를 영구 버퍼(`InputBatch`/`InputBuffers`)에 써넣는 생산자를 포함한다.
 
-## 77.9 Reference atlas — vLLM vertical path
+### 77.9.3 샘플러·출력 전달·뒷정리
 
-### 77.9.1 ingress에서 scheduler output
+`모델 출력 → 샘플러/로그 확률/문법 → 출력 처리기 → 스트림 수집기`를 잇고 중단 신호가 앞단과 코어 양쪽 상태를 어떻게 닫는지 살핀다. 요청 ID 문자열 하나로 병렬 자식 출력과 재시도 실행 회차를 합치지 않는다.
 
-`AsyncLLM.add_request → core client message → EngineCore.add_request → Scheduler.add_request/schedule → SchedulerOutput`을 잇는다. 각 화살표에 concrete request type, process handoff와 mutation을 붙인다. V0/alternate device path는 scope 밖이다.
+아래 25행은 저장소 파일 구경 목록이 아니다. 각 행은 바로 앞 행의 출력을 다음 행의 입력으로 받아먹는 수직 사슬이며, 맨 오른쪽 `다음 소비자 · 관측 및 재검색 열쇠` 열이 비어 있으면 지도 행으로 인정하지 않는다.
 
-### 77.9.2 runner에서 native boundary
+첫 번째 읽기 기준은 행 번호 순서가 아니라 **마지막으로 정상이 확인된 상태 전이**다. 대표 행인 7번 스케줄러 출력을 확인했다면 1–6번 행을 매번 다시 읽지 않고 곧장 그 출력을 소비하는 실행기와 슬롯 할당 행으로 이동한다. 반대로 7번에서 배정된 토큰 수부터 이미 다르다면 14–21번 네이티브 행을 여는 것은 너무 이르다. 이 멈춤 규칙이 표를 단순 저장소 상식이 아닌 범위가 통제된 수사 경로로 만들어 준다.
 
-`SchedulerOutput → GPUModelRunner._update_states/execute_model → model forward → attention/quant selector → graph dispatcher → selected custom op`다. Graph mode와 attention backend를 한 selector로 합치지 않는다. Positions/page table/adapter generation이 persistent buffer에 쓰이는 producer를 포함한다.
-
-### 77.9.3 sampler·output·cleanup
-
-Model output→sampler/logprob/grammar→output processor→stream collector를 잇고 abort가 frontend/core 양쪽 상태를 어떻게 닫는지 본다. Request ID 문자열 하나로 child/parallel outputs와 retry incarnation을 합치지 않는다.
-
-아래 25행은 파일 관광 목록이 아니다. 각 행은 앞 행의 output을 다음 행의 input으로 소비하는 vertical chain이다. `관측/재검색` 열이 비어 있으면 atlas row로 인정하지 않는다.
-
-첫 비교 축은 행 번호가 아니라 마지막으로 확인된 state transition이다. 대표 행 7의 scheduler output을
-확인했다면 행 1~6을 매번 재독하지 않고, 그것을 소비하는 runner와 allocation 행으로 이동한다. 반대로
-scheduled token 수부터 다르면 native 행 14~21을 여는 것은 이르다. 이 stop rule이 표를 repository trivia가
-아닌 bounded investigation path로 만든다.
-
-| # | 고정 symbol·좌표 | 입력→mutation/output | 다음 consumer·관측/재검색 |
+| # | 고정 심벌 및 파일 좌표 | 입력 → 상태 변경 / 출력 | 다음 소비자 · 관측 및 재검색 열쇠 |
 |---:|---|---|---|
-| 1 | `AsyncLLM.add_request` `async_llm.py:283` | prompt/params→normalized core request | core client; request ID mismatch/streaming branch |
-| 2 | `OutputProcessor.add_request` `output_processor.py:525` | request+collector→frontend request state | output updates; collector lifecycle |
-| 3 | `CoreClient.add_request_async` `core_client.py:1145` | core request→typed IPC message | engine-core input queue; send/receive edge |
-| 4 | `EngineCore.add_request` `core.py:439` | core request→scheduler request/wave | scheduler admission; request incarnation |
-| 5 | `Scheduler.add_request` `scheduler.py:2213` | request/session update→waiting/map | schedule; QUEUED event |
-| 6 | `RequestQueue.add_request` `request_queue.py:20` | prioritized request→queue order | selection; priority policy |
-| 7 | `Scheduler.schedule` `scheduler.py:439` | running/waiting+budgets→scheduled sets | `SchedulerOutput`; token counts/timestamp |
-| 8 | `KVCacheManager.allocate_slots` `kv_cache_manager.py:344` | request/cache hits→new blocks | schedule commit; allocation failure/reclaim |
-| 9 | `SchedulerOutput` `sched/output.py:193` | selected IDs/counts/metadata→iteration plan | executor/runner; logical units |
-| 10 | `GPUWorker.execute_model` `gpu_worker.py:1019` | scheduler output→runner call | model runner; worker/rank edge |
-| 11 | `GPUModelRunner._update_states` `gpu_model_runner.py:1192` | new/resumed/finished data→persistent batch | input prep; request-slot generation |
-| 12 | `GPUInputBatch.add_request` `gpu_input_batch.py:350` | per-request sampling/LoRA data→dense slots | tensor prep; req-index mapping |
-| 13 | `GPUModelRunner.execute_model` `gpu_model_runner.py:4166` | iteration plan→prepared device work | model forward; preprocess span |
-| 14 | `CudagraphDispatcher` `cudagraph_dispatcher.py:158` | shape/mode availability→dispatch key | graph/eager call; mode/reason |
-| 15 | `AttentionLayerBase.forward` `attention/backend.py:786` | QKV/cache/metadata→backend call | effective implementation; layer name |
-| 16 | `FlashInferImpl.forward` `backends/flashinfer.py:1681` | attention tensors+metadata→wrapper/native op | custom-op registration; phase/plan |
-| 17 | `FlashAttentionImpl.forward` `backends/flash_attn.py:838` | paged/varlen metadata→FA call | external pin/native source; split policy |
-| 18 | model implementation `model_executor/models/*` | hidden+positions→layer stack | architecture layer; model/config class |
-| 19 | quant method `model_executor/layers/quantization/*` | packed params+activations→selected GEMM/MoE | custom op; repack generation |
-| 20 | `Sampler.forward` `sample/sampler.py:72` | logits+sampling metadata→sample result | top-k/p/penalty; probability path |
-| 21 | top-k/top-p CUDA `topk_topp_sampler.py:155` | logits/probs+thresholds→candidate token | sampler result; backend predicate |
-| 22 | `OutputProcessor` `output_processor.py:429` | engine outputs→request/stream update | collector; finish reason/logprobs |
-| 23 | `AsyncLLM.generate` `async_llm.py:544` | collector items→async visible outputs | API streamer; disconnect/cleanup |
-| 24 | `OutputProcessor.abort_requests` `output_processor.py:462` | frontend IDs→expanded core abort IDs | core abort; child request ownership |
-| 25 | `Scheduler._free_request` `scheduler.py:2300` | finished/aborted request→connector/cache release | slot reuse; late output fence |
+| 1 | `AsyncLLM.add_request` `async_llm.py:442` | 프롬프트/매개변수 → 정규화된 코어 요청 객체 | 코어 클라이언트; 요청 ID 불일치 및 스트리밍 입력 분기 |
+| 2 | `OutputProcessor.add_request` `output_processor.py:701` | 요청 + 수집기 → 앞단(frontend) 요청 상태 등록 | 출력 갱신 루프; 스트림 수집기 수명 주기 |
+| 3 | `CoreClient.add_request_async` `core_client.py:1398` | 코어 요청 → 타입이 지정된 프로세스 간(IPC) 메시지 | 엔진 코어 입력 큐; 소켓 송신→수신 비동기 경계 |
+| 4 | `EngineCore.add_request` `core.py:550` | 수신된 코어 요청 → 스케줄러 요청 객체 및 웨이브 | 스케줄러 반입; 요청 실행 회차(incarnation) 번호 |
+| 5 | `Scheduler.add_request` `scheduler.py:3448` | 신규 요청 또는 세션 갱신 → 대기열 및 요청 사전 등록 | `schedule` 루프; `QUEUED` 이벤트 시각 |
+| 6 | `RequestQueue.add_request` `request_queue.py:21` | 우선순위가 부여된 요청 → 대기열 순서 배치 | 다음 실행 대상 선택; 우선순위 정렬 정책 |
+| 7 | `Scheduler.schedule` `scheduler.py:802` | 실행·대기 대열 + 예산 → 이번 걸음 처리 집합 선택 | `SchedulerOutput`; 배정 토큰 수 및 스케줄링 시각 |
+| 8 | `KVCacheManager.allocate_slots` `kv_cache_manager.py:430` | 요청 및 접두사 적중 내역 → 신규 물리 블록 할당 | 스케줄 확정; 슬롯 할당 실패(OOM) 및 회수 내역 |
+| 9 | `SchedulerOutput` `sched/output.py:260` | 선택된 ID·토큰 수·메타데이터 → 한 걸음 실행 계획표 | 워커 실행기; 논리 토큰 단위 수량 |
+| 10 | `GPUWorker.execute_model` `gpu_worker.py:1566` | 스케줄러 계획표 → GPU 모델 실행기 호출 | 모델 실행기; 워커 프로세스 및 분산 랭크 경계 |
+| 11 | `GPUModelRunner.update_requests` `gpu/model_runner.py:1424` | 신규·재개·완료 요청 데이터 → GPU 영구 배치 상태 갱신 | 입력 텐서 준비; 요청↔슬롯 매핑 세대 번호 |
+| 12 | `InputBatch` `gpu/input_batch.py:43` | 요청별 샘플링·LoRA 어댑터 정보 → 조밀한 슬롯 배열 배치 | 텐서 데이터 복사; 요청 인덱스 매핑 표 |
+| 13 | `GPUModelRunner.execute_model` `gpu/model_runner.py:1918` | 한 걸음 실행 계획 → 장치 입력 준비 및 실행 투입 | 모델 `forward`; 전처리 구간 소요 시간 |
+| 14 | `CudaGraphManager` `gpu/cudagraph_utils.py:150` | 텐서 모양 및 그래프 가용 조건 → 실행 디스패치 열쇠 결정 | 그래프 재생 또는 즉시 실행 호출; 채택 모드와 사유 |
+| 15 | `AttentionLayerBase.forward` `attention/backend.py:785` | `QKV`·캐시·메타데이터 → 선택된 백엔드 호출 위임 | 실제 어텐션 구현체; 층 이름 및 모양 |
+| 16 | `FlashInferImpl.forward` `backends/flashinfer.py:2646` | 어텐션 텐서 + 메타데이터 → FlashInfer 래퍼·네이티브 호출 | 사용자 정의 연산자 등록 규격; 실행 단계와 `plan` 열쇠 |
+| 17 | `FlashAttentionImpl.forward` `backends/flash_attn.py:1378` | 페이지·가변 길이 메타데이터 → FlashAttention 커널 호출 | 외부 고정 커밋 및 네이티브 소스; 분할 정책 |
+| 18 | 모델 아키텍처 구현 `model_executor/models/*` | 은닉 상태 + 위치 번호 → 디코더 신경망 층 연쇄 통과 | 아키텍처별 구체 층; 모델 및 설정 클래스 이름 |
+| 19 | 양자화 연산 방식 `model_executor/layers/quantization/*` | 압축 가중치 + 활성값 → 선택된 `GEMM` / `MoE` 커널 호출 | 사용자 정의 연산자; 가중치 재배열(repack) 세대 |
+| 20 | `Sampler.__call__` `gpu/sample/sampler.py:133` | 어휘 로짓 + 샘플링 메타데이터 → 토큰 추출 결과 | `top-k`/`top-p` 및 페널티 순서; 확률 텐서 생성 여부 |
+| 21 | `top-k`/`top-p` CUDA 경로 `topk_topp_sampler.py:211` | 로짓/확률 + 임계값 → 후보 토큰 추출 커널 실행 | 샘플러 반환값; 전용 커널 선택 조건식 |
+| 22 | `OutputProcessor` `output_processor.py:589` | 코어 엔진 출력 → 요청 상태 및 스트림 델타 갱신 | 출력 수집기; 종료 사유 및 로그 확률 조립 |
+| 23 | `AsyncLLM.generate` `async_llm.py:773` | 수집기 항목 인출 → 비동기 사용자 가시 출력 반환 | API 스트리머; 클라이언트 연결 끊김 및 정리 분기 |
+| 24 | `OutputProcessor.abort_requests` `output_processor.py:637` | 앞단 취소 ID → 병렬 자식까지 펼쳐진 코어 중단 ID 목록 | 엔진 코어 중단 전달; 자식 요청 소유권 |
+| 25 | `Scheduler._free_request` `scheduler.py:3578` | 완료·중단된 요청 → 연결기 및 KV 캐시 블록 반납 | 슬롯 재사용 허용; 뒤늦은 철 지난 출력 차단막 |
 
-이 chain에서 15~19행은 하나의 fixed call graph가 아니다. Model architecture, attention selector와 quant method가 effective predicates로 갈라지는 branch family다. Incident row에는 실제 constructed class와 selected method 하나만 실선으로 남긴다. FlashInfer와 FlashAttention을 동시에 호출하는 것처럼 읽지 않는다.
+이 사슬에서 15–19번 행은 고정된 단일 호출 그래프가 아니라 모델 아키텍처, 어텐션 선택기, 양자화 기법 조건식에 따라 갈라지는 선택 분기 가족이다. 실제 사건 장부에는 메모리에 조립된 클래스와 선택된 메서드 딱 하나만 실선으로 남기며 FlashInfer와 FlashAttention을 동시에 둘 다 호출하는 것처럼 읽지 않는다.
 
-Async/lifetime edge는 최소 네 개다. 3번 IPC send→4번 receive, 7번 iteration plan→request multi-iteration lifetime, 13번 input preparation/event→native stream consume, 23번 output collector→client-visible write, 25번 free→outstanding output fence다. TTFT는 이 가운데 queue와 delivery edge를, cancel residue는 마지막 두 edge를 우선 연다.
+비동기·수명 주기 경계는 최소 네 군데다. ① `3번 IPC 송신 → 4번 수신`, ② `7번 한 걸음 계획 → 여러 걸음에 걸친 요청 전체 수명`, ③ `13번 입력 준비·이벤트 → 네이티브 스트림 소비`, ④ `23번 출력 수집기 → 클라이언트 쓰기` 및 `25번 자원 해제 → 미완료 철 지난 출력 차단막`이다. `TTFT` 지연 수사는 이 가운데 대기열과 송신 경계를, 취소 후 잔여물 수사는 마지막 두 경계를 우선 연다.
 
-이 25행을 실제로 검색할 때는 symptom에 따라 entry row가 달라진다. Prompt mismatch면 1번 request와 normalization upstream을 열고 7번 이후를 보류한다. Queue tail이면 4~9번, OOM이면 8번과 11~14번 persistent buffers, wrong answer이면 11~19번 representation/selector를 연다. Cancel residue면 2, 3, 22~25번을 한 incarnation으로 join한다. 1번부터 25번을 매번 순독하지 않는다.
+이 25행을 현장에서 검색할 때는 증상에 따라 **출발 행(entry row)**이 즉시 갈린다. 프롬프트 불일치면 1번 요청과 앞단 정규화만 열고 7번 이후는 덮어 둔다. 대기열 꼬리 지연이면 4–9번, 메모리 부족(OOM)이면 8번과 11–14번 영구 버퍼, 오답이면 11–19번 표현·선택기를 연다. 취소 잔여물이면 2, 3, 22–25번을 하나의 실행 회차로 묶어 결합한다. 매번 1번부터 25번까지 정독하지 않는다.
 
-VLLM TTFT 예시는 5번 QUEUED event, 7번 scheduled timestamp/count와 13번 preprocess/model interval을 잇는다. Queue가 같고 13번만 늘면 14~19 effective path를 연다. Scheduled logical tokens가 같아도 graph bucket이 다르면 11~14 변환 producer가 first divergence다. Backend startup log를 16/17 executed evidence로 쓰지 않는다.
+구체적인 활용 예시로 vLLM `TTFT` 조사는 5번 `QUEUED` 이벤트, 7번 스케줄링 시각·토큰 수, 13번 전처리·모델 실행 구간을 잇는다. 대기열 구간이 같고 13번만 길어졌다면 14–19번 실제 선택 경로를 열고, 배정된 논리 토큰 수는 같은데 그래프 버킷이 달라졌다면 11–14번 패딩 변환 생산자를 첫 분기점으로 잡는다(서버 시작 로그에 찍힌 백엔드 이름을 16·17번 실제 실행 증거로 대용하지 않는다). vLLM `OOM` 조사는 8번 `allocate_slots` 실패 지점에서 요구 블록 수와 적중 수를 뽑고 11·12번 영구 배치, 14번 그래프 특수화 버퍼, 19번 양자화 작업 공간을 외부 메모리 소유자로 더한 뒤 25번 반납 누락을 확인한다. vLLM 오답 조사는 1번 최종 토큰 ID, 11·12번 어댑터·슬롯 매핑, 14번 그래프 열쇠, 15–19번 표현 세대를 이어 20–22번 샘플링 이전에 이미 첫 오차 텐서가 나타났는지 가르고, 그래프 재생에서만 틀리면 `11 → 14` 고정 버퍼 내용물 세대를, 우회 경로에서만 틀리면 19번 재배열 소비자를 최우선으로 점검한다.
 
-VLLM OOM 예시는 8번 `allocate_slots` failure에서 requested blocks와 cache hits를 얻고 11/12 persistent batch, 14 graph specialization과 19 quant workspace를 external owners로 추가한다. 25번 release가 request finish 뒤 blocks/connector를 모두 닫는지 본다. Allocator free bytes 하나로 graph/static/external allocations까지 합치지 않는다.
+재검색 열쇠 역시 사슬 단위로 보존한다. `EngineCoreRequest → SchedulerOutput → GPUModelRunner.update_requests(InputBatch) → 선택된 백엔드 forward → 커스텀 연산자 규격 → 샘플러 결과 → RequestOutputCollector`로 이어지는 자료형·소비자 순서는 파일이 다른 폴더로 이사해도 쉽게 끊어지지 않으므로, 함수 이름이 바뀌어도 다음 입력 타입을 참조하는 코드에서 새 담당 주체를 금세 복구할 수 있다.
 
-VLLM wrong answer 예시는 1번 final IDs, 11/12 adapter/request-slot mapping, 14 graph key와 15~19 effective layer/backend representation을 잇는다. 20~22 sampling 전에 first divergent tensor가 있으면 output path를 닫는다. Graph replay-only면 11→14 static content generation edge를, fallback-only면 19 converted weight consumer를 우선한다.
+## 77.10 참고 지도 2 — SGLang 25행 수직 실행 경로
 
-재검색 key도 chain별로 보존한다. `EngineCoreRequest`→`SchedulerOutput`→`_update_states`→selected backend `forward`→custom op schema→sampler result→`RequestOutputCollector`라는 types/consumer sequence는 파일 이동에 강하다. 함수 이름 하나가 사라져도 next input type references에서 새 owner를 찾을 수 있다.
+### 77.10.1 토크나이저 프로세스에서 한 걸음 배치까지
 
-## 77.10 Reference atlas — SGLang vertical path
+`GenerateReqInput → TokenizerManager → 스케줄러 전송 소켓 수신 → 요청 반입 → ScheduleBatch`로 이어진다. 프로세스 간 소켓 송수신(IPC)을 같은 프로세스 안의 직접 함수 호출처럼 그리지 않으며, 사전 채우기/디코딩/P-D 분리 역할과 연산 중첩(overlap) 워커가 켜져 있으면 별도 노선으로 다룬다.
 
-### 77.10.1 tokenizer process에서 batch
+### 77.10.2 기수 캐시·모델 실행기·단계별 백엔드
 
-`GenerateReqInput → TokenizerManager → scheduler transport receive → request admission → ScheduleBatch`다. IPC send/receive를 direct call로 그리지 않는다. Prefill/decode/P-D role과 overlap worker가 있으면 별 lane이다.
+`요청 및 기수 트리 일치 → 메모리 풀·캐시 할당 → ForwardBatch → ModelRunner → 사전 채우기/디코딩 그래프 실행기 → 실제 선택된 어텐션·MoE 백엔드`를 잇는다. 고정 버퍼 주소와 현재 내용물 생산자, 그래프 메타데이터 준비 완료 이벤트를 수명 주기 행에 반드시 함께 둔다.
 
-### 77.10.2 cache·runner·backend
+### 77.10.3 네이티브 연산자와 출력 회수
 
-Request/radix match→memory pool/cache allocation→ForwardBatch→ModelRunner→prefill/decode graph runner→effective attention/MoE backend를 잇는다. Static buffer address와 current content producer, graph metadata preparation event를 lifetime row에 둔다.
+실제 백엔드 메서드 아래에서 Triton 커널 런치, 커스텀 CUDA 확장 모듈, 실시간 생성된 JIT 모듈을 구분하고, 샘플러 출력 전달부터 토크나이저 관리자 응답, 중단·후퇴 뒷정리까지 다시 `rid`로 결합한다. 실험적 라우터와 안정 버전 서버 심벌을 임의로 한데 섞지 않는다.
 
-### 77.10.3 native op와 output
+SGLang의 25행은 프로세스 경계 자체를 수직 사슬의 정식 마디로 다룬다. 라우터, 토크나이저, 스케줄러를 마치 단일 파이썬 호출 스택인 것처럼 축약하지 않는다.
 
-Effective backend method에서 Triton launch, custom CUDA extension 또는 JIT generated module을 구분한다. Sampler/output handoff와 tokenizer manager response, abort/retract cleanup을 다시 `rid`로 join한다. Experimental router와 stable server를 자동 합치지 않는다.
-
-SGLang의 25행은 process 경계를 chain 일부로 취급한다. Router, tokenizer와 scheduler를 한 Python stack처럼 축약하지 않는다.
-
-| # | 고정 symbol·좌표 | 입력→mutation/output | 다음 consumer·관측/재검색 |
+| # | 고정 심벌 및 파일 좌표 | 입력 → 상태 변경 / 출력 | 다음 소비자 · 관측 및 재검색 열쇠 |
 |---:|---|---|---|
-| 1 | `generate_request` `http_server.py:894` | HTTP `GenerateReqInput`→tokenizer call | tokenizer manager; disconnect branch |
-| 2 | `GenerateReqInput` `io_struct.py:160` | protocol fields→validated transport object | tokenizer; `rid`/stream fields |
-| 3 | `TokenizerManager.generate_request` `tokenizer_manager.py:765` | text/IDs/params→tokenized request | scheduler socket; template/token IDs |
-| 4 | `ReqState` `tokenizer_manager.py:215` | request output state→stream ownership | response loop; finish/abort |
-| 5 | scheduler transport receive | serialized object→scheduler message | request receiver; IPC timestamp |
-| 6 | `Scheduler.handle_generate_request` `scheduler.py:2368` | tokenized request→`Req` admission | waiting/cache match; rid identity |
-| 7 | `Req` `schedule_batch.py:803` | prompt/output/cache fields→request lifetime | batch selection; state/lock refs |
-| 8 | radix cache match | token prefix→matched node/KV prefix | memory pool/allocation; lock/refcount |
-| 9 | token-to-KV pool | token rows→physical cache locations | ForwardBatch; free/retract ownership |
-| 10 | `ScheduleBatch` `schedule_batch.py:2002` | selected requests→iteration batch | TP worker; prefill/decode role |
-| 11 | scheduler batch builder | budget/cache state→new/extend/decode batch | `run_batch`; scheduled rows |
-| 12 | `Scheduler.run_batch` `scheduler.py:3626` | ScheduleBatch→worker execution | TP worker; overlap/async edge |
-| 13 | `TpModelWorker.forward_batch_generation` `tp_worker.py:574` | batch→ForwardBatch/model runner | model forward; rank-local metadata |
-| 14 | ForwardBatch construction | req/batch state→positions/cache_loc/meta | ModelRunner; padded/non-padded rows |
-| 15 | `ModelRunner` `model_runner.py:284` | ForwardBatch+model→forward path | graph/eager runner; model config |
-| 16 | `PrefillCudaGraphRunner` `prefill_cuda_graph_runner.py:245` | extend shape/static buffers→prefill graph | graph backend; capture bucket/event |
-| 17 | `DecodeCudaGraphRunner` `decode_cuda_graph_runner.py:200` | decode batch/buffers→decode graph | graph backend; padding/TP gather |
-| 18 | effective attention backend | QKV/cache/meta→prefill/decode op | Triton/custom CUDA/JIT; backend class |
-| 19 | effective MoE/quant wrapper | hidden/packed experts→kernel args | kernel package; scale/layout generation |
-| 20 | model implementation | tokens/positions/cache→hidden/logits | sampler; architecture branch |
-| 21 | sampler path | logits+sampling/grammar→tokens/logprobs | batch result; mask/order |
-| 22 | `Scheduler.process_batch_result` `scheduler.py:3922` | worker result→Req/batch state update | output streamer/requeue; result type |
-| 23 | `SchedulerBatchResultProcessor` `batch_result_processor.py:77` | phase result→finished/requeue mutations | scheduler/output; first-token timing |
-| 24 | `TokenizerManager.abort_request` `tokenizer_manager.py:1991` | rid/all flag→scheduler abort message | scheduler cleanup; IPC abort |
-| 25 | `Scheduler.abort_request` `scheduler.py:4442` | abort message→Req/cache/batch removal | memory release/output terminal |
+| 1 | `generate_request` `http_server.py:990` | HTTP 요청 `GenerateReqInput` → 토크나이저 관리자 호출 | 토크나이저 관리자; 클라이언트 연결 종료 분기 |
+| 2 | `GenerateReqInput` `io_struct.py:232` | 외부 프로토콜 필드 → 검증된 전달 객체 정규화 | 토크나이저; 요청 고유 `rid` 및 스트리밍 플래그 |
+| 3 | `TokenizerManager.generate_request` `tokenizer_manager.py:1327` | 원문 텍스트/ID/매개변수 → 토큰화된 요청 메시지 | 스케줄러 소켓 송신; 대화 템플릿 및 최종 토큰 ID 열 |
+| 4 | `ReqState` `tokenizer_manager.py:351` | 요청별 출력 대기 상태 → 앞단 스트림 소유권 등록 | 응답 수신 루프; 정상 완료 및 중단 플래그 |
+| 5 | 스케줄러 전송 소켓 수신부 | 직렬화된 바이트 → 스케줄러 프로세스 내부 메시지 복원 | 요청 수신 핸들러; 프로세스 간(IPC) 전달 지연 시각 |
+| 6 | `Scheduler.handle_generate_request` `scheduler.py:3827` | 토큰화된 요청 → 스케줄러 내부 `Req` 객체 반입 | 대기열 및 접두사 캐시 대조; `rid` 신원 결속 |
+| 7 | `Req` `req.py:315` | 프롬프트·출력·캐시 필드 → 요청 전체 수명 상태 보유 | 배치 선택기; 상태 전이 및 캐시 잠금 참조 |
+| 8 | 기수 캐시(radix cache) 접두사 대조 | 입력 토큰 앞부분 → 일치하는 트리 노드 및 기존 KV 접두사 | 메모리 풀 할당기; 노드 잠금(`lock`) 및 참조 횟수 |
+| 9 | `token-to-KV` 메모리 풀 | 논리 토큰 행 → 물리 KV 캐시 슬롯 주소 매핑 | `ForwardBatch`; 완료 반납 및 후퇴(retract) 소유권 |
+| 10 | `ScheduleBatch` `schedule_batch.py:516` | 이번 걸음에 뽑힌 요청들 → 한 걸음 실행 배치 조립 | TP 워커; 사전 채우기(`extend`) / 디코딩 역할 구분 |
+| 11 | 스케줄러 배치 조립기 | 토큰 예산 및 캐시 여유분 → 신규·확장·디코딩 배치 확정 | `run_batch`; 실제 배정된 논리 토큰 행 수 |
+| 12 | `Scheduler.run_batch` `scheduler.py:6199` | `ScheduleBatch` → 워커 모델 실행 투입 | TP 모델 워커; CPU-GPU 중첩(overlap) 비동기 경계 |
+| 13 | `TpModelWorker.forward_batch_generation` `tp_worker.py:683` | 스케줄 배치 → `ForwardBatch` 변환 및 실행기 호출 | 모델 `forward`; 랭크별 지역 메타데이터 |
+| 14 | `ForwardBatch` 구체 조립 | 요청·배치 상태 → 위치 번호·`cache_loc`·어텐션 메타 생성 | `ModelRunner`; 패딩 행 수 대 실제 유효 행 수 |
+| 15 | `ModelRunner` `model_runner.py:382` | `ForwardBatch` + 모델 → 그래프 또는 즉시 실행 경로 분기 | 단계별 그래프 실행기; 모델 설정 및 선택 백엔드 |
+| 16 | `PrefillCudaGraphRunner` `prefill_cuda_graph_runner.py:397` | 사전 채우기 모양 + 고정 버퍼 → 사전 채우기 그래프 재생 | 그래프 백엔드; 갈무리 버킷 크기 및 동기화 이벤트 |
+| 17 | `DecodeCudaGraphRunner` `decode_cuda_graph_runner.py:259` | 디코딩 배치 + 고정 버퍼 → 디코딩 그래프 재생 | 그래프 백엔드; 패딩 정책 및 TP 수집 연산 |
+| 18 | 실제 선택된 어텐션 백엔드 | `QKV`·캐시·메타데이터 → 단계별 어텐션 커널 실행 | Triton / 커스텀 CUDA / JIT 모듈; 구체 백엔드 클래스 |
+| 19 | 실제 선택된 `MoE` / 양자화 래퍼 | 은닉 상태 + 압축 전문가 가중치 → 커널 인자 전달 및 호출 | `sglang-kernel` 등 동반 꾸러미; 배율·배치 세대 |
+| 20 | 모델 아키텍처 신경망 구현 | 토큰·위치·캐시 → 층별 은닉 상태 및 최종 로짓 계산 | 샘플러; 모델 아키텍처별 고유 분기 |
+| 21 | 샘플러 및 제약 처리 경로 | 로짓 + 샘플링·문법 마스크 → 채택 토큰 및 로그 확률 | 배치 결과 처리기; 마스킹 적용 순서 |
+| 22 | `Scheduler.process_batch_result` `scheduler.py:6663` | 워커 실행 결과 → `Req` 및 배치 상태 갱신 | 출력 송신기 또는 다음 걸음 재대기; 결과 타입 구분 |
+| 23 | `SchedulerBatchResultProcessor` `batch_result_processor.py:191` | 단계별 실행 결과 → 완료 판정 또는 계속 실행 상태 변경 | 스케줄러 / 토크나이저 응답; 첫 토큰 확정 시각 |
+| 24 | `TokenizerManager.abort_request` `tokenizer_manager.py:3627` | 취소 대상 `rid` → 스케줄러로 중단 IPC 메시지 송신 | 스케줄러 정리 핸들러; 비동기 중단 신호 전달 |
+| 25 | `Scheduler.abort_request` `scheduler.py:7462` | 수신된 중단 메시지 → `Req`·캐시·배치에서 제거 | 메모리 풀 반납 완료 및 뒤늦은 결과 폐기 종착점 |
 
-18번과 19번은 package 이름이 아니라 constructed instance와 method로 채운다. `flashinfer` log 문자열만 있으면 requested/constructed grade이고 forward reference가 있어야 executed candidate다. P/D mode에서는 8~18 사이에 bootstrap, transfer, D-side import와 commit lane을 추가한다. Stable server에서 사용하지 않는 experimental router symbol은 row에 넣지 않는다.
+18번과 19번 칸은 패키지 이름이 아니라 메모리에 조립된 인스턴스와 메서드로 채운다. 로그에 찍힌 `"flashinfer"` 문자열만으로는 '요청됨/생성됨' 등급일 뿐이며 실제 `forward` 호출 참조가 확인되어야 실행 후보다.
 
-Lifetime edge는 tokenizer send→scheduler receive, radix lock→KV free, ForwardBatch content producer→static graph buffer consume, overlap worker result→scheduler result processing과 abort→late completion이다. SGLang wrong-answer trace는 14번 metadata, 16/17 graph buffer와 18번 backend representation을 함께 열고, TTFT trace는 3→6 IPC와 10→23 prefill interval을 나눈다.
+SGLang의 핵심 수명 주기 경계는 ① `토크나이저 송신 → 스케줄러 수신`, ② `기수 트리 잠금 → KV 슬롯 해제`, ③ `ForwardBatch 내용물 생산자 → 고정 그래프 버퍼 소비`, ④ `중첩 워커 실행 결과 → 스케줄러 결과 반영`, ⑤ `중단 요청 → 뒤늦은 완료 도착` 다섯 곳이다. 따라서 오답 추적은 14번 메타데이터, 16·17번 그래프 버퍼, 18번 백엔드 표현을 함께 열고, `TTFT` 추적은 `3 → 6` 프로세스 간 통신 구간과 `10 → 23` 사전 채우기 실행 구간을 분리해 잰다.
 
-SGLang 검색은 `rid` 하나가 process 경계에서 같은 의미인지 먼저 확인한다. 3번 tokenizer send와 5/6 scheduler receive/admission 사이 latency를 분리하지 않으면 queue tail을 tokenizer/IPC wait와 합친다. Abort도 24번 frontend message와 25번 scheduler cleanup을 별 events로 둔다. Transport queue에 남은 message가 late admission을 만들 수 있는지 확인한다.
+SGLang 조사를 시작할 때는 무엇보다 먼저 `rid` 하나가 프로세스 경계 양쪽에서 똑같은 실행 대상을 가리키는지 확인한다. 3번 송신과 5·6번 수신·반입 사이의 소켓 지연을 떼어 내지 않으면 IPC 지연을 스케줄러 대기열 꼬리와 한데 섞게 되고, 중단 처리 역시 24번 앞단 송신과 25번 스케줄러 청소를 별도 사건으로 기록해 소켓 큐에 밀려 있던 요청 메시지가 취소 직후 뒤늦게 반입되지 않는지 살펴야 한다.
 
-Prefix/cache 문제는 7~10번을 확장한다. Radix match가 token prefix length를 반환한 순간과 token-to-KV pool의 physical locations가 layer별 ready인 순간을 구분한다. Refcount/lock, P/D retrieve pin과 retract cleanup이 있으면 request state가 waiting/finished인 것만으로 memory free를 판단하지 않는다. Prefix hit 후 wrong answer면 matched token IDs, physical cache generation과 attention metadata를 같은 ledger에 둔다.
+접두사·캐시 문제는 7–10번 행을 넓혀 본다. 기수 트리가 일치하는 접두사 길이를 돌려준 순간과 `token-to-KV` 풀의 물리 슬롯들이 모든 층에서 읽을 준비를 마친 순간을 가르고, 참조 잠금·P/D 원격 인출 고정·후퇴 청소가 얽혀 있을 때는 요청 상태가 대기나 완료로 바뀌었다는 사실만으로 메모리 해제를 단정하지 않는다. 쿠다 그래프 문제는 첫 토큰이면 16번 사전 채우기 실행기를, 토큰 간 지연이면 17번 디코딩 실행기를 먼저 잡으며 추상 부모 메서드를 실행 행으로 적지 않는다. 또한 P/D 분리 모드에서는 기본 25행의 8–18번 사이에 `초기 협상 기술자 → P 측 KV 공개·전송 → D 측 반입 검증 → 첫 어텐션 소비 확정` 네 좌표를 끼워 넣어 추적하고, 만약 14번 메타데이터와 16번 버킷까지 확인했는데 18번 선택 인스턴스만 관측되지 않았다면 등록부 전체를 뒤지는 대신 `ModelRunner` 생성부와 백엔드 `forward` 참조로만 다음 검색을 좁혀 닫는다.
 
-Graph 문제는 phase를 먼저 고정한다. First token이면 16번 prefill runner와 extend metadata, ITL이면 17번 decode runner와 per-step batch가 우선이다. Base runner의 abstract capture method를 execution row로 쓰지 않는다. Concrete runner의 buffer population, pluggable backend replay와 effective attention backend forward를 이어야 한다.
+## 77.11 참고 지도 3 — `llama.cpp` 25행 수직 실행 경로
 
-SGLang P/D path는 canonical 25행에 네 좌표를 삽입한다. Scheduler-side bootstrap/descriptor, P-side KV publish/transfer, D-side import/validation, first consume/commit이다. Transfer complete가 18번 attention consume readiness를 뜻하지 않는다. Old/new role 또는 retry incarnation을 descriptor generation으로 구분한다.
+### 77.11.1 서버 작업·슬롯에서 연산 그래프까지
 
-Search terminal은 `selected backend=unknown`에서도 가능하다. 14번 ForwardBatch가 exact metadata를 만들고 16번 runner bucket까지 확인했지만 18번 chosen instance가 관측되지 않았다면 next search를 model runner construction과 backend forward references로 제한한다. Registry 전체를 읽지 않는다.
+`HTTP 서버 작업/슬롯 → llama_batch / llama_ubatch → 모델 그래프 조립기 → ggml_cgraph`로 이어진다. 시퀀스 신원과 토큰·출력 인덱스가 어디서 바뀌는지 연결 행을 두며, 그래프 노드 하나가 곧 물리 CUDA 커널 하나가 아님을 명심한다.
 
-## 77.11 Reference atlas — llama.cpp vertical path
+### 77.11.2 백엔드 분할에서 비동기 런치까지
 
-### 77.11.1 task·slot에서 graph
+`연산 그래프 → 백엔드 배정·분할·복사 노드 → 백엔드 연산 콜백 → CUDA 연산자 분기 → 선택적 쿠다 그래프 갱신/재생성 → 스트림 투입` 순서다. `graph_compute_async` 반환은 연산 완료가 아니므로 출력 로짓을 읽는 소비자의 동기화 지점을 반드시 함께 찾는다.
 
-Server task/slot→llama batch/ubatch→model graph builder→ggml cgraph다. Sequence identity와 token/output indices가 어디서 변환되는지 join row를 둔다. Graph node는 physical CUDA kernel 하나가 아니다.
+### 77.11.3 샘플링 체인과 시퀀스 뒷정리
 
-### 77.11.2 backend split에서 launch
+`그래프 출력 인덱스 → 호스트 로짓 → 샘플러 체인 → 토큰 수락 → 서버 응답`을 잇고, 시퀀스 셀 재사용과 문맥 메모리 시프트·초기화, 아직 끝나지 않은 백엔드 비동기 작업의 수명을 뒷정리 행에 적는다.
 
-Graph→backend assignment/splits/copy nodes→backend compute callback→CUDA op dispatch→optional graph update/reinstantiate→launch다. `graph_compute_async` 반환은 completion이 아니다. Selected backend와 output consumer의 synchronization을 찾는다.
-
-### 77.11.3 sampling과 sequence cleanup
-
-Graph output indices→logits→sampler chain→token acceptance→server response를 잇는다. Sequence cell reuse, context memory shift/reset과 outstanding backend work의 lifetime을 cleanup row에 둔다.
-
-llama.cpp atlas는 server lifecycle과 ggml backend lifecycle을 분리한 25행으로 읽는다.
-
-| # | 고정 symbol·좌표 | 입력→mutation/output | 다음 consumer·관측/재검색 |
+| # | 고정 심벌 및 파일 좌표 | 입력 → 상태 변경 / 출력 | 다음 소비자 · 관측 및 재검색 열쇠 |
 |---:|---|---|---|
-| 1 | server completion handler | HTTP request→task object | task queue; request/task ID |
-| 2 | server task queue | task→slot assignment candidate | slot update; queue age |
-| 3 | server slot state | prompt/params→sequence lifecycle | llama decode; cancel/release |
-| 4 | `llama_batch` construction | slot tokens/seq IDs→batch arrays | context decode; units/indices |
-| 5 | ubatch split/allocation | batch→`llama_ubatch` ranges | graph params; microbatch boundaries |
-| 6 | context memory prepare | sequence positions→memory cells/state | graph input; generation/shift |
-| 7 | `llama_context::graph_params` `llama-context.cpp:2451` | ubatch/memory/LoRA→graph contract | model builder; graph type |
-| 8 | `model.build_graph` `llama-context.cpp:2431` | graph params→`ggml_cgraph` | backend reserve/split; node count |
-| 9 | architecture graph builder | model tensors+ubatch→layer nodes | ggml ops; architecture branch |
-| 10 | embedding/input nodes | token IDs→hidden tensor nodes | decoder layers; tensor type |
-| 11 | attention/MLP nodes | hidden/cache→layer outputs | later nodes; op/layout |
-| 12 | output indices node | selected batch rows→logits tensor | backend compute/sampler |
-| 13 | `ggml_backend_sched_reserve` | graph→buffer allocation plan | split/compute; allocation status |
-| 14 | `ggml_backend_sched_split_graph` `ggml-backend.cpp:1055` | graph+backend assignment→splits/copies | backend compute; split count |
-| 15 | `ggml_backend_sched_graph_compute_async` `ggml-backend.cpp:1961` | split graph→backend callbacks | device enqueue; async status |
-| 16 | `llama_context::graph_compute` `llama-context.cpp:2475` | graph/thread settings→async compute | caller; enqueue error only |
-| 17 | CUDA backend graph callback `ggml-cuda.cu:4243` | CUDA-assigned split→op/graph execution | CUDA stream; backend status |
-| 18 | CUDA op dispatch | ggml op/tensor/device→launcher choice | MMQ/cuBLAS/FA/custom kernel |
-| 19 | quant MMQ dispatch `mmq.cuh:1594` | quant blocks+shape→MMQ specialization | CUDA launch; type/SM predicate |
-| 20 | `cudaGraphExecUpdate` `ggml-cuda.cu:2628` | new graph+old executable→update result | reuse/reinstantiate; cold reason |
-| 21 | graph instantiate fallback | failed update/new graph→new executable | graph launch; ownership |
-| 22 | `cudaGraphLaunch` `ggml-cuda.cu:4218` | executable+stream→device enqueue | dependent consumer; completion gap |
-| 23 | logits read/sync boundary | output tensor→host-visible logits | sampler chain; sync owner |
-| 24 | sampler chain | logits+sampler state→accepted token | slot/output; RNG/grammar |
-| 25 | slot/context cleanup | finish/cancel→sequence/memory release | cell reuse; outstanding work fence |
+| 1 | HTTP 서버 완료 요청 핸들러 | 외부 HTTP 요청 → 내부 작업(task) 객체 생성 | 서버 작업 대기열; 외부 요청↔내부 작업 ID 연결 |
+| 2 | 서버 작업 대기열(task queue) | 대기 작업 → 빈 슬롯 배정 후보 선택 | 슬롯 상태 갱신기; 대기열 체류 시간 |
+| 3 | 서버 슬롯 상태(slot state) | 프롬프트 및 매개변수 → 슬롯 내 시퀀스 수명 시작 | `llama_decode` 호출부; 취소 및 슬롯 반납 주체 |
+| 4 | `llama_batch` 조립 | 슬롯 토큰 열 및 시퀀스 ID → 배치 배열 구성 | 문맥 디코드 입구; 토큰 수량 및 출력 요청 인덱스 |
+| 5 | `ubatch` 분할 및 할당 | 전체 배치 → 실행 단위 `llama_ubatch` 구간 분할 | 그래프 매개변수; 마이크로배치 경계 크기 |
+| 6 | 문맥 메모리(context memory) 준비 | 시퀀스 논리 위치 → 물리 메모리 셀 매핑 및 상태 갱신 | 그래프 입력 노드; 셀 세대 및 문맥 시프트(shift) |
+| 7 | `llama_context::graph_params` `llama-context.cpp:2451` | `ubatch`·메모리·LoRA → 그래프 조립 계약 묶음 | 모델 그래프 조립기; 그래프 종류 지정 |
+| 8 | `model.build_graph` `llama-context.cpp:2431` | 그래프 매개변수 → 연산 그래프 `ggml_cgraph` 생성 | 백엔드 버퍼 예약 및 분할; 생성된 총 노드 수 |
+| 9 | 아키텍처별 그래프 조립기 | 모델 가중치 텐서 + `ubatch` → 층별 연산 노드 연결 | `ggml` 연산자들; 아키텍처 고유 분기 |
+| 10 | 임베딩 및 입력 노드 | 정수 토큰 ID → 은닉 상태 텐서 노드 | 디코더 층 노드; 텐서 자료형(`ggml_type`) |
+| 11 | 어텐션 및 `MLP` 연산 노드 | 은닉 상태 + 캐시 셀 → 층별 출력 노드 | 후속 층 노드; 연산자 종류 및 메모리 배치 |
+| 12 | 출력 인덱스 선택 노드 | 출력이 필요한 배치 행만 추출 → 최종 로짓 텐서 노드 | 백엔드 연산 및 샘플러; 유효 출력 행 매핑 |
+| 13 | `ggml_backend_sched_reserve` | 연산 그래프 → 백엔드별 임시 버퍼 할당 계획 확정 | 그래프 분할 및 실행; 메모리 예약 성공 여부 |
+| 14 | `ggml_backend_sched_split_graph` `ggml-backend.cpp:1055` | 그래프 + 장치 배정 → 장치별 부분 그래프 분할 및 복사 삽입 | 백엔드 연산 루프; 쪼개진 분할(split) 개수 |
+| 15 | `ggml_backend_sched_graph_compute_async` `ggml-backend.cpp:1961` | 분할된 부분 그래프들 → 각 백엔드 실행 콜백 호출 | 장치 스트림 투입; 비동기 실행 상태 코드 |
+| 16 | `llama_context::graph_compute` `llama-context.cpp:2475` | 그래프 및 스레드 설정 → 비동기 그래프 연산 구동 | 상위 호출자; 투입 시점 오류만 반환(완료 아님) |
+| 17 | CUDA 백엔드 그래프 콜백 `ggml-cuda.cu:4243` | CUDA에 배정된 부분 그래프 → 개별 연산 또는 쿠다 그래프 실행 | CUDA 스트림; 백엔드 실행 경로 상태 |
+| 18 | CUDA 연산자 분기(op dispatch) | `ggml` 연산 코드·텐서·장치 조건 → 구체 커널 런처 선택 | `MMQ` / `cuBLAS` / `FA` / 전용 커널 갈래 |
+| 19 | 양자화 행렬 곱셈 `MMQ` 분기 `mmq.cuh:1594` | 양자화 블록 구조 + 행렬 모양 → 전용 `MMQ` 커널 특수화 선택 | CUDA 커널 실행; 블록 타입 및 목표 `SM` 조건식 |
+| 20 | `cudaGraphExecUpdate` `ggml-cuda.cu:2628` | 새 그래프 + 기존 실행본 → 제자리 갱신 가능 여부 판정 | 그래프 재사용 또는 재생성; 갱신 실패 사유 코드 |
+| 21 | 쿠다 그래프 재생성 우회 경로 | 갱신 실패 또는 첫 모양 등장 → 새 쿠다 그래프 인스턴스화 | `cudaGraphLaunch`; 그래프 실행본 소유권 |
+| 22 | `cudaGraphLaunch` `ggml-cuda.cu:4218` | 그래프 실행본 + 스트림 → GPU 스트림에 일괄 투입 | 후속 소비자; 호스트 반환과 실제 완료 사이의 간극 |
+| 23 | 로짓 읽기 및 동기화 경계 | 장치 출력 텐서 → 호스트 메모리의 읽을 수 있는 로짓 복사 | 샘플러 체인; 스트림 동기화 완료 담당 주체 |
+| 24 | 샘플러 체인(sampler chain) | 호스트 로짓 + 샘플러 상태 → 최종 채택 토큰 결정 | 서버 슬롯 응답; 난수 상태 및 문법 제약 갱신 |
+| 25 | 슬롯 및 문맥 뒷정리 | 요청 완료 또는 취소 → 시퀀스 및 문맥 메모리 셀 해제 | 셀 재사용 허용; 미완료 백엔드 연산 차단막 |
 
-13~16행에서 `scheduler`라는 단어는 request admission이 아니라 backend buffer/split execution owner다. 8번 graph node와 18번 CUDA launcher는 many-to-many다. Split/copy insertion과 backend fusion 때문에 node count를 kernel count로 쓰지 않는다. 20번 update success도 22번 launch나 completion 증거가 아니다.
+13–16번 행에서 `scheduler`라는 단어는 손님 요청 반입 대기열이 아니라 백엔드 버퍼 예약과 부분 그래프 분할 실행을 맡는 장치 관리자다. 8번 그래프 노드와 18번 CUDA 커널 런처는 다대다 관계이므로 분할·복사 삽입과 백엔드 융합 때문에 노드 개수를 커널 실행 횟수로 쓰지 않으며, 20번 그래프 갱신 성공 역시 22번 스트림 투입이나 연산 완료 증거가 아니다.
 
-Async edge는 task queue→slot, batch→ubatch lifetime, async graph compute→backend stream, graph launch→logits read, finish→sequence cell reuse다. Cold TTFT는 13 allocation, 20 update/reinstantiate와 22 completion을 나누고, silent wrong answer는 6 memory generation, 9 graph construction과 18 op tensor ABI를 연다.
+핵심 비동기 경계는 `작업 큐 → 슬롯`, `전체 배치 → ubatch 수명`, `비동기 그래프 연산 → 백엔드 스트림`, `그래프 런치 → 호스트 로짓 읽기`, `요청 종료 → 시퀀스 셀 재사용`이다. HTTP 서버 증상을 조사할 때는 반드시 1–6번 및 23–25번 서버 층위를 코어 연산 경로와 결합해야 한다. 슬롯 대기열이 길다면 그래프나 커널을 열기 전에 `1 → 3`을 먼저 보고, 슬롯은 즉시 잡혔는데 사전 채우기가 느리다면 `ubatch` 분할, 그래프 조립·예약, 백엔드 연산을 차례로 연다(서버 전체 구간 타이밍 하나를 곧장 CUDA 커널 소요 시간이라 적지 않는다).
 
-Llama.cpp의 HTTP symptom은 1~6과 23~25를 core compute path에 join해야 한다. Slot queue가 길면 graph/kernel을 열기 전에 1→3을 본다. Slot은 즉시 할당됐지만 prefill이 느리면 ubatch split, graph build/reserve와 backend compute를 연다. Server timing 한 구간을 ggml CUDA kernel duration이라고 쓰지 않는다.
+특정 연산 노드를 찾은 뒤에는 14번 분할 결과에서 그 노드가 실제로 CPU로 갔는지 CUDA 부분 그래프로 갔는지, 17·18번 분기가 어떤 텐서 타입과 모양을 읽는지 이어 확인한다. 첫 실행 그래프 지연은 20번 갱신 결과, 21번 재생성, 22번 스트림 투입, 23번 로짓 읽기 동기화를 별도 카운터와 타임스탬프로 쪼개어 보며, 양자화 오답은 막연한 `'Q4'` 이름 대신 `GGUF` 블록 원소 수·구조체 바이트·배율/최솟값 필드와 18·19번 `MMQ` 또는 `cuBLAS` 역양자화 경로의 맞물림을 대조한다. 요청 취소 후 셀 재사용 역시 15·16번 비동기 백엔드 연산이 완전히 끝나기 전에 6번 문맥 셀을 새 시퀀스에 내어주면 조용한 덮어쓰기가 일어날 수 있으므로 프로세스 내부 슬롯 플래그만으로 GPU 완료를 단정하지 않는다.
 
-Graph node를 찾은 다음에는 assigned backend를 확인한다. CPU or CUDA selection, copy nodes와 split boundaries를 거치므로 node op 이름만으로 CUDA launch를 확정하지 않는다. 14번 split output에서 해당 node가 어느 backend graph로 갔는지, 17/18 callback/dispatch가 어떤 tensor type과 shape를 읽는지 잇는다.
+## 77.12 참고 지도 4 — `Transformers` 25행 수직 실행 경로
 
-Cold graph 사건은 20번 update result, 21번 reinstantiate와 22번 enqueue를 별 counters/timestamps로 설계한다. Update failure가 늘어도 reinstantiate 후 steady execution이 빠를 수 있다. Launch return은 completion이 아니므로 23번 logits read가 sync하는지, backend synchronize가 별 위치에 있는지 찾는다.
+### 77.12.1 생성 반복 루프(`generate`)
 
-Quant wrong answer는 GGUF tensor type trait와 18/19 MMQ consumer를 잇는다. Logical Q4 이름 대신 block elements, struct bytes, scale/min fields와 matrix coordinate를 기록한다. cuBLAS fallback이 quant blocks를 직접 읽는지 dequant intermediate를 만드는지 별 representation path다.
+`GenerationMixin.generate → 생성 모드 결정 → prepare_inputs_for_generation → 모델 forward → 캐시 및 model_kwargs 갱신` 사슬이다. 코어 기본 경로에는 서빙 엔진식 대기·실행 큐가 없으며, 연속 배칭 관리자가 있다면 별도 구현 가지로 다룬다.
 
-Cancel/reuse는 3번 slot, 6번 sequence memory, 15/16 async compute와 25번 cleanup을 잇는다. Backend work가 끝나기 전에 context cell을 new sequence에 주면 stale write 가능성이 있다. Process-local slot state만으로 device completion을 증명하지 않는다.
+### 77.12.2 구체 모델·어텐션 인터페이스·하위 프레임워크 경계
 
-## 77.12 Reference atlas — Transformers vertical path
+`Auto 클래스 및 설정 해석 → 구체 모델·디코더 층 → 어텐션 설정 조정 → 모델별 어텐션 호출 함수 → PyTorch / 외부 커스텀 연산자`를 잇는다. 복합 멀티모달 모델은 하위 설정마다 서로 다른 어텐션 구현체가 지정될 수 있으며, `Transformers` 파이썬 래퍼를 CUDA 커널이라고 부르지 않는다.
 
-### 77.12.1 generate loop
+### 77.12.3 로짓 처리기와 스트리머
 
-`GenerationMixin.generate → generation mode → prepare_inputs_for_generation → model forward → cache/model_kwargs update`다. Core classic path에는 serving waiting/running queue가 없다. Continuous manager가 있으면 별 implementation branch다.
+[`GenerationMixin._sample`](https://github.com/huggingface/transformers/blob/550d7b3834670483a4df436541272c055dc364bf/src/transformers/generation/utils.py#L2783-L2915)은 매 단계 입력 준비, 모델 호출, 로짓 점수 변형, 토큰 추출, 시퀀스 갱신의 중심 기준점이다. 스트리머 콜백 호출 시각을 GPU 연산 완료 타임스탬프로 쓰지 않는다.
 
-### 77.12.2 model·attention·framework
+`Transformers` 25행 지도는 기본 생성 코어에 존재하지 않는 서비스 대기열을 정직한 빈칸으로 유지한다. 조사할 모델 아키텍처 하나를 고정하면 11–17번 행의 구체 심벌을 해당 모델 파일(`modeling_llama.py`, `modeling_gemma2.py` 등)로 치환해 읽는다.
 
-Auto/config resolution→concrete model/layer→attention config adjustment→model-specific attention callable→PyTorch/custom op를 잇는다. Composite model은 subconfig별 implementation이 다를 수 있다. Transformers wrapper를 CUDA kernel이라고 부르지 않는다.
-
-### 77.12.3 logits processor와 streamer
-
-[`GenerationMixin._sample`](https://github.com/huggingface/transformers/blob/550d7b3834670483a4df436541272c055dc364bf/src/transformers/generation/utils.py#L2783-L2915)은 per-step input preparation, model call, logits processing, selected token과 sequence update의 anchor다. Streamer callback을 GPU completion timestamp로 쓰지 않는다.
-
-Transformers 25행은 classic generation core에 없는 service queue를 빈칸으로 유지한다. Model architecture를 하나 고정하면 11~17행의 concrete symbols를 해당 model 파일로 치환한다.
-
-| # | 고정 symbol·좌표 | 입력→mutation/output | 다음 consumer·관측/재검색 |
+| # | 고정 심벌 및 파일 좌표 | 입력 → 상태 변경 / 출력 | 다음 소비자 · 관측 및 재검색 열쇠 |
 |---:|---|---|---|
-| 1 | `GenerationMixin.generate` `generation/utils.py:2261` | inputs/config/kwargs→generation mode | selected decoding method; config snapshot |
-| 2 | generation config validation | raw kwargs→effective config | loop; default/override provenance |
-| 3 | model kwargs preparation | mask/cache/use-cache→loop state | input preparation; key inventory |
-| 4 | cache initialization | config/batch/device→cache object | model inputs; cache class/generation |
-| 5 | `_sample` `generation/utils.py:2783` | sequences+state→per-step loop | input prepare/model; unfinished mask |
-| 6 | `prepare_inputs_for_generation` `generation/utils.py:519` | IDs/cache position/mask→model inputs | model forward; current slice |
-| 7 | input slicing | processed length→unprocessed token rows | position/mask update; logical units |
-| 8 | cache-position update | prior cache+step→current positions | model forward/cache writer |
-| 9 | `PreTrainedModel.__call__` boundary | prepared tensors→model forward | concrete model; hooks/compile |
-| 10 | Auto/config resolution | architecture config→model class | concrete forward; revision trust |
-| 11 | model embedding | input IDs→hidden states | decoder layers; embedding dtype |
-| 12 | decoder layer forward | hidden/mask/cache→attention+MLP | next layer; residual/layer index |
-| 13 | attention projections | hidden→Q/K/V representation | cache update/attention callable |
-| 14 | cache object update | K/V+positions→stored state | attention read/next step; lifetime |
-| 15 | `_check_and_adjust_attn_implementation` `modeling_utils.py:1799` | requested/model availability→effective name | model attention; fallback warning |
-| 16 | `AttentionInterface.get_interface` `modeling_utils.py:5115` | effective name+default→callable | eager/SDPA/Flash/Flex adapter |
-| 17 | model-specific attention forward | QKV/mask/cache→framework/custom op | PyTorch/extension; layout transpose |
-| 18 | PyTorch SDPA/custom op boundary | tensors/flags→framework dispatch | native CUDA outside this pin |
-| 19 | MLP/MoE forward | hidden/weights→layer contribution | residual; quant integration |
-| 20 | final norm/LM head | hidden→vocab logits | generation loop; vocab ownership |
-| 21 | logits processor list | logits+history→mutated scores | warper/sample; constraint order |
-| 22 | temperature/top-k/top-p path | scores+params→distribution/candidates | multinomial/argmax; materialization |
-| 23 | selected token update | token+unfinished mask→input IDs/state | cache kwargs/next iteration |
-| 24 | streamer callback | selected tokens→external visible event | consumer thread; delivery timing |
-| 25 | generation output/finalize | sequences/scores/cache→return object | caller cleanup; cache ownership |
+| 1 | `GenerationMixin.generate` `generation/utils.py:2261` | 입력 텐서·설정·추가 인자 → 디코딩 실행 모드 결정 | 선택된 생성 루프 메서드; 확정된 설정 스냅샷 |
+| 2 | 생성 설정(`GenerationConfig`) 검증 | 원본 인자들 → 정규화된 유효 생성 설정 | 디코딩 루프; 기본값 및 호출자 덮어쓰기 출처 |
+| 3 | `model_kwargs` 초기 준비 | 마스크·캐시·`use_cache` 플래그 → 루프 상태 사전 구성 | 단계별 입력 준비기; 상태 사전 키 목록 |
+| 4 | 캐시 객체 초기화 | 모델 설정·배치·장치 → 구체 `Cache` 인스턴스 생성 | 모델 입력 사전; 선택된 캐시 클래스와 세대 |
+| 5 | `_sample` `generation/utils.py:2783` | 시퀀스 텐서 + 루프 상태 → 토큰 단위 반복 생성 루프 | 입력 준비기 및 모델 호출; 미완료 시퀀스 마스크 |
+| 6 | `prepare_inputs_for_generation` `generation/utils.py:519` | 전체 ID·캐시 위치·마스크 → 이번 단계 모델 입력 사전 | 모델 `forward`; 이번에 넣을 미처리 토큰 조각 |
+| 7 | 미처리 입력 잘라내기(slicing) | 이미 처리된 캐시 길이 → 새 토큰 행만 추출 | 위치 번호 및 마스크 갱신; 논리 토큰 단위 |
+| 8 | `cache_position` 갱신 | 직전 캐시 상태 + 현재 걸음 → 이번 토큰들의 절대 위치 | 모델 `forward` 및 캐시 기록기 |
+| 9 | `PreTrainedModel.__call__` 경계 | 준비된 텐서 사전 → 구체 모델 `forward` 진입 | 구체 아키텍처 모델; 등록된 훅(`hook`) 및 `torch.compile` |
+| 10 | `AutoModel` / 설정 매핑 해석 | 아키텍처 설정 문자열 → 구체 파이썬 모델 클래스 결정 | 구체 모델 생성자; 원격 코드 리비전 신뢰 경계 |
+| 11 | 모델 토큰 임베딩 층 | 정수 입력 ID → 초기 은닉 상태 텐서 | 첫 디코더 층; 임베딩 가중치 자료형 |
+| 12 | 디코더 신경망 층 `forward` | 은닉 상태·마스크·캐시 → 어텐션 + `MLP` 통과 출력 | 다음 디코더 층; 잔차 연결(residual) 및 층 번호 |
+| 13 | 어텐션 `Q/K/V` 투영 | 층 은닉 상태 → 질의·키·값 텐서 변환 | 캐시 갱신기 및 어텐션 호출 함수 |
+| 14 | `Cache` 객체 상태 갱신 | 새 `K/V` 텐서 + 위치 번호 → 누적된 캐시 저장소 반영 | 현재 어텐션 읽기 및 다음 걸음; 정적/동적 수명 |
+| 15 | `_check_and_adjust_attn_implementation` `modeling_utils.py:1799` | 요청 이름 + 설치·지원 여부 → 최종 유효 어텐션 이름 확정 | 모델 어텐션 층; 우회 전환 경고 메시지 |
+| 16 | `AttentionInterface.get_interface` `modeling_utils.py:5115` | 유효 어텐션 이름 → 실제 파이썬 호출 함수 조회 | `eager` / `sdpa` / `flash_attention_2` / `flex` 어댑터 |
+| 17 | 모델별 어텐션 어댑터 `forward` | `QKV`·마스크·캐시 → 차원 전치·언패딩 후 프레임워크 위임 | PyTorch 또는 외부 확장 연산자; 텐서 축 배치 변환 |
+| 18 | PyTorch `SDPA` / 외부 확장 경계 | 변환된 텐서와 플래그 → 하위 C++/CUDA 디스패처 진입 | 이 저장소 바깥의 네이티브 CUDA 커널 소유 주체 |
+| 19 | `MLP` / 전문가 혼합(`MoE`) 층 | 은닉 상태 + 가중치 → 비선형 변환 출력 | 잔차 덧셈; 외부 양자화 모듈 교체 연동 지점 |
+| 20 | 최종 정규화 및 어휘 투영(`LM head`) | 마지막 층 은닉 상태 → 어휘 크기 로짓 텐서 | `_sample` 루프; 출력 로짓 자료형 및 어휘 차원 |
+| 21 | `LogitsProcessorList` 연쇄 적용 | 원본 로짓 + 생성 이력 → 제약·페널티가 반영된 점수 | 온도·샘플링 단계; 처리기 적용 순서 |
+| 22 | 온도·`top-k`·`top-p` 확률 경로 | 변형된 점수 + 매개변수 → 후보 분포 또는 최댓값 선택 | `multinomial` / `argmax`; 전체 확률 텐서 생성 여부 |
+| 23 | 채택 토큰 반영 및 상태 전진 | 뽑힌 토큰 + 미완료 마스크 → 누적 `input_ids` 및 종료 판정 | 다음 반복 걸음 인자 갱신 |
+| 24 | 스트리머(`streamer`) 콜백 전달 | 새로 뽑힌 토큰 → 외부 소비자 큐·화면 이벤트 밀어 넣기 | 호출자 소비 스레드; 전달 지연 시간 |
+| 25 | 최종 생성 결과 조립 및 반환 | 완성된 시퀀스·점수·캐시 → 반환 객체 확정 | 호출자 뒷정리; 반환된 캐시 객체의 후속 소유권 |
 
-15번 config adjustment와 16번 callable lookup은 native launch가 아니다. 17번 adapter가 transpose/unpad/dtype restore를 수행할 수 있고 18번에서 ownership이 PyTorch 또는 optional extension으로 넘어간다. Exact CUDA kernel을 요구하면 PyTorch/extension revision을 별 deployed identity로 고정해야 한다.
+15번 설정 조정과 16번 호출 함수 조회는 네이티브 커널 실행이 아니다. 17번 모델 어댑터가 텐서 축 전치, 패딩 제거, 자료형 복원을 수행한 뒤 18번에서 비로소 소유권이 PyTorch나 선택적 외부 확장 모듈로 넘어간다. 따라서 정확한 CUDA 커널 심벌까지 확정하려면 배포된 PyTorch 및 확장 모듈 리비전을 별도 배포 신원으로 고정해야 한다.
 
-Async/lifetime edge는 cache object가 step을 넘어 보존되는 edge, framework CUDA enqueue→later tensor consumer, streamer callback scheduling, external continuous manager가 있을 때 manager→generate call과 cancel→cache/output cleanup이다. Core path에는 request waiting queue가 없다는 negative row도 atlas 의미다.
+주요 수명 주기 경계는 `Cache` 객체가 반복 걸음을 넘어 살아남는 경계, 프레임워크 CUDA 스트림 투입 뒤 다음 텐서 소비자까지의 경계, 스트리머 콜백 스레드 스케줄링, 외부 연속 배칭 관리자가 있을 때의 호출·취소 정리 경계다. 따라서 `Transformers`에서 "`TTFT`가 길다"는 질문을 만나면 먼저 바깥에 배칭·반입을 맡는 서비스 관리자가 있는지부터 확인해 별도 지도로 붙이고, 코어 `generate`만 조사할 때는 `1–6번 설정·입력 준비`, `9–20번 첫 모델 forward`, `24번 스트리머 전달` 구간을 분리해 잰다. 캐시 오류는 `4, 6–8, 13–17, 23`번을 이어 정적 캐시(주소 고정)인지 동적 캐시(이어 붙이기 및 재할당)인지 확인하며 `past_key_values`라는 변수 이름 하나만 보고 수명 모델을 예단하지 않는다. 샘플링 불일치는 `20–23`번의 처리기 적용 순서와 난수 소비, 전체 확률 계산 여부를 비교하며 스트리머 전달 차이를 성급히 모델 산술 오답으로 단정하지 않는다.
 
-Transformers에서 “TTFT가 길다”는 질문은 scoped owner부터 확인한다. Service manager가 batching/admission을 소유하면 그 revision을 별 atlas로 붙이고, core `generate`만 보면 1~6 config/input preparation, 9~20 model forward와 24 streamer interval을 분리한다. Classic loop에 vLLM식 waiting queue를 찾지 않는다.
+## 77.13 현장의 이상 증상에서 출발하는 역색인
 
-Cache 오류는 4, 6~8, 13~17과 23번을 잇는다. Cache position이 processed slice와 맞는지, model-specific cache update가 logical position을 physical storage에 어떻게 쓰는지 본다. Static cache면 address가 유지될 수 있고 dynamic cache면 concat/reallocation이 있을 수 있다. `past_key_values`라는 이름만으로 lifetime을 결정하지 않는다.
+### 77.13.1 지연 시간 폭증(latency)·메모리 부족(OOM)·조용한 오답
 
-Attention backend 문제는 15번 requested/effective name, 16번 callable과 17번 model adapter를 잇는다. Composite model이면 subconfig별 effective name을 기록한다. 18번 framework boundary 이후 exact kernel은 PyTorch/extension atlas로 넘어간다. Transformers source만으로 CUDA launcher를 발명하지 않는다.
+세 가지 핵심 증상의 역추적 순서는 다음과 같다.
+- **첫 토큰 지연(`TTFT`):** `요청 신원 및 도착 → 대기열 반입·선택 → 배정된 작업량 → 실행기 입력 모양 → 사전 채우기 백엔드 → 연산 완료 및 첫 전달 타임스탬프` 순서로 이어 기준선보다 처음 늘어난 구간을 찾는다.
+- **메모리 부족(`OOM`):** `할당 실패 지점 → 소속 메모리 풀 및 용량 규격 → 블록을 쥐고 있는 소유 주체와 수명 → 회수·반납 경로`를 연다.
+- **조용한 오답:** `최종 토큰 ID 열 → 가중치 재배열·캐시 세대 → 캐시 쓰기/읽기 → 선택기 → 처음으로 값이 갈라진 텐서`를 앞에서부터 차례로 연다.
 
-Sampling mismatch는 20~23을 순서대로 비교한다. Same logits에서 processor order, constraint state와 RNG consumption이 달라질 수 있다. Full probabilities가 필요한 logprob request와 fused candidate-only sampling의 representation을 구분한다. Streamer output 차이를 model wrong answer로 단정하지 않는다.
+먼저 `TTFT` 한 경로를 끝까지 읽어 보자. 클라이언트가 관측한 첫 바이트 도착 시각에서 서버의 첫 가시적 송신 지점으로 들어간 뒤, 똑같은 요청 실행 회차의 첫 샘플링 토큰과 실행기 연산 완료 시각을 찾는다. 이어서 그 앞의 사전 채우기 백엔드 스트림 투입·완료, 실행기가 받아먹은 패딩 모양, 스케줄러 반입과 첫 선택, 정규화된 요청 도착 시각을 거꾸로 꿰어 맞춘다. 각 마디의 지역 시각표와 담당 주체를 고정한 뒤 대기열, 실행기·백엔드, 출력 전달 세 구간 가운데 기준선보다 처음으로 길어진 구간을 집어낸다.
 
-Continuous manager path가 존재하면 core path를 바꾸지 않고 branch를 추가한다. Manager request identity, queue/batch mutation, call into `generate` 또는 model forward, cancellation과 output merge owner를 별 rows로 둔다. Library core와 service integration의 source revision을 각각 고정한다.
+예컨대 대기열 구간까지는 평소와 똑같은데 실행기 구간부터 길어졌다면 애먼 토크나이저나 반입 설정을 먼저 건드리지 않는다. 준비된 토큰 행 수·KV 상태·실제 채택 백엔드를 대조하고 스트림 투입은 빨랐는데 완료만 늦어졌는지까지 파고든다. 반대로 실행기 연산 완료까지는 정상인데 고객 전달만 늦어졌다면 무고한 CUDA 커널을 원인으로 적지 않고 출력 수집기와 스트림 역압력(backpressure)을 연다. 이 한 경로를 끝까지 닫아 본 뒤에야 아래 표를 다른 증상들의 압축 진입표로 활용한다.
 
-## 77.13 증상에서 시작하는 역색인
-
-### 77.13.1 latency·OOM·wrong answer
-
-TTFT는 identity/arrival→queue mutation→scheduled work→runner shape→prefill backend→completion/delivery timestamp 순으로 찾는다. OOM은 allocation site→pool/spec→owner/lifetime→reclaim을 연다. Wrong answer는 token IDs→representation generation→cache write/read→selector→first divergent tensor/value를 연다.
-
-먼저 TTFT 한 경로를 끝까지 읽어 보자. Client가 본 first-byte 시각에서 server의 first visible delivery로 들어가고, 같은 request incarnation의 sampled token과 runner completion을 찾는다. 그 앞의 prefill backend enqueue/completion, runner가 소비한 scheduled shape, scheduler의 admission·selection, normalized request arrival을 역순으로 잇는다. 각 edge의 local timestamp와 owner를 고정한 뒤 queue, runner/backend, output delivery 가운데 baseline보다 처음 길어진 interval을 고른다.
-
-예를 들어 queue까지 baseline이고 runner interval부터 길다면 tokenizer나 admission을 먼저 고치지 않는다. Prepared token rows·KV state·effective backend를 비교하고, enqueue는 같은데 completion만 늦은지까지 내려간다. 반대로 runner completion까지 정상인데 delivery가 늦다면 CUDA kernel을 원인으로 쓰지 않고 output collector와 stream backpressure를 연다. 이 한 경로가 닫힌 뒤에야 아래 표를 다른 증상으로 진입하는 압축 역색인으로 사용한다.
-
-| symptom | 첫 검색 세 개 | 열 ledger | 금지할 지름길 |
+| 이상 증상 | 가장 먼저 열어 볼 검색 좌표 3곳 | 펼쳐 놓을 추적 장부 | 절대 빠지면 안 될 잘못된 지름길 |
 |---|---|---|---|
-| TTFT tail | admission mutation, schedule output, first delivery | timeline+shape | backend 로그만 원인으로 쓰기 |
-| OOM | allocator, cache spec, release owner | byte+lifetime | free 합계만 보기 |
-| wrong answer | final IDs, repack/cache generation, effective op | value+representation | tolerance부터 넓히기 |
+| `TTFT` 꼬리 지연 | 반입 상태 변경, 스케줄러 출력, 첫 글자 송신 | 구간별 시각표 + 텐서 모양 장부 | 서버 시작 때 찍힌 백엔드 로그만 원인으로 쓰기 |
+| 메모리 부족(`OOM`) | 실패한 할당기, 캐시 용량 규격, 반납 담당 주체 | 바이트 분포 + 수명 주기 장부 | 전체 빈 메모리(`free`) 합계 숫자만 쳐다보기 |
+| 조용한 오답 | 최종 토큰 ID 열, 재배열·캐시 세대, 실제 연산자 | 단계별 수치 표본 + 표현 세대 장부 | 원인도 모른 채 수치 허용 오차(`tolerance`)부터 넓히기 |
 
-Prompt/token mismatch는 normalization 좌표에서 시작한다. 첫 검색은 public protocol field consumer, template/tokenizer call과 normalized final token IDs다. Ledger에는 raw text/messages, template revision, special tokens, truncation/limit와 final IDs를 넣는다. 경쟁 좌표는 service retry가 다른 request를 만들었는지와 model-side position/mask다. “모델이 이상하다”라고 forward부터 여는 것이 premature conclusion이다.
+증상별 세부 수사 요령을 하나씩 정리해 두자.
 
-vLLM에서는 renderer/tokenization 결과가 `AsyncLLM.add_request`에 어떤 `EngineCoreRequest`로 들어가는지 찾고, SGLang에서는 `GenerateReqInput→TokenizerManager→scheduler transport`를 잇는다. Transformers에서는 tokenizer가 core generate 밖일 수 있으므로 caller가 넘긴 input IDs를 baseline으로 둔다. Llama.cpp server template/tokenization이 core batch에 만든 tokens를 확인한다. 네 stack의 tokenizer class 이름을 비교하는 대신 final IDs와 consumer boundary를 비교한다.
+**프롬프트·토큰 불일치**는 1번 정규화 좌표에서 출발한다. 첫 검색 세 곳은 외부 프로토콜 필드 소비자, 대화 템플릿·토크나이저 호출부, 정규화된 최종 토큰 ID 열이다. 장부에는 원본 텍스트·메시지, 템플릿 리비전, 특수 토큰, 길이 잘라내기와 최종 ID 열을 적고 앞단 재시도가 다른 요청을 만들었는지나 모델 쪽 위치 번호·마스크 오류를 경쟁 좌표로 둔다. 토큰 확인도 하기 전에 "모델이 이상해졌다"며 `forward`부터 여는 것이 가장 흔한 성급한 오진이다. vLLM에서는 렌더링 결과가 `AsyncLLM.add_request`에 어떤 `EngineCoreRequest`로 들어가는지, SGLang에서는 `GenerateReqInput → TokenizerManager → 스케줄러 전송`을, `Transformers`에서는 호출자가 넘긴 `input_ids` 기준선을, `llama.cpp`에서는 서버 템플릿이 코어 배치에 넣은 토큰 배열을 확인해 클래스 이름 대신 최종 ID 열과 소비자 경계를 맞대어 비교한다.
 
-TTFT/queue tail의 첫 검색은 admission mutation, scheduler output producer와 first visible delivery timestamp다. Timeline ledger는 arrival, normalized submit, queued, first scheduled, runner start, backend enqueue/completion candidate, sampled token과 stream write를 source owner와 함께 가진다. Competing coordinates는 tokenizer/IPC, scheduler token work, prefix hit/KV allocation, prefill backend/P-D와 output backpressure다. `queue depth가 높다` 또는 `kernel duration이 길다` 하나로 critical path를 확정하지 않는다.
+**`TTFT` 및 대기열 꼬리 지연**의 타임라인 장부에는 요청 도착, 정규화 제출, 대기열 진입, 첫 스케줄링 선택, 실행기 시작, 백엔드 투입·완료, 샘플링 토큰 확정, 스트림 쓰기 시각을 각각의 코드 담당 주체와 함께 적는다. 토크나이저·IPC 지연, 스케줄러 토큰 작업량, 접두사 적중·KV 할당, 사전 채우기 커널·P/D 전송, 출력 역압력을 경쟁 후보로 나란히 세우며 `"대기열이 깊다"`거나 `"커널 하나가 길다"`는 단편 사실 하나로 전체 임계 경로(critical path)를 단정하지 않는다.
 
-vLLM은 `Scheduler.schedule`의 scheduled token count와 timestamp, `GPUModelRunner.execute_model` preprocess/forward와 output collector를 연다. SGLang은 tokenizer send→scheduler receive, `ScheduleBatch`→batch result를 나눈다. Llama.cpp는 task queue/slot wait와 graph reserve/compute를 나눈다. Transformers core는 service queue가 없으므로 input preparation→first model forward→streamer를 보고 외부 manager가 있으면 별 lane을 붙인다.
+**토큰 간 지연(`ITL`) 출렁임**은 디코딩 반복 걸음과 출력 송신 밀림을 중심에 놓는다. 똑같은 요청의 연속된 스케줄링 결정들, 디코딩 그래프 버킷과 실제 백엔드, 토큰 전달 간격을 나란히 세우고 배치 장부에 걸음별 요청 수, 질의 행 수, 활성 KV 상태, 그래프 모드, 집합 통신 작업, 출력 대기열 길이를 적는다. 무거운 긴 사전 채우기가 디코딩 걸음 사이에 끼어드는 스케줄러 간섭, 새 배치 크기를 만나 즉석 그래프 갈무리가 일어나는 멈칫거림, 특정 랭크 통신 쏠림, 스트리머 송신 밀림을 경쟁 좌표로 가른다. 전체 평균 지연 시간만 쳐다보면 이 출렁임의 박자를 놓친다.
 
-ITL burst는 decode iteration과 output backpressure를 중심에 둔다. 첫 검색은 same request의 successive schedule decisions, decode graph/bucket/effective backend와 token delivery interval이다. Batch ledger에는 per-step request count, query rows, active KV/state, graph mode, collective/TP work와 output queue를 넣는다. Long prefill이 decode를 방해하는 scheduler contention, graph miss/capture, kernel/collective skew와 streamer backpressure를 경쟁 좌표로 둔다. 평균 model latency만 보면 burst의 cadence를 잃는다.
+**메모리 부족(`OOM`)과 단편화**는 할당 실패 지점에서 역방향으로 거슬러 올라간다. 실패한 할당 위치·요구 크기·정렬 조건, 소속 메모리 풀·캐시 규격, 해제·회수 상태 변경을 먼저 연다. 바이트 장부에는 전체 용량, 할당량, 예약량, 빈 조각 목록, **가장 큰 연속 가용 조각 크기**, 잠기거나 고정된 바이트, 외부 할당 바이트, 아직 끝나지 않은 비동기 반납 대기량을 적는다. **`빈 공간 합계 > 요청한 바이트 크기`**라는 사실은 연속된 큰 덩어리가 남아 있다거나 메모리 풀 종류가 호환된다는 증명이 결코 아니다. 그래프 특수화 버킷 팽창, 어댑터·양자화 작업 공간, 공유 접두사 고정, 외부 CUDA 할당, 취소 잔여물, P/D 전송 버퍼를 모두 점검하며, 메모리가 늘었다고 무조건 누수로 단정하지 않고 설계된 영구 캐시 고원과 끝없이 자라는 누수를 구분한다.
 
-OOM/fragmentation은 allocation failure에서 역방향으로 간다. 첫 검색은 failed allocation site/size/alignment, owning pool/cache spec와 release/reclaim mutation이다. Byte ledger는 capacity, allocated, reserved, free extents, largest extent, locked/pinned/external bytes와 pending async releases를 가진다. vLLM은 KV slots와 graph/workspace, SGLang은 token/KV pools와 radix locks, llama.cpp는 backend buffers/context memory, Transformers는 parameters/cache/temporaries/framework allocator를 각 owner로 나눈다.
-
-`free 합계>요청 bytes`는 contiguous extent나 pool compatibility를 증명하지 않는다.
-
-OOM 경쟁 좌표에는 graph specialization expansion, adapter/quant workspace, prefix pins, external CUDA allocations, cancellation residue와 P/D transfer buffers가 있다. Reclaim 전/후 largest compatible extent를 관측한다. Process memory가 증가했다고 leak으로 확정하지 않고 intended persistent cache plateau와 unbounded lifetime을 구분한다.
-
-Silent wrong answer는 final text에서 coarse-to-fine으로 내려가지 않고 input과 representation에서 forward로 간다. 첫 검색은 final IDs/reference semantics, loader/repack/cache generation과 effective selected op다. Value ledger에는 checkpoint-native sample, shard/repack inverse, runner pointer descriptor, first layer/tensor/index divergence, tolerance와 native/fallback matrix를 둔다. Tokenizer mismatch, stale cache/graph content, scale/layout ABI, selector fallback와 kernel tail/race가 competing coordinates다.
-
-Wrong-answer falsifier는 eager/graph×native/fallback×boundary shape/adapter matrix다. Graph-only면 static buffer/key/lifetime을, fallback-only면 representation consumer를, tile-boundary-only면 dimension/alignment/tail predicate를 본다. 모든 path가 같은 first tensor에서 갈라지면 더 앞선 loader/cache producer로 올라간다. 최종 logits tolerance를 넓히면 earliest defect를 숨긴다.
+**조용한 오답(silent wrong answer)**은 최종 틀린 문장에서 거꾸로 추측해 내려가지 않고 입력과 데이터 표현에서 앞으로 한 걸음씩 조여 들어간다. 최종 토큰 ID 열, 로더·재배열·캐시 세대, 실제 선택된 연산자를 먼저 열고 `원본 체크포인트 표본 → 분할·재배열 역변환 → 실행기 포인터 기술자 → 첫 오차 층·텐서·인덱스`를 기록한다. 반증 행렬은 `즉시 실행/쿠다 그래프 × 최적화 네이티브/우회 경로 × 경계 모양/어댑터`로 꾸며 그래프 재생에서만 틀리면 고정 버퍼·열쇠 수명을, 우회 경로에서만 틀리면 재배열 소비자를, 타일 경계 길이에서만 틀리면 차원 정렬과 꼬리 조건식을 본다. 모든 경로가 똑같은 첫 텐서에서 일제히 틀어진다면 그보다 앞선 로더나 캐시 생산자로 올라가며, 최종 로짓 허용 오차를 넓혀 가장 이른 결함을 덮어 버리는 일은 절대 금한다.
 
 ```mermaid
 flowchart TD
-  W[wrong token] --> T{final token IDs same?}
-  T -->|no| N[template/tokenizer/normalization]
-  T -->|yes| R{representation samples same?}
-  R -->|no| P[loader/shard/repack generation]
-  R -->|yes| C{cache/graph state generation same?}
-  C -->|no| G[key/content/lifetime]
-  C -->|yes| F[first divergent tensor]
-  F --> K[effective op/kernel argument]
+  W["틀린 출력 토큰 발견"] --> T{"정규화된 최종 토큰 ID 열이 같은가?"}
+  T -->|아니오| N["대화 템플릿 / 토크나이저 / 입력 정규화 조사"]
+  T -->|예| R{"가중치·배율 표현 표본이 같은가?"}
+  R -->|아니오| P["로더 / 병렬 분할 / 재배열(repack) 세대 조사"]
+  R -->|예| C{"캐시·그래프 고정 버퍼 내용 세대가 같은가?"}
+  C -->|아니오| G["그래프 열쇠 / 버퍼 갱신 / 수명 차단막 조사"]
+  C -->|예| F["처음으로 값이 갈라지는 층·텐서 좌표 특정"]
+  F --> K["실제 선택된 연산자 인자 및 커널 내부 산술 조사"]
 ```
 
-### 77.13.2 fallback·hang·cancel residue
+### 77.13.2 우회 경로 탈락(fallback)·통신 교착(hang)·취소 후 잔여물 오염
 
-Backend가 fallback되거나 no-image가 발생하면 requested config→capability predicate→artifact/member→native image/JIT를 찾는다. Hang은 group/rank×sequence→stream enqueue→proxy/peer edge→completion reporter를 찾는다. Cancel residue는 incarnation→abort→outstanding producer fence→slot/cache free→late completion을 찾는다.
+**우회 경로 탈락 및 `no kernel image` 오류**는 설정 옵션이나 시작 로그에서 멈추지 않고 `실제 선택기 조건식 → 선택된 래퍼·사용자 정의 연산자 → 배포된 산출물 속 네이티브 파일 및 내장 기계어/JIT`를 한 줄로 잇는다. 모듈 `import` 자체가 실패하면 호스트 동적 로더 의존성과 심벌 버전을 먼저 열고, `import`는 됐는데 첫 연산자에서 이미지 없음 오류가 나면 선택 심벌의 `cubin`/`PTX` 목표와 드라이버를 보며, 연산은 도는데 느리면 실제 우회 전환 비율과 재컴파일 집단을 본다. `"CUDA 13 휠"`이나 `"SM100 지원"`이라는 파일 이름·변경 기록표 문구가 이 세 관문을 대신해 주지는 않는다.
 
-Backend fallback/no-kernel-image는 requested option이나 startup log에서 멈추지 않는다. 첫 검색은 effective selector predicate, selected wrapper/custom-op와 deployed artifact의 corresponding native member/code image다. Capability ledger에는 package availability, dtype/layout/shape/phase, GPU SM, graph mode, reject reason, JIT/prebuilt/fallback과 actual artifact digest가 있다. Candidate registry와 executed path를 구분한다.
+**NCCL 및 네트워크 교착(hang)**의 첫 검색 세 곳은 `통신 그룹 신원`, `랭크 × 집합 통신 호출 순번`, `처음으로 멈춰 선 미완료 피어 구간`이다. 장부에는 랭크별 적재 라이브러리와 네트워크 플러그인, 통신 순번·종류·원소 수·자료형, 스트림 투입, 채널·프록시·전송 경로, 상대방 송수신 진행도, 완료·오류 보고자, 중단·재합류 상태를 적는다. 로컬 호스트 함수의 반환은 집합 통신 완료가 아니며 타임아웃 로그 역시 근본 원인이 아니다. P/D 분리 교착이라면 초기 협상, 전송 기술자, 바이트 도착, 수신 서버 반입·유효성 검증, 첫 소비 확정을 일반 NCCL 노선과 분리해 살피고 구버전·신버전 혼합 P/D 사고와 순수 네트워크 단절을 한 사건으로 섞지 않는다.
 
-Import가 실패하면 host loader dependency와 symbol version을 먼저 연다. Import는 되지만 first op가 no-image면 selected symbol의 cubin/PTX/JIT target과 driver를 본다. Op는 실행되지만 느리면 effective fallback/recompile population을 본다. `CUDA 13 wheel` 또는 `SM100 지원`이라는 filename/changelog가 이 세 경계를 대신하지 않는다.
+**스트리밍 누수 및 취소 후 잔여물(cancel residue)**의 첫 검색 세 곳은 `요청 실행 회차(incarnation)`, `앞단→코어 중단 전파 확장`, `뒷정리 및 슬롯 반납 상태 변경`이다. 클라이언트가 연결을 끊어 앞단 코루틴 태스크가 취소되었다고 해서 이미 큐에 들어간 GPU 연산과 원격 RDMA 메모리 등록이 즉시 사라지는 것은 아니다. vLLM에서는 `OutputProcessor.abort_requests`와 코어 스케줄러 종료·반납·철 지난 출력 정리를, SGLang에서는 토크나이저 중단 IPC → 스케줄러 `Req` 제거 → 기수 트리 잠금 해제 → 뒤늦은 배치 결과 폐기를, `llama.cpp`에서는 작업·슬롯 취소 → 문맥 셀 해제와 백엔드 연산 완료를, `Transformers`에서는 외부 관리자 취소와 루프 캐시 정리를 잇는다.
 
-NCCL/network hang의 첫 검색은 communicator/group identity, rank×collective sequence와 first peer-incomplete edge다. Ledger에는 per-rank loaded library/plugin, operation ordinal/type/count/dtype, stream enqueue, channel/proxy/transport, peer send/recv progress, completion reporter와 abort/rejoin state가 있다. Local launch return은 collective completion이 아니고 timeout은 root cause가 아니다.
-
-P/D hang이면 protocol bootstrap, transfer descriptor, bytes completion, D-side import/validation과 consume commit을 NCCL/transport lane과 분리한다. Bytes가 옮겨져도 descriptor generation이 틀릴 수 있고, descriptor가 맞아도 peer transport edge가 멈출 수 있다. Old P/new D mixed version과 all-new network failure를 같은 사건으로 합치지 않는다.
-
-Streaming leak/cancel residue의 첫 검색은 request incarnation, frontend/core abort expansion과 cleanup/free mutation이다. Lifetime ledger는 visible response commit, outstanding model/native/transfer producer, late output fence, cache/slot refcount, connector cleanup와 final reusable generation을 가진다. Client disconnect가 process task를 cancel했다고 GPU work와 remote registration이 즉시 사라지는 것은 아니다.
-
-vLLM에서는 `OutputProcessor.abort_requests`와 core scheduler finish/free, stale output reconciliation을 잇는다. SGLang에서는 tokenizer manager abort IPC→scheduler `Req` removal→radix/pool unlock→late batch result를 잇는다. Llama.cpp에서는 task/slot cancel→sequence context cell release와 backend compute completion을 잇는다. Transformers core는 external manager cancel과 generation loop/cache cleanup 경계를 따로 표시한다.
-
-Cancel falsifier는 같은 logical request ID가 아니라 incarnation/generation으로 slot reuse를 관측하는 것이다. Old producer가 new slot content를 덮으면 addresses가 valid해 memory checker가 조용할 수 있다. Free counter가 증가했다는 사실보다 last producer completion happens-before new allocation이 있는지 본다.
+취소 오염 반증의 급소는 논리 요청 ID가 아니라 **실행 회차·세대 번호**로 슬롯 재사용을 감시하는 것이다. 취소된 옛 생산자가 새로 배정된 슬롯 내용물을 뒤늦게 덮어쓰면 메모리 주소 자체는 유효한 버퍼 안이라 어떤 메모리 검사기도 경고를 울리지 못한 채 조용히 남의 응답을 망가뜨린다. 빈 슬롯 카운터 숫자가 늘었다는 사실보다 '이전 세대의 마지막 비동기 쓰기 완료가 새 세대 할당보다 시간상 확실히 앞선다(happens-before)'는 차단막이 코드에 있는지 확인해야 한다.
 
 ```mermaid
 sequenceDiagram
-  participant F as frontend
-  participant S as scheduler/state
-  participant D as device/transfer producer
-  participant C as cache/slot
-  F->>S: abort incarnation A
-  S->>D: stop/fence request A
-  D-->>S: late completion A
-  S->>C: release generation A
-  C->>C: allocate generation B
-  Note over D,C: A completion must not write B
+  participant F as 앞단(frontend)
+  participant S as 스케줄러 / 상태 관리자
+  participant D as GPU / 원격 전송 생산자
+  participant C as 캐시 / 영구 배치 슬롯
+  F->>S: 실행 회차 A 중단(abort) 요청
+  S->>D: 회차 A 정지 및 세대 차단막 설정
+  D-->>S: 뒤늦게 도착한 회차 A 완료 신호
+  S->>C: 회차 A 자원 최종 해제 완료
+  C->>C: 새 요청 회차 B에 슬롯 안전 할당
+  Note over D,C: 회차 A의 뒤늦은 쓰기가 절대 회차 B 슬롯을 덮어쓰면 안 됨
 ```
 
-Symptom index의 행에는 premature conclusion도 명시한다. TTFT에서 backend 이름, OOM에서 free bytes 합계, wrong answer에서 quant tolerance, fallback에서 registry, hang에서 timeout, cancel에서 task cancellation은 모두 출발 신호이지 결론이 아니다. Atlas가 이 지름길을 막아야 검색 가능한 가치가 있다.
+이처럼 증상 역색인의 모든 줄에는 성급한 결론 금지 규칙이 함께 박혀 있다. `TTFT`의 백엔드 시작 로그, `OOM`의 빈 바이트 총합, 오답의 양자화 허용 오차, 우회 탈락의 등록부 목록, 교착의 타임아웃 숫자, 취소 오염의 태스크 취소는 모두 수사를 출발시키는 신호탄일 뿐 종착점이 아니다.
 
-### 77.13.3 completed trace W77
+### 77.13.3 완성된 실전 추적 사례: `W77` 사건
 
-W77 사건은 long+adapter에서만 first token이 다르다. Token IDs와 scheduler chunk는 같다. Runner input에서 adapter generation이 graph key에 반영되지 않고 old graph가 replay 후보가 된다. Selected backend forward와 representation sample을 비교해 first incomplete edge를 graph key→static buffer population으로 제한한다.
+`W77` 사건은 오직 '긴 문맥 + 어댑터' 조합에서만 첫 번째 출력 토큰이 달라지는 사고다. 토큰 ID 열과 스케줄러가 자른 청크는 똑같다. 실행기 입력 단계에서 어댑터 세대 번호가 쿠다 그래프 조회 열쇠에 들어가지 않아 옛 그래프가 재생 후보로 뽑히는 정황이 포착되었다. 지도를 펼쳐 첫 미완료 경계를 `그래프 열쇠 재사용 → 고정 버퍼 내용물 채우기 및 동기화 차단막`으로 압축해 가는 전 과정을 따라가 보자.
 
-W77은 특정 stack의 원인을 미리 정하지 않는다. Deployed identity가 vLLM이면 vLLM 25행에서, SGLang이면 SGLang 25행에서 시작한다. 나머지 세 path는 같은 증상을 비교하는 reference atlas이지 한 request의 call graph가 아니다. 네 stack symbols를 한 sequence에 섞으면 존재하지 않는 프로그램을 만든다.
+`W77` 수사는 미리 특정 스택의 범인을 점찍어 두지 않는다. 배포된 신원이 vLLM이면 vLLM 25행에서, SGLang이면 SGLang 25행에서 출발하며 나머지 세 스택 지도는 같은 증상을 비교하는 참고 도감일 뿐이다. 네 스택의 심벌을 한 호출 순서도에 뒤섞어 세상에 없는 유령 프로그램을 만들지 않는다.
 
-첫 번째 좌표는 identity와 input이다. Healthy와 failing request는 같은 client text가 아니라 같은 final token IDs, adapter artifact digest, sampling/reference semantics와 server incarnation을 가져야 한다. Retry attempt가 다르거나 adapter가 hot-reload generation을 바꿨다면 별 cohort다. Atlas row에는 normalization owner, final IDs hash, adapter ID/generation과 engine/slot identity를 기록한다.
+1. **첫째 좌표 (신원과 입력):** 정상 요청과 실패 요청은 똑같은 원문 텍스트를 넘어 똑같은 최종 토큰 ID 열, 똑같은 어댑터 파일 지문, 똑같은 샘플링 규칙과 서버 실행 회차를 가져야 한다(무중단 핫 리로드로 어댑터 세대가 `G7`에서 `G8`로 바뀐 집단임을 식별해 기록한다).
+2. **둘째 좌표 (스케줄러):** 대기 시간, 선택된 반복 횟수, 걸음당 논리 토큰 수를 대조한다. 양쪽 모두 `8,192` 토큰 청크를 다섯 걸음에 걸쳐 똑같이 처리했고 접두사 적중과 KV 할당, P/D 역할도 동등하다. 이 관측은 첫 분기 후보를 실행기 아래로 내려보낸다.
+3. **셋째 좌표 (실행기 입력):** 논리 행 `8,192`개가 그래프 버킷 `8,256`개로 똑같이 패딩되고 위치 번호·페이지 테이블도 같지만 어댑터 슬롯 세대가 다르다. 영구 입력 배치가 어댑터 매핑을 기록하는 생산자와 그래프 고정 버퍼 내용물을 채우는 생산자를 찾는다. 버퍼 주소가 같다는 사실은 내용물과 세대가 같다는 뜻이 아니다.
+4. **넷째 좌표 (그래프 열쇠와 실제 모드):** 코드를 열어 보니 그래프 열쇠가 `(배치 버킷, 자료형, 백엔드)`만 담고 어댑터 세대는 빼놓았다는 후보 구절을 찾았다고 하자. **이것만으로 곧장 철 지난 재생 버그라 단정하지 않는다!** 재생 직전에 고정 버퍼 속 어댑터 내용물이 안전하게 `G8`로 갱신되고 스트림 순서가 보장된다면 열쇠 재사용이 정상 설계일 수 있기 때문이다. 따라서 진짜 지도 공백은 '열쇠 필드 누락'이 아니라 **'열쇠 재사용 시 내용물 갱신 + 스트림 동기화 차단막 담당 주체'**다.
+5. **다섯째·여섯째·일곱째 좌표 (가중치 표현·네이티브 경계·출력):** 어댑터 가중치가 분할·전치·재배열을 거쳐 슬롯 버퍼에 들어가는 세대를 확인한다. 즉시 실행(eager) 경로에서는 새 어댑터 `G8`도 정답을 내는데 그래프 재생 경로에서만 틀리고, 샘플링 이전 디코더 `N`번째 층의 어댑터 출력 텐서에서 이미 첫 오차가 나타남을 고정해 뒤쪽 로짓 처리기와 문법 마스크는 무죄로 닫는다.
 
-두 번째 좌표는 scheduler다. Old/new 또는 healthy/failing에서 queue age, selected iterations와 per-iteration logical tokens를 비교한다. 둘 다 8,192-token long-prefill chunk를 5 iterations로 처리한다고 하자. Queue와 chunk가 같다는 관측은 scheduler를 완전히 무죄로 만들지 않지만 first divergence 후보를 runner 이후로 내린다. Prefix hit, KV allocation과 P/D role도 동등해야 한다.
-
-세 번째 좌표는 runner input이다. Logical 8,192 rows가 graph bucket 8,256으로 pad되고 positions/page table은 같지만 adapter slot generation이 다르다고 하자. Persistent input batch가 adapter mapping을 쓰는 producer와 graph static buffer content producer를 찾는다. Address가 같다는 사실은 content와 generation이 같다는 뜻이 아니다.
-
-네 번째는 graph key와 effective mode다. Key가 batch bucket, dtype와 backend만 포함하고 adapter generation을 포함하지 않는다는 candidate source를 찾았다고 하자. 이 사실만으로 stale replay를 확정하지 않는다. Capture/replay 전에 adapter buffer content가 안전하게 갱신되고 stream ordering이 있다면 key reuse가 의도일 수 있다. Atlas gap은 `key field`가 아니라 `key reuse 시 content refresh+fence owner`다.
-
-다섯 번째는 representation이다. Adapter weights가 checkpoint-native에서 shard/transpose/repack을 거쳐 persistent slot buffer로 들어가는 generation을 기록한다. Native eager path와 graph replay가 같은 pointer/layout을 읽는지 본다. Healthy eager는 맞고 failing replay만 틀리면 loader 자체보다 replay content/lifetime 가설이 강해진다. Fallback-only wrong이면 post-repack consumer mismatch가 경쟁 가설이다.
-
-여섯 번째는 native boundary와 value다. Selected backend forward, custom op registration과 launcher argument까지 실선으로 잇고 first divergent tensor를 layer, tensor, index와 tolerance로 고정한다. Enqueue 반환을 value-ready 시각으로 쓰지 않는다. Dependent consumer나 explicit event가 buffer population과 replay의 happens-before를 증명해야 한다.
-
-마지막은 output과 cleanup이다. First wrong logits가 sampling 전에 이미 나타나면 logits processor/grammar를 닫는다. Cancel/retry가 있었다면 old incarnation의 producer가 current slot을 썼는지 확인한다. Client-visible token만 저장하면 first divergence가 sampler인지 layer인지 알 수 없다.
-
-W77 completed coordinates는 다음과 같다.
+완성된 `W77` 추적 좌표 기록물은 다음과 같다.
 
 ```yaml
 identity:
@@ -659,83 +594,75 @@ output:
 next_question: graph-key reuse 시 G8 content refresh가 replay 전에 완료되는가
 ```
 
-이 artifact에서 `adapter_generation_absent`가 root cause는 아니다. First incomplete edge는 static slot content generation과 refresh-to-replay fence다. 다음 bounded search는 graph buffer population method, adapter slot copy, event record/wait와 replay caller reference 네 family만 허용한다. Attention kernel implementation 전체를 읽지 않는다.
+이 기록물에서 `adapter_generation_absent` 자체는 아직 확정된 근본 원인이 아니다. 첫 미완료 경계는 고정 슬롯 내용물 세대와 `갱신 → 재생` 사이의 동기화 차단막이므로, 다음 정밀 검색은 ① 그래프 버퍼 채우기 메서드, ② 어댑터 슬롯 복사 코드, ③ 쿠다 이벤트 기록·대기, ④ 그래프 재생 호출부 딱 네 가족으로만 제한한다. 방대한 어텐션 커널 본문 전체를 읽을 필요가 없다.
 
-반증 matrix는 네 칸으로 작다.
+이 가설을 가르는 반증 행렬 역시 네 칸으로 아주 작고 명쾌하다.
 
-| variant | key/graph | content generation | 예상 |
+| 대조 시험 조건 | 그래프 열쇠 / 인스턴스 | 버퍼 내용물 세대 | 예상 판정 의미 |
 |---|---|---|---|
-| eager G8 | graph 없음 | current | 맞음이면 weight/repack baseline |
-| fresh capture G8 | new key/instance | current | 맞음이면 reuse lifetime 후보 |
-| reused replay G8 | old instance | current refresh/fence 후보 | 오답 재현 target |
-| reused replay G7 | matching old content | old | 맞음이면 generation mismatch 강화 |
+| 1. 즉시 실행(`eager`) `G8` | 그래프 사용 안 함 | 최신 `G8` | 정답이면 가중치 로더·재배열 자체는 정상 기준선 |
+| 2. 새로 갈무리(`fresh capture`) `G8` | 새 열쇠·새 인스턴스 생성 | 최신 `G8` | 정답이면 '기존 그래프 재사용 수명' 쪽으로 혐의 압축 |
+| 3. 기존 그래프 재생(`reused replay`) `G8` | 옛 인스턴스 재사용 | `G8` 갱신 및 차단막 시험 | 오답 재현 목표 (버퍼 갱신·동기화 누락 검증) |
+| 4. 기존 그래프 재생(`reused replay`) `G7` | 옛 인스턴스 + 옛 내용물 일치 | 기존 `G7` | 정답이면 세대 불일치 가설 한층 더 강화 |
 
-Fresh capture도 틀리면 reuse fence 가설을 닫고 graph capture representation 또는 backend kernel로 간다. Eager도 틀리면 graph를 닫고 adapter loader/repack과 selected consumer를 본다. Reused replay만 틀리고 correct content/fence가 증명되지 않으면 lifetime edge가 first cause 후보다. Matrix가 각 실패를 다음 좌표로 보내야 한다.
+만약 새로 갈무리한 `G8` 그래프조차 틀리면 재사용 차단막 가설을 닫고 그래프 갈무리 표현이나 백엔드 커널로 간다. 즉시 실행조차 틀리면 그래프 전체를 닫고 어댑터 로더·재배열과 선택 소비자를 본다. 오직 기존 그래프 재생 `G8`만 틀리고 갱신 차단막이 빠져 있을 때 수명 주기 결함이 최종 범인 후보가 된다.
 
 ```mermaid
 flowchart TD
-  E{Eager G8 correct?} -->|no| L[loader/repack/consumer]
-  E -->|yes| F{Fresh capture G8 correct?}
-  F -->|no| C[capture representation/backend]
-  F -->|yes| R{Reused replay G8 wrong?}
-  R -->|no| X[graph reuse 가설 닫기]
-  R -->|yes| B[content generation + refresh fence]
+  E{"1. 즉시 실행(eager) G8이 정답인가?"} -->|아니오| L["어댑터 로더 / 재배열 / 소비자 조사"]
+  E -->|예| F{"2. 새로 갈무리한(fresh capture) G8이 정답인가?"}
+  F -->|아니오| C["그래프 갈무리 표현 / 백엔드 커널 조사"]
+  F -->|예| R{"3. 기존 그래프 재생(reused replay) G8만 오답인가?"}
+  R -->|아니오| X["그래프 재사용 가설 닫기"]
+  R -->|예| B["고정 버퍼 내용물 세대 갱신 + 스트림 동기화 차단막 확정"]
 ```
 
-W77 terminal은 fix가 아니다. Atlas를 사용해 symptom→identity→scheduler→runner shape→graph key/content generation→native boundary→first value를 재현했고, 다음 실험이 static buffer refresh/fence 하나를 반증하도록 만들었다. Fix와 runtime execution은 이 장 범위 밖이다.
+`W77`의 종착점은 성급한 패치 코드가 아니다. 지도를 사용해 `증상 → 신원 → 스케줄러 → 실행기 모양 → 그래프 열쇠·내용물 세대 → 네이티브 경계 → 첫 오차 텐서`를 실선으로 재현했고, 다음 실험 딱 하나로 고정 버퍼 갱신 차단막을 반증하도록 좁혀 놓은 상태다.
 
 ```mermaid
 sequenceDiagram
-  participant I as identity
-  participant Q as scheduler
-  participant R as runner
-  participant G as graph/selector
-  participant K as backend
-  participant O as output
-  I->>Q: same tokens/incarnation
-  Q->>R: same scheduled work
-  R->>G: adapter generation + shape
-  G-->>R: key omits generation candidate
-  R->>K: selected backend/representation
-  K-->>O: first divergent value
+  participant I as 1. 요청 신원
+  participant Q as 2. 스케줄러
+  participant R as 3. 실행기 입력
+  participant G as 6. 그래프 / 선택기
+  participant K as 백엔드 커널
+  participant O as 7. 첫 오차 관측
+  I->>Q: 동일한 토큰 열 및 실행 회차
+  Q->>R: 동일한 배정 작업량(8,192 청크)
+  R->>G: 어댑터 세대(G8) + 패딩 모양(8,256)
+  G-->>R: 세대가 생략된 기존 열쇠 후보 반환
+  R->>K: 선택된 백엔드 및 고정 버퍼 표현으로 실행
+  K-->>O: 디코더 N층 어댑터 출력에서 첫 수치 분기
 ```
 
-**왜 atlas는 class 목록이 아니라 vertical edge여야 하는가.** 이름 검색만 모으면 같은 `generate`가 request acceptance, scheduler submission 또는 model decode 중 어디를 뜻하는지 알 수 없다. route에서 terminal까지 caller·callee, state mutation과 next owner를 연결해야 release rename 뒤에도 의미 좌표를 유지한다. 왜 네 stack을 같은 행에 놓는지도 class 이름을 같게 만들기 위해서가 아니라 accepted·executed·serialized·freed 경계를 비교하기 위해서다.
+**왜 소스 코드 지도는 단순 클래스 목록이 아니라 수직 연결선이어야 하는가.** 이름 검색 결과만 모아 놓으면 똑같은 `generate`가 요청 접수인지, 스케줄러 제출인지, 모델 한 걸음 디코딩인지 알 길이 없다. 입구에서 종착점까지 `호출자·피호출자`, `상태 변경`, `다음 담당 주체`를 한 줄로 이어 놓아야 배포판 리팩터링으로 함수 이름이 바뀌어도 의미 좌표를 잃지 않는다. 네 스택을 한 행에 나란히 세우는 이유 역시 억지로 클래스 이름을 맞추려는 게 아니라 `반입 · 실행 · 직렬화 · 해제`의 실제 경계를 비교하기 위해서다.
 
-**atlas 사용 결정 트리.** API shape가 다르면 surface 행에서, queue state가 다르면 lifecycle 행에서, logits가 처음 다르면 model/backend 행에서, 값은 같고 latency만 다르면 dispatch·memory 행에서 시작한다. source 좌표가 mutable branch거나 selected runtime evidence가 없으면 확정 경로로 승격하지 않는다. 독자는 증상에서 역색인한 뒤 한 vertical path를 실제 request ID로 재현해 판정한다.
+**지도 사용 결정 트리.** 외부 API 모양이 다르면 표면 입구 행에서, 대기열 상태가 다르면 수명 주기 행에서, 로짓 숫자가 처음 갈라지면 모델·백엔드 행에서, 숫자는 같고 지연 시간만 다르면 분배·메모리 행에서 출발한다. 소스 좌표가 수시로 바뀌는 브랜치이거나 런타임 선택 증거가 없으면 확정 실선으로 격상시키지 않으며, 역색인이 여러 후보 경로를 동시에 가리킬 때도 임의로 하나만 찍지 않고 각 후보의 첫 관측 경계와 반증 탐침을 적어 실제 요청 세대에서 하나씩 소거해 나간다.
 
-왜 역색인 결과가 여러 경로를 가리키면 하나를 임의 선택하지 않는가. 같은 timeout도 queue starvation, kernel stall과 disconnected consumer가 만들 수 있기 때문이다. 최종 진단은 각 후보의 first observable edge와 반증 probe를 적고 실제 request generation에서 하나씩 제거한다.
+## 77.14 현장 유지보수 참고표와 독자 실습 꾸러미를 나누어 인계한다
 
-## 77.14 현장 reference와 독자 실습을 나누어 인계한다
+### 77.14.1 현장 유지보수: 줄 번호가 아니라 '재검색 열쇠(re-search key)'
 
-### 77.14.1 현장 reference: line number가 아니라 re-search key
+새 배포판이 나오면 엔드포인트 문자열·자료형, 상태 변경 패턴, 상태 열거형, 출력 타입, 선택기 조건식, 사용자 정의 연산자 규격, 커널 런치 호출문을 열쇠 삼아 좌표를 다시 찾는다. `삭제됨`, `이름·경로 이동`, `분할`, `병합`, `담당 주체 이동`, `의미 변경`, `증거 누락`을 명확히 구분하며 옛 줄 번호를 숫자 덧셈으로 밀어 고치는 치환은 절대 금지한다.
 
-새 release에서는 route literal/type, mutation, state enum, output type, selector predicate, custom-op schema와 launch call로 좌표를 다시 찾는다. Removed, renamed, split, merged, owner moved, semantic changed와 evidence missing을 구분한다. Line number search/replace는 금지한다.
+지도 재생성은 어제 적어 둔 `symbol` 문자열을 단순 검색하는 작업이 아니라 **의미 열쇠를 새 코드 트리 위에서 다시 실행하는 작업**이다. 요청 입구라면 라우트 문자열·프로토콜 입력 타입·정규화된 코어 요청 타입·반입 소비자를 찾는다. 스케줄러라면 큐 변수 이름보다 추가·선택·상태 전이와 한 걸음 출력 타입을 찾는다. 실행기라면 스케줄러 출력 소비자·위치 및 페이지 메타데이터 생산자·장치 버퍼 갱신부를 찾고, 선택기라면 설정 필드 선언이 아니라 지원 조건식과 실제 조립되는 객체를 찾는다.
 
-재생성은 old row의 `symbol`을 검색하는 작업이 아니라 semantic key를 다시 실행하는 작업이다. Request ingress라면 route literal, protocol input type, normalized engine request type와 submit consumer를 찾는다. Scheduler라면 queue container 이름보다 add/select/status mutation과 iteration output type을 찾는다. Runner라면 output type consumer, positions/page metadata producer와 device buffer update를 찾는다. Selector라면 config field가 아니라 capability predicate와 constructed object를 찾는다.
+옛 함수 이름이 글자 하나 안 바뀌고 그대로 남아 있어도 본문이 새 기본값을 읽거나 출력 단위를 논리 토큰에서 패딩 행으로 바꾸었다면 명백한 `의미 변경`이다. 반대로 옛 함수가 사라지고 보조 함수 세 개로 쪼개졌더라도 상태 변경 순서와 계약이 그대로라면 안전한 `리팩터링`이다. 재생성 기록지에는 아래 여섯 가지 상태 딱지를 쓴다.
 
-Old symbol이 그대로 존재해도 semantic change일 수 있다. Function body가 새 default를 읽거나 output unit을 logical tokens에서 padded rows로 바꿀 수 있다. 반대로 symbol이 삭제되고 세 helper로 분리돼도 mutation order와 contract가 같으면 refactor다. Atlas regeneration record에는 다음 status를 사용한다.
-
-| status | 뜻 | 필요한 evidence | 다음 행동 |
+| 지도 갱신 상태 | 정확한 의미 | 필수 확인 증거 | 다음 행동 |
 |---|---|---|---|
-| unchanged | owner/input/mutation/output 동등 | old/new exact spans | line links 갱신 |
-| renamed/moved | semantic contract 동등, symbol/path 이동 | caller+consumer crosswalk | re-search key 보존 |
-| split/merged | 여러 symbol이 한 anchor를 소유 | state transition composition | row를 여러 anchor로 확장 |
-| owner moved | lifecycle/async owner 변경 | old/new ownership/fence | fixture·rollback 검토 |
-| semantic changed | default/unit/layout/transition 변경 | release decision | atlas generation bump |
-| evidence missing | old/new 한쪽 증거 없음 | bounded gap | compatible 선언 금지 |
+| `변경 없음(unchanged)` | 담당 주체·입력·상태 변경·출력이 완전히 동등함 | 구버전·신버전의 정확한 코드 구간 대조 | 새 커밋 기준 줄 번호 링크만 갱신 |
+| `이름 변경 / 경로 이동` | 의미 계약은 동등하고 심벌 이름·경로만 이동함 | 호출자 + 다음 소비자 교차 연결 확인 | 재검색 열쇠 보존 및 경로 갱신 |
+| `분할 / 병합(split/merged)` | 여러 심벌이 하나의 의미 기준점을 나눠 맡거나 합침 | 쪼개진 상태 전이들의 합성 동등성 확인 | 지도 행을 복수 기준점으로 확장 |
+| `담당 주체 이동(owner moved)` | 수명 주기·비동기 완료·뒷정리 책임자가 바뀜 | 구버전·신버전 소유권 및 차단막 비교 | 75장 경계 시험대 및 복구 묶음 재검토 |
+| `의미 변경(semantic changed)` | 기본값·단위·메모리 배치·전이 조건이 달라짐 | 75장 배포판 감사 판정 기록 | 지도 세대 번호 상향(`generation bump`) |
+| `증거 누락(evidence missing)` | 구버전 또는 신버전 한쪽의 소스·산출물 증거 없음 | 범위가 정해진 공백 기록 | 섣부른 호환 완료 선언 절대 금지 |
 
-예를 들어 vLLM `Scheduler.schedule` 이름이 유지돼도 token budget predicate, pause/throttle와 `SchedulerOutput` fields가 달라질 수 있다. SGLang `ScheduleBatch`가 유지돼도 phase metadata와 memory pool contract가 달라질 수 있다. Llama.cpp graph compute symbol이 유지돼도 build option과 CUDA graph default가 다른 binary를 만들 수 있다. Transformers `generate`가 유지돼도 attention fallback, cache class와 generation loop mutation이 달라질 수 있다.
+예컨대 vLLM의 `Scheduler.schedule` 이름이 그대로여도 토큰 예산 조건식, 일시 정지·쓰로틀링, `SchedulerOutput` 필드가 달라질 수 있다. SGLang의 `ScheduleBatch`가 그대로여도 단계별 메타데이터와 메모리 풀 계약이 달라질 수 있고, `llama.cpp`의 그래프 연산 심벌이 그대로여도 빌드 옵션과 쿠다 그래프 기본값이 다른 바이너리를 만들 수 있으며, `Transformers`의 `generate`가 그대로여도 어텐션 우회 규칙과 `Cache` 클래스가 달라질 수 있다.
 
-Re-search key에는 너무 넓은 단어를 쓰지 않는다. `scheduler`, `cache`, `forward`는 수백 결과를 만든다. `num_scheduled_tokens`와 output type, cache descriptor field와 allocation mutation, `attn_implementation` consumer와 interface lookup, custom-op registered schema, `cudaGraphLaunch` caller처럼 두 의미가 결합된 key가 좋다. Key가 rename되면 input/output type과 caller/callee 관계로 복구한다.
+재검색 열쇠에는 `scheduler`, `cache`, `forward`처럼 수백 개의 검색 결과를 쏟아내는 넓은 단어를 쓰지 않는다. 대신 `num_scheduled_tokens`와 출력 타입의 조합, 캐시 기술자 필드와 할당 상태 변경의 조합, `attn_implementation` 소비자와 인터페이스 조회의 조합, 등록된 커스텀 연산자 규격, `cudaGraphLaunch` 호출자처럼 **두 가지 구체적 의미가 맞물린 열쇠**를 쓴다. 또한 코드 링크는 함수 전체 500줄을 통째로 걸지 말고 해당 진술을 직접 증명하는 최소 줄 구간과 고정 커밋만 연결하며, 76장 배포 명세서의 휠·컨테이너·외부 커널·JIT 지문을 읽어 소스 지도 세대와 실제 실행 바이너리 주체를 반드시 결합한다. 재생성의 완료 종착점은 모든 행이 `변경 없음`이 되는 것이 아니라 모든 행의 상태가 확정되고 의미·소유권 변경이 75장 감사 판정 및 시험대와 빈틈없이 이어지는 것이다.
 
-Line anchor는 새 commit의 exact semantic span을 가리켜야 한다. Function 전체 500행 링크는 predicate를 증명하지 않는다. Old line numbers를 새 file에 단순 offset해 붙이지 않는다. Atlas row의 statement를 직접 증명하는 최소 span, fixed commit과 owner symbol을 다시 기록한다.
-
-Deployed artifact identity와 source atlas generation도 함께 움직인다. Source commit만 바뀌고 image는 old wheel이면 old atlas가 runtime 후보일 수 있다. Source는 old지만 local rebuild flags/vendor가 바뀌면 old atlas의 selector/native rows가 맞지 않을 수 있다. 76장의 manifest에서 wheel/container/vendor/JIT cache digest를 읽어 source generation과 실행 주체를 결합한다.
-
-재생성 terminal은 모든 row가 unchanged가 되는 것이 아니다. 각 row가 new source에서 resolved status를 갖고, semantic/owner change는 75장 release audit decision과 fixture에 연결되며, evidence missing은 production lane gap으로 전달돼야 한다. 새 기능 행을 추가하면서 old cleanup row를 잃지 않는다.
-
-### 77.14.2 독자 실습: 제출 artifact
+### 77.14.2 독자 실습: 제출용 지도 산출물
 
 ```yaml
 identity: {source_revisions: fixed, deployed_subjects: fixed, runtime_lane: CUDA}
@@ -748,11 +675,9 @@ revision_research_keys: [types, mutations, predicates, op_schema, launch]
 gaps: [{question: null, bounded_search: null, impact: null}]
 ```
 
-Completed artifact에서 `coordinates`는 100행을 그대로 복제하는 배열이 아니다. Investigation scope에 필요한 rows를 vertical path table에서 선택해 input/mutation/consumer로 연결한다. `vertical_paths`는 canonical 25행 index와 current selected branch를 모두 가진다. `crosswalk`는 같은 coordinate의 구현 차이를 쓰며 같은 class 이름을 요구하지 않는다.
+완성된 제출물에서 `coordinates`는 본문 100행을 그대로 베껴 넣는 배열이 아니라 현재 조사 범위에 꼭 필요한 행들을 25행 지도표에서 골라 `입력 → 상태 변경 → 다음 소비자`로 엮는 칸이다. `identity.source_revisions`에는 네 개의 고정 커밋을 넣고 `deployed_subjects`에는 76장 배포 명세서로 확인한 실제 실행 산출물 지문과 동반 꾸러미 묶음을 넣는다(만약 배포 명세서가 다른 커밋이나 외부 커널 고정점을 가리키면 지도 적용 상태를 `불일치`로 둔다).
 
-`identity.source_revisions`에는 네 pinned commit을 넣고 `deployed_subjects`에는 실행 artifact digest와 vendor/companion closure를 넣는다. 이 장은 runtime을 실행하지 않았으므로 deployed identity가 실제로 같은지는 76장 manifest evidence로만 연결한다. Manifest가 다른 commit/vendor를 가리키면 atlas 적용 상태를 `mismatch`로 둔다.
-
-`async_lifetime_edges`는 부록이 아니라 wrong-answer, hang과 cleanup 조사의 핵심 index다. 각 edge는 producer, enqueue/commit, consumer, completion observer, reusable state와 generation을 가진다.
+`async_lifetime_edges`(비동기 수명 주기 경계)는 곁다리 부록이 아니라 오답·교착·취소 뒷정리 조사의 핵심 색인이다. 각 경계는 생산자, 투입·확정 지점, 소비자, 완료 감시자, 재사용 대상 슬롯, 세대 번호를 모두 갖춘다.
 
 ```yaml
 edge: graph_static_buffer_refresh
@@ -766,13 +691,11 @@ failure_if_missing: stale-valid G7 content replay
 re_search_keys: [buffer population, event record, event wait, replay caller]
 ```
 
-IPC edge는 send object와 receive handler, serialization identity와 queue timestamp를 가진다. Device input edge는 host producer, async copy stream, event와 model stream consumer를 가진다. Collective edge는 all-rank ordinal과 local enqueue, peer progress와 reporter를 가진다. Cleanup edge는 abort, outstanding producer fence, release와 next generation allocation을 가진다.
+프로세스 간 통신(IPC) 경계는 송신 객체와 수신 핸들러·직렬화 신원·큐 시각을, 장치 입력 경계는 호스트 생산자·비동기 복사 스트림·이벤트·모델 스트림 소비자를, 집합 통신 경계는 전 랭크 호출 순번·지역 투입·상대 진행도·오류 보고자를, 뒷정리 경계는 중단 신호·미완료 생산자 차단막·반납·다음 세대 할당을 각각 담는다.
 
-`symptom_index`는 첫 좌표만 나열하지 않는다. 각 symptom에 first three searches, required ledgers, competing coordinates, false shortcut과 terminal을 쓴다. Wrong answer terminal은 first divergent tensor와 next falsifier, hang terminal은 first incomplete peer edge, OOM terminal은 incompatible pool/lifetime owner, latency terminal은 first expanded critical interval이다.
+`symptom_index` 역시 첫 진입 좌표만 나열하지 않고 첫 검색 세 곳, 필수 장부, 경쟁 좌표, 금지할 지름길, 수사 종착점(오답은 첫 분기 텐서와 다음 반증 시험, 교착은 첫 미완료 피어 구간, `OOM`은 호환 불가 풀·수명 주체, 지연은 첫 확장 임계 구간)을 함께 적는다. 지도를 쓰는 독자는 `"느리다"`는 막연한 말 대신 `"긴 사전 채우기 TTFT p95가 새 산출물에서 늘었는데 대기열 구간은 같은가?"`처럼 모집단과 첫 대조 질문을 한 문장으로 정규화해 필요한 행만 고른다.
 
-Artifact를 사용하는 독자는 질문을 한 문장으로 정규화한다. “느리다”가 아니라 “long-prefill TTFT p95가 new artifact에서 늘었고 queue interval은 같은가?”처럼 population과 first comparison을 넣는다. Atlas는 이 질문에서 coordinate rows를 선택한다. 모든 rows를 순서대로 읽는 책갈피가 아니다.
-
-Search session output은 다음처럼 짧아야 한다.
+한 차례 탐색 세션을 마친 뒤 동료에게 넘기는 출력물은 다음처럼 간결해야 한다.
 
 ```yaml
 question: long+adapter replay-only wrong answer
@@ -787,81 +710,70 @@ next_search: [population method, event record/wait, replay caller]
 excluded: [tokenizer, scheduler budget, CPU/XPU, other stacks]
 ```
 
-이 output은 읽은 파일 수가 없지만 다른 엔지니어가 즉시 이어갈 수 있다. Atlas의 행 수는 coverage를 제공하고, selected output은 incident의 search space를 줄인다.
+이 짧은 기록에는 읽은 파일 개수 자랑이 없지만 다음 엔지니어가 즉시 바통을 이어받을 수 있다. 전체 지도의 행 수는 넓은 탐색 범위를 보장하고, 선택된 요약 출력은 실제 사건의 조사 반경을 바늘구멍만큼 줄여 준다.
 
-Known gap도 stack별로 미리 선언한다. vLLM의 graph dispatcher row가 attention backend와 native specialization을 자동 증명하지 않는다. SGLang concrete graph runner가 pluggable backend와 attention instance를 소유해도 wrapper 아래 Triton/CUDA/JIT symbol은 request shape에 따라 달라진다. Llama.cpp `cudaGraphLaunch`가 확인돼도 개별 ggml op와 physical kernels의 many-to-many mapping, completion observer가 별 gap이다. Transformers attention callable 뒤 PyTorch dispatcher와 CUDA kernel은 별 source identity 없이는 닫히지 않는다.
+또한 정적 소스만으로는 닫히지 않는 스택별 **표준 공백(canonical known gap)**도 미리 선언해 둔다. vLLM의 쿠다 그래프 디스패처 행 하나만 확인했다고 해서 어텐션 백엔드와 바닥의 네이티브 특수화 커널까지 자동 증명되지는 않는다. SGLang의 구체 그래프 실행기가 교체형 백엔드와 어텐션 인스턴스를 품고 있더라도 래퍼 아래의 Triton·CUDA·JIT 심벌은 요청 모양에 따라 달라진다. `llama.cpp`에서 `cudaGraphLaunch` 호출을 확인했더라도 개별 `ggml` 연산자와 물리 커널들의 다대다 매핑 및 완료 감시자는 별도 공백으로 남으며, `Transformers`의 어텐션 호출 함수 너머 PyTorch 디스패처와 CUDA 커널은 별도의 외부 소스 리비전 고정 없이는 닫히지 않는다.
 
-| stack | canonical known gap | bounded re-search | 잘못 채우면 생기는 오진 |
+| 기술 스택 | 정적 소스 지도의 표준 공백 경계 | 범위가 좁혀진 다음 재검색 열쇠 | 공백을 억지로 메울 때 생기는 오진 |
 |---|---|---|---|
-| vLLM | graph mode→effective attention/custom op | runner constructed backend, forward refs, op registration | graph와 backend를 동일 selector로 오인 |
-| SGLang | concrete runner→generated/native launcher | graph backend replay, attention forward, package module | abstract/base method를 실행으로 오인 |
-| llama.cpp | ggml node→backend split→physical kernels | assigned backend, callback, op switch, launch | node 하나=kernel 하나로 오인 |
-| Transformers | attention callable→ATen/extension CUDA | callable body, op dispatcher, external revision | wrapper를 Transformers CUDA kernel로 오인 |
+| **vLLM** | 그래프 모드 결정 → 실제 어텐션 백엔드 및 커스텀 연산자 | 실행기가 생성한 백엔드 객체, `forward` 참조, 연산자 등록부 | 그래프 디스패처와 어텐션 선택기를 한 몸으로 착각함 |
+| **SGLang** | 구체 그래프 실행기 → 실시간 생성 JIT / 네이티브 런처 | 그래프 백엔드 재생부, 어텐션 `forward`, 동반 커널 패키지 | 추상 부모 클래스 메서드를 실제 실행 경로로 착각함 |
+| **`llama.cpp`** | `ggml` 그래프 노드 → 백엔드 분할 → 물리 CUDA 커널들 | 배정된 백엔드, 실행 콜백, 연산자 분기(`switch`), 런처 호출 | 그래프 노드 1개 = 물리 CUDA 커널 1개로 착각함 |
+| **`Transformers`** | 어텐션 호출 함수 → PyTorch `ATen` / 외부 확장 CUDA 커널 | 호출 함수 본문, 하위 연산자 디스패처, 외부 패키지 고정 커밋 | 파이썬 어댑터 래퍼를 `Transformers` 고유 커널로 착각함 |
 
-Gap row에는 `unknown`만 쓰지 않는다. Question, last confirmed owner/type, next symbol family, evidence needed와 impact를 쓴다. 예를 들어 `native kernel unknown` 대신 “model-specific attention callable은 SDPA를 호출한다; PyTorch pinned dispatcher/backend selection과 CUDA launcher가 미고정이며 kernel attribution·completion timing에 영향”이라고 쓴다.
+공백 행에는 `"미확인(unknown)"` 한 단어만 덜렁 적지 않는다. 풀어야 할 질문, 마지막으로 확인된 담당 주체와 자료형, 다음에 뒤질 심벌 가족, 필요한 실측 증거, 운영 의사결정에 미치는 영향을 모두 적는다. 예컨대 `"네이티브 커널 미상"` 대신 `"모델별 어텐션 호출 함수가 PyTorch SDPA를 부르는 지점까지 확인함; 하위 PyTorch 고정 디스패처의 백엔드 선택과 실제 CUDA 런처가 아직 미고정 상태이며 커널 귀속 및 완료 시각 측정에 영향"`이라고 구체적으로 남긴다.
 
-Re-search key는 다섯 종류를 조합한다. Type key는 request/scheduler output/forward batch/cache descriptor다. Mutation key는 add/select/update/free와 buffer population이다. Predicate key는 capability, shape bucket, dtype/SM/phase와 fallback reason이다. Binding key는 registered op schema와 shared-object symbol이다. Native key는 launch call, stream/event와 error check다. 파일명 key는 마지막 수단이다.
+재검색 열쇠는 다섯 가지 종류를 엮어 만든다. ① **자료형 열쇠**는 요청·스케줄러 출력·포워드 배치·캐시 기술자 타입이다. ② **상태 변경 열쇠**는 추가·선택·갱신·해제와 고정 버퍼 채우기다. ③ **조건식 열쇠**는 지원 능력, 모양 버킷, 자료형/`SM`/단계, 우회 사유다. ④ **바인딩 열쇠**는 등록된 연산자 규격과 공유 라이브러리(`.so`) 심벌이다. ⑤ **네이티브 열쇠**는 커널 런치 호출, 스트림·이벤트, 비동기 오류 검사다. 파일 이름 열쇠는 가장 마지막에 쓰는 보조 수단이다.
 
-다음 표는 coordinate별 durable key와 false friend다.
-
-| coordinate | durable re-search keys | false friend |
+| 공통 좌표 | 버전이 바뀌어도 오래 버티는 재검색 열쇠 | 속기 쉬운 가짜 단서(false friend) |
 |---|---|---|
-| identity | protocol type→normalized request type→submit consumer | route decorator만 찾기 |
-| scheduler | queue mutation+iteration output type+token/cache counters | `Scheduler` class 이름 |
-| runner input | output type consumer+positions/page producer+buffer update | `execute_model` 이름 하나 |
-| representation | checkpoint key mapping+repack/scale transform+consumer | quant method string |
-| cache | spec→allocate/index→write/read→free generation | `cache.py` filename |
-| selector/native | config consumer+predicate+constructed object+op schema+launch | registry/import |
-| output | logits owner+processor mutation+accepted token+visible commit | streamer callback만 보기 |
+| 1. 요청 신원 | 외부 프로토콜 타입 → 정규화된 내부 요청 타입 → 반입 소비자 | 웹 라우트 데코레이터(`@app.post`)만 찾기 |
+| 2. 스케줄러 | 대기열 상태 변경 + 한 걸음 출력 타입 + 토큰·캐시 카운터 | `Scheduler`라는 클래스 이름 하나만 검색하기 |
+| 3. 실행기 입력 | 스케줄러 출력 소비자 + 위치·페이지 생산자 + 고정 버퍼 갱신 | `execute_model`이라는 함수 이름 하나만 보기 |
+| 4. 가중치 표현 | 체크포인트 키 매핑 + 재배열·배율 축 변환 + 실제 커널 소비자 | 설정 파일의 양자화 방식 문자열(`"gptq"`, `"fp8"`) |
+| 5. 캐시 상태 | 용량 규격 → 할당·색인 → 기록·읽기 → 세대 반납 사슬 | `cache.py`라는 파일 이름 |
+| 6. 선택기 / 네이티브 | 설정 소비자 + 지원 조건식 + 생성된 객체 + 연산자 규격 + 런치 | 후보 등록부(registry) 목록이나 모듈 `import` 성공 |
+| 7. 출력 확정 | 로짓 소유자 + 처리기 점수 변형 + 최종 수락 토큰 + 가시적 송신 확정 | 외부 스트리머 콜백 한 군데만 보기 |
 
-Revision migration은 이 keys를 순서대로 사용한다. 먼저 old input/output types와 concepts를 new tree에서 찾고, mutation/predicate로 semantic owner를 확인하며, binding/native로 실행 경계를 재연결한다. Old function name이 검색되더라도 이 관계가 바뀌면 unchanged가 아니다. New function 이름을 못 찾아도 type consumer와 mutation을 찾으면 split/move를 복구할 수 있다.
+새 리비전으로 지도를 옮길 때는 이 다섯 열쇠를 순서대로 쓴다. 먼저 옛 입출력 자료형과 핵심 개념을 새 코드 트리에서 찾고, 상태 변경과 조건식으로 의미 담당 주체를 확인한 뒤, 바인딩과 네이티브 열쇠로 실행 경계를 다시 잇는다. 옛 함수 이름이 그대로 검색되더라도 이 연결 관계가 바뀌었으면 `변경 없음`이 아니다. 반대로 새 함수 이름을 당장 못 찾더라도 자료형 소비자와 상태 변경을 추적하면 쪼개지거나 이사 간 함수를 어렵지 않게 복구할 수 있다.
 
-Atlas 품질 검사는 두 명이 교차한다. 작성자는 symptom에서 selected rows와 gap을 만든다. Reviewer는 첫 source link에서 next consumer를 한 단계 재현하고 row의 mutation이 실제 span에 있는지 본다. 그 다음 gap의 re-search key로 search space가 줄어드는지 확인한다. Reviewer가 repository root부터 다시 읽어야 한다면 row가 불친절하다.
+지도의 품질 검사는 작성자와 검토자 두 사람이 교차해 수행한다. 작성자는 특정 증상에서 출발해 선택된 행들과 공백을 제출한다. 검토자는 첫 번째 코드 링크를 직접 열어 다음 소비자로 넘어가는 마디를 한 단계 재현해 보고, 행에 적힌 상태 변경이 실제로 그 줄 구간 안에 있는지 확인한다. 이어서 공백에 적힌 재검색 열쇠만으로 탐색 공간이 확 줄어드는지 시험한다. 만약 검토자가 저장소 최상위 폴더부터 다시 뒤져야만 길을 찾을 수 있다면 그 행은 불친절한 미완성이다.
 
-25행 숫자 자체도 품질을 보장하지 않는다. Trivial import, constant와 class declaration을 늘리면 path는 길지만 mutation을 설명하지 못한다. 이 장의 100행은 identity, state, representation, selector, async completion과 cleanup을 연결한다. Project별 branch row는 effective instance가 정해질 때 하나로 축약한다.
+25행이라는 줄 개수 자체가 품질을 보증해 주지도 않는다. 사소한 `import` 문이나 상수, 빈 클래스 선언 줄을 억지로 늘리면 표는 길어지지만 정작 상태 변경은 하나도 설명하지 못한다. 이 장의 100행은 요청 신원, 상태, 가중치 표현, 선택기, 비동기 완료, 뒷정리를 한 줄기로 꿰어 놓았으며, 프로젝트별 분기 행은 실제 실행 인스턴스가 확정되는 순간 한 줄로 압축된다.
 
-독자 artifact에는 exclusion도 들어간다. CUDA lane에서 CPU/XPU/ROCm test symbols가 검색됐으면 삭제만 하지 않고 `scope exclusions`에 이유를 남긴다. Legacy scheduler와 experimental router도 deployed construction evidence가 없으면 후보 branch다. 나중에 runtime lane이 바뀌면 새 atlas generation을 만든다.
+독자 제출 산출물에는 **범위 제외 목록(`scope exclusions`)**도 함께 들어간다. CUDA 운영 노선을 조사하다가 검색에 걸린 CPU·XPU·ROCm·단위 테스트 전용 심벌들은 흔적도 없이 지워 버리는 대신 제외 목록에 왜 뺐는지 사유를 남겨 둔다. 구버전 스케줄러와 실험적 라우터 역시 운영 배포본에서 실제 생성된다는 증거가 없으면 후보 가지로 분리해 두었다가 나중에 실행 노선이 바뀔 때 새 지도 세대를 만든다.
 
-Atlas의 완성 조건은 source coverage 100%가 아니다. 일곱 좌표와 네 vertical paths가 request/iteration/layer/cache/native/output lifetime을 끊김 없이 잇고, 각 branch에 effective predicate 또는 explicit gap이 있으며, 여덟 symptom이 첫 검색과 falsifier를 반환해야 한다. 이 조건이 repository의 모든 helper를 나열하는 것보다 훨씬 엄격하다.
+지도의 최종 완성 조건은 저장소 코드 100% 열람이 아니다. 일곱 공통 좌표와 네 수직 경로가 `요청 → 반복 걸음 → 신경망 층 → 캐시 → 네이티브 → 출력` 수명을 끊김 없이 잇고, 모든 갈래에 실제 선택 조건식 또는 명시적 공백이 붙어 있으며, 여덟 가지 대표 증상이 즉시 첫 검색 세 곳과 반증 조건을 돌려주어야 한다. 이 조건이 저장소의 온갖 보조 함수를 다 나열하는 것보다 훨씬 더 엄격하고 실용적이다.
 
-W77 handoff는 이 완성 조건을 실제로 시험한다. 다른 독자가 final token mismatch에서 시작해 final IDs equality, scheduler equality, runner adapter generation, graph-key/content gap과 first tensor divergence를 15분 안에 재현한다. 이어서 네 re-search key로 static population/fence owner를 찾을 수 있다면 atlas는 검색 가능하다. 못 찾으면 관련 row를 고쳐야지 kernel 목록을 더 붙이지 않는다.
+앞서 본 `W77` 사건 인계가 이 완성 조건을 현장에서 시험하는 리트머스 시험지다. 지도를 넘겨받은 다른 동료가 최종 토큰 불일치 증상에서 출발해 최종 토큰 ID 동등성, 스케줄러 청크 동등성, 실행기 어댑터 세대 분기, 그래프 열쇠·내용물 공백, 첫 오차 텐서 좌표를 15분 안에 그대로 재현해 내고, 이어서 네 개의 재검색 열쇠로 고정 버퍼 채우기 및 차단막 담당 주체를 찾아낼 수 있다면 지도는 합격이다. 만약 찾지 못한다면 관련 행의 연결 고리를 고쳐야지 애먼 커널 파일 목록을 더 길게 덧붙일 일이 아니다.
 
 ### 77.14.3 최종 회고
 
-검색 가능한 atlas의 가치는 symbol 개수가 아니다. 독자가 symptom을 입력했을 때 first owner와 mutation, next consumer, effective path와 observation으로 이동하고, 빈칸이 있으면 다음 검색을 시작할 수 있어야 한다. 네 stack은 같은 일곱 좌표를 공유하지만 scheduler, cache, graph와 native ownership은 서로 다르다.
+검색 가능한 소스 코드 지도의 가치는 표에 적힌 심벌 개수에 있지 않다. 독자가 이상 증상 하나를 입력했을 때 첫 담당 주체와 상태 변경, 다음 소비자, 실제 선택 경로와 관측 지점으로 곧장 이동하고, 빈칸을 만나면 주저 없이 다음 검색을 시작할 수 있어야 한다. 네 스택은 똑같은 일곱 좌표를 공유하지만 스케줄러, 캐시, 그래프, 네이티브 소유권은 서로 뚜렷이 다르다.
 
-이 차이는 결함이 아니라 atlas가 보존해야 할 설계 선택이다. vLLM은 normalized engine request와 continuous token-budget scheduler, persistent GPU input batch를 중심으로 읽는다. SGLang은 tokenizer/scheduler process handoff, `Req`와 `ScheduleBatch`, radix/pool 및 phase별 graph runner를 중심으로 읽는다. Llama.cpp는 task/slot과 ubatch, ggml graph, backend split과 CUDA dispatch를 구분한다. Transformers classic generation은 service queue를 발명하지 않고 per-step input/cache state와 attention callable의 framework 경계를 따라간다.
+이 차이는 어느 한쪽의 결함이 아니라 지도가 있는 그대로 보존해야 할 설계 선택이다. vLLM은 정규화된 엔진 요청과 토큰 예산 기반 연속 스케줄러, GPU 상주 영구 입력 배치를 중심축으로 읽는다. SGLang은 토크나이저↔스케줄러 프로세스 바통 전달, `Req`와 `ScheduleBatch`, 기수 트리·메모리 풀, 단계별 구체 그래프 실행기를 중심축으로 읽는다. `llama.cpp`는 작업·슬롯과 `ubatch`, `ggml` 연산 그래프, 백엔드 분할과 CUDA 분기를 명확히 구분한다. `Transformers` 기본 생성 루프는 존재하지 않는 서비스 대기열을 억지로 지어내지 않고 단계별 입력·`Cache` 상태와 어텐션 호출 함수 너머의 하위 프레임워크 경계를 따라간다.
 
-공통 좌표는 이 차이를 없애려는 interface가 아니다. “scheduler”를 검색했을 때 네 구현이 같은 class를 반환하게 만들려는 것도 아니다. 동일 symptom에 대해 어느 owner가 그 의미를 담당하는지 비교하고, 한 stack에서 익힌 이름을 다른 stack에 잘못 투사하지 않게 하는 번역층이다.
+따라서 공통 일곱 좌표는 이 차이를 지워 버리려는 획일적 인터페이스가 아니다. `"scheduler"`를 검색했을 때 네 구현체가 똑같은 이름의 클래스를 내놓게 만들려는 것도 아니다. 똑같은 증상 앞에서 어느 담당 주체가 그 의미를 맡고 있는지 비교하고, 한 스택에서 익숙해진 클래스 이름을 다른 스택에 잘못 덧씌우지 않도록 막아 주는 번역 계층이다.
 
-독자는 atlas를 두 방향으로 쓴다. Forward search는 request identity에서 output/cleanup까지 실행 경계를 확인한다. Reverse symptom search는 first wrong value, allocation failure, incomplete peer edge 또는 expanded latency interval에서 producer와 owner로 거슬러 올라간다. 두 방향이 같은 mutation row에서 만날 때 source explanation이 닫힌다.
+독자는 지도를 두 방향으로 굴린다. 위에서 내려가는 **순방향 탐색**은 요청 신원에서 출력 확정·뒷정리까지 실행 경계가 끊기지 않는지 확인한다. 아래에서 치고 올라가는 **역방향 증상 탐색**은 첫 오차 값, 메모리 할당 실패, 미완료 피어 통신, 기준선보다 늘어난 지연 구간에서 출발해 그 상태를 만든 생산자와 담당 주체로 거슬러 올라간다. 두 방향의 화살표가 정확히 같은 상태 변경 행에서 만날 때 소스 코드 수준의 원인 설명이 닫힌다.
 
-좋은 row는 소스 인용 뒤 “왜”를 답한다. Scheduler가 computed-token 차이를 쓰는 이유는 chunked prefill, decode와 speculative work를 공통 budget 대상으로 만들기 위해서다. Static graph buffer가 address와 content generation을 나누는 이유는 capture address 안정성과 request별 current input을 동시에 만족하기 위해서다. Backend selector가 dtype/shape/SM/phase를 읽는 이유는 kernel ABI와 capability가 이름 하나보다 좁기 때문이다. Async completion을 별 row로 두는 이유는 enqueue와 state reuse 사이의 안전성을 증명하기 위해서다.
+좋은 지도 행은 소스 줄을 인용한 뒤 반드시 **"왜 그렇게 설계했는가"**를 답해 준다. 스케줄러가 '미계산 토큰 차이'를 쓰는 이유는 청크 사전 채우기, 일반 디코딩, 추측 디코딩 검증 작업을 하나의 공통 예산 저울 위에 올리기 위해서다. 쿠다 그래프 고정 버퍼가 '주소 세대'와 '내용물 세대'를 굳이 나누는 이유는 갈무리된 포인터 주소의 불변성과 매 요청 달라지는 입력 데이터를 동시에 만족시키기 위해서다. 백엔드 선택기가 자료형·모양·`SM`·실행 단계를 깐깐하게 따지는 이유는 바닥 커널의 이진 호환 규약(ABI) 자체가 겉이름 하나보다 훨씬 좁기 때문이다. 비동기 완료를 별도 행으로 떼어 두는 이유는 스트림 투입 직후 성급한 상태 재사용이 부르는 조용한 메모리 오염을 막기 위해서다.
 
-Atlas가 답하지 못하는 것도 분명하다. Source candidate만으로 production executed path를 증명하지 못하고, Transformers에서 PyTorch 아래 exact kernel은 별 revision이 필요하며, JIT/native image 선택과 timing은 runtime observation이 필요하다. 이 한계를 `known gap`으로 남기면 독자는 어디에 계측이나 추가 source pin이 필요한지 알 수 있다. 빈칸을 감추면 잘못된 확신만 생긴다.
+반대로 정적 소스 지도가 대답하지 못하는 한계도 분명하다. 소스 코드 속 후보 분기만으로는 오늘 운영 서버에서 실제로 실행된 경로를 증명하지 못하고, `Transformers`에서 PyTorch 아래로 내려간 정확한 CUDA 커널은 별도 리비전 고정이 필요하며, JIT·전용 기계어 이미지 선택과 실제 구간 소요 시간은 런타임 관측이 있어야 확정된다. 이 한계를 `알려진 공백(known gap)`으로 당당히 남겨 두면 독자는 어디에 계측 탐침이나 추가 소스 고정점을 꽂아야 할지 한눈에 알 수 있다. 빈칸을 부끄러워해 감추면 잘못된 확신만 자라난다.
 
-100개의 canonical rows는 암기 목록이 아니다. 질문에 따라 6~12개 rows를 선택하고 나머지는 exclusion으로 둔다. W77에서는 identity, scheduler, runner input, graph key/content, native binding, first value와 output rows만 열었다. 그 결과 repository 전체가 아니라 static buffer refresh/fence라는 작은 search space가 남았다.
+본문에 실린 100개의 표준 행은 처음부터 끝까지 외우는 암기장이 아니다. 질문에 맞춰 꼭 필요한 6–12개 행만 골라 열고 나머지는 제외 목록으로 덮어 둔다. `W77` 사건에서는 신원, 스케줄러, 실행기 입력, 그래프 열쇠·내용물, 네이티브 바인딩, 첫 오차 값, 출력 행만 열었고 그 결과 수십만 줄 저장소 전체가 아니라 '고정 버퍼 갱신 및 동기화 차단막'이라는 손바닥만 한 탐색 공간만 남았다.
 
-Atlas 유지보수의 핵심은 의미와 deployed identity다. 새 release에서 symbol이 남았다는 이유로 row를 승계하지 않고 input, mutation, output과 owner를 다시 확인한다. Source commit이 같아도 wheel/vendor/build가 다르면 native rows를 다시 감사한다. 75장 release decision과 76장 artifact manifest가 이 atlas generation의 유효 범위를 정한다.
+지도를 살아 있게 유지보수하는 핵심은 **의미 기준점과 실제 배포 산출물 신원의 결합**이다. 새 배포판에서 함수 이름이 그대로 남아 있다는 이유만으로 옛 행을 무턱대고 물려받지 않고 입력·상태 변경·출력·담당 주체를 다시 확인한다. 소스 커밋이 같아도 휠·외부 커널·빌드 플래그가 달라지면 네이티브 행들을 다시 감사한다. 75장의 배포판 감사 판정과 76장의 배포 산출물 명세서가 바로 이 지도 세대의 유효 범위를 정해 준다.
 
-운영 중에는 symptom index가 출발점이고 vertical path는 검증 경로다. TTFT는 timestamp/shape, OOM은 byte/lifetime, wrong answer는 representation/value, fallback은 capability/artifact, hang은 rank/peer/completion, cancel residue는 incarnation/fence ledger를 연다. 지름길을 피하고 first divergence 또는 first incomplete edge를 찾으면 다음 실험이 작아진다.
+실제 서비스 운영 중에는 증상 역색인이 출발선이고 25행 수직 경로가 검증 선로다. `TTFT`는 타임스탬프와 모양 장부를, `OOM`은 바이트와 수명 장부를, 오답은 표현과 수치 장부를, 우회 탈락은 지원 조건과 산출물 장부를, 교착은 랭크·피어·완료 장부를, 취소 잔여물은 실행 회차와 차단막 장부를 연다. 성급한 지름길을 피하고 최초 분기점이나 최초 미완료 경계를 짚어 내면 다음에 돌려 볼 확인 실험이 놀라울 만큼 작고 빨라진다.
 
-마지막 품질 검사는 atlas를 처음 보는 동료에게 맡긴다. 동료는 stack 하나와 symptom 하나를 임의로 고르고 90초 안에 첫 세 rows를 찾아야 한다. 각 row에서 input type, mutation, output type과 next consumer를 말할 수 있어야 한다. Exact link가 class 선언만 가리키거나 observation이 “로그 확인”처럼 모호하면 실패다.
+마지막 품질 검사는 이 지도를 오늘 처음 보는 동료에게 맡긴다.
+- **첫째 검사(90초 진입성):** 동료가 스택 하나와 증상 하나를 임의로 고른 뒤 90초 안에 첫 세 행을 찾고 각 행의 입력 타입·상태 변경·출력 타입·다음 소비자를 말할 수 있어야 한다. 링크가 뭉뚱그린 클래스 선언문만 가리키거나 관측 지점에 `"로그 확인"`처럼 모호한 말만 적혀 있으면 불합격이다.
+- **둘째 검사(분기 정직성):** 런타임 관측 증거도 없이 선택 백엔드·그래프 모드·네이티브 연산자가 확정 실선으로 그려져 있지 않은지, 구버전·CPU·테스트 전용 심벌이 CUDA 운영 경로에 섞이지 않았는지, `Transformers`의 하위 프레임워크 위임 경계와 `llama.cpp`의 노드 대 커널 다대다 관계가 보존되었는지 본다.
+- **셋째 검사(수명 주기 완결성):** 프로세스 간 송수신, 호스트→장치 복사, 그래프 재생, 집합 통신·네이티브 완료, 출력 확정, 취소 후 뒷정리·재사용 가운데 관련 비동기 경계가 빠짐없이 살아 있는지 본다. 함수 호출 순서만 적혀 있고 이벤트·스트림·세대 번호가 빠져 있으면 동시성 버그는 영영 설명할 수 없다.
+- **넷째 검사(반증 가능성):** 모든 공백마다 마지막 확인 심벌, 다음 검색 가족, 예상 관측값, 운영 영향이 적혀 있어야 한다. `"커널 코드를 더 읽어 본다"`는 말은 공백 정의가 아니다. `W77`처럼 버퍼 채우기 메서드·이벤트 기록 및 대기·재생 호출자로 좁혀져 있어야 다른 동료가 수사를 곧장 이어받는다.
+- **다섯째 검사(설명의 친절함):** 전문 용어를 억지로 지우는 것이 아니라 논리 토큰과 패딩 행, 요청 전체 수명과 한 걸음 반복, 요청된 옵션과 실제 채택 경로, 스트림 투입과 연산 완료처럼 현장에서 가장 자주 뒤섞이는 짝을 바로 그 자리에서 또렷이 갈라 주고 표 뒤에 왜 이 구분이 오진을 막는지 한 문단으로 짚어 주는 것이다. 검색만 되고 읽히지 않는 차가운 심벌 덤프가 되지 않게 지켜 주는 기준이다.
 
-두 번째 검사는 branch 정직성이다. Selected backend, graph mode와 native op가 runtime evidence 없이 확정돼 있지 않은지 본다. Legacy/CPU/test symbol이 CUDA production path에 섞이지 않았는지, Transformers의 framework boundary와 llama.cpp node-to-kernel many-to-many가 보존됐는지 확인한다. Candidate는 점선, executed evidence가 있는 path만 실선이다.
+이 다섯 검사를 통과한 지도는 정적 참고표를 넘어 실전 수사 인터페이스가 된다. 무엇보다 **"모든 코드를 다 이해한 뒤에야 장애를 조사한다"는 주눅 든 순서를 완전히 뒤집어**, 증상과 첫 관측을 좌표로 바꾸고 필요한 담당 주체 행만 열어 경쟁 갈래를 기각하게 해 준다. 어떤 낯선 스택을 만나더라도 `입력 상태 → 소비자 → 상태 변경 → 출력 → 다음 소비자`를 물으면 거대 코드도 차근차근 끊어 읽을 수 있다는 자신감, 그리고 심벌 이름이 사라져도 자료형·상태 변경·조건식·바인딩 열쇠로 같은 의미를 언제든 되찾을 수 있다는 확신이 독자의 손에 남는다.
 
-세 번째 검사는 lifetime이다. IPC send/receive, host-to-device population, graph replay, collective/native completion, output commit과 cleanup/reuse 가운데 적어도 관련 edge가 row에 있어야 한다. Function call order만 있고 event/stream/generation이 없으면 concurrency bug를 설명할 수 없다.
-
-네 번째 검사는 반증 가능성이다. Gap마다 last confirmed symbol, next search family, 예상 observation과 impact가 있어야 한다. “kernel을 더 본다”는 gap이 아니다. W77처럼 population method, event record/wait와 replay caller로 제한돼야 다른 독자가 조사를 이어갈 수 있다.
-
-다섯 번째 검사는 설명의 친절함이다. 전문 용어를 없애는 것이 아니라 logical token과 padded row, request lifetime과 iteration, requested와 effective, enqueue와 completion처럼 자주 섞이는 쌍을 그 자리에서 구분한다. 표 뒤에는 왜 이 구분이 오진을 막는지 한 문단이 있어야 한다. Atlas가 검색은 되지만 읽을 수 없는 symbol dump가 되지 않게 하는 기준이다.
-
-이 다섯 검사를 통과하면 atlas는 source reference를 넘어 실전 조사 인터페이스가 된다. 독자는 원하는 깊이에 따라 symptom index만 보거나 vertical 25행을 따라가고, exact native boundary가 필요하면 gap의 re-search key로 더 내려갈 수 있다.
-
-특히 “모든 코드를 이해한 뒤 조사한다”는 순서를 뒤집는다. 먼저 증상과 첫 관측을 좌표로 바꾸고, 필요한 owner rows만 읽으며, 각 단계에서 경쟁 branch를 기각한다. 이 방식은 지식을 줄이는 것이 아니라 현재 사건에 필요한 깊이를 정확히 선택한다. 이후 독자는 confirmed segment를 넓혀 architecture study로 전환할 수도 있고, bounded gap만 동료에게 넘길 수도 있다.
-
-그래서 atlas를 펼친 독자가 가져가야 할 것은 경로 암기가 아니다. 어떤 stack에서도 input state→consumer→mutation→output→next consumer를 물으면 낯선 code도 끊어 읽을 수 있다는 자신감이다. Source가 바뀌어 symbol이 사라져도 type, mutation, predicate와 binding이라는 durable keys가 같은 의미를 다시 찾게 한다.
-
-좋은 atlas는 새 release에서 깨질 수 있음을 숨기지 않는다. Re-search key로 semantic anchor를 다시 찾고 75장의 release diff로 의미 변화를 판정하며 76장의 deployed artifact identity에 generation을 묶는다. 78장은 각 source claim을 공식 문서·논문과 대조해 구현 사실과 설계 의도를 다시 분리한다.
-
-다만 source atlas는 runtime effective path의 실행 증거를 대신하지 않는다. Selected-path event, trace와 boundary fixture가 없는 branch는 candidate로 남는다. 78장의 근거 ledger는 공식 문서의 계약, 논문의 설계 주장과 이 source/runtime evidence를 같은 문장으로 섞지 않고 각각의 적용 범위와 반증 조건을 기록한다.
+다만 소스 코드 지도는 어디까지나 런타임 실제 실행 경로의 관측 증거를 대신하지 않는다. 선택 경로 이벤트와 추적 기록, 경계 시험대가 비어 있는 가지는 끝까지 후보로 남겨 둔다. 이어지는 **78장**의 원문 판정 장부는 공식 문서의 공개 계약, 연구 논문의 설계 주장, 그리고 여기서 찾은 소스·런타임 증거를 한 문장에 뒤섞지 않고 각각의 적용 범위와 반증 조건을 투명하게 엮어 낸다.

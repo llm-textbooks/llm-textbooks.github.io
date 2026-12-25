@@ -1,8 +1,13 @@
 # 17장. logits는 어디서 오고 확률은 언제 필요한가
 
-사용자가 보는 다음 token은 정수 ID 하나다. 그 직전 model은 vocabulary의 각 ID에 실수 점수를 붙인다. 이 점수가 logits다. logits를 “softmax 전의 확률”이라고만 부르면 중요한 설계가 사라진다. logits는 마지막 hidden state와 LM head가 만든 좌표이며, tensor parallel에서는 여러 GPU에 나뉜 채 존재할 수 있고, greedy 선택에는 전체 확률 tensor가 필요하지 않다.
+> **이 장의 킥** — `logits`는 “소프트맥스를 씌우기 전의 미완성 확률”이 아니라 **오직 후보들 사이의 ‘높이 차이’만 의미를 갖는 상대 점수**다. 1등 단어 하나만 고르는 `greedy`(`argmax`) 생성에는 확률 계산(`softmax`) 자체가 아예 필요 없지만, 확률 표본 추출이나 `logprobs`를 요구하는 순간 15만 개 전체 어휘와 모든 분산 GPU의 분모(`global logsumexp`)를 하나로 합산해야 하는 무거운 비용이 깨어난다.
+>
+> - **왜 읽는가:** `TP=4` 분산 환경에서 로컬 샤드만으로 `log_softmax`를 돌려 확률이 체계적으로 부풀려지거나, `prompt_logprobs` 하나 때문에 수 기가바이트 `OOM`이 터지고, 모델의 높은 `logprob`를 ‘현실 세계의 사실 확신도’로 착각해 잘못된 제품 지표를 만드는 실수를 막아 준다.
+> - **읽기 가이드:** **꼭 읽을 때** — `logsumexp`의 오버플로 방지 원리, 분산 `TP` 환경의 정확한 전역 `logprob` 계산, 혹은 `raw logprob`와 페널티·온도 적용 후 `processed logprob`의 차이를 구분해야 할 때 · **건너뛰어도 될 때** — 로짓과 로그 확률의 수치 계약이 이미 명확하고 `top-k`·`top-p`·문법 제약·`stop`의 적용 순서가 궁금하다면 18장으로 바로 넘어가도 좋다.
 
-9장은 token과 position이 hidden state가 되는 입구를 다뤘다. 이 장은 transformer 마지막 block과 final normalization을 지난 hidden row가 vocabulary 점수로 바뀌는 경계부터 시작한다. 18장이 소유할 penalty, top-k, top-p, grammar, RNG와 stop 순서는 여기서 펼치지 않는다. 대신 그 정책이 받을 raw logits의 의미와 확률 계산의 최소 조건을 고정한다.
+사용자가 화면에서 만나는 다음 토큰은 결국 정수 번호(ID) 하나다. 그 직전 단계에서 모델은 어휘 사전에 등록된 수만–수십만 개 번호마다 실수 점수를 하나씩 매기는데, 이 원시 점수가 바로 **로짓(`logits`)**이다. 흔히 로짓을 “소프트맥스(`softmax`)에 넣기 직전의 확률 비슷한 값”이라고만 대충 부르곤 하지만, 그렇게 생각하면 서빙 엔진의 핵심 설계가 보이지 않는다. 로짓은 음수여도 되고 다 더해서 `1`이 될 필요도 없는 **순수한 상대 점수**이며, 다중 GPU(`TP`)에서는 여러 카드에 조각난 채 흩어져 있을 수 있고, 무엇보다 **단순히 1등 토큰 하나만 고르는 `greedy` 선택에서는 무거운 확률 변환(`softmax`)을 아예 생략할 수 있기 때문**이다.
+
+9장에서는 토큰 번호와 위치가 은닉 상태(`hidden state`) 벡터로 들어오는 입구를 보았고, 16장에서는 마지막 은닉 벡터가 전역 토큰 번호로 확정되는 물리 경계를 살폈다. 이 장은 그 한가운데서 **원시 로짓이 정확히 어떤 수학적 성질을 가지며, 언제 비로소 확률 정규화(`logsumexp`)라는 비용을 지불해야 하는지**를 명확히 가른다. 18장이 본격적으로 다룰 반복 페널티·`top-k`·`top-p`·문법 제약·난수(`RNG`)·종료 조건(`stop`)의 전체 파이프라인으로 들어가기 전에, 그 모든 정책의 출발점인 점수와 확률의 기준선을 단단히 고정하자.
 
 ## 17.1 마지막 hidden state에서 vocabulary 축이 열린다
 
@@ -60,9 +65,9 @@ hidden replication 여부도 비용식에 포함한다. column-parallel transfor
 
 bias가 있는 head는 vocabulary row와 같은 방식으로 shard할 수 있지만 model 대부분은 bias 없는 head를 쓴다. softcap이나 final logit scaling을 적용하는 architecture도 있다. 이 변환이 head 내부 raw score인지 sampling processor인지 구분한다. model-defined scale은 temperature와 이름이 비슷해도 model function의 일부이며 request별 sampling temperature와 책임이 다르다.
 
-vLLM의 [`LogitsProcessor`](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/model_executor/layers/logits_processor.py#L29-L88)는 hidden state와 LM head, parallel logits gathering의 경계를 한 객체에 묶는다. [`_get_logits`](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/model_executor/layers/logits_processor.py#L99-L133)는 head projection 뒤 tensor-parallel gather 여부를 결정한다. option 이름보다 local tensor shape와 gather 이후 shape를 기록해야 한다.
+vLLM의 [`LogitsProcessor`](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/model_executor/layers/logits_processor.py#L64-L130)는 hidden state와 LM head, parallel logits gathering의 경계를 한 객체에 묶는다. [`_get_logits`](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/model_executor/layers/logits_processor.py#L140-L182)는 head projection 뒤 tensor-parallel gather 여부를 결정한다. option 이름보다 local tensor shape와 gather 이후 shape를 기록해야 한다.
 
-SGLang의 [`LogitsProcessor` forward`](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/layers/logits_processor.py#L79-L150)는 forward mode와 metadata에 따라 필요한 hidden rows를 고르고 LM head를 호출한다. 같은 model forward라도 decode, extend, target verification, prompt logprob 요청이 보존할 row와 후속 reduction을 바꾼다.
+SGLang의 [`LogitsProcessor` forward`](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/layers/logits_processor.py#L221-L308)는 forward mode와 metadata에 따라 필요한 hidden rows를 고르고 LM head를 호출한다. 같은 model forward라도 decode, extend, target verification, prompt logprob 요청이 보존할 row와 후속 reduction을 바꾼다.
 
 ### distributed top-k는 gather 생략의 조건을 드러낸다
 
@@ -80,7 +85,7 @@ LoRA가 LM head를 수정하는 경우 base projection 뒤 adapter delta가 더�
 
 ## 17.3 raw logits의 절대값보다 차이가 중요하다
 
-softmax는 `p_i = exp(z_i)/Σ_j exp(z_j)`다. 모든 logit에 같은 상수 `c`를 더하면 분자와 분모에 `exp(c)`가 곱해져 사라진다. 그래서 `[2,-2,1]`과 `[102,98,101]`은 같은 분포다. logits를 서로 다른 요청 사이에서 절대 크기만 비교해 “더 확신한다”고 말하면 위험하다.
+산봉우리 세 개의 해발고도가 각각 `2m`, `-2m`, `1m`일 때와, 지반이 통째로 `100m` 솟아올라 `102m`, `98m`, `101m`가 되었을 때 봉우리들 사이의 높이 차이는 똑같다. 소프트맥스(`softmax`)가 바로 이 높이 차이만 보는 함수다. 수식 `p_i = exp(z_i)/Σ_j exp(z_j)`에서 모든 로짓에 똑같은 상수 `c`를 더하면 분자와 분모 양쪽에 `exp(c)`가 똑같이 곱해져 약분되어 사라진다. 그래서 `[2,-2,1]`과 `[102,98,101]`은 소수점 끝자리까지 완전히 똑같은 확률 분포를 만든다. 서로 다른 두 요청에서 1등 로짓 절대값이 `15`와 `8`이라고 해서 “`15`가 나온 요청을 모델이 더 확신한다”고 해석하면 틀리는 이유가 바로 여기에 있다. 중요한 것은 내 점수의 절대 높이가 아니라 **2등·3등 경쟁자들과 벌어진 점수 격차(`margin`)**다.
 
 두 후보의 확률 비는 `p_i/p_j = exp(z_i-z_j)`다. logit 차이 1은 odds 약 2.718배, 차이 2는 약 7.39배다. top-1 margin은 greedy 안정성의 유용한 단서다. 1위와 2위 차이가 `1e-5`인데 quantization/backend 오차가 그보다 크면 현재 token은 같아도 작은 변화로 뒤집힐 수 있다.
 
@@ -118,9 +123,9 @@ perplexity나 prompt scoring도 정답 token의 logprob가 필요하지만 full 
 
 ### 17.4.1 max shift·sum-exp·normalization을 다른 상태로 기록한다
 
-naive softmax는 큰 logit에서 overflow한다. FP32에서 `exp(1000)`은 표현할 수 없다. `m=max(z)`를 빼면 `softmax(z_i)=exp(z_i-m)/Σ exp(z_j-m)`이고 가장 큰 exponent가 1이 된다. 공통 상수를 빼도 분포가 같다는 성질을 수치 안정성에 사용한 것이다.
+교과서 소프트맥스 공식대로 로짓을 곧장 지수 함수 `exp(z)`에 집어넣으면 컴퓨터에서는 순식간에 숫자가 폭발(`overflow`)한다. 32비트 실수(`FP32`)조차 `exp(1000)` 같은 값을 담지 못하고 무한대(`inf`)를 토해 내기 때문이다. 해결책은 바로 앞 절에서 본 **“모든 점수에서 똑같은 숫자를 빼도 확률 비율은 변하지 않는다”**는 성질을 이용하는 것이다. 전체 후보 중 1등 점수 `m = max(z)`를 찾아 모든 로짓에서 먼저 빼 주면(`z_i - m`), 1등의 지수값은 정확히 `exp(0) = 1`이 되고 나머지 후보들은 모두 `0`과 `1` 사이의 안전한 숫자로 얌전해진다.
 
-log normalization constant는 `LSE(z)=m+log Σ_j exp(z_j-m)`이다. token `i`의 log probability는 `log p_i=z_i-LSE(z)`다. 확률을 먼저 계산한 뒤 log를 취하는 것보다 underflow에 강하다. 아주 작은 확률이 0으로 round되어 `log(0)`가 되는 일을 피한다.
+이 원리로 로그 정규화 분모(전체 후보 질량의 합)를 구하는 공식이 바로 **`LSE(z) = m + log Σ_j exp(z_j - m)` (`logsumexp`)**다. 그러면 어떤 토큰 `i`의 로그 확률은 나눗셈 대신 깔끔한 뺄셈 한 번, 즉 `log p_i = z_i - LSE(z)`로 구해진다. 아주 희박한 후보의 확률을 먼저 소수로 구했다가 `0.0`으로 반올림(`underflow`)되어 `log(0) = -inf`로 망가지는 사고까지 동시에 막아 주는 일석이조의 안전장치다.
 
 작은 손계산을 하자. logits `[1000,999,997]`에서 `m=1000`, shifted logits는 `[0,-1,-3]`이다. exponent는 대략 `[1,0.3679,0.0498]`, 합은 `1.4177`이다. 확률은 `[0.7054,0.2595,0.0351]`, LSE는 `1000+log(1.4177)≈1000.349`다. 원래 값에 직접 exp하지 않아도 정확한 비율을 얻는다.
 
@@ -168,9 +173,9 @@ packed sequence는 서로 다른 request 사이에 label shift가 넘어가지 �
 
 cross entropy를 디버깅할 때 정답 token logit, LSE, NLL 세 값을 분리한다. NLL이 달라졌는데 target logit은 같다면 경쟁 후보나 denominator가 달라졌다. LSE는 같은데 target logit만 다르면 해당 vocabulary row projection을 본다. 둘 다 다르면 hidden/head 전체 변화 가능성이 크다.
 
-vLLM의 logits processor는 prompt logprob mode에서 필요한 prompt rows와 sampled rows를 구분한다. [`forward metadata와 logprob 계산 경로`](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/model_executor/layers/logits_processor.py#L134-L211)는 hidden selection, logits, logprob result가 request metadata에 의존함을 보여 준다. `prompt_logprobs` field는 단지 response decoration이 아니라 projection row와 reduction work를 늘릴 수 있다.
+vLLM의 logits processor는 prompt logprob mode에서 필요한 prompt rows와 sampled rows를 구분한다. [`forward metadata와 logprob 계산 경로`](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/model_executor/layers/logits_processor.py#L216-L273)는 hidden selection, logits, logprob result가 request metadata에 의존함을 보여 준다. `prompt_logprobs` field는 단지 response decoration이 아니라 projection row와 reduction work를 늘릴 수 있다.
 
-SGLang도 [`LogitsMetadata`](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/layers/logits_processor.py#L30-L77)에 extend length와 logprob 관련 상태를 모은다. field가 metadata branch를 바꾸고 selected hidden row와 normalized prompt logprob tensor를 만든다. 효과는 관측 가능성 증가와 TTFT/memory 비용이다. 반증은 retained row 수, LM-head input shape, collective bytes, 반환 token alignment다.
+SGLang도 [`LogitsMetadata`](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/layers/logits_processor.py#L52-L111)에 extend length와 logprob 관련 상태를 모은다. field가 metadata branch를 바꾸고 selected hidden row와 normalized prompt logprob tensor를 만든다. 효과는 관측 가능성 증가와 TTFT/memory 비용이다. 반증은 retained row 수, LM-head input shape, collective bytes, 반환 token alignment다.
 
 ### logprob API를 확률 보정으로 오해하지 않는다
 
@@ -210,7 +215,7 @@ weight tying model에서 input embedding과 LM head의 quantization policy가 �
 
 raw logits에 NaN이 있으면 softmax 안정화만 고쳐서는 안 된다. final hidden이 이미 NaN인지, LM head accumulation에서 overflow했는지 확인한다. hidden이 finite이고 특정 shard logits만 NaN이면 해당 weight shard와 quant kernel을 좁힌다. raw는 finite인데 processor 후 모두 `-inf`라면 allowed set이나 grammar가 원인이다.
 
-vLLM의 sampler는 [`logits non-finite 처리와 sampling 입구`](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/v1/sample/sampler.py#L49-L120)에서 logits state를 받아 후속 policy로 보낸다. 여기서 이 장은 raw와 normalized 필요성까지만 보고 top-k/p와 multinomial 순서는 18장으로 넘긴다.
+vLLM의 sampler는 [`logits non-finite 처리와 sampling 입구`](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/v1/worker/gpu/sample/sampler.py#L133-L224)에서 logits state를 받아 후속 policy로 보낸다. 여기서 이 장은 raw와 normalized 필요성까지만 보고 top-k/p와 multinomial 순서는 18장으로 넘긴다.
 
 장애 A는 backend 교체 뒤 greedy 첫 token이 0.2% 요청에서 달라진 경우다. final IDs와 positions를 고정하고 final hidden을 비교한다. hidden maximum error가 이미 크면 LM head를 건너뛰고 최초 layer divergence를 찾는다. hidden은 허용 오차 안인데 logit flip이 나면 top-2 margin과 head projection error를 함께 그린다.
 
@@ -470,7 +475,7 @@ canary cohort에서는 first-step top-N ID/logit과 centered digest를 secure tr
 
 Transformers 기준 revision은 `550d7b3834670483a4df436541272c055dc364bf`다. model weight tying과 resize, Llama causal head, generation loop, temperature warper와 transition scores를 같은 revision에서 연결했다. model class의 세부 line은 architecture와 release에 따라 이동할 수 있으므로 pinned link의 호출 흐름을 기준으로 읽는다.
 
-vLLM 기준 revision은 `6e448d0ea9bf3d88d898b65449ca6dc2aec170ac`다. logits processor의 hidden selection, LM head, tensor-parallel gather, prompt/output logprob 경계를 사용했다. SGLang 기준 revision은 `71de97b264b04dcd514cf904003028aefe9775c8`이며 logits metadata와 forward-mode별 row selection을 근거로 삼았다.
+vLLM 기준 revision은 `770a0d5eab903ce8c34f7fd24334cb190dabae94`다. logits processor의 hidden selection, LM head, tensor-parallel gather, prompt/output logprob 경계를 사용했다. SGLang 기준 revision은 `48602b700b00aab999a28a1925c8012bec4c604a`이며 logits metadata와 forward-mode별 row selection을 근거로 삼았다.
 
 llama.cpp 기준 revision은 `bb4caa7540188872173c44d161602d9271386413`다. batch의 token별 output flag, logits buffer accessor, sampler-side softmax/temperature 경계를 연결했다. attention 내부 softmax와 vocabulary softmax는 목적과 축이 다르므로 이 장에서 혼동하지 않았다.
 
@@ -486,7 +491,7 @@ llama.cpp 기준 revision은 `bb4caa7540188872173c44d161602d9271386413`다. batc
 
 request의 logit bias가 C에 +1.2, D에 -2.0이라고 하자. bias 뒤 배열은 `[2.0, 1.5, 1.6, -2.5, -1.0]`이다. bias는 모델 지식을 다시 계산하지 않는다. global token ID가 가리키는 특정 score에 요청별 상수를 더한다. C는 raw 순위 3위였지만 bias 뒤에는 B를 넘어 2위가 된다. TP local tensor에서 적용한다면 global C를 owner rank의 local index로 번역해야 한다.
 
-SGLang의 `SamplingBatchInfo`는 request별 bias를 `[batch,vocab]` tensor에 만들고 logits에 in-place add한다. [SGLang logit bias tensor 생성과 적용](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/sampling/sampling_batch_info.py#L84-L140)
+SGLang은 불변 배치 요약인 `SamplingFacts`와 가변 텐서 상태인 `SamplingBatchInfo`를 분리하고 `SamplingPipeline`이 단계별 조정을 실행하며, request별 bias를 `[batch,vocab]` tensor로 만들어 logits에 in-place add한다. [SGLang logit bias tensor 생성과 적용](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/sampling/sampling_batch_info.py#L101-L160)
 
 repetition penalty를 1.25로 두자. 흔히 쓰이는 sign-aware scaling은 이미 본 token의 logit이 양수이면 1.25로 나누고 음수이면 1.25를 곱한다. 그러면 A는 `2.0/1.25=1.6`, B는 `1.5/1.25=1.2`, C는 `1.6/1.25=1.28`이 된다. D와 E는 보지 않은 token이므로 그대로다. 음수 값을 단순히 나누면 -2.5가 -2.0이 되어 오히려 확률이 커진다. sign-aware 규칙이 필요한 이유는 “반복 token을 불리하게 한다”는 방향을 양수와 음수 양쪽에서 보존하기 위해서다.
 
@@ -494,7 +499,7 @@ repetition penalty를 1.25로 두자. 흔히 쓰이는 sign-aware scaling은 이
 
 frequency penalty를 0.3으로 두고 count에 비례해 빼자. 현재 배열 `[1.6,1.2,1.28,-2.5,-1.0]`에서 `[0.9,0.3,0.6,0,0]`을 빼면 `[0.7,0.9,0.68,-2.5,-1.0]`이다. A는 세 번 등장했기 때문에 가장 많이 내려간다. C는 두 번, B는 한 번 내려간다. coefficient가 음수라면 count가 많은 token을 오히려 올리는 효과가 된다. SGLang의 sampling parameter validation은 frequency와 presence를 각각 `[-2,2]`, repetition을 `(0,2]`로 제한하고 기본값을 0, 0, 1로 정규화한다.
 
-옵션 이름만 적지 말고 identity 값과 허용된 반대 방향까지 설명해야 한다. [SGLang penalty 기본값과 validation](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/sampling/sampling_params.py#L107-L176)
+옵션 이름만 적지 말고 identity 값과 허용된 반대 방향까지 설명해야 한다. [SGLang penalty 기본값과 validation](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/sampling/sampling_params.py#L290-L364)
 
 presence penalty를 0.4로 두자. count가 0보다 큰 A, B, C에서 각각 0.4를 한 번만 뺀다. 배열은 `[0.3,0.5,0.28,-2.5,-1.0]`이 된다. 이 단계에서는 B가 최고다. presence penalty는 세 번 나온 A와 한 번 나온 B를 같은 양만큼 내린다. “등장 여부”와 “등장 횟수”가 분리되는 지점이다. 둘을 같이 켜면 본 token은 최소 presence만큼 내려가고, 횟수마다 frequency만큼 더 내려간다.
 
@@ -519,9 +524,9 @@ additive penalty끼리는 같은 count를 사용한다면 더하는 순서를 �
 
 temperature도 additive penalty와 교환되지 않는다. penalty를 뺀 뒤 전체를 T로 나누면 penalty 자체도 `1/T`만큼 확대된다. temperature를 먼저 적용하고 같은 penalty를 빼면 penalty의 상대 강도가 달라진다. 예를 들어 z=1.0, frequency deduction=0.4, T=0.5라면 `(1.0-0.4)/0.5=1.2`지만 `1.0/0.5-0.4=1.6`이다. API가 약속하는 순서를 알아야 option의 의미가 고정된다.
 
-vLLM 고정 sampler의 docstring은 min-token과 logit bias processor 뒤 penalties를 적용하고, sampling 안에서 temperature, argmax-invariant processor, top-k/p 순으로 진행한다고 적는다. forward는 logprob mode에 따라 processor 전 raw logprobs를 먼저 계산할 수 있고, 이후 logits processor와 penalty를 적용해 sampling으로 넘긴다.
+vLLM의 GPU 상주 `Sampler`(`vllm/v1/worker/gpu/sample/sampler.py`)는 `__call__` 진입점에서 `logprobs_mode`에 따라 processor 전 raw logprobs를 먼저 계산한 뒤, `apply_sampling_params`와 `sample` 단계에서 bad words·min-tokens·logit bias·penalties·temperature·top-k/top-p 순으로 점수를 변환한다.
 
-`apply_temperature`는 in-place division이며 greedy request가 섞였을 때 0에 가까운 temperature를 1로 대체한 뒤, 마지막 token 선택에서 greedy 결과를 고르는 구조다. [vLLM sampler 단계와 raw logprob 경계](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/v1/sample/sampler.py#L35-L115), [vLLM temperature와 sample 분기](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/v1/sample/sampler.py#L228-L306)
+temperature 스케일링은 `apply_sampling_params` 내부에서 0에 가까운 greedy request가 섞여 있을 때 안전한 분모를 쓰거나 random 경로와 greedy 경로를 분리한 뒤 마지막 token 선택에서 request별 결과를 고르는 구조다. [vLLM sampler 단계와 raw logprob 경계](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/v1/worker/gpu/sample/sampler.py#L42-L178), [vLLM `apply_sampling_params`와 `sample` 분기](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/v1/worker/gpu/sample/sampler.py#L226-L367)
 
 여기서 중요한 친절한 설명은 temperature 0이 실제로 0으로 나누어지는 것이 아니라는 점이다. mixed batch에서는 greedy 후보를 scaling 전 logits에서 구하고, random path 계산을 위해 작은 temperature 자리에 안전한 값이 들어갈 수 있다. 마지막 `where`가 request별로 greedy 또는 random 결과를 선택한다. 따라서 profiler에서 greedy request가 포함된 batch에 temperature kernel이 보인다고 “greedy가 temperature sampling됐다”고 단정하지 않는다. 값의 소비 지점을 끝까지 본다.
 
@@ -559,15 +564,15 @@ logprob는 단순히 softmax에 log를 취한 장식이 아니다. 특정 token 
 
 SGLang의 고정 logprob processor는 per-row `(max, logsumexp-max)`를 FP32로 계산하는 helper를 두고, 일반 fallback에서는 `torch.logsumexp(x-row_max)`를 사용한다. top logprob용 chunk 경로는 normalizer와 top-k를 함께 다루며, 다른 경로에서는 raw logits를 해제한 뒤 out-of-place `log_softmax`를 수행해 peak memory를 관리한다.
 
-이는 logprob 옵션이 단순 response formatting이 아니라 normalization kernel, chunking, tensor lifetime을 바꾼다는 소스 증거다. [SGLang FP32 row normalizer와 top-k](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/layers/logprob_processor.py#L69-L128), [SGLang chunked logprob tensor lifetime](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/layers/logprob_processor.py#L529-L632)
+이는 logprob 옵션이 단순 response formatting이 아니라 normalization kernel, chunking, tensor lifetime을 바꾼다는 소스 증거다. [SGLang FP32 row normalizer와 top-k](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/layers/logprob_processor.py#L87-L146), [SGLang chunked logprob tensor lifetime](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/layers/logprob_processor.py#L827-L963)
 
 ### raw logprob와 processed logprob는 서로 다른 질문에 답한다
 
 raw logprob는 model head score를 normalization한 값이다. processed logprob는 bias, penalty, temperature, truncation 같은 sampling policy가 적용된 distribution의 값일 수 있다. 둘 다 유용하지만 의미가 다르다. model scoring이나 perplexity에 sampling temperature를 섞으면 안 되고, 사용자가 실제로 어떤 policy로 token이 선택됐는지를 설명하려면 processed distribution이 필요할 수 있다.
 
-vLLM 고정 sampler는 `logprobs_mode`에 따라 processor 전 raw logits에서 `raw_logprobs`를 계산하거나 raw logits 자체를 복사할 수 있다. sampling 뒤 processed logprobs가 있으면 반환 후보를 그것으로 바꾸는 경로도 있다. 코드 주석은 V1 raw top-k logprobs가 penalty와 temperature 이전이라는 점과 이전 sampler의 차이를 명시한다. release를 올렸을 때 숫자가 달라졌다면 model regression 전에 mode와 stage 계약이 바뀌었는지 본다. [vLLM raw·processed logprob 선택](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/v1/sample/sampler.py#L70-L105)
+vLLM 고정 sampler는 `logprobs_mode`에 따라 processor 전 raw logits에서 `raw_logprobs`를 계산하거나 raw logits 자체를 복사할 수 있다. sampling 뒤 processed logprobs가 있으면 반환 후보를 그것으로 바꾸는 경로도 있다. 코드 주석은 V1 raw top-k logprobs가 penalty와 temperature 이전이라는 점과 이전 sampler의 차이를 명시한다. release를 올렸을 때 숫자가 달라졌다면 model regression 전에 mode와 stage 계약이 바뀌었는지 본다. [vLLM raw·processed logprob 선택](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/v1/worker/gpu/sample/sampler.py#L133-L210)
 
-temperature를 적용한 logprob도 분리한다. raw z의 logprob와 z/T의 logprob는 T가 1이 아니면 다르다. SGLang speculative logprob 경로에는 gathered logits를 그대로 log-softmax하거나 request별 temperature로 나눈 뒤 log-softmax하는 분기가 있다. speculative acceptance가 요구하는 target/draft 확률과 API가 반환하는 raw scoring 값이 같은 stage인지 확인해야 한다. [SGLang gathered logits와 temperature log-softmax](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/layers/logprob_processor.py#L376-L408)
+temperature를 적용한 logprob도 분리한다. raw z의 logprob와 z/T의 logprob는 T가 1이 아니면 다르다. SGLang speculative logprob 경로에는 gathered logits를 그대로 log-softmax하거나 request별 temperature로 나눈 뒤 log-softmax하는 분기가 있다. speculative acceptance가 요구하는 target/draft 확률과 API가 반환하는 raw scoring 값이 같은 stage인지 확인해야 한다. [SGLang gathered logits와 temperature log-softmax](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/layers/logprob_processor.py#L489-L524)
 
 ### 통신과 memory 비용을 세 반환 계약으로 나눈다
 
@@ -597,7 +602,7 @@ first divergence를 찾으려면 tuple을 보존한다. `(request_incarnation, g
 
 한 row의 normalized probability 합은 허용 오차 안에서 1이어야 하지만 top-N 반환값의 exp 합은 1보다 작아도 정상이다. top-N은 tail mass를 생략했기 때문이다. 대신 `LSE`, top 후보 raw score, 반환 logprob 사이에 `logprob=score-LSE`가 성립하는지 검사한다. processed mode라면 score도 같은 processed stage여야 한다.
 
-sampled token이 top-N 밖일 때 API가 sampled token을 별도 항목으로 추가하는지 확인한다. vLLM sampler docstring은 sampled token이 top max logprobs 안에 있으면 output 처리에서 병합되어 최종 개수가 N 또는 N+1일 수 있다고 설명한다. 소비자가 항상 정확히 N개라고 가정하면 정상 응답을 오류로 볼 수 있다. 값뿐 아니라 list cardinality와 dedup 계약을 문서화한다. [vLLM top logprobs와 sampled token 병합 계약](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/v1/sample/sampler.py#L35-L66)
+sampled token이 top-N 밖일 때 API가 sampled token을 별도 항목으로 추가하는지 확인한다. vLLM sampler docstring은 sampled token이 top max logprobs 안에 있으면 output 처리에서 병합되어 최종 개수가 N 또는 N+1일 수 있다고 설명한다. 소비자가 항상 정확히 N개라고 가정하면 정상 응답을 오류로 볼 수 있다. 값뿐 아니라 list cardinality와 dedup 계약을 문서화한다. [vLLM top logprobs와 sampled token 병합 계약](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/v1/worker/gpu/sample/sampler.py#L42-L100)
 
 prompt logprob는 causal shift를 conservation check에 넣는다. input token j의 logprob는 보통 이전 position hidden이 예측한 score에서 온다. BOS, multimodal placeholder, chunk boundary, cached prefix 시작점에는 반환 불가능하거나 별도 sentinel이 있을 수 있다. row 개수와 token 개수만 같다고 alignment가 맞는 것이 아니다. `(predicted_token_id, predicting_position, logical_prompt_offset)`을 fixture에 둔다.
 

@@ -1,14 +1,21 @@
 # 61장. prefill의 기억을 decode에 안전하게 넘기는 법
 
-prefill은 끝났고 KV도 모두 계산됐다. 그런데 decode는 첫 token을 만들지 못한다. 전송 로그에는 성공이 찍혀 있다. 운영자는 네트워크를 의심하지만, 실제 문제는 성공이라는 단어가 가리키는 사건이 서로 달랐다는 데 있다. Source는 전송 요청이 접수됐다고 말했고, destination은 아직 마지막 chunk를 검증하지 않았으며, scheduler는 request가 decode 가능하다고 표시했다. 세 주체가 서로 다른 완료를 하나의 boolean으로 압축했다.
+> **이 장의 킥** — 하위 네트워크의 전송 완료(`DONE`)는 결코 "이제 디코드가 읽어도 안전하다"는 뜻이 아니며, 수신 확인(`ACK`) 역시 완료를 새로 만들어 내는 스위치가 아니라 이미 목적지에서 일어난 최종 확정(`commit`) 사실을 보낸 쪽에 뒤늦게 알려 주는 소식지일 뿐이다. 택배 트럭이 하역장에 상자를 내린 일과 창고 직원이 네 상자를 모두 검수해 진열대에 올린 일을 가려내는 순간, 미궁에 빠졌던 분리 서빙 장애의 실타래가 단번에 풀린다.
+>
+> - **왜 읽는가:** 전송 로그에는 분명 '성공'이 찍혔는데 디코드 첫 토큰이 멈춰 서거나, 확인 패킷 하나가 유실됐다고 `1 GiB` 전체를 중복 재전송해 대역폭을 낭비하고, 뒤늦게 도착한 옛 조각이 새 요청의 메모리를 조용히 오염시키는 현장의 치명적 사고와 비용 손실을 막아 준다.
+> - **읽기 가이드:** **꼭 읽을 때** — 프리필·디코드 분리(P/D disaggregation) 서빙에서 간헐적 응답 멈춤, 오답 오염, 유령 메모리 누수의 근본 원인과 커넥터 적합성 검증 기준이 궁금할 때 정독한다 · **건너뛰어도 될 때** — 전송 프로토콜의 세대 번호·멱등성·확정 경계를 이미 꿰고 있고 개별 캐시 제품의 내부 동작만 당장 확인하고 싶다면 62장(LMCache)이나 63장(Mooncake)으로 바로 넘어가도 좋다.
 
-이 장은 이 틈을 닫는다. 경제적으로 prefill/decode를 나눌지 판단하는 일은 앞 장에서 끝났다. 여기서는 나누기로 한 요청 하나가 어떤 handshake와 metadata를 거쳐, 어느 buffer에 어떤 byte를 쓰고, 어느 확인 뒤 decode에 소비될 수 있는지를 추적한다. 특정 cache 제품의 설치법이나 설정 recipe는 다루지 않는다. 구현 이름이 바뀌어도 남는 request identity, generation, completion과 commit의 의미를 붙잡는다.
+프롬프트를 읽는 프리필(prefill) 계산은 끝났고, 기억 조각인 KV 캐시도 모두 만들어졌다. 그런데 다음 단어를 이어 써야 할 디코드(decode) 엔진은 첫 번째 토큰조차 꺼내지 못한 채 멈춰 있다. 전송 로그를 열어 보면 분명히 '성공'이라고 찍혀 있다. 운영자는 대개 네트워크 선이나 스위치를 먼저 의심하지만, 진짜 원인은 엉뚱한 곳에 있다. '성공'이라는 한 단어가 가리키는 사건이 주체마다 서로 달랐던 것이다.
+
+택배 배송을 떠올려 보자. 보내는 사람이 택배 기사에게 상자를 건넨 순간(접수), 트럭이 물류 창고 하역장에 상자들을 내려놓은 순간(운송 완료), 창고 직원이 상자 네 개가 빠짐없이 도착했는지와 내용물이 깨지지 않았는지 검수해 선반에 진열한 순간(검수 및 입고 확정), 그리고 보내는 사람 휴대폰에 '배달 완료' 문자 메시지가 도착한 순간(수신 확인)은 모두 별개의 사건이다. KV 캐시 전송에서도 마찬가지다. 보내는 쪽(출발지, source)은 전송 요청이 대기열에 접수됐다고 말했고, 받는 쪽(목적지, destination)은 아직 마지막 조각을 검수하지 못했으며, 작업 배정기(스케줄러, scheduler)는 벌써 디코드 단계가 이 데이터를 읽어도 좋다고 표시해 버렸다. 세 주체가 서로 다른 단계의 완료를 하나의 참/거짓(`boolean`) 값으로 뭉뚱그린 셈이다.
+
+이 장은 바로 그 빈틈을 메운다. 프리필과 디코드를 다른 장비로 분리하는 것이 경제적으로 이득인지 따지는 계산은 앞 장에서 마쳤다. 여기서는 분리하기로 결정한 요청 하나가 어떤 사전 합의(악수 절차, handshake)와 안내 정보(메타데이터, metadata)를 거쳐, 어느 메모리 공간(버퍼, buffer)에 어떤 바이트를 기록하고, 어떤 확인 절차를 통과한 뒤에야 비로소 디코드 계산에 안전하게 쓰일 수 있는지를 끝까지 추적한다. 특정 캐시 제품의 설치법이나 설정 조리법은 다루지 않는다. 제품이나 구현체의 이름이 바뀌어도 변하지 않는 요청의 고유 신원(request identity), 데이터 세대 번호(generation), 전송 완료(completion)와 최종 확정(commit)의 본래 의미를 단단히 붙잡는 것이 목표다.
 
 ## 61.1 전송 성공인데 decode가 시작되지 않은 사건
 
-기준 요청 R61은 8,192-token prompt를 가진다. 32 layers, 8 KV heads, head dimension 128, BF16이면 token당 KV는 `32×2×8×128×2=131,072 bytes`, 전체는 1 GiB다. 16-token page라면 512 pages이며, 이를 128-page chunk 네 개 `c0..c3`로 보낸다. KV generation은 K61, destination registration은 D61, 첫 attempt는 A1이다. 이 숫자는 설명용 fixture이며 실행 측정값이 아니다.
+설명의 기준이 될 예시 요청 `R61`은 길이 8,192토큰짜리 프롬프트를 담고 있다. 모델 층(layer)이 32개, KV 헤드(head)가 8개, 헤드 차원이 128이고 BF16(2바이트) 형식을 쓴다면 토큰 하나당 KV 크기는 `32×2×8×128×2=131,072 bytes`(128 KiB)이며, 전체 크기는 정확히 1 GiB다. 한 페이지(page)에 토큰 16개씩 담는 구조라면 총 512페이지가 되고, 이를 128페이지짜리 큰 덩어리(청크, chunk) 네 개(`c0..c3`)로 나누어 보낸다. 이때 만들어진 KV 데이터의 세대 번호는 `K61`, 받는 쪽 메모리 등록 번호는 `D61`, 첫 번째 전송 시도는 `A1`이라고 부르자. 이 숫자들은 개념을 또렷하게 설명하기 위해 고정한 기준 모형(fixture)일 뿐 실제 장비에서 측정한 성능 수치가 아니다.
 
-조사 원장은 다음 사건을 분리한다.
+사고를 조사하는 장부(원장, ledger)는 하나의 전송 과정을 다음과 같이 아홉 단계의 개별 사건으로 쪼개어 기록한다.
 
 ```text
 R61 admission → H61 handshake → D61 ready → M61 metadata publish
@@ -16,31 +23,31 @@ R61 admission → H61 handshake → D61 ready → M61 metadata publish
 → C61 commit/ACK → first decode consume → revoke/reuse
 ```
 
-첫 질문은 “전송됐는가”가 아니라 “어느 사건까지 관측됐는가”다. Submit 반환은 queue 접수일 수 있다. Transport `DONE`은 handle의 완료일 뿐 모든 chunk bundle이 유효하다는 뜻이 아닐 수 있다. Notification 수신도 request generation과 payload를 검증했다는 뜻은 아니다. Decode가 읽어도 된다는 최종 판단은 application commit이 소유한다.
+장애가 났을 때 던져야 할 첫 질문은 막연하게 "전송됐는가?"가 아니라 **"위 사슬 가운데 어느 사건까지 실제로 관측됐는가?"**이다. 전송 제출(`submit`) 함수가 성공을 돌려준 것은 그저 택배 접수 창구에 상자를 올려놓았다는 뜻일 수 있다. 하위 전송 계층에 찍힌 완료(`DONE`) 표시는 개별 운송 손잡이(핸들, handle) 하나의 작업이 끝났다는 뜻일 뿐, 네 개의 조각 묶음(번들, bundle) 전체가 온전히 도착해 쓸 만하다는 뜻이 아닐 수 있다. 도착 알림(notification)을 받았다는 기록 역시 요청의 세대 번호와 실제 데이터 알맹이(페이로드, payload)까지 모두 검수했다는 뜻은 아니다. 디코드 엔진이 이제 이 기억을 읽어도 좋다고 허락하는 최종 판정은 오직 상위 애플리케이션의 최종 확정(`application commit`)만이 내릴 수 있다.
 
 ### 양쪽 timestamp를 한 원장에 합치는 법
 
-Prefill과 decode process의 wall clock을 그대로 빼면 clock skew가 protocol latency로 섞인다. 각 process는 monotonic timestamp로 내부 구간을 재고, control-plane에서 추정한 offset과 uncertainty를 별도 필드로 보존한다. 같은 process의 `submit→local terminal`과 `validate→commit`은 직접 계산할 수 있지만 P의 submit과 D의 first progress 사이에는 동기화 오차가 붙는다.
+프리필 프로세스와 디코드 프로세스는 서로 다른 컴퓨터에서 돈다. 두 컴퓨터의 벽시계 시각(wall clock)을 그대로 빼서 걸린 시간을 계산하면, 두 시계가 원래 조금씩 어긋나 있던 시각 오차(clock skew)가 마치 통신 지연 시간인 것처럼 뒤섞여 버린다. 따라서 각 프로세스는 절대 거꾸로 가지 않는 내부 단조 시계(monotonic timestamp)로 자기 내부 구간의 소요 시간을 재고, 제어 경로(control plane, 어디에 무엇이 있는지 조율하는 관리 통로)에서 추정한 두 시계 사이의 차이(offset)와 오차 범위(불확실성, uncertainty)를 별도 칸에 그대로 남겨 두어야 한다. 같은 프로세스 안에서 일어난 `제출(submit) → 로컬 종료(local terminal)` 구간이나 `검증(validate) → 최종 확정(commit)` 구간은 시계 하나로 직접 빼서 정확히 계산할 수 있지만, 프리필(P)이 제출한 시각과 디코드(D)가 첫 진행을 관측한 시각 사이에는 반드시 시계 동기화 오차가 따라붙는다.
 
-R61 원장은 다음 열을 갖는다.
+기준 요청 `R61`을 추적하는 조사 장부는 다음과 같은 열로 구성한다.
 
-| 사건 | 주체 | identity | 시간과 불확실성 | 상태 변화 |
+| 사건 | 주체 | 신원 식별자(identity) | 시간과 불확실성 | 상태 변화 |
 |---|---|---|---|---|
-| handshake selected | P/D control | session H61, peer incarnations | 양쪽 monotonic+offset | compatible·authorized |
-| destination ready | D allocator/transport | D61, range digest | D clock | credit consumed |
-| chunk submit | P connector | A1/c0..c3, K61/D61 | P clock | queued/in-flight |
-| chunk terminal | transport owner | operation handle | local completion clock | DONE/ERR/PROC |
-| bundle validate | D connector | K61 coverage/digest | D clock | valid/conflict |
-| application commit | D scheduler/cache | C61 nonce | D clock | consumer visible |
-| ACK observed | P connector | C61 nonce | P clock | source knowledge |
-| first consume | D model runner | K61/block table | GPU/host correlated | KV read allowed |
-| revoke/reuse | D owner | D61 generation | D clock | credit returned |
+| 사전 합의 선택(`handshake selected`) | P/D 제어 경로 | 세션 `H61`, 양쪽 실행 세대 번호 | 양쪽 단조 시계 + 시계 오차 | 호환 확인 및 권한 인가 완료 |
+| 목적지 준비 완료(`destination ready`) | D 할당기/전송 계층 | `D61`, 메모리 구간 요약값 | D 내부 시계 | 여유 할당량(credit) 차감 |
+| 조각 전송 제출(`chunk submit`) | P 커넥터 | `A1`/`c0..c3`, `K61`/`D61` | P 내부 시계 | 대기열 진입 / 전송 진행 중 |
+| 조각 전송 종료(`chunk terminal`) | 전송 계층 소유자 | 작업 핸들(operation handle) | 로컬 완료 시계 | `DONE` / `ERR` / `PROC` |
+| 묶음 전체 검수(`bundle validate`) | D 커넥터 | `K61` 덮임 범위 / 요약값 | D 내부 시계 | 유효 판정 / 충돌 격리 |
+| 최종 확정(`application commit`) | D 스케줄러/캐시 | 확정 고유 번호 `C61` | D 내부 시계 | 소비자(디코드)에게 공개 |
+| 수신 확인 관측(`ACK observed`) | P 커넥터 | 확정 고유 번호 `C61` | P 내부 시계 | 출발지가 확정 사실을 인지 |
+| 첫 실제 소비(`first consume`) | D 모델 실행기 | `K61` / 블록 테이블 | GPU·호스트 시계 보정 | 실제 KV 읽기 허용 |
+| 권한 회수 및 재사용(`revoke/reuse`) | D 메모리 소유자 | `D61` 세대 번호 | D 내부 시계 | 여유 할당량 반환 완료 |
 
-행이 없다는 사실도 관측이다. `chunk terminal`은 있는데 `bundle validate`가 없으면 validation worker가 멈췄는지, event 전달이 누락됐는지 분기한다. `commit`은 있는데 `ACK observed`가 없으면 사건 A로 간다. `first consume`가 commit보다 앞선 것처럼 보이면 실제 ordering bug인지 clock correlation 오류인지 먼저 가른다.
+장부에 특정 줄이 비어 있다는 사실 자체가 아주 중요한 단서다. `조각 전송 종료` 줄은 있는데 `묶음 전체 검수` 줄이 없다면, 검수 담당 일꾼(worker)이 멈췄는지 아니면 완료 알림 전달이 중간에 누락됐는지 두 갈래로 원인을 좁힐 수 있다. `최종 확정` 줄은 있는데 `수신 확인 관측` 줄이 없다면 뒤에서 다룰 '사건 A(배달은 끝났는데 확인 문자만 유실된 상황)'로 넘어간다. 만약 `첫 실제 소비` 시각이 `최종 확정` 시각보다 오히려 앞선 것처럼 찍혀 있다면, 실제로 확정 전에 데이터를 읽어 버린 치명적인 순서 버그(ordering bug)인지 아니면 단순히 두 시계를 맞출 때 생긴 오차인지부터 먼저 가려내야 한다.
 
 ### 바이트와 page coverage를 서로 검산한다
 
-R61의 logical 1 GiB는 512 pages, chunk 네 개, chunk당 128 pages다. 16-token page 하나는 이 fixture에서 `16×128 KiB=2 MiB`, chunk 하나는 256 MiB다. 이 산술은 세 가지 telemetry를 교차 검산한다.
+`R61`이 옮겨야 할 논리적 데이터 크기는 1 GiB이고, 페이지 수로는 512페이지, 조각(청크) 수로는 네 개, 조각 하나당 페이지 수는 128페이지다. 토큰 16개짜리 페이지 하나는 이 기준 모형에서 `16 × 128 KiB = 2 MiB`이고, 조각 하나는 `256 MiB`다. 이 간단한 산수는 세 가지 관측 지표(telemetry)가 서로 아귀가 맞는지 교차 검산하는 저울이 된다.
 
 ```text
 expected logical bytes = 1,073,741,824
@@ -48,13 +55,13 @@ expected pages         = 512
 expected chunks        = 4 × 268,435,456 bytes
 ```
 
-관측 physical bytes가 1.25 GiB라면 무조건 overhead라고 쓰지 않는다. Retry/duplicate 256 MiB인지, padding·alignment인지, metadata/aux state인지 항목별로 분해한다. Pages는 512인데 coverage byte가 작으면 compressed/quantized representation인지 truncated transfer인지 확인한다. Bytes는 맞는데 page count가 511이면 overlapping range나 잘못된 block table mapping을 의심한다.
+실제로 네트워크 선을 타고 흐른 물리적 바이트(physical bytes)가 `1.25 GiB`로 찍혔다면 덮어놓고 "통신 부가 비용(overhead)이 붙었구나"라고 넘어가선 안 된다. 재시도나 중복 전송 때문에 조각 하나(`256 MiB`)가 더 갔는지, 메모리 줄 맞춤(패딩·정렬, padding·alignment) 때문인지, 아니면 안내 정보와 보조 상태(auxiliary state) 바이트가 더해진 것인지 항목별로 쪼개어 회계를 맞춰야 한다. 페이지 수는 512개로 찍혔는데 실제 채워진 바이트 범위(coverage byte)가 1 GiB보다 작다면 압축이나 양자화(quantization) 표현을 쓴 것인지, 아니면 전송이 중간에 잘린 것(truncated transfer)인지 확인한다. 반대로 바이트 총합은 맞는데 채워진 페이지 수가 511개뿐이라면 두 조각의 구간이 서로 겹쳤거나(overlapping range) 블록 테이블 연결(mapping)이 잘못됐을 가능성을 의심해야 한다.
 
-Physical bytes가 logical보다 작은 것도 자동 승리가 아니다. Prefix 일부가 destination에 이미 있었는지, deduplication을 했는지, telemetry가 submit된 마지막 attempt만 세었는지 확인한다. 계산식의 목적은 정확한 구현 byte를 미리 맞히는 것이 아니라 누락된 회계 항을 찾는 것이다.
+물리적 전송 바이트가 논리적 크기(1 GiB)보다 작게 찍혔다고 해서 무조건 효율화에 성공했다고 기뻐할 일도 아니다. 앞부분 문맥(프리픽스, prefix) 일부가 받는 쪽 메모리에 이미 들어 있었는지, 중복 제거(deduplication)가 작동했는지, 아니면 관측 도구가 여러 번의 시도 가운데 마지막 시도에서 보낸 바이트만 세고 앞선 실패 시도를 누락한 것인지 따져 보아야 한다. 검산식을 세우는 목적은 특정 제품의 실제 전송 바이트 수를 미리 맞히는 데 있지 않고, 장부에서 빠져 있는 숨은 회계 항목을 찾아내는 데 있다.
 
 ### 조사자가 제출할 protocol record
 
-장애 분석을 끝냈다는 표시는 서술형 결론이 아니라 다음 최소 record가 채워졌다는 뜻이다.
+장애 분석을 마쳤다는 표시는 그럴듯한 줄글 감상문을 쓰는 것이 아니라, 아래의 최소 프로토콜 기록표(protocol record)의 빈칸을 증거에 따라 정직하게 채워 제출하는 것이다.
 
 ```yaml
 session:
@@ -84,65 +91,65 @@ cleanup:
   buffer_reusable: false
 ```
 
-Null을 임의의 성공값으로 채우지 않는다. Authorization 근거가 source에 없으면 `unknown`과 필요한 배포 증거를 기록한다. Buffer reusable은 request가 실패했다는 사실이 아니라 terminal handle, descriptor revoke와 reference condition으로 계산한다. 이 record를 62~64장의 제품별 lifecycle에 그대로 대입하면 이름이 다른 state를 같은 질문으로 비교할 수 있다.
+확인되지 않은 빈칸(`null`)을 임의로 성공 값으로 메워서는 절대 안 된다. 권한 인가(authorization) 근거를 소스 코드에서 찾을 수 없다면 `unknown`(미확인)이라고 적고, 이를 확인하기 위해 어떤 배포 설정 증거가 더 필요한지 함께 기록한다. 메모리 공간을 다시 써도 좋은지 나타내는 `buffer_reusable` 항목 역시 "요청이 실패로 끝났다"는 사실 하나만으로 참(`true`)이 되지 않는다. 모든 작업 핸들의 종료 여부, 메모리 기술자(descriptor, 원격 메모리의 위치와 접근 열쇠를 담은 출입증)의 권한 회수 여부, 그리고 이를 읽고 있는 소비자 참조 수(reference count)가 0인지 여부를 조합해 계산해야 한다. 이 기록표를 62장부터 64장까지 이어지는 각 제품의 수명주기(lifecycle)에 그대로 대입해 보면, 제품마다 부르는 상태 이름은 달라도 똑같은 기준으로 안전성을 비교할 수 있다.
 
-Record의 내부 일관성 규칙도 자동 검사한다. `commit.state=COMMITTED`라면 validated coverage가 512 pages이고 commit nonce가 있어야 한다. `handoff_to_decode=true`라면 first consume generation이 K61이어야 한다. `buffer_reusable=true`라면 active attempts가 없고 D61 revoke 또는 backend가 요구하는 equivalent fence, consumer refs zero가 있어야 한다. 필드 하나를 독립 boolean으로 바꾸지 않는다.
+기록표 자체에 앞뒤 모순이 없는지 검증하는 내부 일관성 규칙도 자동으로 돌려야 한다. 예를 들어 `commit.state=COMMITTED`(최종 확정 완료)라면 검수를 통과한 범위(`validated_coverage`)가 반드시 512페이지 전체여야 하고 확정 고유 번호(`nonce`, 한 번만 쓰이는 일회용 식별 번호)도 들어 있어야 한다. 디코드로 넘겼다는 표시(`handoff_to_decode=true`)가 켜져 있다면 디코드가 처음 읽은 데이터의 세대 번호가 반드시 `K61`이어야 한다. 마찬가지로 `buffer_reusable=true`라면 현재 진행 중인 전송 시도가 하나도 없고, `D61` 출입증 권한 회수(또는 하위 백엔드가 요구하는 동등한 차단 울타리인 `fence`)가 끝났으며, 소비자 참조 수가 0이라는 조건이 모두 충족돼야 한다. 개별 칸을 앞뒤 맥락과 무관한 독립된 참/거짓 스위치로 다루지 않는다.
 
-A1의 chunks 배열에는 submitted/terminal timestamps, logical page interval, physical bytes, handle digest와 terminal reason이 들어간다. Physical sum 1GiB인데 expected page union이 384라면 record validation이 실패한다. Attempts A1/A2 합이 1.25GiB이고 useful union이 1GiB면 retry/duplicate overhead 256MiB를 계산한다. Metadata/control bytes는 별 category다.
+시도 `A1` 아래의 `chunks` 목록에는 각 조각을 제출한 시각과 종료된 시각, 논리적 페이지 구간, 실제 전송된 물리 바이트 수, 작업 핸들 요약값, 그리고 종료 사유가 들어간다. 물리 바이트 합계는 1 GiB인데 실제 채워진 고유 페이지 합집합(union)이 384페이지뿐이라면 기록표 검증은 즉시 실패해야 한다. 만약 첫 시도 `A1`과 재시도 `A2`의 물리 바이트 합계가 `1.25 GiB`이고 실제로 유효하게 채워진 합집합이 `1 GiB`라면, 재시도와 중복 전송에 쓰인 부가 비용이 `256 MiB`라고 정확히 분리해 계산한다. 제어 메시지나 메타데이터 바이트는 데이터 본문과 섞지 않고 별도 항목으로 집계한다.
 
-Protocol record를 metric에서 그대로 복제하지 않는다. Request incarnation과 descriptor digest는 높은 cardinality라 sampled trace/incident store에 둔다. Fleet metric은 phase, bounded failure reason, size bucket, peer/backend class와 generation-mismatch count를 가진다. Incident responder는 exemplar나 secure lookup으로 상세 record를 찾는다.
+이 상세 기록표를 실시간 모니터링 지표(metric)에 그대로 복사해 넣지는 않는다. 요청의 실행 세대 번호(incarnation, 프로세스가 재시작하거나 새 시도가 열릴 때마다 새로 매기는 고유 번호)나 출입증 요약값(descriptor digest)은 종류가 무한히 늘어나는 고기수(high-cardinality) 값이라 시계열 데이터베이스를 터뜨리기 쉽다. 따라서 이런 상세 정보는 표본 추출된 추적 기록(sampled trace)이나 장애 기록 저장소에 따로 보관하고, 전체 서버군(fleet) 지표에는 진행 단계(phase), 가짓수가 제한된 실패 사유(bounded failure reason), 크기 구간(size bucket), 상대 노드·백엔드 종류, 그리고 세대 불일치 횟수만 남긴다. 장애 대응 담당자는 대표 표본(exemplar)이나 보안 조회 경로를 타고 들어가 상세 기록표를 열람하면 된다.
 
-Clock reconciliation rule은 source와 destination event 차이가 uncertainty band 안에서 역전되면 `order unknown`으로 표시한다. Causal nonce receipt가 ordering을 증명하면 wall-clock 차이 대신 message edge를 쓴다. Commit이 first consume보다 2ms 늦게 보이지만 clocks uncertainty가 ±5ms라면 즉시 corruption으로 세지 않는다. Same-process scheduler trace가 실제 order를 결정한다.
+시계 보정 규칙도 명확히 정해 둔다. 보내는 쪽과 받는 쪽 사건의 시각 차이가 시계 오차 범위 안에서 뒤집혀 보인다면 억지로 순서를 단정하지 않고 `order unknown`(순서 미상)으로 표시한다. 대신 확정 고유 번호(`C61`)가 담긴 응답을 받은 뒤에야 다음 단계로 넘어갔다는 인과 관계(causal nonce receipt)가 증명된다면, 부정확한 벽시계 차이 대신 메시지 인과 사슬을 근거로 순서를 확정한다. 예컨대 최종 확정 시각이 첫 실제 소비보다 2 ms 늦게 찍혔더라도 두 시계의 불확실성이 ±5 ms라면 곧바로 데이터 오염 사고로 단정하지 않고, 같은 디코드 프로세스 내부의 스케줄러 추적 기록을 열어 실제 선후 관계를 판정한다.
 
-Artifact 제출자는 각 null에 owner와 next evidence를 붙인다. `authorization: unknown`이면 security/deployment owner와 credential/config artifact, `validated_digest: null`이면 connector validation owner와 source/runtime hook을 적는다. Unknown을 오래 방치하는 것과 정직하게 기록하는 것을 구분하려면 due condition과 blocking severity가 필요하다.
+조사 보고서를 내는 사람은 아직 비어 있는 모든 `null`이나 `unknown` 칸에 담당 주체(owner)와 다음에 확보할 증거를 함께 적어 넣는다. `authorization: unknown`이면 보안·배포 담당자와 인증서·설정 파일을 적고, `validated_digest: null`이면 커넥터 검증 담당자와 소스 코드 또는 런타임 연결 지점(hook)을 적는다. 확인되지 않은 빈칸을 정직하게 남겨 두는 태도와 문제를 무기한 방치하는 태도를 구분하려면 언제까지 확인해야 하는지(기한 조건)와 출시를 막을 만큼 심각한지(차단 심각도)를 함께 못 박아야 한다.
 
-R61 fixture 산술도 schema validation에 넣는다. 8,192 tokens÷16 tokens/page=512 pages, 512÷4=128 pages/chunk, page 2MiB, chunk 256MiB, total 1GiB다. 어느 제품의 block size가 다르면 fixture parameter를 바꾸고 모든 derived field를 다시 계산한다. 16-token page 숫자만 복사해 구현 block table과 불일치시키지 않는다.
+`R61` 기준 모형의 산수 역시 기록표 구조 검증(schema validation)에 포함시킨다. `8,192토큰 ÷ 페이지당 16토큰 = 512페이지`, `512페이지 ÷ 4조각 = 조각당 128페이지`, 페이지 하나는 `2 MiB`, 조각 하나는 `256 MiB`, 총합은 `1 GiB`다. 만약 분석 대상 제품의 블록 크기가 16토큰이 아니라면 기준 모형의 입력 변수부터 바꾸고 파생되는 모든 숫자를 처음부터 다시 계산해야 한다. 본문의 16토큰 기준 숫자만 기계적으로 베껴 써서 실제 제품의 블록 테이블 구조와 어긋나게 만들지 않는다.
 
 ## 61.2 handshake는 연결 인사가 아니라 해석 규칙의 합의다
 
-두 process가 서로의 주소를 알았다고 KV를 교환할 수 있는 것은 아니다. Model revision, KV layout, dtype, page size, layer 집합과 TP/PP mapping이 다르면 같은 byte가 다른 tensor를 뜻한다. Handshake H61은 protocol version과 required feature, model/layout digest, transport capability, peer identity를 함께 비교한다.
+두 프로세스가 서로의 네트워크 주소와 포트를 알아내 연결을 맺었다고 해서 곧바로 KV 캐시를 주고받을 수 있는 것은 아니다. 모델 판본(revision), KV 메모리 배치 구조(layout), 데이터 형식(dtype), 페이지 크기, 담당하는 층(layer) 집합, 그리고 텐서 병렬화·파이프라인 병렬화(TP/PP) 분할 방식 가운데 하나라도 다르면, 똑같은 바이트 열을 받아도 전혀 엉뚱한 숫자 행렬(텐서, tensor)로 읽게 된다. 마치 한국어 자판으로 친 글자를 영어 자판 배열로 읽으면 외계어가 되는 것과 같다. 따라서 사전 합의(`H61`, handshake)는 단순히 "연결됐습니다"라고 인사를 나누는 절차가 아니라, 프로토콜 버전과 필수 기능(required feature), 모델·배치 요약값(digest), 하위 전송 계층의 능력, 그리고 상대방의 신원을 한꺼번에 맞춰 보는 '해석 규칙의 합의'다.
 
-vLLM의 고정 소스에서 `NixlHandshakePayload`와 compatibility hash는 이 합의가 단순 socket 연결보다 넓다는 단서를 준다. 짧게 옮기면 핵심은 “양쪽 metadata에서 호환성 값을 계산하고 맞지 않으면 transfer 준비로 가지 않는다”이다. 그러나 hash equality는 인증이 아니다. 같은 schema를 말하는 공격자도 같은 hash를 만들 수 있다. Compatibility와 peer authorization을 별도 상태로 둬야 한다.
+vLLM의 고정 판본 소스 코드를 살펴보면 `NixlHandshakePayload`와 호환성 해시(compatibility hash)가 등장하는데, 이는 사전 합의가 단순한 소켓 연결보다 훨씬 넓은 의미를 담고 있음을 잘 보여 준다. 핵심만 쉽게 옮기면 **"양쪽의 메타데이터로 호환성 요약값을 계산해 보고, 서로 일치하지 않으면 데이터 전송 준비 단계로 아예 넘어가지 않는다"**는 뜻이다. 하지만 여기서 꼭 기억해야 할 점이 있다. 해시값이 같다는 사실이 곧 상대방이 믿을 수 있는 정당한 서버라는 신원 인증(authentication)을 뜻하지는 않는다. 데이터 구조(schema)를 아는 외부 공격자도 얼마든지 똑같은 호환성 해시값을 만들어 보낼 수 있기 때문이다. 따라서 '데이터 형식이 호환되는가(compatibility)'와 '이 상대에게 접근 권한이 있는가(peer authorization)'는 반드시 별개의 상태로 분리해 검증해야 한다.
 
-Version 협상은 숫자가 큰 쪽을 고르는 과정도 아니다. Sender가 aux-state atomic commit을 required feature로 제시했는데 receiver가 모르면 KV만 조용히 보내서는 안 된다. Parser가 필드를 읽을 수 있는가, 그 의미를 동일하게 구현하는가, required feature를 수행할 수 있는가를 나눈다. 실패하면 request는 `NEGOTIATION_FAILED`로 끝나며 destination slot과 descriptor가 만들어졌다면 함께 회수한다.
+버전 협상 역시 단순히 둘 중 더 큰 숫자를 고르거나 교집합 번호 하나를 고르는 일이 아니다. 보내는 쪽이 '보조 상태의 원자적 동시 확정(`aux-atomic`)'을 반드시 지켜야 할 필수 기능으로 제시했는데 받는 쪽이 그 기능을 모른다면, 그 항목만 슬그머니 무시하고 KV 바이트만 조용히 보내서는 큰일 난다. 따라서 협상 단계는 ① 해석기(parser)가 메시지 칸을 읽을 수 있는가, ② 각 칸의 의미를 양쪽이 똑같이 구현하고 있는가, ③ 상대가 요구한 필수 기능을 빠짐없이 수행할 수 있는가를 차례로 나누어 따진다. 하나라도 어긋나면 요청은 즉시 협상 실패(`NEGOTIATION_FAILED`)로 종료해야 하며, 만약 받는 쪽에 미리 잡아 둔 메모리 자리(슬롯, slot)나 출입증(descriptor)이 있었다면 남김없이 회수해야 한다.
 
-H61의 협상표를 실제로 채워 보자. P61은 protocol versions `[3,2]`, D61은 `[2,1]`을 제공하고 공통 version은 2다. P61 required feature가 `{chunk-coverage-v2, aux-atomic}`, D61 feature가 `{chunk-coverage-v2}`라면 parser 공통 버전이 있어도 결과는 거절이다. `aux-atomic`을 optional로 내릴 권한은 runtime handshake가 아니라 model/serving configuration owner에게 있다. 전송 코드가 성능을 위해 임의로 의미를 약화시키지 않는다.
+`H61`의 협상표를 구체적인 숫자로 채워 보자. 보내는 쪽 `P61`은 프로토콜 버전 `[3, 2]`를 지원하고 받는 쪽 `D61`은 `[2, 1]`을 지원하므로 공통 버전은 `2`로 맞춰진다. 하지만 `P61`이 요구하는 필수 기능 집합이 `{chunk-coverage-v2, aux-atomic}`인데 `D61`이 지원하는 기능 집합이 `{chunk-coverage-v2}`뿐이라면, 비록 메시지 형식을 읽을 수 있는 공통 버전 `2`가 존재하더라도 최종 판정은 단호한 **거절**이어야 한다. `aux-atomic`을 필수에서 선택 사항(optional)으로 낮출 권한은 실행 중의 통신 코드가 아니라 모델과 서빙 구성을 책임지는 설계자에게 있다. 전송 코드가 당장 통신을 성사시키려고 데이터 정합성 계약을 마음대로 약화시켜서는 안 된다.
 
-협상 latency도 한 숫자로 압축하지 않는다. `first offer→peer response`, compatibility 계산, authorization lookup과 required-feature decision을 나눈다. 첫 요청이 handshake를 일으키면 R61 TTFT에 cold 24ms가 붙고 이후 session reuse에서는 0.4ms일 수 있다. 평균 0.5ms만 보면 cold-start SLO를 놓친다. session age, peer process incarnation과 cache hit/miss를 trace에 남긴다.
+사전 합의에 걸리는 지연 시간(latency)도 평균 숫자 하나로 뭉개지 않는다. `첫 제안 전송 → 상대방 응답 도착`, 호환성 요약값 계산, 권한 조회, 필수 기능 판정 시간을 각각 나누어 잰다. 두 서버 사이의 첫 번째 요청이 새 합의를 열 때는 `R61`의 첫 토큰 지연 시간(TTFT)에 초기 연결 비용(cold latency) 24 ms가 붙지만, 이후 이미 맺어 둔 세션을 재사용할 때는 0.4 ms만 걸릴 수 있다. 수천 건을 합친 평균값 0.5 ms만 쳐다보면 첫 요청이 서비스 목표 시간(SLO)을 넘기는 초기 지연 문제를 놓치게 된다. 따라서 세션이 만들어진 지 얼마나 됐는지(session age), 상대 프로세스의 실행 세대 번호(incarnation), 세션 캐시 적중 여부를 추적 기록에 함께 남긴다.
 
-관측 분기는 세 갈래다. 응답이 없으면 control path/peer liveness, 응답은 있으나 hash가 다르면 model/layout deployment, hash는 같으나 feature가 없으면 rolling-version policy를 본다. 인증 실패는 네 번째 독립 갈래다. 모든 실패를 `handshake_error`로 합치면 재시작, rollback, credential repair 가운데 무엇이 필요한지 알 수 없다.
+장애가 났을 때 관측 분기는 크게 네 갈래로 나뉜다. 첫째, 아예 응답이 없으면 제어 통로나 상대 프로세스의 생존 여부(liveness)를 본다. 둘째, 응답은 왔는데 호환성 해시가 다르면 양쪽에 배포된 모델 판본이나 메모리 배치 설정이 어긋났는지 확인한다. 셋째, 해시는 같은데 필수 기능 협상에서 거절됐다면 순차 배포(rolling upgrade) 버전 정책을 점검한다. 넷째, 권한 인증 실패는 앞의 세 가지와 완전히 독립된 보안 갈래다. 이 네 가지를 모두 `handshake_error`라는 이름 하나로 뭉뚱그리면 프로세스를 재시작해야 할지, 배포를 되돌려야(rollback) 할지, 아니면 인증서를 고쳐야 할지 알 길이 없다.
 
-반증 기준도 명시한다. “version skew가 원인”이라는 가설은 양쪽 selected version과 feature set이 같고 같은 peer incarnation의 authorization이 성공했다면 약해진다. 반대로 version 문자열만 같다는 것은 가설을 반증하지 않는다. Semantic digest, required behavior와 parser disposition까지 같아야 한다. Old-P/new-D와 new-P/old-D canary가 unknown required feature를 모두 fail-closed하고 slot residue가 0일 때 협상 회귀 검증이 끝난다.
+가설을 기각할 반증 기준도 미리 못 박아 둔다. "양쪽 버전이 어긋난 것(version skew)이 원인이다"라는 가설은, 양쪽이 선택한 프로토콜 버전과 기능 집합이 일치하고 동일한 실행 세대 번호에 대한 권한 인가까지 성공한 기록이 나오면 힘을 잃는다. 반대로 단순히 패키지 버전 문자열만 같다는 사실만으로는 버전 불일치 가설을 기각할 수 없다. 의미 요약값(semantic digest), 필수 동작 규칙, 알 수 없는 필드를 만났을 때의 처리 방침까지 모두 같아야 한다. 구형 프리필과 신형 디코드(`old-P/new-D`), 신형 프리필과 구형 디코드(`new-P/old-D`)를 교차로 붙인 사전 검증용 카나리아(canary) 시험에서 모르는 필수 기능을 만났을 때 예외 없이 안전하게 문을 닫고(안전 차단, fail-closed) 뒤에 남는 찌꺼기 메모리(슬롯 잔류물, slot residue)가 0일 때 비로소 협상 회귀 검증이 끝난다.
 
-Handshake session을 오래 cache하면 매 요청 비용을 줄이지만 peer 재시작을 놓칠 수 있다. Cache key에는 endpoint 문자열뿐 아니라 peer process incarnation, protocol selection과 model/layout digest를 둔다. Heartbeat가 새 incarnation을 알리면 old H61로 새 D62 descriptor를 해석하지 않는다. Cache eviction 횟수, stale-session reject와 cold-handshake latency를 함께 본다.
+사전 합의 세션을 메모리에 오래 캐시해 두면 매 요청마다 다시 협상하는 비용을 아낄 수 있지만, 상대 프로세스가 중간에 재시작된 사실을 놓칠 위험이 생긴다. 따라서 세션 캐시의 열쇠(key)에는 단순한 네트워크 주소 문자열뿐만 아니라 상대 프로세스의 실행 세대 번호(incarnation), 선택된 프로토콜, 모델·배치 요약값을 함께 묶어 넣어야 한다. 생존 신호(heartbeat)를 통해 상대가 새 실행 세대로 다시 켜졌다는 사실이 알려지면, 옛날 합의 세션 `H61`을 들고 새 메모리 출입증 `D62`를 해석하려 해서는 안 된다. 세션 캐시 축출 횟수, 낡은 세션 거절 횟수, 초기 합의 지연 시간을 나란히 관찰해야 안전한 캐시 수명을 정할 수 있다.
 
 ## 61.3 metadata는 주소 목록이 아니라 제한된 권한이다
 
-M61에는 logical token interval, physical block list, byte range, memory kind와 device, source/destination generation, expiry와 validation policy가 필요하다. Raw pointer나 remote key는 단순 위치가 아니라 쓸 수 있는 권한이므로 로그 label에 노출하지 않는다. 운영 trace에는 digest와 generation만 남긴다.
+안내 정보 `M61`(메타데이터)에는 논리적 토큰 구간, 물리적 메모리 블록 목록, 바이트 범위, 메모리 종류와 장치 번호, 보내는 쪽과 받는 쪽의 세대 번호, 유효 만료 시각(expiry), 그리고 검수 정책이 담겨야 한다. 여기서 원시 메모리 주소(raw pointer)나 원격 직접 메모리 접근 열쇠(`rkey`, remote key)는 단순한 위치 표시가 아니라 **"그 메모리에 직접 데이터를 써넣을 수 있는 출입 카드"**와 같은 권한(capability)이다. 따라서 이런 민감한 값을 일반 로그나 모니터링 라벨에 평문으로 찍어 노출해서는 절대 안 되며, 운영 추적 기록에는 해시로 요약한 식별값(digest)과 세대 번호만 남겨야 한다.
 
-주소가 같아도 generation이 다르면 다른 객체다. D61을 폐기한 뒤 allocator가 같은 virtual address를 D62에 주었다면, 오래된 M61은 D62를 가리킬 권한이 없다. Receiver는 address range만 검사하지 않고 registration generation과 request incarnation을 함께 비교해야 한다.
+메모리 주소 숫자가 똑같다고 해서 같은 대상인 것도 아니다. 호텔의 302호 방에서 앞선 손님(`D61`)이 퇴실한 뒤 다음 손님(`D62`)이 같은 302호에 입실했다고 해 보자. 방 번호(가상 메모리 주소)는 똑같은 302호지만, 앞선 손님이 쓰던 옛날 카드 키(`M61`)로 새 손님의 방 문을 열 수 있어서는 안 된다. 마찬가지로 메모리 할당기(allocator)가 폐기된 `D61`과 똑같은 가상 주소를 새 작업 `D62`에 재할당했더라도, 옛날 메타데이터 `M61`에는 `D62`를 건드릴 권한이 없다. 받는 쪽은 주소 범위만 검사할 것이 아니라 메모리 등록 세대 번호(registration generation)와 요청 실행 세대 번호(request incarnation)를 반드시 함께 대조해야 한다.
 
-M61을 capability로 읽으면 필수 제한이 구체화된다. `peer=P61`, `request incarnation=R61-i7`, `destination=D61`, `offset=0`, `length=1GiB`, `operation=WRITE`, `expires=t+2s`가 예다. 이 metadata로 D61 바깥에 쓰거나 READ를 수행하거나 expiry 뒤 새 attempt를 시작할 수 없어야 한다. Descriptor가 backend상 더 넓은 region을 가리키더라도 application validation은 요청에 허용된 subrange를 강제한다.
+`M61`을 하나의 '제한된 권한 증서'로 읽으면 반드시 걸어야 할 제약 조건이 또렷해진다. 예를 들어 `상대=P61`, `요청 실행 세대=R61-i7`, `목적지 등록 세대=D61`, `시작 위치(offset)=0`, `길이=1 GiB`, `허용 작업=쓰기(WRITE)`, `유효 기한=수신 후 2초`처럼 권한의 울타리를 좁혀 적는 것이다. 이 증서를 들고 `D61` 범위 바깥에 바이트를 쓰거나, 반대로 메모리를 읽어 가거나(`READ`), 유효 기한이 지난 뒤 새로운 전송 시도를 시작할 수 없어야 한다. 설령 하위 통신 장비에 등록된 메모리 영역(descriptor)이 편의상 더 넓은 메모리 풀 전체를 가리키고 있더라도, 상위 애플리케이션 검수 단계에서는 이번 요청에 허용된 정확한 부분 구간(subrange)만 강제해야 한다.
 
-네 chunk의 metadata range를 계산하면 `c0=[0,256MiB)`, `c1=[256,512MiB)`, `c2=[512,768MiB)`, `c3=[768MiB,1GiB)`다. `c2` length가 255MiB이고 `c3`가 767MiB에서 시작하면 총 bytes 합이 거의 맞아도 1MiB hole과 1MiB overlap이 생긴다. 단순 byte sum이 아니라 sorted interval union으로 coverage를 검증한다. Page 기준 `[0,128)`, `[128,256)`, `[256,384)`, `[384,512)`도 함께 대조한다.
+네 조각의 메타데이터 바이트 범위를 실제로 계산해 보면 `c0=[0, 256 MiB)`, `c1=[256 MiB, 512 MiB)`, `c2=[512 MiB, 768 MiB)`, `c3=[768 MiB, 1 GiB)`가 되어야 한다. 만약 버그 때문에 `c2`의 길이가 `255 MiB`로 줄고 `c3`이 `767 MiB` 지점부터 시작해 `1 GiB`까지 덮었다면 어떨까? 네 조각의 바이트 길이를 단순히 더하면 거의 맞아 보이지만, 실제로는 중간에 `1 MiB`짜리 빈 구멍(hole)이나 겹침(overlap)이 생긴다. 따라서 단순한 바이트 합계가 아니라 구간들을 순서대로 정렬해 이어 붙인 구간 합집합(sorted interval union)으로 빈틈없는 덮임(coverage)을 검증해야 한다. 페이지 번호 기준인 `[0, 128)`, `[128, 256)`, `[256, 384)`, `[384, 512)` 역시 똑같이 맞물리는지 함께 대조한다.
 
-Metadata publication 시각과 expiry는 clock skew를 고려한다. P의 wall clock `t+2s`를 D가 그대로 비교하면 offset 150ms가 lease를 늘리거나 줄인다. 상대 timestamp 대신 duration과 receipt-local deadline을 사용하거나 signed epoch와 uncertainty를 명시한다. Expiry는 in-flight DMA를 자동 취소하지 않는다. 새 submit을 막는 정책과 old handle drain은 별 상태다.
+메타데이터 발행 시각과 만료 기한을 다룰 때도 두 컴퓨터의 시계 오차를 잊지 말아야 한다. 보내는 쪽(P)이 자기 벽시계 기준으로 `현재 시각 + 2초`라고 적어 보냈는데 받는 쪽(D)의 시계가 150 ms 빨랐다면, 유효 대여 시간(기한부 대여권, lease)이 의도치 않게 줄어들거나 늘어날 수 있다. 따라서 절대 벽시계 시각 대신 '유효 지속 시간(duration)'을 보내 받는 쪽이 도착 시점 기준으로 로컬 마감 시한을 계산하게 하거나, 서명된 기준 시간대(signed epoch)와 시계 오차 범위를 함께 명시한다. 또한 유효 기한이 만료됐다는 사실이 이미 네트워크 카드를 떠나 날아오고 있는 직접 메모리 전송(in-flight DMA)을 마법처럼 공중에서 증발시키지는 못한다. '새로운 전송 제출을 막는 기한 만료 정책'과 '이미 시작된 옛 작업 핸들이 완전히 빠져나갈 때까지 기다리는 비움(drain) 상태'는 반드시 별개의 상태로 관리해야 한다.
 
-관측에는 raw pointer/rkey 대신 descriptor digest, registration generation, allowed bytes/pages, expiry bucket와 validation result를 둔다. High-cardinality digest는 sampled trace에 두고 metric에는 `reject_reason={stale_generation,range,operation,expiry,identity}`를 둔다. Metadata parse success와 capability validation success를 별 counter로 센다.
+관측 지표에는 원시 포인터나 `rkey` 대신 출입증 요약값, 등록 세대 번호, 허용된 바이트·페이지 범위, 만료 시간 구간, 검증 결과만 남긴다. 종류가 많은 요약값은 표본 추적 기록에 두고, 실시간 지표에는 거절 사유를 `reject_reason={stale_generation, range, operation, expiry, identity}`처럼 정해진 항목으로 집계한다. 또한 '메타데이터 문법 해석 성공(parse success)' 횟수와 '권한 범위 검증 통과(capability validation success)' 횟수를 별도 계수기(counter)로 세어야 문법 오류와 권한 위반을 구분할 수 있다.
 
-Stale metadata 가설의 반증은 address가 다르다는 사실이 아니다. 같은 address를 재사용하도록 allocator fixture를 만들었을 때 D61 generation이 submit 전에 거절되고 D62만 commit되는지를 본다. Runtime fault injection을 실행하지 않더라도 state-machine/unit fixture에서 generation comparison과 expiry를 검증할 수 있다. 주소를 매번 우연히 다르게 할당한 성공 test는 stale-reuse branch를 덮지 못한다.
+"낡은 메타데이터가 재사용됐다(stale metadata)"는 가설을 반증하려면 단순히 두 요청의 메모리 주소가 달랐음을 보이는 것으로는 부족하다. 일부러 똑같은 가상 주소를 즉시 재할당하도록 시험용 할당기 모형을 꾸몄을 때도 옛 세대인 `D61` 메타데이터가 전송 제출 전에 정확히 거절되고 새 세대인 `D62` 데이터만 확정되는지를 확인해야 한다. 실제 운영 장비에 위험한 장애를 주입하지 않더라도 상태 기계 단위 시험(state-machine unit test)만으로 세대 번호 비교와 기한 만료 로직을 충분히 검증할 수 있다. 우연히 매번 다른 주소가 할당되어 통과한 성공 시험은 주소 재사용 버그를 전혀 걸러 내지 못한다.
 
 ## 61.4 destination readiness가 source submit보다 먼저다
 
-Destination은 buffer allocation, registration과 descriptor publication을 끝낸 뒤 `DEST_READY`를 보낸다. NIXL Python API의 `register_memory`는 등록에 사용한 descriptor를 반환하고, 같은 identity가 `deregister_memory`에 다시 들어간다. 이 짧은 API 모양은 registration이 일회성 boolean이 아니라 cleanup까지 이어지는 수명 객체임을 보여 준다.
+택배 상자를 보내기 전에 받는 쪽 창고에 빈 선반이 먼저 확보되어야 하듯, 받는 쪽(destination)은 메모리 버퍼 할당(allocation), 전송 장비 등록(registration), 그리고 출입증 발행(descriptor publication)을 모두 마친 뒤에야 비로소 "받을 준비가 끝났다(`DEST_READY`)"는 신호를 보내야 한다. NIXL 파이썬 API를 보면 `register_memory` 함수가 등록에 쓰인 출입증 객체를 돌려주고, 나중에 메모리를 해제할 때 똑같은 신원 정보를 `deregister_memory`에 다시 넘기도록 설계되어 있다. 이 간결한 함수 구조는 메모리 등록이 한 번 켜고 잊어버리는 일회성 스위치가 아니라, 마지막 뒷정리(cleanup)까지 책임을 져야 하는 수명주기 객체임을 잘 보여 준다.
 
-Readiness 이전 submit은 destination이 아직 소유하지 않은 range를 쓰게 할 수 있다. 반대로 ACK 전에 destination slot을 pool로 돌리면 늦은 DMA가 다음 request를 덮을 수 있다. Credit은 allocation 시 소비하고 terminal drain과 revoke 뒤 반환한다.
+받는 쪽이 준비 완료 신호를 보내기도 전에 보내는 쪽이 전송을 제출(`submit`)하면, 받는 쪽이 아직 확보하지도 않은 엉뚱한 메모리 구간에 바이트를 덮어쓰는 참사가 벌어질 수 있다. 반대로 모든 전송이 끝나고 확인(`ACK`)과 작업 비움이 마무리되기도 전에 받는 쪽 메모리 자리를 공용 풀(pool)에 성급히 반납해 버리면, 뒤늦게 도착한 DMA 쓰기 작업이 다음 손님의 요청 데이터를 덮어쓸 수 있다. 따라서 여유 할당량(credit)은 메모리를 할당할 때 차감하고, 진행 중인 모든 핸들이 완전히 비워진(terminal drain) 뒤 출입증 권한 회수(`revoke`)까지 끝난 시점에만 공용 풀로 돌려주어야 한다.
 
-D61 readiness는 최소 `(registration generation, descriptor digest, allowed ranges, memory kind/device, credit lease, peer/session)`를 묶는다. Allocate 성공 뒤 register 실패라면 ready를 publish하지 않고 allocation을 rollback한다. Register 성공 뒤 control message 전송 실패라면 descriptor를 무기한 남기지 않고 bounded lease로 revoke한다. Readiness boolean 하나에 partial setup을 숨기지 않는다.
+`D61`의 준비 완료(`readiness`) 상태는 최소한 `(등록 세대 번호, 출입증 요약값, 허용 구간, 메모리 종류 및 장치, 할당량 기한부 대여권, 상대방 및 세션 신원)` 여섯 가지 정보를 한 묶음으로 묶는다. 만약 메모리 할당은 성공했는데 전송 장비 등록에 실패했다면 준비 완료 신호를 내보내지 말고 방금 잡은 메모리 할당을 즉시 되돌려야(rollback) 한다. 장비 등록까지 성공했는데 그 사실을 알리는 제어 메시지 전송에 실패했다면, 출입증을 무기한 열어 두지 말고 정해진 대여 기한(bounded lease)이 끝나면 자동으로 권한을 회수해야 한다. `ready=true`라는 단순한 참/거짓 값 하나 뒤에 반쯤 덜 끝난 준비 상태를 숨겨 두지 않는다.
 
-R61의 destination 준비를 손으로 회계하면 KV 1GiB, page table/metadata와 aux reserve가 추가된다. D pool free가 1.5GiB여도 contiguous/segment 조건, registered-byte limit 또는 block count가 부족할 수 있다. `free_bytes` 하나 대신 free pages, largest/compatible region, registered bytes, descriptor slots와 decode reservation을 본다. Readiness latency를 allocate, register, descriptor prepare, publish로 나눈다.
+`R61` 요청 하나를 받기 위해 목적지에서 필요한 메모리를 손으로 직접 계산해 보면 본문 KV 데이터 `1 GiB` 외에도 페이지 테이블·메타데이터와 보조 상태 예비 공간이 추가로 들어간다. 받는 쪽 메모리 풀에 빈 공간이 `1.5 GiB` 남아 있다고 찍혀 있어도, 연속된 메모리 조각(contiguous segment) 조건이 안 맞거나, 네트워크 카드에 등록 가능한 총 바이트 한도에 걸렸거나, 블록 개수가 모자라 준비에 실패할 수 있다. 그러므로 `free_bytes` 숫자 하나만 볼 것이 아니라 빈 페이지 수, 가장 큰 호환 가능 연속 영역, 현재 장비에 등록된 바이트 총량, 남은 출입증 슬롯 수, 그리고 디코드 진행을 위해 미리 빼 둔 예약 공간(decode reservation)을 함께 살펴야 한다. 준비 지연 시간 역시 할당, 장비 등록, 출입증 생성, 알림 발행의 네 단계로 쪼개어 측정한다.
 
-Two-sided ordering은 다음과 같다.
+보내는 쪽과 받는 쪽이 지켜야 할 양방향 선후 순서(two-sided ordering)는 다음 그림과 같다.
 
 ```mermaid
 sequenceDiagram
@@ -157,21 +164,21 @@ sequenceDiagram
     Note over P,D: revoke/reuse는 모든 attempt drain 뒤
 ```
 
-관측상 source submit이 D ready보다 3ms 앞서 보이면 즉시 ordering bug로 확정하지 않는다. Host clock uncertainty가 ±4ms라면 causal message ID로 source가 어떤 readiness nonce를 소비했는지 본다. Nonce가 없거나 old D60 readiness를 사용했다면 실제 protocol violation이다. 같은-process causal log가 ready receipt→submit을 보이면 wall-clock 역전은 correlation 문제다.
+관측 로그를 합쳤을 때 보내는 쪽의 전송 제출 시각이 받는 쪽의 준비 완료 시각보다 3 ms 앞선 것처럼 보인다고 해서 곧바로 순서 위반 버그라고 단정하지는 않는다. 두 호스트 시계의 불확실성이 ±4 ms라면 벽시계 숫자만으로는 선후를 가릴 수 없기 때문이다. 이때는 인과 메시지 식별자(causal message ID)를 확인해 보내는 쪽이 실제로 어느 준비 완료 고유 번호(readiness nonce)를 받아 확인한 뒤 제출했는지를 본다. 만약 고유 번호가 비어 있거나 이전 세대인 `D60`의 준비 신호를 재사용했다면 명백한 프로토콜 위반이다. 반대로 보내는 쪽 프로세스 내부 로그에 '준비 신호 수신 → 전송 제출' 순서가 뚜렷이 찍혀 있다면 벽시계 숫자가 뒤집힌 것은 시계 보정 문제일 뿐이다.
 
-Readiness timeout의 반증 분기는 destination allocator가 아예 요청을 못 받았는지, allocation이 실패했는지, register가 지연됐는지, ready message가 유실됐는지다. Source timeout 하나로 network transfer failure를 세지 않는다. `ready_wait_age`, D setup stage와 outstanding readiness lease를 맞춘다.
+준비 완료 대기 시간 초과(readiness timeout)가 발생했을 때도 원인을 네 갈래로 나누어 검증한다. 받는 쪽 할당기가 요청 자체를 못 받았는지, 메모리 부족으로 할당이 실패했는지, 네트워크 카드 메모리 등록이 밀렸는지, 아니면 준비 완료 응답 메시지가 오는 길에 유실됐는지를 가른다. 보내는 쪽에서 대기 시간이 초과됐다는 이유 하나로 덮어놓고 '네트워크 데이터 전송 실패' 건수에 합산해서는 안 된다. `ready_wait_age`(준비 신호를 기다린 시간), 받는 쪽의 준비 진행 단계, 그리고 아직 회수되지 않은 대여권 개수를 나란히 맞추어 본다.
 
-Cleanup 회귀 test는 성공만 보지 않는다. Allocate 뒤 register 실패, register 뒤 publish 실패, publish 뒤 source cancel, submit 뒤 destination cancel의 네 경계에서 D61 credit이 언제 돌아오는지 검증한다. Credit이 submit 반환 때 돌아오면 아직 write될 range를 재판매하는 위험이 있다. 너무 늦게 돌아오면 safe하지만 zombie capacity가 쌓인다. Terminal drain/revoke/refcount 조건과 실제 return timestamp의 차이를 metric으로 둔다.
+뒷정리(cleanup) 회귀 시험은 모든 것이 순조로운 정상 경로만 검사해서는 소용이 없다. ① 할당 뒤 장비 등록 실패, ② 장비 등록 뒤 알림 발행 실패, ③ 알림 발행 뒤 보내는 쪽의 취소, ④ 전송 제출 뒤 받는 쪽의 취소라는 네 가지 경계 지점에서 `D61`에 묶인 여유 할당량이 정확히 언제 공용 풀로 돌아오는지 검증한다. 전송 제출 함수가 반환되자마자 할당량을 돌려주면 아직 네트워크 카드가 데이터를 써넣고 있는 메모리 구간을 다른 요청에 중복 판매하는 치명적 위험이 생긴다. 반대로 너무 늦게 돌려주면 데이터 안전은 지킬지 몰라도 아무도 못 쓰는 유령 용량(좀비 용량, zombie capacity)이 쌓여 서버가 멈춘다. 따라서 '핸들 비움 + 권한 회수 + 참조 수 0' 조건이 달성된 시각과 실제로 할당량이 풀에 반환된 시각 사이의 간격을 지표로 감시해야 한다.
 
 ## 61.5 transport DONE과 decode 가능 사이에는 검증 장벽이 있다
 
-이제 A1이 네 chunk를 제출했다고 하자. Source의 전송 라이브러리는 각각에 operation handle을 돌려준다. 이때 원장에는 `submit_ts`, backend, source/destination descriptor generation, logical offset과 length를 기록한다. 한 handle이 `DONE`이 됐다는 사실은 그 handle에 속한 byte operation이 transport 관점에서 terminal이라는 뜻이다. 그것만으로 K61 전체가 완성됐다고 판단하면 안 된다.
+이제 첫 번째 전송 시도 `A1`이 네 개의 조각(`c0..c3`)을 모두 전송 계층에 제출했다고 해 보자. 보내는 쪽의 전송 라이브러리는 각 조각마다 작업 손잡이(operation handle)를 하나씩 돌려준다. 이때 조사 장부에는 제출 시각(`submit_ts`), 사용한 전송 백엔드, 출발지와 목적지의 출입증 세대 번호, 논리적 시작 위치와 길이를 기록한다. 잠시 뒤 어떤 핸들 하나가 완료(`DONE`) 상태로 바뀌었다면, 그것은 **그 핸들에 속한 바이트 이동 작업이 하위 운송 계층 관점에서 끝났다(terminal)**는 뜻일 뿐이다. 택배 상자 하나가 하역장에 내렸다는 소식만으로 네 상자 전체의 내용물이 온전하다고 판단해 디코드를 시작하면 안 된다.
 
 ### 네 chunk의 완료는 bundle 완료와 다르다
 
-`c0`, `c1`, `c3`가 끝났는데 `c2`가 지연됐다고 해 보자. Destination memory의 75%에는 새 KV가 있고 나머지에는 이전 세대의 byte가 남을 수 있다. Page table을 먼저 publish했다면 attention kernel은 새것과 오래된 것을 한 요청의 KV로 읽는다. 대부분의 값이 그럴듯한 부동소수점이므로 즉시 crash하지 않고 드문 출력 오염으로 나타날 가능성이 더 위험하다.
+조각 `c0`, `c1`, `c3`은 도착했는데 `c2`만 네트워크 경로에서 지연됐다고 상상해 보자. 받는 쪽 메모리 공간의 75%에는 방금 도착한 새 KV 기억이 들어찼지만, 나머지 25% 구간에는 이전 손님이 쓰고 간 옛날 세대의 바이트가 그대로 남아 있을 수 있다. 만약 전체 검수가 끝나기도 전에 페이지 테이블을 성급히 공개해 버리면, 디코드 단계의 어텐션 커널(attention kernel)은 새 기억 75%와 남의 옛 기억 25%를 한 요청의 문맥인 양 뒤섞어 읽어 버린다. 더 무서운 점은 메모리에 남아 있던 옛날 값들도 대부분 그럴듯한 부동소수점 숫자들이라 프로그램이 즉시 강제 종료(crash)되지 않고, 아주 가끔 엉뚱한 헛소리를 내뱉는 조용한 출력 오염(silent corruption)으로 나타난다는 사실이다.
 
-따라서 bundle에는 expected chunk set과 received terminal set이 필요하다.
+따라서 조각 묶음(번들, bundle) 전체가 완성됐는지 판정하려면 '기대하는 조각 목록(expected chunk set)'과 '실제로 검수까지 통과해 종료된 조각 목록(received terminal set)'을 맞대어 보아야 한다.
 
 ```text
 bundle_complete(K61) =
@@ -180,55 +187,55 @@ bundle_complete(K61) =
   and every result names K61 and D61
 ```
 
-여기서 `exactly one`은 wire packet이 한 번만 도착해야 한다는 뜻이 아니다. Retry 때문에 같은 payload가 두 번 올 수 있다. Receiver가 같은 attempt identity와 range를 같은 효과 한 번으로 접을 수 있어야 한다는 뜻이다. 서로 다른 payload digest가 같은 `(K61, chunk=2)`를 주장하면 마지막 write를 이긴 것으로 간주하지 않고 conflict로 격리한다.
+여기서 '정확히 하나(`exactly one`)'라는 조건은 네트워크 선 위로 패킷이 물리적으로 딱 한 번만 날아와야 한다는 뜻이 아니다. 일시적인 통신 지연으로 재시도가 일어나면 똑같은 데이터가 두 번 도착할 수도 있다. 핵심은 받는 쪽이 동일한 시도 의도와 동일한 바이트 구간을 확인해 **최종 효과를 딱 한 번 반영된 것과 똑같이 접을 수 있어야(멱등성, idempotency)** 한다는 뜻이다. 만약 데이터 요약값(payload digest)이 서로 다른 두 바이트 덩어리가 똑같이 "`K61`의 두 번째 조각(`chunk=2`)이다"라고 주장하며 도착한다면, 나중에 덮어쓴 쪽이 이긴 것으로 어물쩍 넘어가지 않고 즉시 데이터 충돌(`conflict`)로 판정해 해당 버퍼를 격리해야 한다.
 
-Coverage ledger의 행은 `(K61,D61,c2,pages 256..383,offset 512MiB,length 256MiB,payload digest,attempt A1,status)`를 가진다. A2가 같은 c2를 보냈을 때 intent가 같으면 accepted effect 하나로 접는다. Digest가 다르면 먼저 끝난 write를 고르지 않고 K61 전체를 conflict로 막는다.
+구간 덮임 장부(coverage ledger)의 한 줄에는 `(K61, D61, c2, 페이지 256..383, 시작 위치 512 MiB, 길이 256 MiB, 데이터 요약값, 시도 A1, 상태)`가 또렷이 적힌다. 재시도 `A2`가 똑같은 `c2`를 다시 보냈을 때 의도와 요약값이 완전히 같다면 하나의 승인된 효과로 합친다. 하지만 요약값이 다르다면 먼저 도착한 쪽도 나중에 도착한 쪽도 고르지 않고 `K61` 묶음 전체를 충돌 상태로 막아 세운다.
 
-`done_count==4`만 보면 duplicate c1 네 개도 성공한다. Expected-chunk bitset과 sorted interval union으로 unique coverage를 확인한다. Expected 4, terminal events 5, unique valid 4, duplicate 1처럼 기록하면 duplicate physical 256MiB도 회계된다.
+단순히 완료 개수만 세어 `done_count == 4`인지 검사하는 허술한 코드는, 똑같은 `c1` 조각만 중복으로 네 번 도착하고 정작 `c0, c2, c3`이 빠진 상황도 '4개 완료 성공'으로 통과시켜 버린다. 따라서 반드시 기대 조각 비트셋(bitset)과 정렬된 구간 합집합을 함께 써서 빈틈없는 고유 덮임 범위를 확인해야 한다. 장부에 '기대 조각 4개, 종료 이벤트 5건, 고유 유효 조각 4개, 중복 도착 1건'처럼 나누어 적으면 중복 전송으로 낭비된 물리 바이트 `256 MiB`까지 한눈에 회계가 맞아떨어진다.
 
-“c2 hole 때문에 decode가 멈췄다”는 가설은 coverage가 512/512 pages이고 모든 range generation/digest가 일치하며 validation→commit event가 있을 때 반증된다. Bytes 1GiB와 handles DONE 네 개만으로는 hole을 반증하지 못한다.
+"`c2` 구간이 비어 있는 구멍(hole) 때문에 디코드가 멈췄다"는 가설은 고유 덮임 범위가 `512/512` 페이지로 꽉 찼고 모든 구간의 세대 번호와 요약값이 일치하며 `검증 → 최종 확정` 이벤트까지 기록되어 있을 때 깔끔하게 기각된다. 반대로 단순히 전송 바이트 합계가 `1 GiB`이고 핸들 네 개가 `DONE`이라는 기록만으로는 중간에 구멍이 없었다는 사실을 증명하지 못한다.
 
 ### 검증은 checksum 하나보다 넓다
 
-Destination validation은 최소 네 층을 지난다.
+받는 쪽에서 수행하는 목적지 검수(destination validation)는 단순히 바이트 합계를 맞춰 보는 체크섬(checksum) 하나에 그치지 않고 최소 네 겹의 관문을 차례로 통과해야 한다.
 
-1. **Identity**: request incarnation, model/layout digest, KV generation과 destination registration generation이 일치한다.
-2. **Shape**: layer, token interval, block/page 수, dtype, element stride와 byte length가 합의와 같다.
-3. **Coverage**: chunk range가 겹치거나 비지 않고 expected logical interval을 정확히 덮는다.
-4. **Integrity**: 선택한 checksum 또는 authenticated integrity 값이 payload와 일치한다.
+1. **신원 일치(Identity)**: 요청의 실행 세대 번호(incarnation), 모델·배치 요약값, KV 세대 번호(`K61`), 목적지 등록 세대 번호(`D61`)가 모두 사전 합의 내용과 일치하는가.
+2. **모양 일치(Shape)**: 모델 층(layer) 수, 토큰 구간, 블록·페이지 개수, 데이터 형식(dtype), 원소 간격(stride)과 전체 바이트 길이가 약속한 규격과 똑같은가.
+3. **덮임 완전성(Coverage)**: 조각들이 담당한 구간이 서로 겹치거나 빈 구멍을 남기지 않고 기대한 논리 구간 전체를 정확히 덮었는가.
+4. **내용 무결성(Integrity)**: 선택한 체크섬이나 암호학적 무결성 검증값이 실제 도착한 데이터 본문과 일치하는가.
 
-Checksum이 맞아도 잘못된 model revision의 KV일 수 있고, shape가 맞아도 다른 tenant의 key일 수 있다. 반대로 모든 byte를 매번 host로 복사해 checksum을 계산하면 correctness를 얻는 대신 전송 이점을 지울 수 있다. 그래서 검증 정책은 위험도에 따라 header와 generation의 상시 검증, device-side 또는 sampled payload integrity, rollout·오류 이후의 강화 검증으로 나눈다. 어떤 정책을 썼는지는 결과와 함께 기록한다. “검증 성공”이라는 말만 남기면 서로 다른 강도의 run을 비교할 수 없다.
+왜 네 겹이 모두 필요할까? 체크섬이 완벽히 맞아도 다른 모델 판본에서 뽑아낸 엉뚱한 KV일 수 있고, 텐서 모양이 완벽히 맞아도 옆 고객(다른 테넌트, tenant)의 비밀 프롬프트 기억일 수 있기 때문이다. 반대로 무결성을 100% 확인하겠다며 도착한 1 GiB 데이터를 매번 GPU에서 CPU(호스트) 메모리로 통째로 복사해 체크섬을 계산하면, 정확성은 얻을지 몰라도 고속 전송으로 아낀 시간을 다 까먹게 된다. 그래서 실무 검수 정책은 위험도에 따라 층을 나눈다. 헤더와 세대 번호·덮임 범위는 매번 상시 전수 검사하고, 본문 무결성은 GPU 장치 내부(device-side)에서 빠르게 계산하거나 정해진 비율로 표본 추출(sampling)해 검사하며, 새 버전을 배포한 직후나 오류가 감지된 직후에는 한시적으로 강화 검수를 켠다. 이때 어느 강도의 검수 정책을 적용했는지를 반드시 검수 결과와 함께 기록해야 한다. 그냥 "검증 성공"이라는 글자만 남겨 두면 1% 표본 검사를 한 실행과 100% 전수 검사를 한 실행을 공정하게 비교할 수 없다.
 
-Validation을 identity 20µs, shape/coverage 35µs, device integrity 0.8ms, commit preparation 0.2ms처럼 단계별로 기록한다. 이는 측정 예시이며 고정 수치가 아니다. `validate_total=1.055ms`만 남기지 않으면 어느 정책이 TTFT를 차지했는지 보인다. Sampling 1% run과 full-integrity canary를 같은 latency population에 합치지 않는다.
+검수에 걸린 시간도 신원 확인 20 µs, 모양·덮임 확인 35 µs, GPU 내부 무결성 계산 0.8 ms, 최종 확정 준비 0.2 ms처럼 단계별로 쪼개어 적는다(이 숫자는 기록 방식을 보여 주는 예시일 뿐 고정된 상수가 아니다). `validate_total=1.055ms`라는 합계 하나만 남기지 않고 이렇게 쪼개 두어야 어느 검수 정책이 첫 토큰 지연 시간(TTFT)을 얼마나 썼는지 투명하게 드러난다. 또한 1% 표본 검사만 켠 일반 트래픽과 100% 무결성 검사를 켠 카나리아 트래픽을 하나의 지연 시간 통계 집단에 뒤섞지 않는다.
 
-Integrity failure가 c2에서 났더라도 partial retry는 나머지 chunks가 같은 source generation에 immutable하게 pinned됐을 때만 가능하다. Model/layout identity mismatch는 bytes 재전송으로 고쳐지지 않는다. 새 deployment digest와 handshake가 성공해야 반증된다.
+만약 세 번째 조각 `c2`에서 무결성 오류가 났을 때 `c2` 하나만 부분 재전송(partial retry)하려면, 나머지 성공한 조각들이 보내는 쪽의 똑같은 `K61` 세대 원본에 변조 불가능한 상태(immutable)로 단단히 고정(pin)되어 있을 때만 허용해야 한다. 반면 모델이나 메모리 배치 신원이 어긋난 오류는 똑같은 바이트를 백 번 다시 보낸다고 고쳐지지 않는다. 배포 설정을 바로잡아 새 요약값으로 사전 합의부터 다시 통과해야 문제가 해결됐음을 증명할 수 있다.
 
-Wrong-answer 조사에서는 sampled validation coverage와 first attention consume page를 맞춘다. “checksum enabled” boolean은 모든 pages의 integrity를 증명하지 않는다. 미검사 page 가능성을 policy와 sample rate로 명시한다.
+모델이 이상한 답을 내놓은 오답 사고(wrong-answer incident)를 조사할 때는 표본 무결성 검사가 실제로 어느 페이지를 검사했는지와 어텐션 커널이 첫 번째로 읽은 페이지 범위를 맞대어 본다. 설정 파일에 `checksum_enabled=true`가 켜져 있다는 사실만으로는 512페이지 전체의 무결성이 증명되지 않는다. 검사하지 않고 넘어간 페이지가 있었을 가능성을 정책 이름과 표본 추출 비율로 정직하게 명시해야 한다.
 
 ### application commit이 page table visibility를 연다
 
-검증을 통과한 뒤에야 C61을 만든다. Commit은 단순 log line이 아니라 다음 상태 변화를 하나의 판단 단위로 묶는다.
+네 겹의 검수 장벽을 모두 통과한 뒤에야 비로소 최종 확정 기록 `C61`을 만든다. 최종 확정(`commit`)은 로그 파일에 성공 한 줄을 찍는 일이 아니라, 아래의 네 가지 상태 변화를 쪼갤 수 없는 하나의 판정 단위로 묶어 전환하는 관문이다.
 
-- K61의 모든 page를 request R61의 logical block table에 연결한다.
-- Scheduler가 remote-KV wait를 해제하고 decode admission 후보로 옮긴다.
-- Destination buffer의 pin/refcount를 consumer lifetime으로 전환한다.
-- Source에 보낼 ACK에 committed generation과 accepted chunk digest를 넣는다.
+- `K61`의 모든 물리 페이지를 요청 `R61`의 논리 블록 테이블에 정식으로 연결한다.
+- 디코드 스케줄러의 '원격 KV 대기' 빗장을 풀고 이 요청을 디코드 실행 후보 명단으로 옮긴다.
+- 목적지 메모리 버퍼를 붙잡아 두는 보호 주체(고정 및 참조 수, pin/refcount)를 '전송 담당자'에서 '디코드 소비자'의 수명으로 넘긴다.
+- 보내는 쪽에 돌려줄 수신 확인(`ACK`) 메시지에 확정된 세대 번호와 승인된 조각 요약값을 담아 준비한다.
 
-이 중 page table만 먼저 바꾸고 scheduler flag 변경 전에 process가 죽으면 recovery가 half-commit을 보게 된다. 구현이 진짜 원자적 transaction을 제공하지 않는다면 write-ahead state와 replay 규칙으로 같은 효과를 만들어야 한다. Recovery는 `PREPARED` descriptor가 있는지, commit record가 있는지, scheduler가 그 generation을 소비했는지를 순서대로 대조한다.
+만약 이 네 가지 가운데 블록 테이블 연결만 먼저 마치고 스케줄러 상태 표시를 바꾸기 직전에 프로세스가 갑자기 죽어 버리면, 재시작 복구 과정에서 절반만 확정된 어정쩡한 상태(half-commit)와 마주치게 된다. 하위 시스템이 데이터베이스처럼 완벽한 원자적 트랜잭션(atomic transaction)을 직접 지원하지 않는다면, 상태 변경 전에 미리 의도를 적어 두는 선행 기록(write-ahead state)과 재실행(replay) 규칙을 세워 똑같은 원자적 효과를 구현해야 한다. 복구 절차는 `PREPARED`(준비됨) 출입증이 남아 있는지, `C61` 확정 기록이 쓰였는지, 그리고 스케줄러가 이미 그 세대를 소비했는지를 순서대로 대조해 깔끔하게 매듭짓는다.
 
-Transport 18ms, commit queue 4ms라면 network만 최적화해도 TTFT에는 최소 4ms가 남는다. Commit record 생성과 scheduler wakeup을 나눈다. C61 write가 0.1ms인데 next scheduler iteration이 12ms 뒤라면 application boundary는 12.1ms다.
+데이터 전송에 18 ms가 걸렸는데 최종 확정 대기열에서 4 ms를 기다렸다면, 아무리 비싼 네트워크 장비를 들여 전송 속도를 줄여도 첫 토큰 지연 시간(TTFT)에는 최소 4 ms가 그대로 남는다. 나아가 확정 기록을 쓰는 시간과 잠자던 스케줄러를 깨우는(wakeup) 시간도 나누어 보아야 한다. `C61` 기록 자체는 0.1 ms 만에 끝났는데 디코드 스케줄러의 다음 주기(iteration)가 12 ms 뒤에야 돌아온다면, 애플리케이션 경계에서 소비된 실제 대기 시간은 12.1 ms가 된다.
 
-First token만으로 K61 consumption을 증명하지 않는다. Model runner가 참조한 block-table generation이 K61인지 trace한다. Local-prefix fallback이나 recompute가 token을 만들었을 수 있다. `first_consume(K61)`이 commit보다 앞서지 않는지가 falsifier다.
+디코드가 첫 토큰을 출력했다는 사실 하나만으로 원격에서 받아 온 `K61`을 실제로 읽었다고 단정해서도 안 된다. 모델 실행기(model runner)가 참조한 블록 테이블의 세대 번호가 정말 `K61`이었는지 추적 기록으로 확인해야 한다. 원격 전송이 늦어지자 로컬 프리픽스 캐시로 우회했거나 아예 프롬프트를 처음부터 다시 계산(recompute)해서 첫 토큰을 뽑아냈을 수도 있기 때문이다. `first_consume(K61)` 시각이 절대 `C61` 최종 확정 시각보다 앞서지 않는다는 조건이 이 경계의 핵심 검증 기준(falsifier)이다.
 
-Crash fixture는 PREPARED 전, VALIDATED 뒤 commit 전, commit record 뒤 scheduler visibility 전, consumer 시작 뒤 ACK 전의 네 지점이다. 각 restart가 replay/recompute/abort 가운데 하나로 수렴하고 D61을 이중 소비하지 않아야 한다.
+강제 종료(crash) 복구 시험 모형은 네 군데 급소를 차례로 찌른다. ① `PREPARED` 이전, ② 검수 통과(`VALIDATED`) 직후 최종 확정 이전, ③ 확정 기록 생성 직후 스케줄러 공개 이전, ④ 디코드 소비 시작 직후 보내는 쪽 `ACK` 발송 이전이다. 어느 지점에서 프로세스가 죽었다 살아나더라도 재실행(replay), 재계산(recompute), 안전 폐기(abort) 셋 중 하나로 깔끔하게 수렴해야 하며, 결코 `D61` 버퍼를 두 번 중복 소비해서는 안 된다.
 
 ## 61.6 ACK는 완료를 만들지 않고 완료 지식을 전달한다
 
-C61이 끝난 뒤 destination이 ACK를 보냈지만 packet이 사라졌다고 하자. Destination은 이미 decode를 시작했고 source는 timeout을 보고 A2를 준비한다. 이 사건에서 “ACK가 없으니 실패”라고 말하면 두 주체의 진실을 하나로 압축한다. 실제 상태는 `destination committed, source uncertain`이다.
+받는 쪽에서 `C61` 최종 확정까지 무사히 마친 뒤 보내는 쪽으로 수신 확인(`ACK`) 패킷을 띄워 보냈는데, 하필 그 작은 패킷 하나가 네트워크 중간에서 유실됐다고 해 보자. 택배는 이미 수취인 거실 선반에 잘 놓여 사용되고 있는데 '배달 완료' 문자 메시지만 중간에 날아간 셈이다. 이때 받는 쪽은 이미 디코드 계산을 힘차게 시작했고, 보내는 쪽은 응답 대기 시간 초과(timeout)를 보고 재전송 시도 `A2`를 준비한다. 이 상황을 두고 뭉뚱그려 "수신 확인(`ACK`)이 안 왔으니 전송 실패다"라고 말해 버리면, 두 주체가 처한 서로 다른 진실을 하나로 구겨 넣게 된다. 이 순간 시스템의 정확한 실제 상태는 **'목적지는 확정 완료, 출발지는 결과 미상(`destination committed, source uncertain`)'**이다.
 
 ### ACK loss와 transfer failure는 다른 복구를 요구한다
 
-Source가 즉시 같은 destination range에 전체 1 GiB를 다시 쓰면 이미 소비 중인 KV와 경쟁할 수 있다. 먼저 status/query를 통해 `(R61, K61, commit nonce)`가 destination에 committed됐는지 묻는다. Destination이 C61을 증명하면 source는 재전송 없이 local pin을 해제하고 ACK 지식만 복구한다. Destination이 `PREPARED`라고 답하면 missing chunk만 보낼 수 있는지와 기존 range가 아직 write-exclusive인지 확인한다. 상태를 모르면 오래된 D61을 재사용하지 않고 새 generation으로 recompute하거나 새 slot에 다시 전송한다.
+이 상태에서 보내는 쪽이 무작정 똑같은 목적지 메모리 주소에 1 GiB 전체를 다시 쏘아 보내면 어떻게 될까? 받는 쪽 디코드 엔진이 한창 읽고 있는 살아 있는 KV 기억 위로 새 바이트 쓰기가 겹쳐 들어가 경쟁(race)을 일으킬 수 있다. 따라서 보내는 쪽이 가장 먼저 해야 할 일은 무거운 데이터 재전송이 아니라, 가벼운 상태 조회(`status/query`) 요청을 보내 "`(R61, K61, 확정 고유 번호 C61)`이 목적지에서 이미 확정됐습니까?"라고 물어보는 것이다. 받는 쪽이 "`C61`로 확정 완료됐다"고 증명해 주면, 보내는 쪽은 단 1바이트의 KV 데이터도 다시 보낼 필요 없이 자기 쪽에 붙잡아 두었던 메모리 고정(local pin)을 풀고 '확정 완료 지식'만 복구하면 끝난다. 만약 받는 쪽이 "아직 `PREPARED` 상태입니다"라고 답한다면 빠진 조각만 마저 보낼 수 있는지와 기존 메모리 구간이 여전히 쓰기 전용으로 안전하게 보호되고 있는지를 확인한다. 상태 조회마저 응답이 없어 진실을 알 수 없을 때만 옛날 `D61` 버퍼를 버리고 새로운 세대 번호로 다시 계산하거나 새 메모리 자리에 처음부터 다시 전송한다.
 
 ```mermaid
 stateDiagram-v2
@@ -242,79 +249,79 @@ stateDiagram-v2
     SourceUncertain --> NewGeneration: state absent or conflicting
 ```
 
-이 그림에서 ACK는 `Committed`를 만드는 화살표가 아니다. 이미 일어난 commit을 source가 알게 되는 화살표다. 이 구분이 있어야 ACK retry가 data retry로 확대되지 않는다.
+위 상태 전이 그림을 자세히 보면 `ACK`는 `Committed`(최종 확정) 상태를 만들어 내는 화살표가 아니다. 이미 목적지에서 일어난 `Committed`라는 사실을 출발지가 뒤늦게 알게 되어 `AckKnown`으로 넘어가는 화살표다. 이 구분을 명확히 세워 두어야 작은 확인 메시지 하나의 유실이 거대한 데이터 재전송 폭풍으로 번지지 않는다.
 
-ACK loss의 바이트 차이는 크다. R61 full retransmit은 1GiB, 100건이면 100GiB duplicate traffic이다. 인증된 1KiB commit lookup response라면 100건이 약 100KiB control traffic으로 끝난다. Query가 C61 nonce, peer incarnation과 generation을 검증할 때만 이 절약이 안전하다.
+실제로 절약되는 바이트 차이는 엄청나다. `R61` 전체를 무턱대고 다시 보내면 1건당 `1 GiB`, 100건이면 무려 `100 GiB`의 중복 데이터 트래픽이 네트워크를 덮친다. 반면 인증된 `1 KiB`짜리 확정 상태 조회 응답으로 해결하면 100건이 나도 약 `100 KiB`의 가벼운 제어 트래픽만으로 깔끔하게 마무리된다. 물론 이러한 절약이 안전하려면 상태 조회 응답이 확정 고유 번호 `C61`, 상대 프로세스의 실행 세대 번호, 그리고 데이터 세대 번호를 빈틈없이 검증해야 한다.
 
-Destination commit 뒤 ACK가 유실되면 user request는 성공해도 source pin 1GiB가 남을 수 있다. Client success와 `source_uncertain_bytes`를 별 metric으로 둔다. Lease expiry 전에 terminal knowledge를 회복하지 못하면 resource incident다.
+목적지가 확정을 마친 뒤 `ACK`만 유실되면 최종 사용자 입장에서는 답변이 잘 나오므로 요청이 성공한 것처럼 보이지만, 출발지 서버에는 놓아주지 못한 `1 GiB`짜리 고정 메모리(pin)가 계속 묶여 남을 수 있다. 그래서 사용자 응답 성공률과 별개로 출발지가 확답을 못 받아 붙잡고 있는 바이트 총량(`source_uncertain_bytes`)을 독립된 지표로 감시해야 한다. 대여 기한(lease expiry)이 끝나기 전까지 최종 결과를 확인해 메모리를 회수하지 못한다면 그 자체로 심각한 자원 고갈 장애다.
 
-ACK-path 가설은 destination에 C61과 same-generation first consume가 있고 data handles가 terminal일 때 강해진다. Commit record가 없거나 generation이 다르면 ACK loss가 아니다. Source가 wrong peer/session에 query한 경우도 배제한다.
+"`ACK` 전달 경로에 문제가 생겼다"는 가설은 목적지 장부에 `C61` 확정 기록과 동일 세대(`K61`)의 첫 소비 기록이 분명히 남아 있고 하위 데이터 전송 핸들도 모두 정상 종료됐을 때 강력하게 뒷받침된다. 반대로 목적지에 확정 기록 자체가 없거나 세대 번호가 어긋나 있다면 그것은 `ACK` 유실이 아니라 확정 이전 단계의 실패다. 출발지가 엉뚱한 상대 노드나 옛날 세션으로 상태 조회를 잘못 보낸 경우도 함께 걸러 낸다.
 
 ### terminal response에도 세대와 원인을 넣는다
 
-성공 응답은 `(request incarnation, KV generation, destination generation, commit nonce)`를 되돌려준다. 실패 응답은 최소한 retry 가능 여부와 residue class를 가진다. 예를 들어 `SCHEMA_MISMATCH`는 같은 byte의 즉시 retry로 고쳐지지 않지만, `TRANSIENT_PATH`는 새 handle로 가능할 수 있다. `STALE_DESCRIPTOR`는 새 metadata와 registration readiness가 선행돼야 한다. `INTEGRITY_CONFLICT`는 destination 격리와 source recompute 없이는 같은 payload를 반복해도 위험하다.
+성공을 알리는 최종 응답에는 단순히 `OK`만 담지 않고 `(요청 실행 세대 번호, KV 세대 번호, 목적지 등록 세대 번호, 확정 고유 번호)`를 그대로 되돌려주어 짝을 맞춘다. 실패 응답에는 최소한 '다시 시도해도 되는 실패인지'와 '뒤에 어떤 미정리 잔류물(residue class)이 남았는지'를 함께 적어 보낸다. 예를 들어 데이터 규격 불일치(`SCHEMA_MISMATCH`)는 똑같은 바이트를 즉시 다시 보낸다고 절대 고쳐지지 않지만, 일시적인 네트워크 경로 흔들림(`TRANSIENT_PATH`)은 새 작업 핸들로 재시도해 볼 만하다. 출입증이 낡았다는 오류(`STALE_DESCRIPTOR`)는 반드시 새 메타데이터와 새 목적지 등록 준비 완료 신호를 먼저 받아야 하고, 무결성 충돌(`INTEGRITY_CONFLICT`)은 오염된 목적지 버퍼를 격리하고 출발지에서 원본을 새로 계산하지 않는 한 똑같은 데이터를 반복 전송해 봤자 위험하기만 하다.
 
-Timeout은 원인이 아니라 관측의 부재다. Timeout 하나를 `TRANSFER_FAILED`로 바꾸는 순간, 이미 committed된 요청과 전혀 제출되지 않은 요청을 같은 retry branch에 넣게 된다. 운영 metric도 `timeout_stage={handshake,ready,submit,progress,commit_ack}`처럼 bounded stage를 가져야 한다.
+대기 시간 초과(timeout)는 장애의 '원인'이 아니라 '제시간 안에 관측 결과가 도착하지 않았다는 사실(관측의 부재)'일 뿐이다. 대기 시간 초과가 났다고 해서 덮어놓고 `TRANSFER_FAILED`(전송 실패)라는 이름표 하나로 바꿔 붙이는 순간, 이미 목적지에서 확정까지 끝난 요청과 아예 전송 대기열에서 출발조차 못 한 요청을 똑같은 재시도 경로에 밀어 넣는 실수를 저지르게 된다. 따라서 운영 지표 역시 `timeout_stage={handshake, ready, submit, progress, commit_ack}`처럼 어느 단계에서 시한을 넘겼는지 명확히 구분된 꼬리표를 가져야 한다.
 
-종료 reason에는 residue를 붙인다. `TRANSIENT_PATH, handles_drained=false, destination_prepared=true`와 `SCHEMA_MISMATCH, handles=none, destination_revoked=true`는 cleanup owner가 다르다. Source가 client failure를 보낸 뒤 destination이 commit할 수도 있으므로 old request cleanup과 새 client retry incarnation을 별 ledger로 둔다.
+종료 사유(terminal reason) 옆에는 항상 자원 잔류물 상태를 함께 적어 붙인다. 예컨대 `TRANSIENT_PATH, handles_drained=false, destination_prepared=true`(일시 경로 오류, 아직 핸들 비움 안 끝남, 목적지 버퍼는 잡혀 있음)와 `SCHEMA_MISMATCH, handles=none, destination_revoked=true`(규격 불일치, 제출된 핸들 없음, 목적지 출입증 회수 완료)는 뒷정리를 책임져야 할 주체와 절차가 완전히 다르다. 출발지가 사용자에게 시간 초과 실패를 알린 뒤에도 목적지가 뒤늦게 확정을 마칠 수 있으므로, 옛 요청의 뒷정리 장부와 사용자가 새로 보낸 재시도 실행 세대(incarnation)의 장부는 섞이지 않게 별도로 관리한다.
 
-Timeout 가설의 최소 관측은 stage entry, last progress, owner heartbeat와 deadline이다. Handshake에 들어가지도 않은 요청을 transport timeout으로 세지 않는다. Progress가 계속 증가한다면 hard hang보다 slow path이고, timeout을 늘리는 실험은 원인 수정이 아니라 SLO 정책 변경이다.
+시간 초과 가설을 분석할 때 필요한 최소 관측 항목은 해당 단계 진입 시각, 마지막 진행 시각, 담당 일꾼의 생존 신호(heartbeat), 그리고 마감 시한(deadline)이다. 사전 합의 단계에 발도 못 들인 요청을 전송 시간 초과로 집계해서는 안 된다. 또한 바이트 전송 진행률이 조금씩이라도 계속 올라가고 있었다면 완전히 멈춘 먹통(hard hang)이 아니라 경로가 느려진 현상(slow path)이므로, 이때 시간 초과 임계값만 슬그머니 늘리는 실험은 근본 원인을 고친 것이 아니라 서비스 목표 시간(SLO) 정책을 완화한 것일 뿐이다.
 
 ## 61.7 재시도는 같은 의도를 같은 효과로 접는 설계다
 
-Idempotency를 “같은 API를 두 번 호출해도 괜찮다”는 문장으로 끝내면 byte range와 lifecycle의 어려움이 사라진다. R61의 재시도 키는 논리 요청 ID 하나가 아니라 다음 tuple에 가깝다.
+멱등성(idempotency, 똑같은 작업을 여러 번 반복해도 결과가 한 번 실행한 것과 똑같이 유지되는 성질)을 흔히 "같은 API를 두 번 호출해도 괜찮은 것"이라는 한 줄로 쉽게 요약하곤 하지만, 그렇게만 이해하면 거대한 바이트 구간과 메모리 수명주기가 얽힌 실제 난관이 보이지 않는다. `R61` 전송에서 재시도를 구분하는 열쇠는 단순한 요청 ID 문자열 하나가 아니라 다음과 같은 여섯 항목의 묶음(튜플, tuple)에 가깝다.
 
 ```text
 intent = (request_incarnation, kv_generation, chunk_id,
           source_generation, destination_generation, payload_digest)
 ```
 
-Receiver는 같은 intent가 이미 committed bundle에 속하면 새 write 없이 기존 결과를 돌려줄 수 있다. 같은 request와 chunk ID인데 payload digest나 generation이 다르면 duplicate가 아니라 conflict다. 다른 attempt ID라도 intent가 같으면 효과를 접을 수 있고, 같은 attempt ID라도 내용이 다르면 거부해야 한다.
+받는 쪽은 위 여섯 항목으로 표현된 '전송 의도(`intent`)'가 이미 확정된 묶음 안에 똑같이 들어 있다면, 메모리에 바이트를 새로 덮어쓰지 않고 기존 확정 결과를 그대로 돌려줄 수 있다. 반대로 요청 이름과 조각 번호(`chunk_id`)는 같은데 데이터 요약값(`payload_digest`)이나 세대 번호가 다르다면, 그것은 단순 중복(duplicate)이 아니라 위험한 충돌(`conflict`)이다. 시도 번호(`attempt ID`)가 `A1`에서 `A2`로 달라졌더라도 여섯 항목의 의도가 완전히 같다면 한 번의 효과로 안전하게 접을 수 있고, 거꾸로 시도 번호가 같더라도 알맹이 요약값이 달라졌다면 단호히 거부해야 한다.
 
-Idempotency record retention은 무한하지 않다. C61을 너무 빨리 지우면 늦은 ACK query가 unknown이 되어 1GiB를 재전송한다. 너무 오래 두면 tenant metadata가 쌓인다. Maximum retry/ACK uncertainty, descriptor expiry와 보안 retention으로 lease를 정하고 expiry 뒤 lookup miss를 별 outcome으로 둔다.
+물론 멱등성 확인 기록을 메모리에 영원히 보관할 수는 없다. 확정 기록 `C61`을 너무 일찍 지워 버리면 뒤늦게 도착한 `ACK` 확인 조회가 '기록 없음(`unknown`)' 응답을 받아 불필요하게 `1 GiB`를 다시 전송하게 된다. 반대로 너무 오래 붙잡아 두면 수많은 고객의 메타데이터 기록이 메모리에 끝없이 쌓인다. 따라서 최대 재시도 및 `ACK` 지연 불확실성 시간, 출입증 만료 시간, 보안 보관 정책을 종합해 적절한 보관 기한(lease)을 정하고, 기한이 지나 기록이 사라진 뒤 들어온 조회는 일반 실패와 구분해 '보관 기한 만료 후 조회 미적중'으로 따로 분류한다.
 
-1,000 requests에서 failure 1%, 그중 ACK loss 6건과 single-chunk error 4건이라고 하자. 전부 full retry하면 10GiB다. Commit query와 256MiB partial retry를 쓰면 약 1GiB+control bytes다. Retry count 10은 같지만 physical cost는 열 배다.
+간단한 산수로 비용 차이를 확인해 보자. 요청 1,000건 가운데 1%인 10건에서 문제가 생겼는데, 그중 6건은 `ACK` 유실이고 4건은 조각 하나만 실패한 경우라고 하자. 10건 모두 무작정 1 GiB 전체 재전송을 하면 총 `10 GiB`를 다시 보내야 한다. 하지만 `ACK` 유실 6건은 확정 상태 조회로 해결하고 조각 오류 4건은 `256 MiB`짜리 단일 조각 부분 재전송으로 처리하면, 추가 전송량은 약 `1 GiB + 약간의 제어 바이트`로 끝난다. 장부에 찍힌 '재시도 발생 건수 10건'은 똑같지만 실제 네트워크가 짊어지는 물리적 비용은 열 배나 벌어지는 것이다.
 
-Conflict 0만으로 idempotency를 증명하지 않는다. Same key/different payload가 reject되는 safety test와 same payload/new attempt가 write 없이 prior result를 돌려주는 efficiency test가 모두 필요하다.
+충돌 건수가 0건이라는 지표만 보고 멱등성 설계가 완벽하다고 믿어서는 안 된다. 열쇠는 같고 내용물이 다른 요청을 넣었을 때 정확히 거절하는지 확인하는 안전성 시험(safety test)과, 내용물이 같고 시도 번호만 다른 요청을 넣었을 때 중복 메모리 쓰기 없이 이전 결과를 즉시 돌려주는지 확인하는 효율성 시험(efficiency test)이 둘 다 통과해야 비로소 멱등성이 증명된다.
 
 ### partial retry는 coverage ledger를 기준으로 한다
 
-A1에서 `c0`, `c1`, `c3`가 검증됐고 `c2`만 path error라면 A2는 c2만 보내는 것이 바이트 면에서 유리하다. 그러나 세 조건을 확인해야 한다.
+첫 시도 `A1`에서 조각 `c0`, `c1`, `c3`은 검수까지 무사히 통과했고 `c2` 하나만 일시적인 경로 오류로 실패했다면, 두 번째 시도 `A2`는 빠진 `c2`만 다시 보내는 편이 바이트 절약 면에서 훨씬 유리하다. 그러나 이 부분 재시도(partial retry)가 안전하려면 반드시 세 가지 전제 조건을 먼저 확인해야 한다.
 
-- A1의 성공 chunk가 D61에서 여전히 pinned되고 immutable하다.
-- Their validation result가 K61과 같은 commit 후보에 속한다.
-- A2가 끝날 때 bundle coverage를 다시 계산하며 A1/A2 순서를 성공 순서로 해석하지 않는다.
+- `A1`에서 성공해 들어와 있는 세 조각이 목적지 버퍼 `D61` 안에서 여전히 축출되지 않게 고정(pin)되어 있고 내용이 변하지 않는(immutable) 상태인가.
+- 그 세 조각의 검수 통과 결과가 지금 완성하려는 `K61`과 정확히 같은 최종 확정 후보에 속해 있는가.
+- `A2`가 끝났을 때 네 조각 전체의 구간 덮임 장부(coverage ledger)를 처음부터 다시 검산하며, 단순히 `A1` 다음에 `A2`가 끝났다는 시간 순서만으로 전체 성공을 단정하지 않는가.
 
-Destination이 memory pressure 때문에 A1의 partial range를 회수했다면 partial retry 계획은 폐기한다. Source가 가진 “세 chunk 성공” 로그는 destination ownership을 연장하는 lease가 아니다. Status response에 retained range와 expiry/generation을 포함하거나 새 slot으로 full retry한다.
+만약 받는 쪽 서버에 메모리 압박이 들어와 `A1`이 채워 두었던 부분 구간을 이미 회수해 버렸다면 부분 재시도 계획은 즉시 폐기해야 한다. 보내는 쪽 로그에 찍힌 "세 조각 전송 성공" 기록은 받는 쪽 메모리의 소유권을 연장해 주는 대여권(lease)이 아니다. 따라서 상태 조회 응답에 '현재 목적지에 온전히 보존된 구간과 남은 만료 기한·세대 번호'를 명시적으로 담아 확인하거나, 그것이 불가능하면 새 메모리 자리(`D62`)를 받아 1 GiB 전체를 다시 보내야 한다.
 
 ### late completion은 timeout 뒤에도 state를 바꿀 수 있다
 
-A1을 timeout 처리한 직후 c2의 DMA completion이 늦게 도착할 수 있다. D61을 D62에 재할당했다면 늦은 write는 다음 요청을 손상시킨다. 그래서 cancel 호출의 반환과 device/transport work의 terminal drain을 구분한다. Cancel이 future notification만 막는지, 실제 operation을 중지시키는지, 이미 진행 중인 DMA가 언제 끝나는지를 backend 계약에서 확인한다.
+시도 `A1`이 마감 시한을 넘겨 시간 초과(timeout) 처리를 내린 바로 다음 순간, 네트워크 어딘가에 밀려 있던 `c2`의 하드웨어 DMA 쓰기 완료 신호가 뒤늦게 도착할(late completion) 수 있다. 만약 시간 초과가 났다는 이유만으로 목적지 버퍼 `D61`을 성급히 회수해 새 요청 `D62`에 내주었다면, 이 뒤늦은 쓰기 작업이 새 손님의 데이터를 조용히 망가뜨린다. 그래서 '취소(`cancel`) 함수 호출이 반환된 시점'과 '장치 및 전송 계층의 실제 작업이 완전히 빠져나가 잠잠해진 시점(종결 비움, terminal drain / 정지 상태, quiescence)'을 엄격히 구분해야 한다. 취소 함수가 단순히 앞으로 올 완료 알림만 무시하게 막는 것인지, 실제 하드웨어 전송 작업을 즉시 멈추는 것인지, 이미 출발한 DMA 쓰기가 언제 완전히 끝나는지를 하위 백엔드의 계약 문서와 소스 코드에서 반드시 확인해야 한다.
 
-안전한 reuse 조건은 `all handles terminal or fenced`, `late notification drained`, `registration generation revoked`, `consumer refs zero`의 교집합이다. 이 조건이 확인되기 전에는 address가 allocator free list에 있어도 재사용 가능하다고 보지 않는다. 실패 cleanup이 지연되면 capacity가 줄어드는 이유도 여기 있다. 안전을 지키는 zombie slot이 늘어 D61 credit을 돌려주지 못하기 때문이다.
+메모리 버퍼를 안전하게 재사용할 수 있는 조건은 네 가지의 교집합이다. ① 모든 작업 핸들이 종료됐거나 하드웨어적으로 접근 차단(fenced)됐고, ② 뒤늦은 알림까지 모두 비워졌으며(drained), ③ 메모리 등록 세대(`D61`)의 출입증 권한이 회수(revoked)됐고, ④ 이를 읽는 소비자 참조 수가 0이어야 한다. 이 네 조건이 모두 확인되기 전까지는 설령 메모리 주소가 할당기의 빈 목록에 돌아가 있더라도 재사용 가능하다고 판정하지 않는다. 실패 뒷정리가 지연될 때 서버의 가용 용량이 뚝 떨어지는 이유도 바로 여기에 있다. 데이터 오염을 막기 위해 격리해 둔 유령 슬롯(zombie slot)들이 늘어나면서 `D61`의 여유 할당량을 공용 풀로 돌려주지 못하기 때문이다.
 
-재시도 metric은 request 성공률만으로 부족하다. logical bytes, first-attempt physical bytes, duplicate/retry bytes, recovered-without-data-retry 수, conflict 수와 zombie-slot age를 함께 본다. Retry가 성공률을 올리면서 network와 destination credit을 고갈시키는지 그래야 드러난다.
+따라서 재시도 관련 지표는 최종 요청 성공률 하나만 봐서는 반쪽짜리다. 논리 바이트, 첫 시도 물리 바이트, 중복·재시도 물리 바이트, 데이터 재전송 없이 상태 조회만으로 복구한 건수, 의도 충돌 건수, 그리고 미정리 유령 슬롯의 경과 시간(zombie-slot age)을 나란히 보아야 한다. 그래야 재시도가 겉보기 성공률은 끌어올리는 대신 뒤에서 네트워크 대역폭과 목적지 여유 할당량을 갉아먹고 있는지 한눈에 드러난다.
 
-c2 256MiB를 25GiB/s로 다시 보내는 이상적 하한은 약 10ms다. 그러나 A1 drain 80ms, retained lease 40ms라면 partial plan은 만료된다. 새 D62에 full 1GiB는 약 40ms 하한과 setup을 요구한다. 안전 조건을 먼저 통과한 후보의 `drain+transfer+commit`을 deadline slack과 비교한다.
+시간 계산도 냉정하게 해야 한다. `c2` 조각 `256 MiB`를 초당 `25 GiB/s` 대역폭으로 다시 보내는 순수 전송 시간의 이론적 하한선은 약 10 ms에 불과하다. 하지만 앞선 `A1` 핸들이 완전히 비워지는 데 80 ms가 걸리고 기존 부분 구간의 보존 대여 기한이 40 ms밖에 남지 않았다면 부분 재시도 계획은 기다리는 도중에 만료되어 버린다. 차라리 새 버퍼 `D62`를 할당받아 1 GiB 전체(이론적 전송 하한 약 40 ms + 준비 시간)를 새로 보내는 편이 빠르고 안전할 수 있다. 안전 조건을 먼저 통과한 후보 경로들에 대해 `비움(drain) + 전송(transfer) + 확정(commit)` 총 소요 시간을 남은 마감 여유 시간(deadline slack)과 비교해 선택한다.
 
-Late completion은 timeout 뒤 active map에서 request를 지웠다고 사라지지 않는다. Attempt/generation과 cleanup owner를 가진 tombstone을 bounded window 동안 보존해 unknown handle로 버리지 않는다. `late_terminal_age`, fenced/reused 여부가 stale write 가설의 관측이다.
+시간 초과가 났다고 활성 작업 목록(active map)에서 요청 줄을 지워 버린다고 해서 네트워크 위를 날아오던 뒤늦은 완료 신호까지 사라지지는 않는다. 따라서 시도 번호와 세대 번호, 뒷정리 책임자를 적어 둔 삭제 표식(툼스톤, tombstone — 이미 취소·폐기된 작업임을 뒤늦게 도착한 응답에 알리는 빈 기록표)을 일정 시간 동안 남겨 두어, 늦게 온 핸들이 '주인 없는 미확인 핸들'로 버려지지 않고 안전하게 마무리되게 해야 한다. 뒤늦은 종료 신호가 얼마 만에 도착했는지(`late_terminal_age`)와 그때 해당 버퍼가 차단(fenced) 상태였는지 재사용된 상태였는지가 낡은 덮어쓰기(stale write) 가설을 판가름하는 결정적 관측치다.
 
 ## 61.8 backpressure는 네 queue의 보존 법칙이다
 
-분리 서빙의 queue를 prefill과 decode 두 개로만 그리면 handoff가 공짜인 것처럼 보인다. 실제로는 적어도 네 종류의 미완료 work가 있다.
+프리필과 디코드를 분리한 서빙 시스템의 대기열(큐, queue)을 단순히 '프리필 대기열'과 '디코드 대기열' 두 개로만 그려 놓으면, 두 단계 사이에서 기억을 넘기는 인계 과정(handoff)이 마치 시간도 공간도 들지 않는 공짜인 것처럼 착각하기 쉽다. 하지만 실제 현장에는 최소한 네 종류의 미완료 작업 대기열이 차례로 이어져 있다.
 
-1. Prefill compute를 기다리는 요청
-2. 계산은 끝났지만 destination credit·descriptor를 기다리는 handoff
-3. 제출됐지만 transport 또는 validation이 끝나지 않은 byte work
-4. KV는 committed됐지만 decode compute를 기다리는 요청
+1. 프리필 GPU 계산 차례를 기다리는 요청 대기열
+2. 프리필 계산은 끝났지만 목적지 여유 할당량(credit)과 메모리 출입증(descriptor)을 기다리는 인계 대기열
+3. 전송은 제출됐지만 네트워크 이동이나 목적지 검수가 아직 끝나지 않은 바이트 전송 대기열
+4. KV 최종 확정(`commit`)까지 마쳤지만 디코드 GPU 계산 차례를 기다리는 확정 후 대기열
 
-각 queue의 단위도 다르다. 첫째와 넷째는 remaining token work로 보는 편이 낫고, 둘째는 KV logical bytes와 deadline, 셋째는 physical in-flight bytes·operation handles·registered ranges로 본다. 네 queue를 request count 하나로 합치면 1 GiB R61 하나와 짧은 prompt 수십 개가 같은 weight가 된다.
+네 대기열은 재야 할 작업량의 단위부터 서로 다르다. 첫째와 넷째 대기열은 앞으로 계산해야 할 남은 토큰 작업량으로 재는 편이 정확하고, 둘째 대기열은 넘겨야 할 KV의 논리 바이트 크기와 남은 마감 시한으로, 셋째 대기열은 현재 선로를 흐르고 있는 물리 바이트·작업 핸들 수·등록된 메모리 구간 크기로 재야 한다. 만약 네 대기열을 단순히 '요청 개수(request count)' 하나로 뭉뚱그려 세면, `1 GiB`짜리 거대한 `R61` 요청 하나와 몇 줄짜리 짧은 질문 수십 개가 똑같은 무게로 취급되어 용량 예측이 완전히 빗나간다.
 
 ### credit은 destination의 미래 약속이다
 
-Destination credit 하나는 단지 free byte 수가 아니다. Slot allocation, registration, validation workspace, expected transfer bandwidth와 decode가 KV를 붙잡을 residency를 함께 예약한다. Decode queue가 발산하는데 prefill이 계속 credit을 받으면 전송 완료 KV가 destination에 쌓여 더 오래 memory를 점유한다. Source의 GPU utilization은 높아 보이지만 시스템 goodput은 떨어진다.
+목적지가 발행하는 여유 할당량(credit) 한 장은 단순히 "지금 당장 빈 메모리가 이만큼 있다"는 뜻이 아니다. 메모리 슬롯 할당, 장비 등록, 검수용 임시 작업 공간, 예상 전송 대역폭, 그리고 디코드가 끝날 때까지 그 KV 기억을 메모리에 계속 붙잡아 둘 체류 시간(residency)까지 한꺼번에 약속하는 '미래 예약권'이다. 만약 디코드 대기열이 밀려 소화 속도가 떨어지고 있는데 프리필 쪽에 계속 예약권을 남발하면 어떻게 될까? 전송이 끝난 KV 캐시들이 디코드 차례를 기다리며 목적지 메모리에 산더미처럼 쌓여 훨씬 더 오랜 시간 메모리를 점유하게 된다. 겉으로 프리필 GPU 가동률(utilization)은 높게 찍혀 보기 좋을지 몰라도, 제시간 안에 고객에게 정상 답변을 돌려주는 실질 유효 처리량(굿풋, goodput)은 오히려 곤두박질친다. 교통 정체로 앞 사거리가 꽉 막혔는데 신호가 파란불이라고 교차로 한복판으로 차를 계속 밀어 넣으면 사거리 전체가 마비되는 것과 똑같다. 이를 막기 위해 하류의 혼잡을 상류 진입 통제에 전달하는 역압력(백프레셔, backpressure) 설계가 필요하다.
 
-Admission은 다음 보수식으로 시작할 수 있다.
+인계 진입 허가(admission)는 다음과 같은 보수적인 네 가지 조건식으로 출발할 수 있다.
 
 ```text
 admit handoff only if
@@ -324,695 +331,544 @@ admit handoff only if
   and oldest_handoff_age < circuit_breaker_threshold
 ```
 
-이 식은 완성된 scheduler가 아니라 빠뜨리면 안 되는 자원 축의 checklist다. Prefix cache hit가 있으면 계산·전송 token을 다시 산정하고, quantized KV나 hybrid layer는 layer별 physical bytes를 합한다. Average effective bandwidth 대신 burst window의 하위 분위수와 setup latency를 써야 credit이 낙관적으로 발행되지 않는다.
+이 식은 그 자체로 완성된 스케줄러 알고리즘이라기보다 절대 빠뜨리면 안 되는 네 가지 자원 축의 점검표다. 프리픽스 캐시 적중이 있다면 실제로 새로 계산하고 전송할 토큰 수만 다시 산정하고, 양자화된 KV나 혼합 어텐션 층(hybrid layer)을 쓴다면 층별 실제 물리 바이트를 합산한다. 또한 전송 시간 예측에는 평온할 때의 평균 대역폭 대신 트래픽이 몰리는 구간(burst window)의 하위 분위수 속도와 준비 지연 시간을 넣어야 예약권이 지나치게 낙관적으로 남발되지 않는다.
 
-숫자를 넣어 보자. D에는 registered free 6GiB, path credit 4GiB, in-flight 3GiB가 있고 R61 expected 1GiB다. Byte 조건은 경계에서 통과하지만 safety margin 512MiB를 요구하면 거절된다. D predicted work가 deadline capacity의 95%라면 memory가 남아도 decode credit은 없다. 어느 조건이 false였는지 reason을 남긴다.
+구체적인 숫자를 대입해 보자. 현재 목적지(D)에는 장비 등록이 가능한 빈 메모리가 `6 GiB`, 전송 경로 한도(path credit)가 `4 GiB`, 현재 이동 중인 물리 바이트가 `3 GiB`이고 `R61`이 새로 보낼 크기가 `1 GiB`라고 하자. 단순 바이트 한도(`3 + 1 <= 4`, `6 >= 1`)만 보면 턱걸이로 통과할 것처럼 보이지만, 안전 여유분(`safety_margin`) `512 MiB`나 경로 여유를 함께 요구하면 거절될 수 있다. 게다가 목적지의 예상 디코드 작업량이 마감 시한 내에 소화 가능한 용량의 95%까지 차 있다면, 설령 빈 메모리가 넉넉히 남아 있어도 디코드 작업 예약권이 없으므로 진입을 멈춰야 한다. 거절할 때는 네 조건 중 정확히 어느 조건이 거짓(`false`)이었는지 사유를 기록으로 남긴다.
 
-Four-queue sheet에서 arrival/departure를 10초 window로 센다. Handoff-ready는 초당 8GiB가 들어오고 6GiB가 나가면 매초 2GiB backlog가 늘어난다. 20GiB headroom은 10초 만에 찬다. Queue length가 아직 낮다는 snapshot보다 slope와 exhaustion time이 조기 경보다.
+네 대기열 장부에서는 10초 단위로 유입 속도(arrival rate)와 유출 속도(departure rate)를 나란히 잰다. 인계 준비 대기열에 초당 `8 GiB`가 밀려들어 오는데 초당 `6 GiB`만 빠져나간다면 매초 `2 GiB`씩 적체(backlog)가 불어난다. 여유 공간이 `20 GiB` 남아 있더라도 불과 10초 만에 바닥난다는 뜻이다. "지금 당장 대기열 길이가 아직 짧다"는 정지 사진 한 장보다, 대기열이 불어나는 기울기(slope)와 고갈 예상 잔여 시간(exhaustion time)이 훨씬 믿음직한 조기 경보다.
 
-Credit over-issuance 가설은 destination free/reserved ledger와 issued credits 합이 capacity를 넘을 때 강하다. 합은 맞는데 committed-waiting-decode만 발산하면 decode service prediction을 본다. Transfer queue만 발산하고 path progress rate가 낮으면 network/path owner다. “D가 느리다” 하나로 네 분기를 합치지 않는다.
+"예약권을 실제 용량보다 과다 발행했다(credit over-issuance)"는 가설은 목적지의 빈 공간·예약 공간 장부와 현재 발행된 유효 예약권의 합계가 전체 물리 용량을 넘어섰을 때 강력해진다. 반대로 예약권 합계는 정확히 맞는데 네 번째 대기열인 '확정 후 디코드 대기열'만 치솟고 있다면 디코드 소요 시간 예측 모델을 점검해야 한다. 세 번째 '전송 대기열'만 치솟고 선로 진행 속도가 떨어졌다면 네트워크·전송 경로 담당자의 몫이다. "디코드 쪽이 느리다"라는 두루뭉술한 한 마디로 이 네 갈래 원인을 뭉개지 않는다.
 
-R61 하나의 credit은 성공 뒤에도 모두 동시에 반환되지 않는다. Path/handle credit은 transfer drain에서, validation workspace는 commit/abort에서, destination KV bytes는 consumer refs zero에서, idempotency record는 retention expiry에서 돌아온다. Resource별 return frontier를 두어 memory leak과 early reuse를 함께 찾는다.
+`R61` 요청 하나가 소비한 여러 종류의 예약권은 전송이 성공한 뒤에도 모두 같은 순간에 한꺼번에 반환되지 않는다. 전송 경로와 핸들 예약권은 전송 핸들이 비워질 때 돌아오고, 검수용 임시 작업 공간은 최종 확정이나 폐기가 결정될 때 돌아오며, 목적지 KV 메모리 공간은 디코드 소비자의 참조 수가 0이 되어야 돌아오고, 멱등성 확인 기록 공간은 보관 기한이 만료될 때 비로소 돌아온다. 이처럼 자원마다 반환 시점(return frontier)을 따로 그려 두어야 메모리 누수와 성급한 조기 재사용을 동시에 잡아낼 수 있다.
 
 ### credit 반환은 terminal drain 뒤에 일어난다
 
-성공 경로에서는 commit이 transfer credit을 반환할 수 있지만 destination memory credit은 decode consumer가 ref를 놓을 때까지 남는다. 실패 경로에서는 timeout 시점이 아니라 handle drain, partial range 폐기, registration revoke와 metadata tombstone 뒤에 반환한다. 이 둘을 같은 `finished` callback으로 처리하면 어느 자원을 너무 일찍 또는 너무 늦게 돌려준다.
+다시 정리하면, 정상 성공 경로에서는 최종 확정 시점에 '전송 선로 예약권'을 먼저 돌려줄 수 있지만 '목적지 메모리 예약권'은 디코드 소비자가 다 읽고 참조를 놓을 때까지 계속 붙잡아 두어야 한다. 반면 실패 경로에서는 시간 초과가 선언된 시점이 아니라 작업 핸들 비움, 부분 구간 폐기, 출입증 권한 회수, 메타데이터 삭제 표식(tombstone) 기록이 모두 끝난 뒤에야 메모리를 돌려준다. 성공과 실패의 뒷정리를 똑같은 `finished` 콜백 함수 하나로 대충 묶어 처리하면 어떤 자원은 너무 일찍 돌려주어 데이터 오염을 부르고 어떤 자원은 너무 늦게 돌려주어 용량을 낭비하게 된다.
 
-관측 화면에는 queue별 arrival/departure rate, work unit, oldest age와 credit utilization을 같은 시간축에 놓는다. `P queue↓`와 `transfer queue↑`가 동시에 일어나면 prefill 최적화 성공이 아니라 병목 이동일 수 있다. `transfer queue↓`인데 `committed-waiting-decode↑`라면 network를 더 빠르게 해도 ITL과 goodput가 회복되지 않는다.
+운영 관측 화면에는 네 대기열의 유입·유출 속도, 작업 단위, 가장 오래 기다린 작업의 경과 시간(oldest age), 그리고 예약권 사용률을 똑같은 시간축 위에 나란히 올려놓는다. 만약 `프리필 대기열 감소`와 `전송 대기열 급증`이 동시에 일어났다면 프리필 최적화에 성공한 것이 아니라 병목 지점이 다음 칸으로 옮겨 간 것뿐일 수 있다. `전송 대기열은 줄어들었는데 확정 후 디코드 대기열이 급증`하고 있다면 아무리 네트워크 대역폭을 두 배로 늘려도 토큰 간 생성 지연 시간(ITL)과 실질 유효 처리량(goodput)은 전혀 회복되지 않는다.
 
-실패 cleanup이 2초 걸리고 초당 한 건 실패하며 각 slot이 1GiB라면 steady zombie bytes는 대략 2GiB다. Cleanup이 20초로 늘면 20GiB가 된다. Failure rate가 같아도 drain latency가 capacity collapse를 만든다. `zombie_bytes`, `oldest_cleanup_age`와 credit return rate를 같이 alert한다.
+실패 뒷정리 속도가 전체 용량에 미치는 영향도 계산해 보자. 실패한 요청 하나를 안전하게 비우고 정리하는 데 2초가 걸리고 초당 1건씩 실패가 나며 슬롯 하나가 `1 GiB`라면, 항상 약 `2 GiB`의 유령 바이트(zombie bytes)가 묶여 있게 된다. 그런데 뒷정리 시간이 20초로 늘어지면 똑같은 초당 1건의 실패율에서도 무려 `20 GiB`의 메모리가 증발해 용량 붕괴(capacity collapse)를 일으킨다. 실패율 숫자만 낮다고 안심하지 말고 `zombie_bytes`, `oldest_cleanup_age`(가장 오래 밀린 뒷정리 경과 시간), 예약권 반환 속도를 함께 경보로 묶어야 한다.
 
-Credit 반환의 회귀 test는 duplicate terminal callback도 포함한다. 같은 handle completion이 두 번 관측돼 credit을 두 번 더하면 issued 총량이 physical capacity를 넘는다. Return operation은 resource generation과 terminal nonce로 idempotent해야 한다. Counter가 음수가 아니라고 double-return을 반증할 수 없으므로 inventory sum을 대조한다.
+예약권 반환 로직의 회귀 시험에는 '중복 종료 콜백(duplicate terminal callback)' 시험도 반드시 넣는다. 똑같은 작업 핸들의 완료 신호가 실수로 두 번 들어왔을 때 예약권을 두 번 더해 주면, 장부상 발행 가능 총량이 실제 물리 메모리 크기를 뚫고 올라간다. 따라서 반환 연산 역시 자원 세대 번호와 종료 고유 번호를 기준으로 멱등성(두 번 호출돼도 한 번만 반환)을 지켜야 한다. 단순히 남은 카운터 숫자가 음수가 아니라는 사실만으로는 중복 반환이 없었음을 증명할 수 없으므로 전체 재고 합계(사용 중 + 격리 중 + 가용 = 전체 용량)를 항상 대조한다.
 
 ## 61.9 rolling version과 보안도 같은 state machine에 들어간다
 
-배포 중에는 prefill fleet와 decode fleet가 동시에 바뀌지 않는다. Old sender가 new receiver에 붙거나 반대 조합이 생긴다. “양쪽이 JSON을 읽는다”는 수준의 compatibility로는 layout과 completion 의미의 차이를 잡지 못한다.
+실제 서비스 배포 중에는 수백 대의 프리필 서버군과 디코드 서버군이 1초의 오차도 없이 동시에 새 버전으로 바뀌지 않는다. 순차 배포(rolling upgrade)가 진행되는 동안에는 구형 버전의 송신자가 신형 버전의 수신자에 연결되거나, 반대로 신형 송신자가 구형 수신자에 붙는 교차 조합이 필연적으로 생긴다. "양쪽 다 JSON 메시지를 오류 없이 읽는다"는 수준의 얕은 문법 호환성만으로는 메모리 배치 규칙이나 완료 판정 의미가 미묘하게 달라진 문제를 절대 잡아내지 못한다.
 
 ### optional field와 required behavior를 구분한다
 
-Handshake schema에는 protocol major/minor, supported feature와 required feature를 나눈다. 모르는 optional telemetry field는 무시할 수 있다. 하지만 sender가 `chunk_integrity_v2`나 `atomic_aux_state`를 required로 표시했는데 receiver가 수행하지 못하면 fail closed한다. Default 값으로 조용히 진행하면 rollout 중 일부 요청만 다른 correctness 계약을 적용한다.
+사전 합의(handshake) 규격에는 프로토콜 주·부 버전 번호와 함께 '지원 가능한 기능 목록(supported features)'과 '반드시 지켜야 할 필수 기능 목록(required features)'을 분리해 적는다. 상대방이 보낸 선택적 관측용 칸(optional telemetry field)을 구형 수신자가 모른다면 조용히 무시하고 넘어가도 괜찮다. 하지만 송신자가 `chunk_integrity_v2`(2세대 조각 무결성 검증)나 `atomic_aux_state`(보조 상태 동시 확정)를 필수 기능으로 못 박아 보냈는데 수신자가 이를 수행할 줄 모른다면 즉시 안전하게 연결을 거절(안전 차단, fail-closed)해야 한다. 모르는 필수 기능을 기본값으로 대충 채워 조용히 진행시켜 버리면, 배포 도중 일부 요청만 느슨한 정합성 계약을 적용받아 간헐적 오답을 내게 된다.
 
-Canary matrix는 `old→old`, `old→new`, `new→old`, `new→new` 네 방향을 모두 검사한다. 각 조합에서 handshake verdict뿐 아니라 canonical R61의 descriptor, bytes, validation, commit과 cleanup residue를 대조한다. Rollback도 code image만 되돌리는 문제가 아니다. New generation descriptor와 prepared object를 old process가 어떻게 식별하고 폐기하는지 확인해야 한다.
+따라서 사전 검증용 카나리아 시험표(canary matrix)는 `구형 → 구형`, `구형 → 신형`, `신형 → 구형`, `신형 → 신형` 네 방향을 빠짐없이 모두 시험해야 한다. 각 조합에서 단순히 사전 합의가 통과했는지만 볼 것이 아니라 기준 요청 `R61`의 출입증, 전송 바이트, 검수, 최종 확정, 그리고 뒷정리 후 남은 잔류물(cleanup residue)까지 모두 대조한다. 배포 되돌리기(rollback) 역시 실행 파일 이미지만 옛날 것으로 바꾼다고 끝나는 문제가 아니다. 신형 버전이 만들어 놓은 새 세대 출입증과 준비 상태(`PREPARED`) 객체를 되돌아간 구형 프로세스가 어떻게 안전하게 식별하고 폐기할 것인지까지 미리 확인해 두어야 한다.
 
-Matrix 결과를 `parse, semantic, required feature, data commit, cleanup` 다섯 열로 나눈다. New→old가 parse success지만 required-feature reject라면 정상 fail-closed다. Old→new가 commit하지만 cleanup residue 1GiB를 남기면 compatibility 성공이 아니다. Rollout controller는 request success뿐 아니라 residue guardrail을 본다.
+카나리아 시험 결과표는 `문법 해석(parse), 의미 일치(semantic), 필수 기능 처리(required feature), 데이터 확정(data commit), 뒷정리(cleanup)` 다섯 열로 나누어 채운다. 예컨대 `신형 → 구형` 조합이 문법 해석은 통과했지만 신형 필수 기능을 구형이 몰라 명시적으로 거절했다면 그것은 버그가 아니라 의도대로 작동한 정상 안전 차단이다. 반대로 `구형 → 신형` 조합이 데이터 확정까지는 성공했는데 끝난 뒤 `1 GiB`짜리 미회수 잔류물을 남겼다면 호환성 시험 실패다. 배포 자동화 제어기는 단순 요청 성공률뿐만 아니라 이 잔류물 안전선(residue guardrail)을 함께 감시해야 한다.
 
-Optional field를 receiver가 버려도 sender가 그 field를 required behavior 계산에 사용했다면 실제로 optional이 아니다. Wire schema의 optional과 serving semantics의 optional을 구분한다. Unknown field disposition을 ACK에 넣거나 selected feature set으로 명시해 양쪽이 같은 해석을 했음을 확인한다.
+송신자가 메시지 규격상 선택 항목(optional field)으로 표시된 칸의 값을 바탕으로 필수 동작을 계산해 보냈는데 수신자가 그 칸을 읽지 않고 버렸다면, 그 칸은 이름만 선택 항목일 뿐 실제 서빙 의미상으로는 필수 항목이다. 따라서 전송 규격상의 선택 항목과 서빙 의미상의 선택 항목을 혼동하지 말아야 한다. 알 수 없는 필드를 무시했는지 반영했는지(`unknown field disposition`)를 수신 확인(`ACK`)에 적어 돌려주거나 최종 채택된 기능 집합을 명시적으로 주고받아 양쪽이 정확히 같은 뜻으로 합의했음을 확인한다.
 
-Version-skew 가설은 selected protocol, model/layout digest와 required features가 모두 같고 양방향 canary가 동일 commit/cleanup을 보이면 약해진다. 단지 package version을 맞췄다는 것은 충분하지 않다. Build flags나 backend plugin이 feature set을 바꿀 수 있다.
+"버전 불일치가 장애 원인이다"라는 가설은 채택된 프로토콜, 모델·배치 요약값, 필수 기능 집합이 모두 일치하고 양방향 카나리아가 똑같은 확정 및 뒷정리 결과를 보여 주면 힘을 잃는다. 단순히 설치된 패키지 버전 번호를 맞췄다는 사실만으로는 충분하지 않다. 컴파일 옵션(build flags)이나 하위 백엔드 플러그인 설정에 따라 실제 켜지는 기능 집합이 달라질 수 있기 때문이다.
 
 ### compatibility hash는 authorization이 아니다
 
-Remote memory descriptor는 address, length와 access material을 포함할 수 있는 capability다. 이를 평문 log, metric label, client-visible error에 넣지 않는다. Control plane은 peer workload identity와 tenant/model namespace 권한을 인증하고, data plane descriptor에는 짧은 expiry와 request/generation binding을 둔다. 한 tenant가 다른 tenant의 prefix key를 안다고 KV를 읽을 수 없어야 한다.
+앞서 강조했듯 원격 메모리 출입증(descriptor)은 메모리 주소, 길이, 직접 접근 열쇠를 품고 있는 강력한 권한 증서다. 이를 평문 로그나 모니터링 라벨, 사용자에게 그대로 노출되는 오류 메시지에 절대 넣어서는 안 된다. 제어 경로(control plane)는 상대 작업 부하의 신원(peer workload identity)과 해당 고객·모델 이름공간(tenant/model namespace)에 대한 접근 권한을 먼저 엄격히 인증하고, 실제 바이트가 오가는 데이터 경로(data plane) 출입증에는 짧은 만료 기한과 특정 요청·세대 번호 구속 조건(binding)을 걸어 두어야 한다. 어떤 고객이 다른 고객의 프리픽스 해시 열쇠를 우연히 알아냈다고 해서 남의 KV 기억을 몰래 읽어 갈 수 있어서는 절대 안 된다.
 
-Replay 공격과 정상 retry는 wire 모습이 비슷하다. 둘 다 같은 message가 다시 온다. 차이는 유효한 request incarnation, nonce, expiry와 이미 기록된 intent ledger다. 유효 기간 안의 동일 intent retry는 기존 terminal 결과로 접을 수 있지만, revoke 뒤의 descriptor나 다른 connection identity가 보낸 message는 거부한다. Integrity 보호가 payload만 덮고 metadata의 destination generation을 덮지 않으면 공격자가 byte는 그대로 둔 채 잘못된 slot으로 redirect할 수 있다.
+악의적인 재전송 공격(replay attack)과 네트워크 지연으로 인한 정상적인 재시도(retry)는 통신선 위를 날아오는 패킷 모양만 봐서는 쌍둥이처럼 닮았다. 둘 다 똑같은 메시지가 다시 도착하기 때문이다. 둘을 가르는 기준은 유효한 요청 실행 세대 번호, 일회용 고유 번호(nonce), 만료 기한, 그리고 이미 장부에 기록된 전송 의도 원장(intent ledger)이다. 유효 기한 안에 들어온 동일 의도의 정상 재시도는 이미 기록된 종료 결과를 그대로 돌려주어 안전하게 접을 수 있지만, 이미 권한이 회수된 출입증을 들고 오거나 처음 합의한 연결 신원이 아닌 다른 주체가 보낸 메시지는 단호히 거부한다. 또한 암호학적 무결성 보호(서명 등)가 실제 데이터 본문만 감싸고 메타데이터의 '목적지 세대 번호'를 감싸지 않으면, 공격자가 데이터 바이트는 건드리지 않은 채 목적지 슬롯 번호만 살짝 바꿔치기해 엉뚱한 버퍼를 덮어쓰게 유도할 수 있으므로 메타데이터 핵심 칸까지 무결성 범위에 묶어야 한다.
 
-Security validation 순서는 expensive registration 전에 가능한 검사를 앞에 둔다. Peer authentication, namespace authorization, message integrity/replay, schema/capability range를 통과한 뒤 destination credit을 소비한다. 공격자가 valid-looking metadata로 1GiB slot을 반복 예약하게 두면 data access가 막혀도 capacity denial은 성공한다.
+보안 검증의 순서도 중요하다. 비용이 많이 드는 메모리 할당이나 네트워크 카드 등록을 수행하기 **전에** 가벼운 보안 검사를 가장 앞단에 배치해야 한다. ① 상대방 신원 인증(authentication), ② 이름공간 권한 인가(authorization), ③ 메시지 무결성 및 재전송 공격 여부 검사, ④ 데이터 규격 및 권한 범위 확인을 모두 통과한 뒤에야 비로소 목적지 여유 할당량(credit)을 차감하고 버퍼를 내준다. 만약 인증도 하기 전에 그럴듯한 모양의 가짜 메타데이터만 보고 `1 GiB`짜리 슬롯부터 먼저 예약해 주면, 나중에 데이터 쓰기를 막아 내더라도 공격자가 가짜 요청 100개만 보내 `100 GiB` 용량을 전부 잠가 버리는 서비스 거부 공격(capacity denial)에 속수무책으로 당하게 된다.
 
-Metric에는 raw credential과 descriptor를 넣지 않고 bounded `authn`, `authz`, `integrity`, `replay`, `expired` reason과 peer workload class를 둔다. Sampled secure trace에는 access decision ID와 descriptor digest를 남긴다. Compatibility success/authz failure가 동시에 나타나는 것이 정상적으로 가능한 schema임을 dashboard도 표현한다.
+보안 지표에는 원시 인증 정보나 출입증 값을 넣지 않고 `authn`(신원 인증 실패), `authz`(권한 인가 실패), `integrity`(무결성 훼손), `replay`(재전송 의심), `expired`(기한 만료)처럼 정해진 사유와 상대 작업 등급만 기록한다. 표본 추출된 보안 추적 기록에는 접근 판정 ID와 출입증 요약값만 남긴다. 대시보드 역시 '호환성 해시는 일치했는데 권한 인가에서 거절되는 상황'이 얼마든지 정상적으로 일어날 수 있음을 분리해 보여 주어야 한다.
 
-Spoof 가설은 trusted peer identity, allowed tenant/model namespace, nonce freshness와 integrity scope가 모두 검증됐을 때 약해진다. TLS connection 존재만으로 application descriptor authorization을 반증하지 않는다. Trust boundary와 credential provenance가 배포 evidence에 있어야 한다.
+위장 공격(spoof) 가설은 신뢰할 수 있는 상대 신원, 허용된 고객·모델 이름공간, 신선한 일회용 고유 번호, 세대 번호까지 묶인 무결성 검증이 모두 통과한 기록이 확인될 때 약해진다. 단순히 두 서버 사이에 암호화 통신(TLS) 터널이 열려 있다는 사실만으로는 상위 애플리케이션 출입증의 권한 인가가 올바르다고 보장할 수 없다. 신뢰 경계(trust boundary)와 인증서의 출처(provenance)가 배포 증거 묶음에 명시되어 있어야 한다.
 
 ### 실패를 숨기는 fallback은 별도 policy다
 
-Handshake 또는 authorization 실패 뒤 monolithic recompute로 fallback할 수 있다. 이는 protocol 실패가 성공으로 바뀐 것이 아니라 다른 serving lane에서 요청을 구한 것이다. Metric에는 original lane, failure stage, fallback lane, 추가 compute와 deadline 결과를 남긴다. Fallback 성공률이 높아도 attacker-triggered recompute가 capacity denial로 이어질 수 있으므로 tenant budget과 circuit breaker를 적용한다.
+사전 합의나 권한 인가에 실패했을 때 요청을 곧바로 에러로 죽이지 않고, 한 서버 안에서 프리필과 디코드를 모두 처리하는 단일 서버 재계산(monolithic recompute) 경로로 우회(폴백, fallback)시킬 수도 있다. 하지만 기억할 점은 이 우회가 'KV 전송 프로토콜 실패가 성공으로 바뀐 것'이 아니라 '전혀 다른 비상 차선으로 요청을 구출한 것'이라는 사실이다. 따라서 지표에는 원래 타려던 차선, 실패가 일어난 단계, 우회한 비상 차선, 추가로 들어간 GPU 재계산 비용, 그리고 마감 시한 달성 여부를 정직하게 따로 기록해야 한다. 우회 성공률이 100%라고 좋아하다가는 공격자가 일부러 사전 합의 실패를 대량으로 유발해 비싼 재계산 폭풍을 일으키는 용량 고갈 공격에 당할 수 있으므로, 고객별 우회 예산(tenant budget)과 자동 차단기(circuit breaker)를 반드시 걸어 두어야 한다.
 
-Security incident의 종료 조건은 error rate가 내려간 것만이 아니다. 노출 가능했던 descriptor를 revoke하고, affected generation과 access log 범위를 확정하며, partial destination을 폐기하고, 새 identity로 canary를 통과해야 한다. Correctness와 보안이 같은 generation/commit state를 공유하는 이유가 여기에 있다.
+보안 사고의 종결 조건은 단순히 화면의 오류율이 평소 수준으로 내려갔다는 사실만이 아니다. 외부에 노출됐을 가능성이 있는 모든 출입증의 권한을 회수하고, 영향을 받은 세대 번호와 접근 로그 범위를 확정한 뒤, 불완전한 목적지 버퍼를 폐기하고, 새로 발급한 신원으로 카나리아 검증을 통과해야 비로소 닫힌다. 데이터 정합성과 보안이 결국 똑같은 세대 번호와 최종 확정 상태 기계를 공유하는 이유가 바로 여기에 있다.
 
 ## 61.10 일곱 사건에서 최초로 어긋난 상태를 찾는다
 
-이 절의 목적은 장애 이름을 맞히는 것이 아니다. 양쪽 원장을 같은 request incarnation과 generation으로 정렬하고, 두 주체가 마지막으로 합의한 상태 다음의 첫 불일치를 찾는 것이다. 각 사건은 R61 fixture를 한 축만 바꾼다. 실행 결과가 아니라 source contract로부터 만든 정적 investigation workbook이다.
+이 절의 목적은 장애 현상에 그럴듯한 병명을 붙이는 것이 아니다. 보내는 쪽과 받는 쪽의 두 장부를 똑같은 요청 실행 세대 번호와 데이터 세대 번호로 나란히 맞춰 놓고, **두 주체가 마지막으로 똑같이 합의했던 상태 바로 다음 칸에서 처음으로 어긋난 지점(최초 분기점, first divergence)**을 찾아내는 훈련이다. 아래의 일곱 사건은 모두 기준 모형 `R61`에서 딱 한 가지 조건만 비틀어 놓은 것이다. 실제 장비 실행 측정치가 아니라 소스 코드의 계약 조건에서 도출한 정적 조사 연습장(investigation workbook)으로 읽으면 된다.
 
 ### 사건 A: ACK가 사라졌지만 decode는 이미 시작했다
 
-증상은 source의 `commit_ack_timeout`과 destination의 정상 첫 token이 동시에 보이는 것이다. 먼저 client timestamp, P/D process incarnation, K61/D61과 commit nonce C61을 한 줄에 놓는다. 첫 분기는 destination에 C61의 durable 또는 queryable record가 있는지다.
+겉으로 보이는 증상은 보내는 쪽에 찍힌 `commit_ack_timeout`(확정 확인 시간 초과) 경보와 받는 쪽에서 아무 문제 없이 출력되는 정상 첫 토큰이 동시에 관찰되는 상황이다. 먼저 사용자 요청 시각, 프리필·디코드 프로세스의 실행 세대 번호, `K61`/`D61`, 그리고 확정 고유 번호 `C61`을 한 줄에 나란히 놓는다. 첫 번째 갈림길은 받는 쪽에 `C61` 확정 기록이 보존되어 조회 가능한지 여부다.
 
-- C61이 있고 first-consume가 같은 generation을 가리키면 data transfer는 성공했다. ACK 지식만 복구한다.
-- `PREPARED`만 있고 consumer가 없다면 retained chunks와 lease를 확인해 resume 또는 abort한다.
-- C61도 prepared state도 없으면 A1 handle의 terminal drain을 확인한 뒤 새 generation으로 retry한다.
+- 받는 쪽에 `C61` 기록이 있고 첫 소비(`first-consume`) 역시 똑같은 `K61` 세대를 가리키고 있다면 데이터 전송은 이미 완벽히 성공한 것이다. 데이터 재전송 없이 출발지의 수신 확인 지식만 복구한다.
+- 받는 쪽에 `PREPARED`(준비됨) 상태만 남아 있고 아직 디코드 소비자가 붙지 않았다면, 보존된 조각 범위와 남은 대여 기한을 확인해 이어서 보낼지(resume) 깔끔히 폐기할지(abort) 결정한다.
+- `C61` 확정 기록도 없고 준비 상태도 사라졌다면 `A1` 작업 핸들이 완전히 비워진 것을 확인한 뒤 새 세대 번호로 다시 시도한다.
 
-검증은 source가 data를 다시 보내지 않고도 같은 commit nonce를 받아 local pin을 해제하는 canary다. Recovery 뒤 duplicate physical bytes가 0인지 함께 본다. “요청 성공”만 보면 불필요한 1 GiB 재전송을 놓친다.
+이 사건의 회귀 검증은 출발지가 단 1바이트의 데이터도 다시 보내지 않고 상태 조회만으로 똑같은 확정 고유 번호 `C61`을 확인해 로컬 고정(pin) 메모리를 무사히 풀어 주는지 보는 카나리아 시험이다. 복구 직후 중복 전송된 물리 바이트(`duplicate physical bytes`)가 정확히 `0`인지 반드시 함께 확인한다. 최종 '요청 성공' 여부만 쳐다보면 뒤에서 불필요하게 `1 GiB`를 통째로 다시 보낸 낭비를 놓치게 된다.
 
-수치 worksheet에는 `commit at D=420ms`, `ACK timeout at P=500ms`, `status reply=508ms`, `source pin release=509ms`를 넣는다. 재전송 branch라면 1GiB가 늘지만 query branch는 control bytes만 늘어난다. ACK-loss 가설은 C61 record와 K61 first-consume가 없으면 반증된다. 이때는 commit 이전 실패로 돌아간다.
+수치 연습장에는 `목적지 확정 시각 = 420 ms`, `출발지 ACK 시간 초과 = 500 ms`, `상태 조회 응답 도착 = 508 ms`, `출발지 메모리 고정 해제 = 509 ms`처럼 적어 넣는다. 무턱대고 재전송하는 경로를 탔다면 물리 전송량이 `1 GiB` 늘어나지만, 상태 조회 경로를 타면 수백 바이트의 제어 메시지만 늘어난다. 만약 목적지에 `C61` 기록과 `K61` 첫 소비 기록이 없다면 "`ACK` 유실이 원인이다"라는 가설은 즉시 기각되며, 최종 확정 이전 단계의 실패 조사로 되돌아간다.
 
-### 사건 B: c2가 실패하고 c3는 아직 진행 중이다
+### 사건 B: c2가 실패하고 c3은 아직 진행 중이다
 
-증상은 bundle coverage가 384 pages에서 멈추거나, transport queue age가 늘면서 destination credit이 반환되지 않는 것이다. c0/c1의 terminal success, c2의 error와 c3의 실제 handle state를 각각 읽는다. Error 하나를 봤다고 c3를 취소 완료로 간주하지 않는다.
+증상은 묶음 덮임 범위가 384페이지에서 멈춰 서거나, 전송 대기열의 대기 시간이 길어지면서 목적지 여유 할당량이 영영 반환되지 않는 현상이다. 이때는 `c0/c1`의 정상 종료, `c2`의 오류(`ERR`), 그리고 `c3`의 실제 핸들 상태(`PROC`, 진행 중)를 각각 따로 읽어야 한다. `c2`에서 오류 하나를 봤다고 해서 아직 선로를 달리고 있는 `c3`까지 자동으로 취소 완료됐다고 넘겨짚어서는 안 된다.
 
-첫 분기는 backend cancel이 in-flight DMA를 멈추는지, notification만 억제하는지다. c3가 terminal drain될 때까지 D61을 fence한다. 그 뒤 valid partial range가 immutable/pinned돼 있으면 c2만 새 attempt로 보낼 수 있다. Retention을 증명할 수 없으면 bundle 전체를 폐기하고 D62로 다시 준비한다. 회귀 검증은 injected chunk failure 없이도 unit/state-machine test에서 partial→drain→retry ordering을 재현하는 것이다. 런타임 fault injection은 이 책의 정적 감사 범위 밖이므로 실행 명령을 결과처럼 쓰지 않는다.
+첫 번째 갈림길은 하위 전송 백엔드의 취소 명령이 현재 진행 중인 DMA 쓰기를 실제로 멈춰 세우는지, 아니면 완료 알림만 조용히 삼켜 버리는지 확인하는 것이다. `c3` 핸들이 완전히 종료되어 빠져나갈(terminal drain) 때까지 목적지 버퍼 `D61`에는 재사용 금지 울타리(fence)를 쳐 두어야 한다. 비움이 끝난 뒤 이미 성공한 부분 구간이 변조 불가능하게 고정되어 있음이 증명되면 빠진 `c2`만 새 시도로 보낼 수 있고, 보존 여부를 증명할 수 없다면 묶음 전체를 폐기하고 새 버퍼 `D62`를 받아 처음부터 다시 준비한다. 회귀 검증은 실제 운영 장비에 위험한 장애를 주입하지 않더라도 상태 기계 단위 시험에서 `부분 실패 → 잔여 작업 비움 → 재시도` 순서가 엄격히 지켜지는지 재현하는 것이다. 실행하지 않은 런타임 장애 주입 명령을 마치 실제 측정 결과인 양 적어서는 안 된다.
 
-Coverage가 c0/c1 256 pages, c2 ERR, c3 PROC라면 accepted는 256/512이지 384가 아니다. PROC를 성공으로 세지 않는다. c3가 늦게 DONE이면 384/512가 되고 c2 retry 뒤 512가 된다. Partial-error 가설은 처음부터 unique valid coverage 512이고 commit이 있었다면 반증된다. 그때 status delivery를 조사한다.
+구간 계산도 정확해야 한다. `c0/c1`이 256페이지 성공, `c2`가 오류(`ERR`), `c3`이 진행 중(`PROC`)이라면 현재 승인된 덮임 범위는 `256/512`페이지이지 384페이지가 아니다. 진행 중인 작업을 미리 성공으로 세지 않는다. 잠시 뒤 `c3`이 뒤늦게 완료(`DONE`)되면 `384/512`가 되고, `c2` 부분 재시도까지 통과해야 비로소 `512/512`가 된다. 만약 처음부터 고유 유효 덮임 범위가 512페이지였고 최종 확정 기록까지 남아 있었다면 '부분 전송 오류' 가설은 기각되며, 상태 알림 전달 경로를 조사해야 한다.
 
 ### 사건 C: 같은 주소가 새 registration에 재사용됐다
 
-Source metadata에는 D61, destination registry에는 D62가 있고 virtual address와 length만 같다. 증상은 드문 checksum mismatch, 다른 요청의 출력 오염 또는 protection error일 수 있다. 첫 관측은 raw address가 아니라 descriptor digest와 registration generation이다.
+보내는 쪽 메타데이터에는 옛 번호인 `D61`이 적혀 있는데 받는 쪽 등록 장부에는 새 번호인 `D62`가 올라와 있고, 공교롭게도 가상 메모리 주소와 길이만 똑같은 상황이다. 겉으로는 아주 드물게 터지는 체크섬 불일치, 옆 손님 답변의 문맥 오염, 혹은 메모리 보호 오류로 나타난다. 이때 가장 먼저 들여다볼 관측치는 원시 메모리 주소 숫자가 아니라 출입증 요약값과 등록 세대 번호다.
 
-D61 revoke가 source에 전달되기 전에 allocator가 주소를 재사용했는지, source metadata cache가 expiry를 넘겼는지, transfer submission이 generation을 검증했는지를 분기한다. 복구는 D61 관련 handle을 drain하고 descriptor를 invalidate한 뒤 D62 readiness를 새로 받는 것이다. 종료 조건은 같은 address reuse를 허용한 상태에서도 stale D61이 submission 전 거절되고 D62 payload만 commit되는 것다.
+`D61` 권한 회수 소식이 보내는 쪽에 닿기도 전에 할당기가 같은 주소를 성급히 재할당했는지, 보내는 쪽의 메타데이터 캐시가 만료 기한을 넘긴 옛 정보를 붙잡고 있었는지, 아니면 전송 제출 직전에 세대 번호 대조를 빼먹었는지를 갈라 본다. 복구 절차는 `D61`에 얽힌 모든 핸들을 비우고 옛 출입증을 무효화한 뒤 `D62`의 준비 완료 신호를 정식으로 새로 받는 것이다. 종결 조건은 똑같은 메모리 주소 재사용을 일부러 허용한 시험 환경에서도 낡은 `D61` 메타데이터가 전송 제출 전에 어김없이 거절되고 오직 `D62` 데이터만 확정되는 것이다.
 
-Address `0xX`, length 1GiB가 같아도 registry lookup `(address,length,generation)`이 D62를 돌려주고 M61이 D61을 주장하면 `stale_generation`이다. Raw pointer equality는 관측에 쓰지 않고 digests를 맞춘다. Stale 가설은 M61이 D62를 명시하고 expiry 안이며 registry/revoke ledger에 D61 late handle이 없을 때 약해진다.
+메모리 주소 `0xX`와 길이 `1 GiB`가 완전히 똑같더라도 등록 장부 조회 `(주소, 길이, 세대 번호)`가 `D62`를 가리키는 상황에서 메타데이터 `M61`이 옛 세대 `D61`을 주장한다면 명백한 세대 만료(`stale_generation`) 오류다. 원시 포인터 숫자가 같다는 사실은 안전성 증거로 쓰지 않고 반드시 요약값과 세대 번호를 맞춘다. 반대로 `M61`이 정확히 `D62`를 명시하고 있고 유효 기한 안이며 권한 회수 장부에도 `D61`의 뒤늦은 핸들이 전혀 남아 있지 않다면 '낡은 출입증 재사용' 가설은 힘을 잃는다.
 
 ### 사건 D: 문자열 request ID가 같은 두 요청이 충돌한다
 
-Gateway retry나 client reconnect가 외형상 같은 request ID를 재사용했다. Old request는 K61/C61, new request는 K62를 가져야 하는데 receiver가 문자열 ID 하나로 dedupe하면 old ACK가 new request를 완료시킨다. 증상은 transfer byte가 없는데 remote hit/commit으로 처리되거나, prompt가 달라졌는데 즉시 decode가 시작되는 것이다.
+앞단 관문 서버(게이트웨이, gateway)가 재시도를 보내거나 사용자 앱이 재연결하면서 겉보기 문자열이 똑같은 요청 ID(예: `abc`)를 재사용하는 일은 현장에서 흔히 벌어진다. 앞선 옛 요청은 `K61/C61`이고 뒤따라온 새 요청은 프롬프트가 조금 달라진 `K62`여야 하는데, 받는 쪽 서버가 단순히 문자열 ID `abc` 하나만 보고 중복 제거(dedupe)를 해 버리면 옛 요청의 확정 확인(`C61`)이 새 요청을 엉뚱하게 완료 처리해 버린다. 실제 바이트 전송은 0바이트였는데 원격 적중·확정으로 찍히거나, 질문 내용이 바뀌었는데도 기다림 없이 옛 기억으로 디코드가 즉시 시작되는 기묘한 증상이 나타난다.
 
-Rendered token digest, model/layout revision과 process-issued incarnation을 대조한다. 같은 client ID여도 incarnation이 다르면 다른 intent다. 반대로 network retry로 attempt만 바뀌고 payload/generation이 같으면 같은 효과로 접는다. 복구는 ambiguous namespace의 prepared/committed entry를 격리하고 새로운 server-side incarnation으로 recompute하는 것이다. 회귀 증거는 같은 client ID·다른 prompt와 다른 client ID·같은 transport retry를 나란히 넣은 dedupe test다.
+이를 막으려면 최종 렌더링된 토큰 요약값, 모델·배치 판본, 그리고 서버 프로세스가 직접 발급한 실행 세대 번호(incarnation)를 함께 대조해야 한다. 클라이언트가 보낸 문자열 ID가 같더라도 서버가 매긴 실행 세대 번호가 `i7`과 `i8`로 다르면 전혀 다른 별개의 작업 의도다. 반대로 순수한 네트워크 재시도여서 시도 번호만 바뀌고 데이터 요약값과 세대 번호가 완전히 똑같다면 한 번의 효과로 접어 주는 것이 맞다. 복구할 때는 모호하게 얽힌 이름공간의 준비·확정 항목을 격리하고 새로운 서버 실행 세대 번호를 발급해 처음부터 다시 계산한다. 회귀 검증 증거로는 ① '클라이언트 문자열 ID는 같지만 프롬프트가 다른 두 요청'과 ② '네트워크 재시도로 들어온 동일 의도 요청'을 나란히 밀어 넣는 중복 제거 시험을 남긴다.
 
-두 요청이 문자열 `abc`, prompt digests P1/P2, incarnations i7/i8이라면 commit key는 달라야 한다. Old C61 lookup hit를 i8에 반환하면 cross-incarnation hit counter가 오른다. Duplicate-ID 가설은 server incarnation과 payload digest가 같고 오직 attempt만 다른 경우에는 반증된다. 그 경우 정상 idempotent retry다.
+문자열 ID가 똑같이 `abc`라도 프롬프트 요약값이 `P1`과 `P2`로 다르고 실행 세대가 `i7`과 `i8`이라면 확정 열쇠(commit key)는 완전히 달라야 한다. 만약 옛 `C61` 조회 결과를 새 세대 `i8`에 잘못 돌려주면 세대 교차 오적중(`cross-incarnation hit`) 지표가 올라가 즉시 경보를 울려야 한다. 반대로 서버 실행 세대와 데이터 요약값이 모두 같고 오직 시도 번호(`A1 → A2`)만 다른 경우라면 중복 ID 충돌 가설은 기각되며, 이는 지극히 정상적인 멱등 재시도다.
 
 ### 사건 E: decode credit은 없는데 prefill이 계속 handoff한다
 
-Prefill GPU는 바쁘고 transfer throughput도 높지만 TTFT timeout과 registered zombie bytes가 함께 오른다. 네 queue를 그리면 prefill queue는 줄고 handoff-ready·transport·committed-waiting-decode 중 하나가 발산한다. 첫 분기는 path bandwidth 부족과 decode service 부족이다.
+프리필 GPU는 쉴 새 없이 바쁘게 돌아가고 네트워크 전송 대역폭도 높게 찍히는데, 정작 고객이 체감하는 첫 토큰 시간 초과(TTFT timeout)와 회수되지 않는 등록 유령 바이트(registered zombie bytes)가 함께 치솟는 사건이다. 앞서 배운 네 개의 대기열을 나란히 그려 보면 첫째 프리필 대기열은 줄어드는 대신 둘째(인계 대기)·셋째(전송 진행)·넷째(확정 후 디코드 대기) 가운데 하나가 끝없이 불어나고(발산하고) 있을 것이다. 첫 번째 갈림길은 네트워크 선로 대역폭이 모자란 것인지, 아니면 하류 디코드 계산 속도가 모자란 것인지 가르는 일이다.
 
-Transfer submit→DONE은 안정적인데 committed-waiting-decode age가 오르면 network가 owner가 아니다. D admission credit과 predicted decode tokens를 줄이고, 긴 output class의 reservation을 별도로 둔다. Submit→progress부터 느려지고 physical in-flight bytes가 path credit을 채우면 transfer admission과 chunk concurrency를 조정한다. 종료 조건은 offered load를 다시 올렸을 때 모든 queue가 bounded age로 회복하고 SLO-goodput가 증가하는 것이다. Queue 하나를 줄이는 것을 성공으로 삼지 않는다.
+`전송 제출 → 전송 완료(DONE)` 시간은 평소처럼 안정적인데 넷째 대기열인 '확정 후 디코드 대기 시간'만 치솟고 있다면 범인은 네트워크가 아니다. 이때는 목적지 진입 예약권(admission credit) 발행량과 예상 디코드 토큰 한도를 조이고, 답변이 아주 길어질 요청 등급은 별도의 예약 공간으로 분리해 주어야 한다. 반대로 전송 제출 직후 첫 진행부터 느려지고 선로 위의 물리 바이트가 경로 한도(path credit)를 꽉 채웠다면 전송 진입량과 동시 조각 전송 개수(chunk concurrency)를 조절한다. 종결 조건은 유입 부하를 다시 원래대로 높였을 때 네 대기열 모두 대기 시간이 일정 한도 안으로 안정되고 목표 시간 내 유효 처리량(SLO-goodput)이 회복되는 것이다. 대기열 네 개 중 하나만 줄어들고 옆 대기열로 풍선처럼 부하가 옮겨 간 상태를 해결이라고 부르지 않는다.
 
-10초 window에 handoff 80GiB가 들어오고 60GiB가 나가면 +2GiB/s다. Registered headroom 20GiB는 10초 뒤 소진된다. Backpressure-collapse 가설은 모든 네 queue의 departure가 arrival 이상이고 oldest age가 안정적인데도 timeout이 난다면 약해진다. 그때 client/gateway deadline 또는 clock accounting을 본다.
+10초 동안 인계 대기열에 `80 GiB`가 들어오고 `60 GiB`만 빠져나간다면 초당 `+2 GiB/s`씩 쌓여 `20 GiB`의 등록 여유 공간이 정확히 10초 뒤에 바닥난다. 반대로 네 대기열 모두 유출 속도가 유입 속도 이상이고 가장 오래 기다린 작업의 경과 시간도 안정적인데 여전히 시간 초과가 난다면 '역압력 붕괴' 가설은 힘을 잃는다. 그때는 앞단 게이트웨이의 마감 시한 설정이나 시계 보정 오류를 살펴보아야 한다.
 
 ### 사건 F: 새 sender가 요구한 aux-state를 old receiver가 모른다
 
-Handshake parser는 message를 읽었고 KV layout hash도 같다. 하지만 새 sender는 KV와 함께 auxiliary state를 같은 commit에 포함해야 correctness가 유지되는 모델/기능을 사용한다. Old receiver가 unknown field를 버리고 KV-only 성공을 보내면 protocol은 빠르지만 틀렸다.
+사전 합의 해석기가 메시지를 문법 오류 없이 잘 읽었고 기본 KV 메모리 배치 해시값도 똑같다. 하지만 새로 배포된 송신자는 기본 KV 텐서뿐만 아니라 보조 상태(auxiliary state, 예: 양자화 배율이나 위치 보정 정보)까지 반드시 같은 확정 단위에 묶어야만 정답이 유지되는 새 모델 기능을 쓰고 있다. 이때 구형 수신자가 자기가 모르는 보조 상태 칸을 조용히 버리고 KV 본문만으로 성공 응답을 돌려보내면, 통신 속도는 빠를지 몰라도 계산 결과는 조용히 틀려 버린다.
 
-Required feature set과 selected feature set의 차이가 최초 불일치다. 즉시 retry나 다른 transport로 바꾸지 말고 compatible receiver로 route하거나 해당 feature를 사용하지 않는 배포 조합으로 rollback한다. Old→new, new→old canary가 모두 fail-closed하는지와 cleanup residue가 없는지가 종료 증거다. 단순히 version number가 같아졌다는 사실은 semantic compatibility 증명이 아니다.
+송신자가 요구한 필수 기능 집합(`{kv, aux-atomic}`)과 수신자가 최종 채택한 기능 집합(`{kv}`) 사이의 불일치가 바로 이 사건의 최초 분기점이다. 이때 같은 경로로 재시도하거나 하위 전송 백엔드만 바꿔 봤자 소용없다. 해당 필수 기능을 지원하는 신형 수신자로 라우팅을 돌리거나, 새 기능을 끄는 안전한 배포 조합으로 되돌려야(rollback) 한다. `구형 → 신형`, `신형 → 구형` 양방향 카나리아가 모르는 필수 기능 앞에서 모두 안전 차단(fail-closed)되는지와 미정리 잔류물이 0인지가 종결 증거다. 단순히 버전 숫자만 같아졌다는 사실은 의미 호환성의 증명이 되지 못한다.
 
-표에는 P required `{kv,aux-atomic}`, D selected `{kv}`를 그대로 남긴다. Silent fallback은 logical KV 1GiB를 모두 보내고도 correctness를 잃으므로 bytes 성공률로 잡히지 않는다. Version-skew 가설은 D가 aux-atomic을 선택했고 canonical aux digest까지 같은 commit에 검증됐을 때 반증된다.
+장부 표에는 송신자 필수 요구 `{kv, aux-atomic}`과 수신자 채택 `{kv}`의 차이를 그대로 기록해 남긴다. 모르는 기능을 몰래 무시하고 넘어가는 조용한 우회(silent fallback)는 논리적 KV `1 GiB`를 단 1바이트의 손실도 없이 완벽히 전송하고도 오답을 내므로 단순 바이트 전송 성공률 지표로는 절대 잡히지 않는다. 수신자가 `aux-atomic`을 정식으로 채택하고 보조 상태의 표준 요약값까지 같은 확정 기록에서 검증됐을 때만 이 버전 불일치 가설이 기각된다.
 
 ### 사건 G: 형식은 맞는 metadata를 권한 없는 peer가 보냈다
 
-Compatibility hash와 schema validation이 통과했지만 peer workload identity가 허용된 tenant/model namespace와 다르다. 이 경우 descriptor를 열어 본 뒤 거절하는 것보다 control-plane authorization에서 차단해야 한다. Raw rkey나 address가 log에 남았다면 단순 실패가 아니라 capability 노출 사건이다.
+호환성 해시도 맞고 메시지 규격 검사도 거뜬히 통과했지만, 요청을 보낸 상대 작업 부하의 신원이 허용된 고객·모델 이름공간과 다른 보안 사고다. 이 경우에는 메모리 출입증(descriptor)을 열어 바이트 범위를 들여다본 뒤 거절할 것이 아니라, 가장 앞단의 제어 경로 권한 인가 단계에서 즉시 문을 닫아야 한다. 만약 거절하는 과정에서 상대가 보낸 원시 `rkey`나 메모리 주소가 일반 로그에 평문으로 찍혔다면 단순한 요청 거절이 아니라 권한 열쇠 노출 사고로 번진다.
 
-인증 실패, authorization 실패, integrity/replay 실패를 다른 bounded reason으로 기록한다. 관련 descriptor를 revoke하고 metadata cache와 in-flight notification을 비우며 affected access log 범위를 확정한다. 새 credential과 generation으로 canary를 통과하고 old message replay가 거절돼야 종료한다. Fallback recompute를 허용했다면 공격자가 이를 반복해 capacity를 소진하지 못하도록 별도 budget이 작동하는지도 확인한다.
+신원 인증 실패, 이름공간 권한 인가 실패, 무결성·재전송 공격 실패를 각각 별도의 제한된 사유 라벨로 기록한다. 노출 가능성이 있는 출입증은 즉시 권한을 회수하고, 메타데이터 캐시와 날아오는 알림을 비우며, 영향을 받은 접근 로그 범위를 확정한다. 새로 발급한 인증 정보와 세대 번호로 카나리아 시험을 통과하고 옛 메시지를 다시 밀어 넣었을 때(replay) 정확히 거절되는 것까지 확인해야 사건을 닫는다. 만약 실패 시 단일 서버 재계산 우회를 허용했다면 공격자가 가짜 요청을 반복해 서버 계산 용량을 고갈시키지 못하도록 별도 예산 한도가 제대로 작동하는지도 함께 점검한다.
 
-공격 message 100개가 validation 전에 각 1GiB credit을 예약한다면 access가 최종 거절돼도 100GiB reservation pressure를 만들 수 있다. Authn/authz를 allocation 앞에 두는 이유다. Spoof 가설은 trusted identity와 namespace grant, fresh nonce와 generation-bound integrity가 모두 검증된 trace가 있으면 약해진다. Schema hash만으로는 반증되지 않는다.
+만약 공격 메시지 100개가 앞단 권한 검사를 거치기 전에 먼저 각각 `1 GiB`씩 목적지 여유 할당량을 예약해 버린다면, 설령 마지막에 데이터 접근이 거절되더라도 순간적으로 `100 GiB`의 메모리가 잠기는 예약 압박이 발생한다. 신원 인증과 권한 인가를 반드시 메모리 할당보다 앞단에 두어야 하는 이유가 바로 이것이다. 신뢰할 수 있는 신원, 정당한 이름공간 허가, 신선한 일회용 고유 번호, 세대 구속 무결성이 모두 검증된 추적 기록이 확인될 때만 위장 공격 가설이 기각되며, 단순한 규격 해시 일치만으로는 절대 기각되지 않는다.
 
 ### 일곱 사건을 한 표에 닫는다
 
-| 사건 | 최초 불일치 | 하지 말아야 할 반응 | 소유자 | 종료 증거 |
+| 사건 | 최초로 어긋난 상태 | 절대 하지 말아야 할 반응 | 책임 주체(owner) | 종결 증거 |
 |---|---|---|---|---|
-| A ACK 유실 | destination committed/source uncertain | 1 GiB 즉시 재전송 | commit/ACK protocol | nonce query, duplicate bytes 0 |
-| B partial | chunk terminal set 불완전 | D61 즉시 reuse | transport+bundle owner | drain, coverage 재검증 |
-| C stale descriptor | D61 metadata/D62 registry | address equality 수락 | registration owner | stale generation pre-submit reject |
-| D duplicate ID | client ID 같고 incarnation 다름 | 문자열 ID dedupe | request identity owner | cross-incarnation test |
-| E backpressure | downstream work departure<arrival | P utilization 유지 | admission/router | 모든 queue bounded, goodput 회복 |
-| F version skew | required feature 미선택 | KV-only silent fallback | rollout/protocol owner | 양방향 canary fail-closed |
-| G spoof | schema valid/peer unauthorized | compatibility를 인증으로 간주 | security/control plane | revoke·replay rejection·new canary |
+| A. `ACK` 유실 | 목적지는 확정 완료 / 출발지는 결과 미상 | `1 GiB` 전체 즉시 재전송 | 확정·`ACK` 프로토콜 | 고유 번호 상태 조회, 중복 전송 바이트 `0` |
+| B. 부분 실패 | 조각 종료 집합이 불완전함 | `D61` 버퍼 즉시 재사용 | 전송 계층 + 묶음 조립기 | 잔여 핸들 비움, 전체 덮임 범위 재검증 |
+| C. 낡은 출입증 | 메타데이터는 `D61` / 등록 장부는 `D62` | 주소 숫자만 같다고 수락 | 메모리 등록 관리자 | 제출 전 낡은 세대 번호 거절 확인 |
+| D. 중복 문자열 ID | 클라이언트 ID는 같고 실행 세대는 다름 | 문자열 ID 하나로 중복 제거 | 요청 신원 관리자 | 실행 세대 교차 주입 시험 통과 |
+| E. 역압력 붕괴 | 하류 유출 속도 < 상류 유입 속도 | 프리필 가동률만 높게 유지 | 진입 통제기 / 라우터 | 네 대기열 모두 지연 한도 내 안정, 유효 처리량 회복 |
+| F. 버전 불일치 | 송신자 필수 기능이 채택되지 않음 | 보조 상태 빼고 KV만 조용히 확정 | 배포 / 프로토콜 관리자 | 양방향 카나리아 안전 차단(fail-closed) |
+| G. 권한 위장 | 메시지 규격은 맞으나 권한 없는 상대 | 호환성 해시를 신원 인증으로 간주 | 보안 / 제어 경로 | 권한 회수, 재전송 공격 거절, 새 인증 카나리아 |
 
-이 표의 owner는 특정 팀 이름이 아니다. 어떤 state transition을 쓸 권한과 cleanup 책임을 가진 component인지를 뜻한다. 조직도보다 이 owner를 먼저 찾으면 “네트워크 팀과 scheduler 팀이 서로 정상이라고 한다”는 교착을 줄일 수 있다.
+이 표에서 말하는 '책임 주체(owner)'는 회사 조직도상의 특정 부서 이름이 아니다. 해당 상태 전이를 기록할 권한과 실패 시 뒷정리 책임을 가진 소프트웨어 구성 요소를 가리킨다. 부서 간 책임 공방을 벌이기 전에 코드 안의 상태 소유자부터 정확히 찾아내면 "네트워크 팀도 정상이라 하고 스케줄러 팀도 정상이라 하는데 서비스는 멈춰 있는" 답답한 교착 상태를 빠르게 끝낼 수 있다.
 
 ## 61.11 고정 소스에서 protocol의 실제 소유자를 찾는다
 
-지금까지의 상태 기계가 구현과 맞물리는지 vLLM, SGLang과 NIXL의 고정 revision에서 확인한다. 세 구현의 이름을 억지로 통일하지 않는다. 같은 질문을 던지고 각 코드가 실제로 답하는 범위만 기록한다.
+지금까지 세운 상태 기계 원칙이 실제 오픈소스 코드에서는 어떻게 맞물려 돌아가는지 vLLM, SGLang, 그리고 NIXL의 고정된 커밋 판본에서 직접 확인해 보자. 세 프로젝트가 쓰는 변수와 함수 이름을 억지로 하나로 통일하려 애쓰지 않는다. 똑같은 프로토콜 질문을 던지고 각 코드가 실제로 어디까지 보장하고 어디부터 비워 두었는지 있는 그대로 기록한다.
 
 ### vLLM: scheduler metadata와 worker transfer를 분리해 읽는다
 
-vLLM v0.27.1의 [`NixlAgentMetadata`와 handshake payload](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/distributed/kv_transfer/kv_connector/v1/nixl/metadata.py#L49-L143)는 agent identity, NIXL metadata와 compatibility 정보를 직렬화하는 control-plane vocabulary를 보여 준다. 이 범위가 증명하는 것은 양쪽이 교환하고 비교할 구조이지, 상대의 조직 identity가 암호학적으로 인증된다는 보장이 아니다.
+vLLM v0.36.0의 [`NixlAgentMetadata`와 handshake payload](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/distributed/kv_transfer/kv_connector/v1/nixl/metadata.py#L84-L256) 구간을 열면 에이전트 신원, NIXL 메타데이터, 호환성 정보를 직렬화해 주고받는 제어 경로의 어휘집을 볼 수 있다. 단, 이 코드가 직접 증명하는 것은 양쪽이 어떤 자료구조를 교환하고 비교하는가이지, 상대 서버의 조직 신원이 암호학적으로 완벽히 인증된다는 보장은 아니다.
 
-같은 파일의 [`RemoteMeta`, `ReqMeta`와 request metadata 축적](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/distributed/kv_transfer/kv_connector/v1/nixl/metadata.py#L145-L233)은 remote engine, block IDs와 request별 save/receive intent가 worker로 넘어가기 전에 어떤 모양을 갖는지 찾는 시작점이다. Scheduler가 선택한 block과 worker가 실제 전송한 range가 다르면 이 경계 전후를 대조한다.
+같은 파일에 이어지는 [`RemoteMeta`, `ReqMeta`와 request metadata 축적](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/distributed/kv_transfer/kv_connector/v1/nixl/metadata.py#L258-L381) 코드는 원격 엔진 정보, 블록 ID 목록, 요청별 저장·수신 의도가 실제 전송 일꾼(worker)에게 넘어가기 전에 어떤 그릇에 담기는지 확인하는 출발점이다. 스케줄러가 골라 준 블록과 일꾼이 실제로 전송한 바이트 구간이 어긋난다면 바로 이 경계의 앞뒤를 대조하면 된다.
 
-역할별 고정 좌표와 판정 범위는 다음과 같다.
+역할별 고정 코드 좌표와 판독 범위는 다음과 같다.
 
-- Scheduler 쪽 [`set_xfer_handshake_metadata`](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/distributed/kv_transfer/kv_connector/v1/nixl/base_scheduler.py#L281-L365)는 handshake metadata를 받는 control-plane owner를 찾는 anchor다.
-- [`_build_save_meta`와 `build_connector_meta`](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/distributed/kv_transfer/kv_connector/v1/nixl/base_scheduler.py#L400-L477)는 scheduling decision을 worker가 소비할 metadata로 freeze한다.
-- 이 반환을 byte completion이라 읽어서는 안 된다.
+- 스케줄러 쪽 [`set_xfer_handshake_metadata`](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/distributed/kv_transfer/kv_connector/v1/nixl/base_scheduler.py#L353-L447)는 상대방의 사전 합의 메타데이터를 넘겨받아 등록하는 제어 경로 소유자의 기준점이다.
+- [`_build_save_meta`와 `build_connector_meta`](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/distributed/kv_transfer/kv_connector/v1/nixl/base_scheduler.py#L580-L657)는 스케줄러의 배정 결정을 일꾼이 실행할 메타데이터 형태로 얼려 고정(freeze)한다. 주의할 점은 이 함수가 반환됐다는 사실은 단지 작업 지시서가 작성됐다는 뜻일 뿐 실제 바이트 전송이 끝났다는 뜻이 절대 아니라는 것이다.
+- 일꾼(worker) 쪽 [`_nixl_handshake`](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/distributed/kv_transfer/kv_connector/v1/nixl/base_worker.py#L1051-L1215)는 원격 에이전트 메타데이터 교환과 호환성 검사를 실제로 수행하는 영역이다.
+- [`_ensure_handshake`와 background handshake](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/distributed/kv_transfer/kv_connector/v1/nixl/base_worker.py#L1312-L1461)를 따라가면 요청이 도착한 시점과 상대방의 합의 준비 완료 시점이 어긋날 때 실패가 어느 경로로 전파되는지 읽을 수 있다.
 
-- Worker 쪽 [`_nixl_handshake`](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/distributed/kv_transfer/kv_connector/v1/nixl/base_worker.py#L577-L725)는 remote agent metadata와 compatibility 교환을 수행하는 영역이다.
-- [`_ensure_handshake`와 background handshake](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/distributed/kv_transfer/kv_connector/v1/nixl/base_worker.py#L803-L942)는 request가 도착한 시점과 peer readiness가 어긋날 때 failure가 어디로 전달되는지 읽게 한다.
+KV 캐시 메모리 등록은 [`base_worker.py`의 registration 구간](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/distributed/kv_transfer/kv_connector/v1/nixl/base_worker.py#L1588-L1753)에 자리 잡고 있다. 여기서 GPU 캐시 텐서와 배치 구조를 NIXL이 접근할 수 있는 메모리 출입증으로 바꾸는 순간과 종료 시 뒷정리 경로를 이어서 확인한다.
 
-KV cache registration은 [`base_worker.py`의 registration 구간](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/distributed/kv_transfer/kv_connector/v1/nixl/base_worker.py#L943-L1075)에 있다. 여기서 cache tensor/layout을 NIXL이 접근할 memory descriptor로 바꾸는 순간과 shutdown cleanup을 연결해 본다.
+전송 완료 판정 쪽은 [`get_finished`, notification polling과 failure 처리](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/distributed/kv_transfer/kv_connector/v1/nixl/base_worker.py#L2435-L2838) 구간을 읽는다. 하위 전송 알림 확인(polling), 커넥터 출력, 그리고 스케줄러 눈에 보이는 완료 집합(`finished set`)이 어떤 순서로 갱신되는지가 핵심 관찰 지점이다.
 
-완료 쪽은 [`get_finished`, notification polling과 failure 처리](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/distributed/kv_transfer/kv_connector/v1/nixl/base_worker.py#L2044-L2299)를 읽는다. Transport notification, connector output과 scheduler-visible finished set이 어떤 순서로 갱신되는지가 핵심이다.
+마지막으로 [`stale engine cleanup과 shutdown`](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/distributed/kv_transfer/kv_connector/v1/nixl/base_worker.py#L3237-L3336) 코드를 앞서 다룬 '시간 초과 이후 같은 메모리 주소 재사용' 질문과 연결해 점검한다.
 
-마지막으로 [`stale engine cleanup과 shutdown`](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/distributed/kv_transfer/kv_connector/v1/nixl/base_worker.py#L2513-L2598)을 timeout 이후 address reuse 질문과 연결한다.
+밀어내기 방식(push worker)은 끌어오기 방식(pull)과 별도의 상태 기계를 가지므로 한쪽 설명을 다른 쪽에 그대로 베껴 쓰지 않는다. [`push_worker.py`의 등록·matching 시작](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/distributed/kv_transfer/kv_connector/v1/nixl/push_worker.py#L325-L592)과 [`block transfer·finished 처리`](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/distributed/kv_transfer/kv_connector/v1/nixl/push_worker.py#L604-L807)에서 완료 알림이 어느 방향으로 흐르고 누가 최종 상태를 소유하는지 따로 그린다.
 
-Push worker는 별도 상태 기계를 가지므로 pull 설명을 그대로 복사하지 않는다. [`push_worker.py`의 등록·matching 시작](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/distributed/kv_transfer/kv_connector/v1/nixl/push_worker.py#L274-L487)과 [`block transfer·finished 처리`](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/distributed/kv_transfer/kv_connector/v1/nixl/push_worker.py#L499-L752)의 notification 방향과 owner를 따로 그린다.
+이 코드 산책을 앞서 만든 `R61` 조사 장부에 대입해 보면, 스케줄러의 메타데이터 생성은 `M61` 지시서 확정 후보, 일꾼의 악수 코드는 `H61` 세션 합의 후보, 메모리 등록 구간은 `D61` 출입증 수명 후보, `get_finished` 폴링은 `A1` 핸들 종료 후보에 각각 대응한다. 여기서 굳이 '후보'라고 조심스럽게 부르는 이유는 함수 이름에 `finished`가 들어 있다고 해서 이 장이 정의한 '애플리케이션 최종 확정(`commit`)'의 모든 조건을 자동으로 증명해 주지는 않기 때문이다. 그 완료 집합을 넘겨받은 상위 엔진 호출자(caller)가 언제 블록 테이블을 열고 스케줄러 실행 가능 상태를 켜는지까지 끝까지 이어서 읽어야 한다.
 
-이 source walk를 R61 원장에 대입하면 scheduler metadata build는 M61 freeze 후보, worker handshake는 H61 peer/session 후보, registration 구간은 D61 descriptor lifetime 후보, finished polling은 A1 handle terminal 후보가 된다. 후보라고 부르는 이유는 함수 이름이 application commit 의미를 자동 증명하지 않기 때문이다. Caller가 finished set을 받아 block table과 scheduler visibility를 언제 여는지 이어 읽는다.
+관측 중단점(breakpoint) 역시 역할 소유자별로 나누어 찍는다. 스케줄러에는 요청 실행 세대 번호와 저장·수신 의도 및 선택된 블록 목록을, 일꾼에는 상대 실행 세대 번호와 출입증 요약값 및 시도·조각·핸들 상태를, 상위 엔진에는 원격 KV 대기 해제와 첫 소비 시각을 기록한다. 이 세 로그를 단순한 요청 ID 문자열 하나로 이어 붙이지 않고 세대 번호 묶음(generation tuple)으로 조인(join)해야 재시도 혼선을 막을 수 있다.
 
-관측 breakpoint도 owner별로 둔다. Scheduler에는 request incarnation, save/recv intent와 selected blocks, worker에는 peer incarnation, descriptor digest, attempt/chunk와 handle state, upper engine에는 remote-KV wait 해제와 first consume를 기록한다. 세 log를 request ID 문자열 하나로 join하지 않고 generation tuple로 잇는다.
-
-vLLM에서 pull과 push를 비교할 때 notification 방향이 다르면 ACK 의미도 달라질 수 있다. 한쪽의 “finished”가 source write completion이고 다른 쪽은 receiver notification일 수 있다. 동일 metric name으로 합치기 전에 source function, owner와 transition을 표로 만든다. 차이가 설명되지 않으면 generic `transport_terminal`보다 구체적인 backend-state label을 쓴다.
+vLLM 안에서 끌어오기(pull)와 밀어내기(push) 경로를 비교할 때도 알림 방향이 반대면 완료의 의미가 달라질 수 있다. 한쪽의 `finished`는 보내는 쪽의 쓰기 작업 완료를 뜻하고 다른 쪽은 받는 쪽의 알림 도착을 뜻할 수 있기 때문이다. 똑같은 지표 이름으로 합산하기 전에 소스 함수, 상태 소유자, 상태 전이 조건을 표로 먼저 정리하고, 의미 차이가 남는다면 두루뭉술한 `transport_terminal` 대신 구체적인 백엔드 상태 라벨을 붙인다.
 
 ### SGLang: room, chunk queue와 sticky failure를 잇는다
 
-SGLang v0.5.18의 NIXL connection은 [`conn.py` 초기화·registration·queue 구성](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/disaggregation/nixl/conn.py#L430-L570)에서 backend, registered staging memory, bounded transfer queue와 outstanding count를 만든다. 이 구간을 보면 backpressure가 추상 원리가 아니라 queue capacity와 worker lifetime에 걸린다는 사실을 확인할 수 있다.
+SGLang v1.0.1의 NIXL 연결 구현은 [`conn.py` 초기화·registration·queue 구성](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/disaggregation/nixl/conn.py#L882-L927) 구간에서 하위 백엔드, 등록된 임시 징검다리 메모리(registered staging memory), 크기 제한이 걸린 전송 대기열(bounded transfer queue), 그리고 미완료 작업 계수기(outstanding count)를 만든다. 이 코드를 보면 역압력(backpressure)이 교과서 속 추상 원리가 아니라 구체적인 대기열 크기 한도와 일꾼의 수명주기에 직결된 장치임을 실감할 수 있다.
 
-[`bootstrap, prefetch와 status 갱신`](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/disaggregation/nixl/conn.py#L582-L692)은 같은 room에 대한 중복 control message와 failure state가 어떻게 보이는지 읽는 anchor다. 여기서 room이라는 필드가 보인다고 그것을 모든 제품에 통용되는 globally unique request ID라고 부르지 않는다. 생성자와 caller가 보장하는 uniqueness 범위만 적용한다.
+이어지는 [`bootstrap, prefetch와 status 갱신`](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/disaggregation/nixl/conn.py#L928-L1020) 구간은 동일한 방 번호(`room`)로 들어오는 중복 제어 메시지와 실패 상태가 어떻게 관리되는지 살펴보는 기준점이다. 코드에 `room`이라는 칸이 보인다고 해서 이를 모든 제품에 통용되는 전 지구적 고유 요청 ID라고 성급히 일반화하지 않고, 생성자와 호출자가 실제로 보장하는 고유성 범위 안에서만 해석한다.
 
-Descriptor geometry와 peer 정보는 [`conn.py`의 local/remote preparation](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/disaggregation/nixl/conn.py#L694-L1110)에 모인다. TP mismatch나 segment shape 오류가 transport submit 이전에 잡히는지 살핀다.
+출입증의 기하학적 모양(geometry)과 상대방 정보는 [`conn.py`의 local/remote preparation](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/disaggregation/nixl/conn.py#L1029-L1486)에 모인다. 텐서 병렬화(TP) 분할 불일치나 메모리 구간 모양 오류가 실제 전송을 제출하기 전에 안전하게 걸러지는지 여기서 확인한다.
 
-Transfer worker의 [`dequeue·defer·notification·handle polling`](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/disaggregation/nixl/conn.py#L1111-L1327)과 [`completion·status·cleanup`](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/disaggregation/nixl/conn.py#L1328-L1385)을 나눠 읽으면 submit, backend terminal과 room status가 한 사건이 아님을 볼 수 있다.
+전송 일꾼의 [`dequeue·defer·notification·handle polling`](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/disaggregation/nixl/conn.py#L1486-L1789)과 [`completion·status·cleanup`](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/disaggregation/nixl/conn.py#L1820-L1897)을 나누어 읽으면, 전송 제출과 백엔드 핸들 종료, 그리고 방 상태(`room status`) 갱신이 결코 한순간에 일어나는 단일 사건이 아님을 또렷이 확인할 수 있다.
 
-`KVPoll.Success` 같은 이름도 caller가 decode-visible commit으로 해석하는 범위를 확인하기 전에는 “application ACK”라고 단정하지 않는다. 코드에서 보이는 terminal state와 이 장이 요구하는 integrity·authorization은 다른 증거다. 구현에 암호화나 peer authorization 근거가 없다면 배포 계층의 미해결 요구로 남긴다.
+코드에 `KVPoll.Success` 같은 반가운 이름이 보이더라도 상위 호출자가 이를 디코드 공개 확정으로 어디까지 해석하는지 끝까지 확인하기 전에는 '애플리케이션 `ACK`'라고 단정하지 않는다. 코드에서 확인되는 종료 상태와 이 장이 요구하는 데이터 무결성·권한 인가는 별개의 증거다. 소스 코드 안에 통신 암호화나 상대방 권한 인가 근거가 들어 있지 않다면 억지로 있다고 우기지 않고 배포 환경 계층에서 채워야 할 미해결 요구사항으로 정직하게 남겨 둔다.
 
-SGLang의 bounded transfer queue와 outstanding count는 four-queue sheet 가운데 transport owner를 보여 준다. Queue full에서 defer/re-enqueue가 일어나면 arrival, deferred, dequeued와 oldest age를 따로 센다. Outstanding가 0이어도 handoff-ready나 committed-waiting-decode가 남을 수 있으므로 전체 protocol idle이라고 결론내리지 않는다.
+SGLang의 크기 제한 전송 대기열과 미완료 작업 수는 앞서 그린 네 개의 대기열 장부 가운데 세 번째(바이트 전송 소유자)의 실물을 잘 보여 준다. 대기열이 꽉 차 작업을 미루고 다시 넣는(`defer/re-enqueue`) 일이 벌어지면 유입 수, 미뤄진 수, 꺼내 간 수, 가장 오래 기다린 작업의 경과 시간을 각각 따로 센다. 전송 일꾼의 미완료 작업 수가 0이 됐다고 해서 앞단의 인계 대기열이나 뒷단의 확정 후 디코드 대기열까지 비었다는 뜻은 아니므로 시스템 전체가 한가하다고 성급히 결론짓지 않는다.
 
-Room status가 sticky `Failed`라면 뒤늦은 success notification이 이를 되돌리는지 caller까지 확인한다. 안전한 기본 요구는 terminal failure generation을 late success가 덮지 않는 것이다. Source가 실제로 어떤 precedence를 구현하는지 exact branch에서 확인하고, 보이지 않는 경우 canonical B fixture의 test requirement로 남긴다.
+한 번 실패(`Failed`)로 찍힌 방 상태가 고정(sticky)되는 구조라면, 뒤늦게 도착한 옛 성공 알림이 이 실패 상태를 다시 성공으로 뒤집어 버리지 않는지 상위 호출자까지 따라가 확인한다. 안전한 기본 원칙은 이미 실패로 종결된 세대를 뒤늦은 성공 신호가 절대 되살리지 못하는 것이다. 실제 코드의 분기문이 어떤 우선순위를 따르는지 확인하고, 코드만으로 불명확하면 사건 B 시험 모형의 필수 검증 항목으로 등록한다.
 
-TP mismatch와 segment validation은 submit 전 falsifier다. Geometry가 거절됐는데 physical bytes가 증가했다면 validation ordering이나 metric owner가 예상과 다르다. 반대로 submit 0 bytes와 bounded mismatch reason이면 network failure가 아니다. Deployment/model layout을 고친 새 handshake가 회귀 증거다.
+텐서 병렬화(TP) 불일치와 세그먼트 모양 검증은 전송 제출 전에 작동해야 하는 사전 차단 장치다. 모양이 안 맞아 거절됐는데도 물리 전송 바이트 지표가 올라갔다면 검증 순서가 거꾸로 됐거나 지표 집계 주체가 어긋난 것이다. 반대로 제출 바이트가 0이고 명확한 규격 불일치 사유가 남았다면 네트워크 고장이 아니라 배포·모델 배치 설정 오류이므로 설정을 바로잡은 뒤 새 사전 합의를 통과시키는 것이 회귀 검증 증거가 된다.
 
 ### NIXL: memory, descriptor와 operation handle의 수명을 확인한다
 
-NIXL commit `8770b655...`의 [`register_memory`와 `deregister_memory`](https://github.com/ai-dynamo/nixl/blob/8770b655a6b17b5cdf7d2b56b6e0be5392496df5/src/api/python/_api.py#L407-L447)는 registration descriptor가 cleanup까지 이어지는 객체임을 보여 준다. [`make_connection`과 transfer descriptor list 준비](https://github.com/ai-dynamo/nixl/blob/8770b655a6b17b5cdf7d2b56b6e0be5392496df5/src/api/python/_api.py#L471-L532)는 peer 연결·local/remote descriptor 준비를 실제 operation과 분리한다.
+NIXL 커밋 `8770b655...` 판본의 [`register_memory`와 `deregister_memory`](https://github.com/ai-dynamo/nixl/blob/8770b655a6b17b5cdf7d2b56b6e0be5392496df5/src/api/python/_api.py#L407-L447)를 보면 메모리 등록 출입증이 마지막 해제 순간까지 생애를 함께하는 수명 객체임을 다시 확인할 수 있다. 이어지는 [`make_connection`과 transfer descriptor list 준비](https://github.com/ai-dynamo/nixl/blob/8770b655a6b17b5cdf7d2b56b6e0be5392496df5/src/api/python/_api.py#L471-L532)는 상대 연결 및 로컬·원격 출입증 목록 준비 단계를 실제 바이트 전송 동작과 깔끔하게 분리한다.
 
-[`make_prepped_xfer`와 `initialize_xfer`](https://github.com/ai-dynamo/nixl/blob/8770b655a6b17b5cdf7d2b56b6e0be5392496df5/src/api/python/_api.py#L551-L637)는 notification payload와 opaque transfer handle을 준비한다. 이어지는 [`transfer`와 `check_xfer_state`](https://github.com/ai-dynamo/nixl/blob/8770b655a6b17b5cdf7d2b56b6e0be5392496df5/src/api/python/_api.py#L638-L690)가 backend operation state를 돌려준다. 그 state를 K61의 coverage·identity·integrity 검증과 C61 commit으로 확장하는 책임은 connector와 serving engine에 남는다.
+[`make_prepped_xfer`와 `initialize_xfer`](https://github.com/ai-dynamo/nixl/blob/8770b655a6b17b5cdf7d2b56b6e0be5392496df5/src/api/python/_api.py#L551-L637)는 알림 페이로드와 불투명한 전송 작업 핸들(opaque transfer handle)을 미리 빚어 놓는다. 그다음 [`transfer`와 `check_xfer_state`](https://github.com/ai-dynamo/nixl/blob/8770b655a6b17b5cdf7d2b56b6e0be5392496df5/src/api/python/_api.py#L638-L690)가 하위 백엔드의 작업 진행 상태를 돌려준다. 그 하위 상태값을 받아 `K61` 전체의 덮임 범위·신원·무결성을 검수하고 `C61` 최종 확정으로 승격시키는 책임은 온전히 상위 커넥터와 서빙 엔진의 몫으로 남는다.
 
-Operation handle의 [`release` 수명](https://github.com/ai-dynamo/nixl/blob/8770b655a6b17b5cdf7d2b56b6e0be5392496df5/src/api/python/_api.py#L89-L136)은 request timeout과 transport quiescence를 구분해야 하는 근거다. Python 객체를 더 이상 참조하지 않는 것과 backend operation이 destination memory에 write할 가능성이 사라진 것은 같은 문장이 아니다. 구현·backend 문서가 cancel/drain을 어디까지 보장하는지 확인한 뒤 reuse fence를 세운다.
+작업 핸들의 [`release` 수명](https://github.com/ai-dynamo/nixl/blob/8770b655a6b17b5cdf7d2b56b6e0be5392496df5/src/api/python/_api.py#L89-L136) 코드는 왜 우리가 '요청 대기 시간 초과'와 '하위 전송 계층의 완전 정지(transport quiescence)'를 엄격히 구분해야 하는지 보여 주는 직접적인 근거다. 파이썬 코드에서 핸들 변수의 참조를 끊었다는 사실과, 네트워크 카드가 목적지 메모리에 바이트를 써넣을 물리적 가능성이 완전히 사라졌다는 사실은 결코 같은 문장이 아니다. 구현체와 하위 백엔드 문서가 작업 취소와 잔여 비움(cancel/drain)을 어디까지 보장하는지 확인한 뒤에야 비로소 메모리 재사용 차단 울타리(reuse fence)의 해제 시점을 정할 수 있다.
 
-NIXL API 단계는 connection, descriptor preparation, handle initialization, transfer/check와 release로 나뉜다. 각 단계의 exception을 같은 retry branch에 넣지 않는다. Descriptor preparation mismatch는 동일 handle retry로 고쳐지지 않고, transfer `PROC`는 error가 아니며, release 호출은 remote application validation을 뜻하지 않는다.
+정리하면 NIXL API 호출 단계는 ① 연결 수립, ② 출입증 목록 준비, ③ 작업 핸들 초기화, ④ 전송 실행 및 상태 확인, ⑤ 핸들 해제의 다섯 마디로 나뉜다. 각 마디에서 터지는 예외(exception)를 똑같은 재시도 바구니에 쓸어 담아서는 안 된다. 출입증 준비 단계의 규격 불일치는 똑같은 핸들로 재시도해 봤자 고쳐지지 않고, 상태 확인에서 돌아온 `PROC`(진행 중)는 오류가 아니며, 핸들 `release` 호출이 곧 원격 애플리케이션의 검수 통과를 뜻하지도 않는다.
 
-R61의 네 chunks가 네 handles인지 하나의 combined handle인지는 connector 선택에 달려 있다. Ledger schema는 둘 다 표현해야 한다. Combined handle DONE이어도 connector가 expected ranges를 어떻게 묶었는지 검증하고, per-chunk handles라면 unique terminal set을 계산한다. API shape를 protocol bundle 의미와 동일시하지 않는다.
+`R61`의 네 조각을 네 개의 개별 핸들로 보낼지 아니면 하나로 묶은 통합 핸들(combined handle)로 보낼지는 상위 커넥터의 설계 선택에 달려 있다. 우리의 장부 규격은 두 방식 모두를 담아낼 수 있어야 한다. 통합 핸들 하나가 `DONE`이 됐더라도 커넥터가 기대한 네 구간을 빠짐없이 묶어 넣었는지 검증해야 하고, 조각별 핸들 네 개를 썼다면 고유하게 종료된 구간 합집합을 계산해야 한다. 하위 API 호출 모양이 곧 상위 프로토콜 묶음의 완성을 보장한다고 착각하지 않는다.
 
-Handle leak 가설은 Python reference count만으로 반증되지 않는다. Backend operation inventory, terminal state와 registered range cleanup이 함께 0으로 수렴해야 한다. 반대로 handle object가 남아도 terminal 결과 audit를 위해 tombstone으로 보존된 것이라면 active leak가 아닐 수 있다. Active operation과 retained record를 다른 gauge로 둔다.
+"작업 핸들이 새고 있다(handle leak)"는 가설은 파이썬 객체 참조 개수만 세어 봐서는 반증할 수 없다. 하위 백엔드의 실제 활성 작업 재고, 종료 상태 도달 여부, 그리고 등록된 메모리 구간 뒷정리가 모두 함께 0으로 수렴하는지 확인해야 한다. 반대로 파이썬 핸들 기록이 메모리에 잠시 남아 있더라도 그것이 종료 결과를 사후 감사하기 위해 일정 시간 남겨 둔 삭제 표식(tombstone)이라면 위험한 활성 누수가 아닐 수 있으므로, '현재 살아 움직이는 작업 수'와 '감사용 보존 기록 수'는 별도 계기판(gauge)으로 나누어 본다.
 
 ### 소스가 말하지 않는 것은 요구사항으로 남긴다
 
-위 source walk는 구조와 state owner를 찾는 근거다. 특정 backend의 latency, retry가 exactly-once라는 보장, control-plane 암호화, tenant authorization과 payload integrity를 자동으로 증명하지 않는다. 다음 항목은 배포 evidence가 없으면 빈 칸으로 남긴다.
+지금까지 수행한 고정 소스 코드 산책은 상태 구조와 책임 소유자를 찾아내는 확실한 근거지만, 만능은 아니다. 특정 네트워크 장비의 실제 지연 시간, 재시도가 물리적으로 딱 한 번만 전달된다는 보장, 제어 경로의 통신 암호화, 고객 간 권한 격리, 데이터 본문 무결성 검증까지 소스 코드 몇 줄이 자동으로 증명해 주지는 않는다. 따라서 아래 다섯 항목은 실제 배포 환경의 증거가 확인되기 전까지 장부에 정직하게 빈칸으로 남겨 둔다.
 
-- Peer identity가 어떤 credential과 trust root로 인증되는가
-- Descriptor가 transit와 log에서 어떻게 보호되는가
-- Backend `DONE` 이후 device visibility fence가 어디에 있는가
-- Process crash 뒤 prepared/committed record가 어디까지 남는가
-- Retry ledger와 descriptor revoke가 어떤 durability를 갖는가
+- 상대 서버의 신원이 어떤 인증서와 신뢰 뿌리(trust root)로 인증되는가
+- 메모리 출입증이 네트워크 이동 중일 때와 로그에 기록될 때 어떻게 보호되는가
+- 하위 백엔드가 `DONE`을 알린 뒤 GPU 장치가 실제로 그 바이트를 읽을 수 있게 보장하는 메모리 가시성 울타리(device visibility fence)가 어디에 있는가
+- 프로세스가 비정상 종료된 뒤 준비(`PREPARED`) 또는 확정(`COMMITTED`) 기록이 어디까지 살아남는가
+- 재시도 의도 원장과 출입증 권한 회수 기록이 재시작 뒤에도 유지되는 영속성(durability)을 갖는가
 
-빈 칸은 책의 약점이 아니라 사고를 막는 경계다. “NIXL을 썼으니 된다”거나 “호환성 hash가 있으니 안전하다”는 추론 대신, 필요한 source/config/runtime evidence를 다음 감사 작업으로 명시한다.
+이러한 빈칸은 책의 약점이 아니라 성급한 추측성 사고를 막아 주는 안전 경계선이다. "유명한 NIXL 라이브러리를 썼으니 알아서 다 되겠지"라거나 "호환성 해시를 비교하니 보안도 안전하겠지"라는 안이한 추론 대신, 다음에 확인해야 할 소스·설정·런타임 증거 목록을 감사 과제로 명확히 남기는 것이 엔지니어의 정직한 태도다.
 
 ### 소스 범위와 판독 한계
 
-이 장의 구현 링크는 vLLM v0.27.1 commit `6e448d0e`, SGLang v0.5.18 commit `71de97b2`, NIXL commit `8770b655`에 고정했다. Line range는 구조와 owner를 가리키며 runtime latency 숫자를 제공하지 않는다. R61의 1GiB, 네 256MiB chunks와 시간 예시는 formula와 workbook fixture다.
+이 장에서 인용한 모든 구현체 링크는 vLLM v0.36.0(커밋 `770a0d5e`), SGLang v1.0.1(커밋 `48602b70`), NIXL(커밋 `8770b655`) 고정 판본에 못 박아 두었다. 각 링크의 줄 번호 범위는 자료구조와 상태 소유자의 위치를 가리킬 뿐 실행 지연 시간 숫자를 제공하지 않는다. 본문에 등장한 `R61`의 `1 GiB`, 네 개의 `256 MiB` 조각, 시간 예시들은 모두 검산 공식과 조사 연습장을 설명하기 위한 기준 모형(fixture)이다.
 
-소스 claim, derived invariant, security requirement와 runtime observation을 구분한다. `register_memory`가 descriptor를 돌려주는 것은 source fact다. D61 generation이 ACK/drain 전 재사용되면 안 된다는 것은 source와 memory safety를 결합한 invariant다. Peer authentication과 tenant authorization은 source에서 증명되지 않으면 deployment requirement다. 실제 ACK loss율이나 transfer p99는 실행 관측 없이는 빈 칸이다.
+글을 읽을 때도 ① 소스 코드에서 직접 관찰한 사실(source fact), ② 그 사실과 메모리 안전성 원리에서 도출한 불변 조건(derived invariant), ③ 보안 운영 요구사항(security requirement), ④ 실제 장비를 돌려야만 얻을 수 있는 실행 관측치(runtime observation)의 네 등급을 섞지 않고 구분해야 한다. 예컨대 `register_memory`가 출입증 객체를 반환한다는 것은 소스 코드 사실이다. `D61` 세대 메모리를 확인(`ACK`) 및 잔여 작업 비움 전에 재사용하면 안 된다는 것은 소스 구조와 메모리 안전 원리를 결합한 불변 조건이다. 상대 신원 인증과 고객 이름공간 인가는 오픈소스 코드만으로 닫히지 않으므로 배포 환경 요구사항이며, 실제 현장의 `ACK` 유실률이나 전송 상위 99% 지연 시간(p99)은 실행 측정 없이는 채울 수 없는 빈칸이다.
 
-논리 상태명을 제품 enum과 동일시하지 않는다. 이 장의 `COMMITTED`는 destination validation과 consumer visibility가 닫힌 application 의미다. 구현의 `Success`, `DONE`, `finished`가 그 전부를 포함하는지는 caller chain으로 증명해야 한다. 증명하지 못한 mapping은 gap이지 이름 유사성으로 채울 칸이 아니다.
+또한 이 장이 정의한 논리 상태 이름을 각 제품의 코드 열거형(enum) 이름과 무작정 같은 뜻으로 등치하지 않는다. 이 장에서 말하는 `COMMITTED`는 목적지 검수와 소비자 가시성까지 모두 닫힌 상위 애플리케이션 확정을 뜻한다. 특정 구현체의 `Success`, `DONE`, `finished`라는 상태값이 그 의미를 전부 포함하는지는 상위 호출 사슬을 끝까지 따라가 증명해야 하며, 증명되지 않은 구간은 이름만 비슷하다고 대충 메울 것이 아니라 보장 공백(gap)으로 기록해야 한다.
 
-독자는 source 링크가 바뀐 새 revision에서 symbol과 line range를 다시 찾고 semantic diff를 검토한다. Mutable main link를 근거로 쓰지 않고 commit pin을 유지한다. Backend, build flag나 deployment security가 source repository 밖에 있으면 해당 artifact/version을 별 증거로 요청한다.
+나중에 새 판본이 나오면 독자는 변하기 쉬운 최신 `main` 브랜치 링크를 그대로 믿지 말고, 새 고정 커밋에서 심볼과 줄 번호를 다시 찾아 의미 변화(semantic diff)를 대조해야 한다. 하위 백엔드나 빌드 옵션, 배포 보안 설정이 오픈소스 저장소 바깥에 있다면 해당 산출물과 버전 요약값을 별도 증거로 함께 묶는다.
 
 ### 현재까지의 판정: byte가 아니라 기억의 소유권을 넘긴다
 
-Prefill/decode 분리에서 가장 위험한 문장은 “KV 전송이 성공했다”다. 이 문장은 handshake가 맞았는지, destination이 준비됐는지, 모든 chunk가 terminal인지, payload가 유효한지, block table이 commit됐는지, source가 그 사실을 아는지 말하지 않는다.
+프리필과 디코드를 분리한 서빙 현장에서 가장 위험한 한 마디는 바로 **"KV 전송이 성공했다"**는 말이다. 이 짧은 문장 안에는 양쪽의 사전 합의가 맞았는지, 목적지 그릇이 제대로 준비됐는지, 모든 조각이 끝까지 도착했는지, 데이터 알맹이가 온전한지, 블록 테이블이 확정됐는지, 그리고 출발지가 그 사실을 알고 메모리를 놓아주었는지가 하나도 들어 있지 않다.
 
-안전한 handoff는 다음 질문을 순서대로 답한다.
+안전한 기억 인계(handoff)는 다음 일곱 가지 질문에 순서대로 답할 수 있어야 한다.
 
-1. 양쪽이 같은 model·layout·feature 의미를 합의했는가.
-2. Descriptor가 올바른 generation과 권한을 가졌는가.
-3. Destination range가 등록되고 reuse로부터 보호됐는가.
-4. 모든 chunk가 hole·overlap 없이 terminal이고 검증됐는가.
-5. Application commit이 consumer visibility와 refcount를 열었는가.
-6. ACK 유실과 data failure를 구분해 같은 intent를 같은 효과로 접는가.
-7. 성공·실패 모두 handle drain, revoke와 credit 반환까지 닫혔는가.
+1. 양쪽이 똑같은 모델·메모리 배치·필수 기능의 의미에 합의했는가.
+2. 메모리 출입증이 올바른 세대 번호와 최소한의 허용 권한만 품고 있는가.
+3. 목적지 메모리 구간이 장비에 정식 등록되었고 성급한 재사용으로부터 보호되고 있는가.
+4. 모든 조각이 빈 구멍이나 잘못된 겹침 없이 종료되었고 네 겹의 검수를 통과했는가.
+5. 애플리케이션 최종 확정이 소비자 가시성과 참조 수 보호를 원자적으로 열었는가.
+6. 단순 `ACK` 유실과 실제 데이터 전송 실패를 구분해 똑같은 의도를 한 번의 효과로 접고 있는가.
+7. 성공 경로와 실패 경로 모두 핸들 비움, 권한 회수, 여유 할당량 반환까지 남김없이 닫혔는가.
 
-각 질문은 관측과 falsifier를 가진다. Handshake는 selected schema/feature와 mismatch reason, capability는 generation/range/expiry validation, readiness는 allocation-registration nonce, completion은 unique coverage와 handles, commit은 block-table generation과 first consume, retry는 intent conflict/duplicate bytes, cleanup은 inventory와 credit sum으로 본다. “로그에 error 없음”은 어느 질문도 단독으로 반증하지 못한다.
+일곱 질문은 저마다 뚜렷한 관측 지표와 반증 기준을 가진다. 사전 합의는 채택된 규격·기능과 불일치 사유로, 출입증 권한은 세대·범위·만료 검증 결과로, 목적지 준비는 할당·등록 고유 번호로, 전송 완료는 고유 덮임 범위와 핸들 상태로, 최종 확정은 블록 테이블 세대와 첫 소비 기록으로, 재시도는 의도 충돌과 중복 바이트 수로, 뒷정리는 활성 재고와 할당량 합계로 확인한다. "로그에 에러 한 줄 안 찍혔다"는 말은 이 일곱 질문 가운데 어느 하나도 단독으로 증명해 주지 못한다.
 
-R61 정상 canary의 기대 sequence는 H61 compatible+authorized, D61 ready, A1 네 chunks unique terminal, 512-page validation, C61 commit, source ACK knowledge, K61 first consume, consumer release와 D61 revoke다. Expected physical data는 backend overhead를 빼면 logical 1GiB이고 duplicate bytes 0이다. 실제 backend packaging이 다르면 useful/physical category를 설명한다.
+`R61` 정상 카나리아 시험의 기대 순서는 `H61` 호환 및 권한 인가 → `D61` 준비 완료 → `A1` 네 조각 고유 종료 → 512페이지 전체 검수 통과 → `C61` 최종 확정 → 출발지 `ACK` 지식 확보 → `K61` 첫 디코드 소비 → 소비자 해제 → `D61` 권한 회수다. 이때 기대되는 물리 전송량은 하위 프로토콜 헤더를 제외하면 논리 크기인 `1 GiB`와 일치하고 중복 전송 바이트는 `0`이어야 한다. 실제 백엔드 포장 방식에 따라 물리 바이트가 더 붙는다면 유효 본문과 포장 비용 항목을 나누어 설명한다.
 
-ACK-loss canary는 정상 sequence에서 source ACK knowledge만 지연시키며 destination commit/consume를 되돌리지 않는다. Partial canary는 c2 error와 c3 drain을 보존하고 commit을 막는다. Stale canary는 같은 address D62에서 D61을 reject한다. 이 세 test만으로 version/auth/backpressure를 덮었다고 하지 않고 나머지 네 사건도 독립 fixture로 둔다.
+`ACK` 유실 카나리아는 정상 순서에서 출발지의 `ACK` 인지 시점만 늦출 뿐 목적지의 확정과 디코드 소비를 되돌리지 않아야 한다. 부분 실패 카나리아는 `c2` 오류와 `c3` 비움을 끝까지 지켜 내고 성급한 확정을 막아야 한다. 낡은 출입증 카나리아는 똑같은 메모리 주소를 재사용한 `D62` 앞에서 옛 `D61` 요청을 정확히 거절해야 한다. 물론 이 세 가지 시험만으로 버전 불일치·보안 위장·역압력 붕괴까지 다 검증했다고 치부하지 않고 나머지 네 사건도 독립된 시험 모형으로 유지한다.
 
-이 일곱 질문을 원장으로 남기면 네트워크, connector와 scheduler가 각자 “정상”이라고 말하는 상황에서도 최초 불일치를 찾을 수 있다. 다음 장부터는 이 공통 좌표를 LMCache, Mooncake와 HiCache/NIXL 조합에 대입한다. 제품 이름은 달라도 key, descriptor, registration, completion, commit과 cleanup을 묻는 순서는 바뀌지 않는다.
+이 일곱 질문을 한 장의 장부로 남겨 두면 네트워크 담당자, 커넥터 담당자, 스케줄러 담당자가 각자 자기 계기판을 가리키며 "우리 쪽은 정상입니다"라고 말하는 막막한 상황에서도 최초로 어긋난 상태 한 줄을 정확히 짚어낼 수 있다. 다음 장부터는 여기서 세운 공통 좌표계를 LMCache(62장), Mooncake(63장), 그리고 HiCache/NIXL 조합(64장)에 차례로 대입해 볼 것이다. 제품의 겉이름은 달라도 열쇠, 출입증, 등록, 종료, 확정, 뒷정리를 묻는 질문의 순서는 결코 바뀌지 않는다.
 
-최종 제출물은 R61 sequence ledger, H61 schema/version table, idempotency conflict table, four-queue credit sheet와 seven-incident report다. 다섯 artifact가 같은 `(request incarnation,K61,D61,A1,C61)` tuple을 사용해야 한다. 하나가 generation 없이 request 문자열만 쓰면 cross-document join이 안전하지 않다.
+최종 제출 묶음은 ① `R61` 사건 순서 원장, ② `H61` 규격·버전 협상표, ③ 멱등성 충돌 검증표, ④ 네 대기열 할당량 회계표, ⑤ 일곱 사건 조사 보고서의 다섯 가지 문서로 이루어진다. 다섯 문서 모두 반드시 똑같은 `(요청 실행 세대, K61, D61, A1, C61)` 식별 묶음을 공통 열쇠로 사용해야 한다. 어느 한 문서라도 세대 번호를 빼먹고 요청 ID 문자열만 적어 놓으면 문서 간 교차 대조(join)의 안전성이 깨진다.
 
-운영 중 “전송 성공인데 decode가 멈췄다”는 경보가 오면 이 장의 순서를 거꾸로 뛰지 않는다. 먼저 first consume와 commit, validation, unique chunk coverage, handle terminal, readiness, metadata capability와 handshake로 뒤집어 올라간다. 처음 없는 행 또는 generation mismatch가 first divergence다. 곧바로 timeout 증가나 full retry를 하지 않는다.
+운영 도중 "전송은 성공이라는데 디코드가 멈췄다"는 경보가 울리면 이 장의 사슬을 당황해서 건너뛰지 말고 맨 끝에서부터 차근차근 거슬러 올라간다. 첫 소비 기록이 있는가 → 최종 확정(`C61`)이 있는가 → 검수를 통과했는가 → 고유 조각 덮임이 꽉 찼는가 → 핸들이 종료됐는가 → 목적지 준비 신호가 있었는가 → 메타데이터 권한이 유효했는가 → 사전 합의가 맞았는가 순으로 짚어 올라가다 보면, 처음으로 비어 있는 줄이나 세대 번호가 어긋난 줄이 바로 최초 분기점이다. 원인을 찾기도 전에 무작정 시간 초과 값만 늘리거나 1 GiB 전체 재전송 버튼을 누르지 않는다.
 
-성공 종료도 request response 하나가 아니다. Source uncertain bytes 0, active handles terminal, destination partial ranges 0, revoked descriptor와 consumer ref/credit 회계가 닫혀야 한다. Failure 종료도 같은 조건을 요구한다. 이 대칭성이 있어야 오류가 많아질수록 zombie capacity가 쌓이는 역설을 막는다.
+성공적인 작업 종결 역시 사용자에게 답변이 나갔다는 사실 하나만으로 완성되지 않는다. 출발지의 결과 미상 바이트(`source uncertain bytes`) 0, 활성 핸들 모두 종료, 목적지 부분 채움 구간 0, 출입증 권한 회수 완료, 그리고 소비자 참조 수와 여유 할당량 회계가 모두 제자리로 돌아와야 비로소 한 요청의 생애가 닫힌다. 실패한 요청의 종결 역시 한 치의 예외 없이 똑같은 정리 조건을 요구한다. 이 깔끔한 대칭성이 지켜져야만 장애가 잦아질수록 유령 용량이 쌓여 서버 전체가 주저앉는 악순환을 끊을 수 있다.
 
-61장의 결과는 특정 connector가 우월하다는 표가 아니다. 다음 제품 장들이 서로 다른 이름과 data path를 사용해도 handshake, capability, readiness, terminal, validation, commit, retry와 cleanup 질문에 답하게 하는 conformance 좌표다. 제품이 명시적 ACK를 쓰지 않으면 어떤 사건이 같은 commit 지식을 제공하는지 보여야 하고, 제공하지 못하면 보장 공백으로 남는다.
+61장의 결론은 어느 특정 커넥터 제품이 최고라고 점수를 매기는 순위표가 아니다. 뒤이어 등장할 제품별 장들이 서로 다른 용어와 데이터 경로를 쓰더라도 사전 합의, 제한된 권한, 준비 완료, 전송 종료, 검수, 최종 확정, 멱등 재시도, 뒷정리라는 똑같은 질문에 답하게 만드는 적합성(conformance) 기준 좌표다. 만약 어떤 제품이 명시적인 `ACK` 메시지를 쓰지 않는다면 그 대신 어떤 사건이 출발지에 동등한 확정 지식을 전달하는지 보여 주어야 하며, 보여 주지 못한다면 보장 공백으로 정직하게 기록한다.
 
-Conformance 표의 행은 protocol invariant, 열은 vLLM/SGLang/NIXL source, deployment config, runtime trace다. 한 source cell이 비어도 다른 열이 의미를 대신 발명하지 않는다. 예를 들어 NIXL `DONE` source가 operation terminal을 보여도 application commit 열은 connector caller evidence가 필요하다. TLS config가 있어도 range generation validation source를 대신하지 않는다.
+적합성 대조표의 가로줄에는 프로토콜 불변 조건을 놓고, 세로열에는 vLLM·SGLang·NIXL 고정 소스 코드, 배포 설정, 런타임 추적 증거를 나란히 놓는다. 소스 코드 칸이 비어 있다고 해서 옆 칸이 의미를 상상으로 지어내 채워서는 안 된다. 예를 들어 NIXL의 `DONE` 코드가 하위 작업 핸들의 종료를 보여 주더라도 '애플리케이션 최종 확정' 열을 채우려면 상위 커넥터 호출자의 코드 증거가 따로 필요하다. 통신 구간에 TLS 암호화 설정이 켜져 있더라도 그것이 '메모리 구간 세대 번호 검증 코드'를 대신해 주지는 못한다.
 
-성능 담당자는 이 표를 overhead 목록으로만 읽기 쉽다. Handshake, validation, ACK와 tombstone은 latency와 memory를 소비한다. 그러나 이를 제거해 얻은 microsecond가 stale write나 duplicate GiB를 만들면 goodput 계산의 전제가 무너진다. 최적화는 invariant를 없애는 것이 아니라 session reuse, device-side validation, commit lookup과 bounded retention으로 같은 의미를 더 싸게 구현하는 일이다.
+성능 최적화 담당자는 자칫 이 점검표를 '속도를 갉아먹는 번거로운 부가 비용 목록'으로만 오해하기 쉽다. 물론 사전 합의, 검수, `ACK`, 삭제 표식(tombstone) 보관은 지연 시간과 메모리를 조금씩 소비한다. 하지만 그 몇 마이크로초(µs)를 아끼겠다고 검수와 세대 확인을 걷어냈다가 낡은 메모리 덮어쓰기 오염이 터지거나 수십 GiB의 중복 재전송 폭풍이 불면 유효 처리량(goodput) 계산의 전제 자체가 무너진다. 진정한 최적화는 안전 불변 조건을 없애는 것이 아니라, 세션 재사용, GPU 내부 고속 검수, 가벼운 확정 상태 조회, 기한이 정해진 삭제 표식 보관으로 **똑같은 안전 계약을 훨씬 저렴한 비용으로 구현하는 일**이다.
 
-반대로 안전 요구를 무한 보존으로 구현해서도 안 된다. Descriptor와 idempotency record를 영원히 pin하면 failure는 없지만 capacity가 사라진다. Lease, expiry, terminal drain과 garbage collection을 state machine 안에 두고 maximum uncertainty window를 근거로 계산한다. Cleanup p99가 admission headroom을 정한다.
+거꾸로 안전을 지키겠다며 모든 기록을 무한정 메모리에 붙잡아 두어서도 안 된다. 출입증과 멱등성 기록을 영원히 고정해 두면 중복 오류는 막을지 몰라도 정작 새 요청을 받을 메모리 용량이 사라진다. 기한부 대여권(lease), 만료 시각, 종결 비움, 쓰레기 수거(garbage collection)를 상태 기계 안에 정식 단계로 집어넣고 최대 불확실성 시간 창(uncertainty window)을 근거로 보관 크기를 산출해야 한다. 결국 뒷정리 시간의 상위 99%(cleanup p99)가 서버가 안전하게 받아들일 수 있는 진입 여유 공간(admission headroom)을 결정한다.
 
-모니터링에서는 정상 path의 absence도 감지한다. Transfer DONE rate만 있고 validation/commit rate가 따라오지 않으면 gap이 열린다. Commit rate는 정상인데 ACK-known rate가 뒤처지면 source uncertain bytes가 쌓인다. Revoke rate가 terminal request rate보다 낮으면 descriptor lifetime leak다. 각 delta의 oldest age를 함께 본다.
+모니터링 계기판은 오류 발생뿐만 아니라 '당연히 뒤따라와야 할 정상 사건의 부재'도 민감하게 잡아내야 한다. 전송 `DONE` 비율만 높게 찍히고 검수·최종 확정 비율이 뒤따라오지 않으면 그 사이에 병목이나 누락 구멍이 열린 것이다. 최종 확정 비율은 정상인데 출발지의 `ACK` 인지 비율이 뒤처지면 출발지에 미해제 고정 바이트가 쌓인다. 출입증 권한 회수 속도가 종료된 요청 속도보다 느리면 출입증 수명 누수가 진행 중이다. 각 단계 간 차이(delta)와 가장 오래 정체된 작업의 경과 시간을 항상 짝지어 감시한다.
 
-디버깅은 owner frontier에서 멈춘다. Handshake mismatch를 발견하면 CUDA kernel을 profiling하지 않고, unique coverage가 비었으면 decode scheduler tuning으로 넘어가지 않는다. Coverage와 commit이 닫혔는데 first consume만 없을 때 scheduler/block-table owner를 본다. 이 순서가 넓은 system에서 탐색 공간을 줄인다.
+디버깅 탐색은 문제가 처음 확인된 책임 경계(owner frontier)에서 깔끔하게 멈춘다. 사전 합의 불일치를 찾아냈다면 애꿎은 GPU CUDA 커널을 프로파일링하러 내려가지 않고, 고유 조각 덮임 범위가 비어 있다면 디코드 스케줄러 파라미터를 만지러 넘어가지 않는다. 덮임 범위와 최종 확정이 모두 완벽히 닫혔는데도 첫 소비만 일어나지 않을 때 비로소 스케줄러와 블록 테이블 소유자를 집중 조사한다. 이 명확한 경계선이 거대한 분산 서빙 시스템에서 디버깅 탐색 공간을 획기적으로 줄여 준다.
 
-마지막으로 이 장의 protocol은 exactly-once network delivery를 요구하지 않는다. Network와 control message는 duplicate·loss·reorder될 수 있다고 두고, generation, intent ledger, validation과 commit으로 application effect를 한 번으로 접는다. “한 번만 보냈다”보다 “여러 번 관측돼도 한 generation만 소비됐다”가 더 강하고 검증 가능한 주장이다.
+마지막으로 강조할 점은 이 장의 프로토콜이 '네트워크가 패킷을 물리적으로 딱 한 번만 완벽하게 배달할 것(exactly-once network delivery)'이라는 비현실적인 가정을 전혀 요구하지 않는다는 사실이다. 네트워크 패킷과 제어 메시지는 언제든 중복 도착하거나 유실되거나 순서가 뒤바뀔 수 있다고 솔직히 인정한 위에서, 세대 번호와 전송 의도 원장, 네 겹의 검수, 그리고 원자적 최종 확정을 통해 **상위 애플리케이션이 겪는 실질적 효과를 딱 한 번으로 접는 것**이 핵심이다. "패킷을 한 번만 보냈다"는 말보다 "패킷이 여러 번 뒤섞여 관측됐더라도 오직 한 세대의 기억만 정확히 소비됐다"는 주장이 훨씬 더 강력하고 검증 가능한 엔지니어링 주장이다.
 
-운영 runbook의 첫 화면은 session, request, attempt, chunk, commit과 resource 세대를 한 줄로 보여 준다. 다음 화면은 four-queue work와 credit inventory, 마지막 화면은 security/version decision과 cleanup residue다. 사용자가 본 TTFT는 첫 화면의 끝에 붙지만 원인은 세 화면 어디든 있을 수 있다. Dashboard를 service별로 갈라 request join을 잃지 않는다.
+운영 런북(runbook)의 첫 화면에는 세션, 요청, 시도, 조각, 확정 번호와 자원 세대 번호를 한 줄로 나란히 보여 준다. 둘째 화면에는 네 대기열의 작업량과 예약권 재고를, 셋째 화면에는 보안·버전 판정과 미정리 잔류물을 배치한다. 사용자가 체감한 첫 토큰 지연 시간(TTFT)은 첫 화면 맨 끝에 결과로 붙지만, 지연을 만든 진짜 원인은 세 화면 어디에나 숨어 있을 수 있다. 대시보드를 마이크로서비스별로 조각내어 한 요청의 전체 흐름을 이어 보는 연결 고리(request join)를 잃어버리지 않도록 설계한다.
 
-경보 threshold는 fixture 숫자를 그대로 production default로 쓰지 않는다. `oldest_commit_age`, `source_uncertain_bytes`, `zombie_registered_bytes`, `late_completion`과 `generation_conflict`의 정상 분포와 deadline을 근거로 둔다. Generation conflict와 unauthorized descriptor는 빈도가 낮아도 correctness/security 경보다. Queue age는 workload와 SLO에 따라 threshold가 달라진다.
+경보 임계값 역시 본문 기준 모형의 예시 숫자를 운영 환경의 기본값으로 그대로 복사해 쓰지 않는다. `oldest_commit_age`, `source_uncertain_bytes`, `zombie_registered_bytes`, `late_completion`, `generation_conflict`의 평소 정상 분포와 서비스 마감 시한을 바탕으로 정한다. 그중에서도 세대 충돌(`generation_conflict`)과 인가되지 않은 출입증 접근(`unauthorized descriptor`)은 발생 건수가 단 한 건이라도 즉시 살펴야 할 정합성·보안 경보이며, 대기열 경과 시간 임계값은 작업 부하와 목표 응답 시간에 맞춰 조정한다.
 
-회귀가 생기면 최근 source revision, protocol feature selection, backend plugin, model/layout digest와 topology generation을 동시에 freeze한다. Runtime trace만 저장하고 build pin을 잃으면 `DONE`이나 `Success` 의미가 바뀌었는지 알 수 없다. 반대로 source diff만 읽고 live queue/attempt를 보지 않으면 어느 branch가 실행됐는지 모른다.
+회귀 버그가 터지면 그 순간의 소스 코드 커밋 판본, 채택된 프로토콜 기능 집합, 하위 백엔드 플러그인, 모델·배치 요약값, 네트워크 토폴로지 세대를 동시에 얼려 보존(freeze)한다. 실행 추적 로그만 저장하고 어떤 빌드 판본이었는지 놓치면 코드 안의 `DONE`이나 `Success` 의미 자체가 바뀐 것인지 확인할 길이 없고, 반대로 소스 코드 변경점(diff)만 읽고 실제 대기열과 시도 기록을 남기지 않으면 어느 분기문이 실행됐는지 알 수 없다.
 
-제품 비교도 기능 표의 체크 표시를 넘는다. Handshake가 있는가보다 어떤 semantics를 협상하는지, retry가 있는가보다 intent conflict를 어떻게 막는지, async인가보다 terminal과 commit을 어떻게 구분하는지, security 옵션이 있는가보다 descriptor 권한 범위와 replay가 어떻게 닫히는지를 묻는다. 이 질문에 source와 artifact로 답한 범위만 supported라고 쓴다.
+제품을 비교할 때도 홍보용 기능 비교표의 동그라미 표시만 세지 않는다. '사전 합의가 있는가?'보다 '어떤 의미 계약을 협상하는가?', '재시도 기능이 있는가?'보다 '의도 충돌을 어떻게 막는가?', '비동기 전송인가?'보다 '하위 핸들 종료와 상위 확정을 어떻게 가르는가?', '보안 옵션이 있는가?'보다 '출입증 권한 범위와 재전송 공격이 어떻게 닫히는가?'를 묻는다. 이 질문들에 소스 코드와 실행 산출물로 답한 범위까지만 '지원됨(supported)'이라고 적는다.
 
-이 좌표가 있으면 다음 장의 cache hit, promotion, eviction도 protocol과 섞이지 않는다. Cache 제품은 key와 placement 정책을 제공할 수 있지만 R61이 올바른 D61에 commit되고 늦은 A1이 D62를 덮지 않는 조건은 그대로 남는다. 경제성, protocol correctness와 제품 policy를 분리해 읽는 것이 세 장을 연결하는 방법이다.
+이 튼튼한 좌표계가 머릿속에 서 있으면 다음 장에서 다룰 캐시 적중, 상위 계층 승격, 공간 축출 문제도 전송 프로토콜과 엉키지 않는다. 캐시 제품은 효율적인 열쇠 설계와 저장 위치 정책을 더해 줄 수 있지만, 요청 `R61`이 올바른 목적지 `D61`에 확정되고 뒤늦은 옛 시도 `A1`이 새 버퍼 `D62`를 덮어쓰지 못하게 막는 근본 안전 조건은 한 치도 변함없이 그대로 남는다. 경제성 판단, 전송 프로토콜 정합성, 그리고 제품별 캐시 운영 정책을 세 겹으로 또렷이 나누어 읽는 것이 이 책의 세 장을 하나로 꿰는 독법이다.
 
-인수인계 checklist는 짧다. 선택된 protocol/session, peer incarnations, request/KV/destination generations, expected/accepted coverage, active attempts, commit/ACK knowledge, consumer reference와 cleanup credit을 모두 채운다. 이어지는 제품 장은 이 필드를 어느 object와 함수가 소유하는지 답한다. 필드가 구현에 없으면 유사한 이름을 억지로 매핑하지 않고 equivalent invariant 또는 gap을 제시한다.
+당직 인수인계 점검표는 간결하다. 채택된 프로토콜·세션, 양쪽 프로세스 실행 세대, 요청·KV·목적지 세대 번호, 기대 덮임 범위와 승인된 덮임 범위, 활성 시도 목록, 확정 상태와 출발지 `ACK` 인지 여부, 소비자 참조 수, 뒷정리 할당량 잔고를 빠짐없이 채운다. 뒤이어 나오는 제품별 장들은 이 각 칸을 어느 클래스 객체와 어느 함수가 책임지고 소유하는지 답하게 된다. 만약 특정 제품에 해당 칸이 없다면 비슷한 이름의 변수를 억지로 끌어다 맞추지 않고 동등한 불변 조건이나 보장 공백을 명시한다.
 
-이렇게 protocol을 먼저 고정하면 cache hit가 빨랐다는 관측과 stale generation을 수락했다는 오류를 동시에 볼 수 있다. 성능 결과가 correctness failure를 덮지 않고, 강한 안전 조건이 어느 queue와 memory 비용을 만드는지도 숨기지 않는다. 결국 안전한 분리 서빙은 byte copy primitive가 아니라 여러 비동기 소유자가 같은 기억의 세대와 완료 의미에 합의하는 과정이다.
+이렇게 프로토콜의 뼈대를 먼저 단단히 세워 두면, "캐시 적중 덕분에 응답이 빨라졌다"는 반가운 관측과 "그 과정에서 낡은 세대 데이터를 잘못 받아들였다"는 치명적 오류를 동시에 꿰뚫어 볼 수 있다. 화려한 성능 수치가 정합성 실패를 가리지 못하고, 반대로 엄격한 안전 조건이 어느 대기열과 메모리에 얼마만큼의 비용을 청구하는지도 투명하게 드러난다. 결국 안전한 분리 서빙이란 단순한 메모리 복사 함수 호출이 아니라, 서로 떨어져 비동기로 움직이는 여러 주체가 **'같은 기억의 세대와 완료 의미'에 한 치의 어긋남 없이 합의해 가는 과정**이다.
 
-그 합의는 정상 응답에서만 시험되지 않는다. ACK가 사라지고 chunk가 일부 끝나며 주소와 request 문자열이 재사용되고 downstream credit, version과 authorization이 어긋날 때에도 한 generation만 소비되고 모든 residue가 닫혀야 한다. 실패 경로가 이 조건을 만족할 때 정상 경로의 “성공”도 비로소 신뢰할 수 있다.
+그리고 그 합의의 진가는 순탄한 정상 응답에서만 시험되지 않는다. 확인 패킷(`ACK`)이 유실되고, 조각 일부만 도착하며, 똑같은 메모리 주소와 요청 문자열 ID가 재사용되고, 하류 예약권과 배포 버전과 보안 권한이 엇갈리는 폭풍우 속에서도 오직 정당한 한 세대의 기억만 정확히 소비되고 모든 미정리 잔류물이 0으로 닫혀야 한다. 실패 경로가 이 까다로운 조건을 완벽히 통과할 때, 우리는 비로소 평소의 '성공' 로그도 마음 놓고 믿을 수 있다.
 
 ## 61.12 16-page object를 prepare·commit·visibility까지 손으로 추적한다
 
-상위 제품 이름을 지우고 object 하나만 둔다. Request incarnation은 R7, logical KV object는 K7, destination allocation은
-D12, transfer attempt는 A3, commit nonce는 C9다. K7은 16 pages이고 page당16 KiB이므로 logical payload는256 KiB,
-즉262,144 bytes다. 네 chunks가 각4 pages, 64 KiB를 담당한다. 이 수치는 transport가 RDMA인지 TCP인지 말하지 않는다.
+이제 특정 제품의 이름을 모두 지우고 작은 기억 객체 하나만 책상 위에 올려놓고 손으로 직접 따라가 보자. 요청의 실행 세대 번호는 `R7`, 넘겨야 할 논리적 KV 객체는 `K7`, 목적지 메모리 할당 번호는 `D12`, 전송 시도는 `A3`, 최종 확정 고유 번호는 `C9`라고 부르자. `K7`은 총 16페이지로 이루어져 있고 페이지 하나당 크기가 `16 KiB`이므로 전체 논리 크기는 `256 KiB`, 즉 정확히 `262,144 bytes`다. 이를 네 개의 조각(`c0..c3`)으로 나누어 각 조각이 4페이지(`64 KiB`, `65,536 bytes`)씩 맡아 나른다. 이 간결한 모형은 밑바탕 통신선이 초고속 RDMA인지 일반 TCP인지 가리지 않고 똑같이 성립한다.
 
-Object identity는 request 문자열보다 넓다. `(tenant scope, model revision, KV layout, rendered-token digest, request
-incarnation, layer/page coverage)`를 canonical digest로 만든다. R7의 client id가 `abc`라도 reconnect가 다른 prompt를 만들면
-R8/K8이다. 반대로 같은 K7을 보내는 network retry는 A3→A4로 attempt만 바뀐다. Intent와 attempt를 분리해야 idempotency가
-correct object를 보호한다.
+객체의 고유 신원(object identity)은 클라이언트가 보낸 짧은 요청 문자열 하나보다 훨씬 넓은 정보를 품어야 한다. `(고객 범위, 모델 판본, KV 메모리 배치, 렌더링된 토큰 요약값, 요청 실행 세대, 층 및 페이지 범위)`를 하나로 묶어 표준 요약값(canonical digest)을 만든다. 예컨대 `R7`을 보낸 클라이언트의 요청 문자열 ID가 `abc`였는데 연결이 끊겨 다시 접속하면서 프롬프트 끝부분을 살짝 바꿔 보냈다면, 서버는 이를 전혀 다른 새 요청 `R8`과 새 기억 객체 `K8`로 다루어야 한다. 반대로 완전히 똑같은 `K7`을 보내다가 네트워크가 잠깐 흔들려 다시 보낸 경우라면 객체는 그대로 `K7`이고 시도 번호만 `A3`에서 `A4`로 올라간다. 이처럼 **'무엇을 보내려는가(의도, intent)'와 '몇 번째 시도인가(attempt)'를 분리**해야 멱등성 규칙이 엉뚱한 객체를 섞지 않고 올바른 대상을 보호할 수 있다.
 
-Metadata prepare request P7은 K7 identity, expected16 pages, four ordered chunks, source generation, destination requirements,
-feature set과 deadline budget을 가진다. Destination은 D12를 allocate하고 geometry, capacity lease와 prepare nonce N12를
-반환한다. 이 순간 state는 PREPARED이지 COMMITTED가 아니다. Decode scheduler가 block table을 열어서는 안 된다.
+메타데이터 사전 준비 요청 `P7`에는 `K7`의 고유 신원, 기대 페이지 수 16개, 순서가 매겨진 네 개의 조각 정보, 출발지 세대 번호, 목적지 요구 조건, 필수 기능 집합, 그리고 마감 시한 예산이 담긴다. 이를 받은 목적지는 메모리 공간 `D12`를 할당하고 공간 규격, 용량 대여 기한(lease), 준비 고유 번호 `N12`를 돌려준다. 명심할 점은 이 순간의 상태는 어디까지나 **준비됨(`PREPARED`)이지 최종 확정(`COMMITTED`)이 아니라는 사실**이다. 따라서 디코드 스케줄러가 벌써 블록 테이블의 문을 열어 주어서는 절대 안 된다.
 
-Chunk table은 `c0 pages0:4`, `c1 4:8`, `c2 8:12`, `c3 12:16`이다. 각 length65,536, total262,144다.
-Received coverage는 bitset16 bits 또는 equivalent range set으로 표현할 수 있다. Chunk completion count4만 보면 duplicate c1과
-missing c3을 구분하지 못한다. Unique page coverage가0–15를 exactly once 포함하는지 검증한다.
+네 조각의 담당 구간표는 `c0 = 페이지 0:4`, `c1 = 4:8`, `c2 = 8:12`, `c3 = 12:16`이며, 각 길이는 `65,536 bytes`, 네 조각의 합계는 `262,144 bytes`다. 목적지가 실제로 받은 덮임 범위는 16칸짜리 비트셋(16-bit bitset)이나 정렬된 구간 집합으로 기록한다. 앞서 보았듯 단순히 완료된 조각 개수(`count == 4`)만 세면 `c1`만 두 번 오고 `c3`이 빠진 불량 묶음을 구분하지 못하므로, 고유 페이지 번호 `0`부터 `15`까지가 빠짐없이 정확히 한 번씩 채워졌는지 확인한다.
 
-Attempt A3에서 arrival 순서가 c2,c0,c1,c3이라고 하자. Completion order는 object semantic order가 아니다. Destination은
-각 chunk가 terminal하고 digest/layout validation을 통과한 뒤 coverage를 갱신한다. c2가 먼저 왔다고 pages0:4처럼 저장하지
-않는다. Chunk id→destination offset mapping은 prepare generation N12에 고정한다.
+전송 시도 `A3`에서 네 조각이 네트워크를 타고 도착한 실제 시간 순서가 뒤섞여 `c2 → c0 → c1 → c3` 순으로 끝났다고 해 보자. 택배 상자 네 개 중 3번 상자가 먼저 도착했다고 해서 1번 진열칸에 밀어 넣지 않듯, **도착 완료 순서는 객체의 원래 의미 순서가 아니다.** 목적지는 각 조각이 종료되고 요약값·배치 검수를 통과할 때마다 미리 약속된 자기 자리의 덮임 비트만 켠다. 조각 번호와 목적지 메모리 내 시작 위치(offset) 사이의 연결 규칙은 준비 단계 세대 번호인 `N12`에 단단히 고정되어 있다.
 
-네 chunks가 terminal success여도 commit 전 validation이 남는다. Expected object digest, page count16, model/layout generation,
-required auxiliary state와 destination buffer generation이 맞는지 확인한다. Validation success 뒤 atomic commit C9가 D12의
-block-table/object registry를 K7에 연결한다. Partial mapping을 consumer에게 먼저 publish한 뒤 나머지를 채우지 않는다.
+네 조각이 모두 무사히 도착 종료됐더라도 최종 확정(`commit`) 전에는 전체 묶음 검수가 한 번 더 남는다. 기대한 객체 전체 요약값, 총 페이지 수 16개, 모델·배치 세대 번호, 필수 보조 상태, 그리고 목적지 버퍼 세대 번호(`D12`)가 모두 아귀가 맞는지 확인한다. 검수가 통과된 뒤에야 비로소 원자적 최종 확정 `C9`가 실행되어 `D12`의 블록 테이블과 객체 등록부를 `K7`에 정식으로 연결한다. 일부 페이지만 먼저 디코드 소비자에게 공개해 놓고 나머지를 뒤따라 채워 넣는 위험한 부분 공개는 허용하지 않는다.
 
-Commit은 세 관점을 가진다. Destination durable/queryable record `C9=COMMITTED`, scheduler-visible object mapping, source가 ACK로
-아는 commit knowledge다. 이 셋의 시각은 다를 수 있다. Destination commit at420ms, scheduler visibility at423ms, source ACK
-at430ms라고 하자. Decode는 visibility와 required memory fence 뒤 시작할 수 있지만 source pin release는 ACK/lease protocol을
-따른다.
+최종 확정이라는 사건도 세 주체의 시선에서 보면 시각이 조금씩 다르다. ① 목적지 저장소에 조회 가능한 확정 기록 `C9=COMMITTED`가 찍힌 시각(예: `420 ms`), ② 디코드 스케줄러 눈에 실행 가능 상태로 공개된 시각(`423 ms`), ③ 출발지가 `ACK`를 받아 확정 사실을 알게 된 시각(`430 ms`)이다. 디코드 계산은 ②번 스케줄러 가시성과 필요한 메모리 울타리(memory fence)가 확보되면 곧바로 시작할 수 있지만, 출발지가 원본 메모리 고정을 푸는 동작은 ③번 `ACK` 및 대여 기한 프로토콜을 따라야 한다.
 
-Consumer visibility는 단순 notification 수신이 아니다. Decode request R7이 scheduler waiting set에서 runnable로 바뀌고,
-model runner가 D12 generation을 block table에서 읽으며 first consume가 K7/C9를 기록해야 한다. `transfer_done=1`인데
-`commit_visible=0`이면 decode가 시작하지 않는 것이 맞다. Done과 runnable을 하나 metric으로 합치지 않는다.
+소비자 가시성(consumer visibility) 역시 단순히 알림 메시지 하나를 수신했다는 뜻에 그치지 않는다. 디코드 요청 `R7`이 스케줄러의 대기 명단(waiting set)에서 실행 가능 명단(runnable set)으로 옮겨 가고, 모델 실행기가 `D12` 세대 메모리를 블록 테이블에 실제로 연결해 첫 읽기 작업에서 `K7/C9`를 기록으로 남겨야 완결된다. 만약 `transfer_done=1`(전송 완료)인데 `commit_visible=0`(확정 미공개)이라면 디코드가 시작되지 않고 기다리는 것이 지극히 정상적인 안전 동작이다. 전송 완료와 실행 가능을 하나의 지표로 합쳐 놓으면 왜 안 움직이는지 눈이 멀게 된다.
 
-정상 timeline을 수치로 쓴다. t0=0ms metadata received, t1=2ms D12 prepared, t2=5ms A3 submit, c2=11ms,
-c0=12ms, c1=14ms, c3=18ms terminal, t3=19ms coverage16/16, t4=20ms validation pass, t5=21ms C9 commit,
-t6=22ms scheduler visible, t7=23ms source ACK, t8=25ms first decode consume다. TTFT 관측은 이 구간 뒤 model compute를 더한다.
+정상 경로의 시간표를 밀리초 단위로 적어 보자. `t0 = 0 ms` 메타데이터 수신 → `t1 = 2 ms` `D12` 준비 완료 → `t2 = 5 ms` 시도 `A3` 제출 → 조각 종료(`c2 = 11 ms`, `c0 = 12 ms`, `c1 = 14 ms`, `c3 = 18 ms`) → `t3 = 19 ms` 덮임 범위 `16/16` 확인 → `t4 = 20 ms` 전체 검수 통과 → `t5 = 21 ms` `C9` 최종 확정 → `t6 = 22 ms` 스케줄러 공개 → `t7 = 23 ms` 출발지 `ACK` 수신 → `t8 = 25 ms` 첫 디코드 소비 시작이다. 사용자가 체감하는 첫 토큰 지연 시간(TTFT)은 이 `25 ms` 뒤에 실제 모델 연산 시간을 더한 값이 된다.
 
-각 delta의 owner가 다르다. Metadata→prepare는 destination allocator/admission, submit→terminal은 connector/backend, coverage→validation은
-object assembler, commit→visibility는 registry/scheduler bridge, visibility→consume는 decode scheduler/model runner다. Transfer
-latency 하나에 모두 넣으면 t5→t8 stall을 network 문제로 오진한다.
+구간별 소요 시간(delta)마다 책임 소유자가 전부 다르다. `메타데이터 → 준비` 구간은 목적지 할당기와 진입 통제기, `제출 → 핸들 종료` 구간은 커넥터와 전송 백엔드, `덮임 완성 → 검수` 구간은 객체 조립기(assembler), `확정 → 공개` 구간은 등록부와 스케줄러 연결 다리(bridge), `공개 → 첫 소비` 구간은 디코드 스케줄러와 모델 실행기가 각각 주인이다. 이 모든 구간을 뭉뚱그려 'KV 전송 시간' 하나에 넣어 버리면 `t5 → t8`(내부 스케줄러 전달 지연)에서 멈춘 사고를 엉뚱하게 네트워크 장비 탓으로 오진하게 된다.
 
-이 구분을 소스 좌표에 내려놓으면 다음과 같다.
+이 세밀한 구분을 실제 오픈소스 코드 좌표에 다시 내려놓으면 다음과 같이 이어진다.
 
-- vLLM scheduler가 handshake와 connector metadata를 freeze하는 source를 control-plane producer로 읽는다.
-- [vLLM scheduler metadata](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/distributed/kv_transfer/kv_connector/v1/nixl/base_scheduler.py#L281-L477) Worker의 finished polling과 notification은 transport/connector terminal 후보를 보여 준다.
-- [vLLM finished polling](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/distributed/kv_transfer/kv_connector/v1/nixl/base_worker.py#L2044-L2299) Finished set을 C9 application commit이라고 자동 번역하지 않고 caller가 scheduler visibility를 여는 곳까지 잇는다.
+- vLLM 스케줄러가 사전 합의와 커넥터 메타데이터를 얼려 고정하는 코드는 제어 경로의 작업 지시서 생산자로 읽는다([vLLM scheduler metadata](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/distributed/kv_transfer/kv_connector/v1/nixl/base_scheduler.py#L353-L677)).
+- 일꾼(worker)의 완료 폴링과 알림 처리는 전송 계층 및 커넥터의 종료 후보 지점을 보여 준다([vLLM finished polling](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/distributed/kv_transfer/kv_connector/v1/nixl/base_worker.py#L2435-L2838)). 이때 `finished` 집합에 들어갔다는 사실을 곧바로 `C9` 애플리케이션 최종 확정으로 자동 번역하지 말고, 상위 호출자가 실제로 스케줄러 가시성을 여는 지점까지 끝까지 이어 읽는다.
+- SGLang의 로컬·원격 출입증 준비와 일꾼의 대기열 인출·상태 갱신 경계도 똑같은 대조표 위에 올려놓는다([SGLang descriptor preparation](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/disaggregation/nixl/conn.py#L1029-L1486), [SGLang transfer status](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/disaggregation/nixl/conn.py#L1486-L1904)). 여기서도 `room`이나 `status` 변수 이름을 이 장의 일반적인 객체 실행 세대와 무조건 같다고 단정하지 않고 실제 호출자의 고유성 보장 범위와 뒤늦은 이벤트 우선순위 규칙을 확인한다.
 
-- SGLang local/remote preparation과 worker dequeue/status 경계도 같은 표에 놓는다.
-- [SGLang descriptor preparation](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/disaggregation/nixl/conn.py#L694-L1110) [SGLang transfer status](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/disaggregation/nixl/conn.py#L1111-L1385) Room/status 이름을 generic object incarnation과 같다고 단정하지 않고 실제 caller uniqueness와 late-event precedence를 확인한다.
+처음 도입부에서 만났던 **"전송은 성공이라는데 디코드가 시작되지 않는 사건"**은 바로 위 시간표에서 `t4`(검수 통과) 이후 구간을 들여다보면 풀린다. 네 조각 모두 종료됐고, 덮임 범위도 `16/16`이며, 검수도 통과했고, 등록부에 `C9` 확정 기록까지 멀쩡히 찍혀 있는데 스케줄러가 보고 있는 공개 세대 번호만 옛날 `C8`에 멈춰 있는 경우다. 이미 데이터는 다 와 있으므로 네트워크 재전송 가설은 즉시 기각된다. 최초 분기점은 확정 발행기(publisher)가 스케줄러로 가는 알림 이벤트를 중간에 흘렸거나, 스케줄러 대기열이 엉뚱한 열쇠로 알림을 기다리고 있던 연결 경계다.
 
-Transfer success인데 decode가 시작되지 않는 사건은 t4 이후를 본다. Observed terminal four chunks, coverage16/16, validation pass,
-C9 registry record까지 있는데 scheduler-visible generation이 C8에 머문다. Network retransmit는 반증된다. First divergence는 commit
-publisher가 scheduler notification을 잃었거나 consumer가 wrong generation을 기다리는 경계다.
+이를 확인하는 반증 절차는 간단하다. 목적지 상태 조회로 `C9`가 확정돼 있음을 확인하고 객체 요약값과 덮임 범위를 재검산한 뒤 스케줄러가 무엇을 열쇠로 기다리고 있는지(wait key) 열어 본다. 스케줄러는 단순 문자열인 `client_id=abc`로 기다리고 있었는데 확정 발행기는 `(R7, K7, C9)` 묶음 열쇠로 알림을 쏘아 서로 엇갈렸다면 조인 규격 불일치(join schema mismatch)가 범인이다. 똑같은 `C9` 가시성 알림을 올바른 열쇠로 멱등하게 다시 발행(replay)했을 때 추가 데이터 전송 `0 bytes`로 디코드가 즉시 출발한다면 데이터 경로에는 아무 죄가 없었음이 완벽히 증명된다.
 
-반증은 destination status query로 C9를 확인하고 object digest/coverage를 다시 검증한 뒤 scheduler wait key를 본다. Wait key가
-`client_id=abc`이고 commit key가 `(R7,K7,C9)`이면 join schema mismatch다. 같은 C9 notification을 idempotently 재발행해
-decode가 시작하고 duplicate bytes0이면 data path 원인은 배제된다.
-
-Fix는 committed record와 scheduler visibility event에 동일 immutable object/commit identity를 넣는다. Event loss 뒤 query/replay가
-가능하며 duplicate publish는 same effect로 접는다. Scheduler가 이미 D12/K7을 visible로 만들었다면 second event가 refcount를
-두 번 올리지 않는다. Visibility ACK와 first-consume를 별로 기록한다.
+근본 해결책은 확정 기록 저장소와 스케줄러 가시성 알림 이벤트가 완전히 똑같은 불변 객체·확정 신원 묶음을 열쇠로 쓰게 통일하는 것이다. 그래야 알림 이벤트가 일시적으로 유실돼도 상태 조회와 재발행으로 안전하게 복구할 수 있고, 똑같은 알림이 중복 발행돼도 한 번의 효과로 깔끔하게 접힌다. 이미 스케줄러가 `D12/K7`을 공개 상태로 바꿨다면 두 번째 중복 알림이 들어와도 소비자 참조 수를 두 번 올리지 않아야 하며, 가시성 알림 수신과 실제 첫 소비 시각은 별도 칸에 기록한다.
 
 ## 61.13 retry가 다른 object를 publish하는 generation 사고를 추적한다
 
-두 번째 사건은 더 위험하다. R7/K7 A3가 c0–c2까지 보내고 c3 timeout으로 실패한다. Gateway가 client request를 retry하면서
-같은 문자열 `abc`지만 prompt suffix가 달라져 R8/K8을 만든다. Connector는 attempt 번호만 4로 올리고 destination D12를
-재사용한다. Old A3 c3 late completion과 new A4 chunks가 같은 prepared object에 섞인다.
+두 번째로 추적할 사건은 멈춤 사고보다 훨씬 더 교묘하고 위험한 데이터 뒤섞임 사고다. 요청 `R7/K7`의 전송 시도 `A3`이 조각 `c0..c2`(12페이지)까지는 잘 보냈는데 마지막 `c3`에서 시간 초과로 실패했다고 하자. 앞단 게이트웨이가 사용자 요청을 재시도하면서 겉보기 문자열 ID는 똑같이 `abc`를 썼지만, 재시도 과정에서 프롬프트 뒷부분(예: 현재 시각이나 동적 문맥)이 살짝 바뀌어 실제로는 새 요청 `R8/K8`이 만들어졌다. 그런데 허술한 커넥터가 문자열 ID `abc`만 보고 시도 번호만 `4`(`A4`)로 하나 올린 채 옛 목적지 버퍼 `D12`를 그대로 재사용해 버렸다. 설상가상으로 아까 실패한 줄 알았던 옛 시도 `A3`의 마지막 조각 `c3`이 뒤늦게 도착하면서, 새 시도 `A4`의 조각들과 옛 시도 `A3`의 조각이 한 그릇(`D12`) 안에서 뒤섞여 버린다!
 
-K7 pages에는 marker70–85, K8 pages에는 marker80–95를 넣는다. Late K7 c3은 pages12:16 markers82–85이고 K8 c0–c2는
-markers80–91이다. Naive coverage는16/16이라 commit 가능해 보이지만 K8 expected digest와 맞지 않는다. Chunk header에 object
-identity와 attempt generation이 없거나 validation을 skip하면 mixed D12가 K8로 publish된다.
+눈에 잘 띄도록 각 페이지에 숫자 표식(marker)을 적어 넣어 보자. 옛 객체 `K7`의 16페이지에는 `70`부터 `85`까지의 표식이 들어 있고, 새 객체 `K8`의 16페이지에는 `80`부터 `95`까지의 표식이 들어 있다고 하자. 새 시도 `A4`가 앞쪽 12페이지(`c0..c2`)에 `K8`의 표식 `80–91`을 채워 넣었는데, 뒤쪽 4페이지(`12:16`, `c3`) 자리에 옛 시도 `A3`의 뒤늦은 조각이 도착해 `K7`의 표식 `82–85`를 써넣어 버렸다. 단순하게 페이지 채움 개수만 세는 순진한 검사기는 `16/16` 페이지가 모두 찼으니 확정 가능하다고 착각하겠지만, 전체 내용은 `K8`이 기대한 요약값과 전혀 맞지 않는 프랑켄슈타인 데이터다. 만약 조각 헤더에 객체 신원과 시도 세대 번호가 적혀 있지 않거나 최종 요약값 검수를 건너뛰면, 이 뒤섞인 `D12` 버퍼가 멀쩡한 `K8`인 양 디코드에 공개되어 엉뚱한 오답을 쏟아낸다.
 
-관측은 physical bytes 정상, four completions, decode 시작과 wrong output이다. Transport success율과 coverage metric은 모두100%다.
-첫 가설은 corrupted network data, 둘째는 late A3 generation acceptance, 셋째는 duplicate client ID dedupe, 넷째는 destination
-buffer reuse ordering이다. Per-page markers와 completion ledger가 c3만 `(K7,A3)`임을 보이면 first divergence는 assembler가
-current `(K8,A4)`에 old event를 받아들인 순간이다.
+이 사고가 무서운 이유는 겉보기 지표가 너무나 평화롭기 때문이다. 물리 전송 바이트 수도 정상, 네 조각 완료 신호도 정상, 디코드 출발도 정상이고 전송 성공률과 덮임 지표 모두 **100%**로 찍힌다. 오직 사용자의 답변 내용만 미묘하게 틀릴 뿐이다. 조사자가 세울 가설은 ① 네트워크 선로에서의 비트 깨짐, ② 옛 시도 `A3`의 뒤늦은 완료 신호 오수락, ③ 중복 클라이언트 문자열 ID 합치기 오류, ④ 목적지 버퍼 재사용 순서 위반의 네 가지다. 페이지별 표식과 완료 원장을 대조했을 때 오직 `c3` 한 조각만 `(K7, A3)` 소속임이 드러난다면, 최초 분기점은 객체 조립기가 현재 진행 중인 `(K8, A4)` 그릇에 옛 세대의 완료 이벤트를 분별없이 받아들인 바로 그 순간이다.
 
-Retry state는 intent ledger로 판정한다. Key `(tenant,server incarnation,object identity)` 아래 active/prepared/committed attempt를
-둔다. Same K7 A3→A4 retry는 existing D12를 resume할 수 있지만 accepted coverage와 immutability를 증명해야 한다. Different K8은
-new D13/prepare generation을 받아야 한다. Client 문자열이 같아도 payload digest conflict면 explicit conflict다.
+올바른 재시도 상태 관리는 전송 의도 원장(intent ledger)으로 판정한다. `(고객 범위, 서버 실행 세대, 객체 고유 신원)` 묶음 열쇠 아래에만 활성·준비·확정 시도를 매단다. 완전히 똑같은 객체 `K7`을 다시 보내는 `A3 → A4` 재시도라면 기존 버퍼 `D12`를 이어받아 재개할 여지가 있지만, 그때도 이미 들어온 구간의 불변성과 덮임 범위를 엄격히 증명해야 한다. 반면 내용이 달라진 `K8`은 클라이언트 문자열 ID가 아무리 똑같아도 반드시 새로운 목적지 버퍼 `D13`과 새 준비 세대 `N13`을 할당받아야 하며, 같은 자리에 밀어 넣으려 하면 명시적인 의도 충돌(`conflict`)로 차단해야 한다.
 
-Attempt retry가 same object라도 late events를 구분한다. A3이 failed/cancel-pending이고 A4가 current라면 A3 c3 success를 accepted
-coverage에 포함할지 protocol policy가 필요하다. Immutable same K7 range이고 no overwrite conflict를 증명하면 reuse 가능할 수
-있지만, 단순함을 위해 old attempt events를 discard하고 A4가 missing c3을 다시 보낼 수도 있다. 어느 쪽이든 결정적이어야 한다.
+설령 완전히 똑같은 객체 `K7` 내부에서 일어난 순수 재시도(`A3 → A4`)라 하더라도 뒤늦은 옛 이벤트 처리 규칙은 명확해야 한다. `A3`이 취소 대기 중이고 `A4`가 현재 활성 시도일 때 뒤늦게 도착한 `A3`의 `c3` 성공 신호를 유효 덮임 범위에 인정해 줄 것인지는 프로토콜 정책으로 못 박아야 한다. 똑같은 불변 `K7` 구간이고 덮어쓰기 충돌이 없음을 증명해 재사용할 수도 있고, 상태 기계를 단순하고 안전하게 유지하기 위해 옛 시도의 이벤트는 무조건 폐기(discard)하고 `A4`가 보낸 새 `c3`만 인정할 수도 있다. 어느 쪽을 택하든 우연한 도착 타이밍에 휘둘리지 않고 결정론적(deterministic)으로 동작해야 한다.
 
-Idempotency는 physical exactly-once를 요구하지 않는다. A4가 c2/c3을 다시 보내 submitted bytes128 KiB가 늘어도 C9 effect는
-한 번이다. Duplicate c2 arrival는 동일 digest/range면 accepted coverage를 늘리지 않고 audit counter만 올린다. Same chunk id와
-different digest는 conflict로 object를 fail한다. Last writer wins로 commit하지 않는다.
+거듭 확인하듯 멱등성은 물리적으로 바이트가 딱 한 번만 이동할 것을 요구하지 않는다. 재시도 `A4`가 `c2`와 `c3`을 다시 보내 물리 제출 바이트가 `128 KiB` 더 늘어났더라도 최종 확정 `C9`의 효과는 단 한 번만 일어난다. 이미 승인된 `c2`와 똑같은 요약값·구간을 가진 중복 `c2`가 도착하면 승인된 덮임 범위를 두 번 늘리지 않고 감사용 중복 계수기만 하나 올린다. 반대로 조각 번호는 같은데 요약값이 다른 바이트가 오면 '나중에 쓴 놈이 이긴다(last writer wins)'는 식으로 덮어쓰지 않고 즉시 충돌 실패로 객체를 보호한다.
 
-Commit nonce도 intent에 묶는다. K7 C9와 K8 C10은 다르다. Old C9 ACK가 늦게 와도 K8 source cleanup을 완료시키지 않는다.
-Status query가 client id만 받으면 old record를 반환할 수 있으므로 object identity와 commit nonce를 요구한다. Tombstone retention은
-maximum retry/late-event window와 capacity budget으로 계산한다.
+확정 고유 번호(commit nonce) 역시 반드시 전송 의도에 단단히 묶어 둔다. `K7`의 확정 번호 `C9`와 `K8`의 확정 번호 `C10`은 별개다. 뒤늦게 도착한 `C9` 수신 확인(`ACK`)이 새 요청 `K8`의 출발지 원본 메모리 고정을 풀어 버려서는 안 된다. 상태 조회 API 역시 클라이언트 문자열 ID만 달랑 받으면 옛날 `C9` 기록을 잘못 꺼내 줄 위험이 있으므로 반드시 객체 고유 신원과 확정 고유 번호를 함께 요구해야 한다. 취소·종료된 기록을 남겨 두는 삭제 표식(tombstone)의 보관 기간은 최대 재시도·지연 이벤트 도착 시간 창과 메모리 용량 예산을 계산해 정한다.
 
-Timeline을 고정한다. t0 K7/N12 prepare, t10 c0–c2 accepted12 pages, t20 c3 timeout, t22 abort request, t24 K8 retry arrives,
-t25 D13/N13 prepare, t27 A4 submit, t30 old A3 c3 late success, t31 generation mismatch discard, t35 K8 coverage16,
-t36 validation, t37 C10 commit, t38 visibility, t40 first consume다. D12는 A3 drain 뒤 reclaim하고 D13만 K8 consumer에 공개한다.
+이 교차 사고를 안전하게 방어하는 정상 시간표를 시간순으로 고정해 보자.
+- `t0`: `K7 / N12` 준비(`D12` 할당)
+- `t10`: `c0..c2` 12페이지 승인
+- `t20`: `c3` 시간 초과 발생
+- `t22`: `K7` 폐기(`abort`) 요청
+- `t24`: 프롬프트가 바뀐 `K8` 재시도 도착
+- `t25`: 새 버퍼 `D13 / N13` 별도 준비
+- `t27`: 새 시도 `A4` 제출
+- `t30`: 옛 시도 `A3`의 `c3`이 뒤늦게 완료 도착
+- `t31`: 세대 불일치 검사가 이를 잡아내 안전하게 폐기(`generation mismatch discard`)
+- `t35`: `K8`의 고유 덮임 범위 16페이지 달성
+- `t36`: `K8` 전체 검수 통과
+- `t37`: `C10` 최종 확정
+- `t38`: 스케줄러 공개
+- `t40`: `K8` 첫 디코드 소비 시작
 
-Rollback은 new admission을 막고 ambiguous D12를 FENCED로 만든다. A3/A4 handles와 late notifications을 generation별로 drain한다.
-K7 commit이 없으면 D12 partial coverage를 폐기하고 block table mapping이 없는지 확인한다. 이미 wrong K8 commit이 있었다면
-consumer를 abort하고 해당 KV/output을 invalidation하며 known-good recompute로 전환한다. Wrong generation을 continuation하지 않는다.
+이 과정에서 옛 버퍼 `D12`는 `A3`의 잔여 핸들이 완전히 비워진 뒤에야 회수되고, 새 소비자 앞에는 오직 깨끗한 `D13`만 공개된다.
 
-소스 owner cleanup도 확인한다. K7 source pins는 A3 terminal/abort knowledge와 destination reclaim protocol 뒤 놓고, K8 source는
-C10 ACK/lease까지 유지한다. Source가 client id 하나로 ref를 관리하면 K7 cleanup이 K8 pin을 감소시킬 수 있다. Refcount key도
-object/attempt generation을 보존한다.
+만약 버그가 있는 코드에서 사고가 이미 터졌을 때의 긴급 되돌리기(rollback) 절차는 다음과 같다. 즉시 새 진입을 막고 오염이 의심되는 버퍼 `D12`에 접근 차단 울타리(`FENCED`)를 친다. `A3`과 `A4`의 작업 핸들과 뒤늦은 알림을 세대별로 분리해 완전히 비워 낸다. `K7`이 확정된 적이 없다면 `D12`의 부분 데이터를 폐기하고 블록 테이블에 연결된 흔적이 없는지 확인한다. 만약 이미 뒤섞인 가짜 `K8`이 확정되어 디코드가 읽고 있었다면 즉시 해당 소비자를 중단(abort)시키고 오염된 KV와 출력을 무효화(invalidation)한 뒤 검증된 재계산 경로로 전환한다. 오염된 세대 위에서 답변 생성을 계속 이어 가지 않는다.
 
-Destination credit conservation 식을 쓴다. Initial free buffers F=8, D12 prepare 뒤7, D13 뒤6이다. A3 drain/reclaim 뒤7,
-C10 consumer active 동안7, consumer release 뒤8이어야 한다. Rollback 후 free8이 아니면 prepared leak, double free 또는 active
-consumer ref 누락이다. Queue length만0이어도 credit가 돌아오지 않을 수 있다.
+출발지(source) 쪽의 원본 메모리 정리도 대칭으로 점검한다. `K7`의 출발지 고정 메모리는 `A3` 종료·폐기 확인과 목적지 회수 프로토콜이 끝난 뒤에 놓아주고, `K8`의 출발지 메모리는 `C10`의 `ACK` 또는 대여 기한까지 안전하게 유지한다. 만약 출발지 코드가 클라이언트 문자열 ID `abc` 하나만으로 참조 수를 관리하고 있었다면 `K7`을 뒷정리하면서 한창 전송 중인 `K8`의 고정 카운트를 깎아 버리는 사고가 나므로, 참조 수 열쇠에도 반드시 객체·시도 세대 번호를 포함시킨다.
 
-Late event counter는 정상적으로 0만 기대하지 않는다. Fault fixture에서는 late A3 c3가 1이고 `discard_generation_mismatch=1`이
-정상이다. 중요한 것은 accepted old events0, current coverage/digest correct와 resource convergence다. 경보는 late-event rate와
-oldest age, accepted-conflict0을 분리한다.
+목적지 여유 할당량(credit) 보존 산수도 손으로 맞춰 본다. 처음에 비어 있는 전체 버퍼 수가 `F = 8`개였다고 하자. `D12`를 준비하면 남은 빈 버퍼는 `7`개, 이어서 `D13`까지 준비하면 `6`개가 된다. 그 뒤 폐기된 `A3`이 비워지고 `D12`가 회수되면 다시 `7`개로 회복되고, `C10` 디코드 소비자가 `D13`을 읽고 있는 동안에는 `7`개를 유지하다가, 소비가 끝나 `D13`까지 반납되면 마침내 처음과 똑같은 `8`개로 돌아와야 한다. 모든 복구가 끝났는데도 빈 버퍼 수가 `8`개가 아니라면 준비 상태 누수(leak), 중복 반납(double free), 또는 활성 소비자 참조 누락 중 하나가 숨어 있다는 뜻이다. 대기열 길이가 0이라고 해서 할당량까지 무사히 돌아왔다고 믿어서는 안 된다.
 
-Abort state는 REQUESTED, DRAINING, RECLAIMABLE, RECLAIMED로 나눈다. API timeout이 REQUESTED를 만들고 connector handles terminal이
-DRAINING을 끝내며, visibility/consumer refs0가 RECLAIMABLE을 허용하고 allocator credit 반환이 RECLAIMED다. Request dictionary
-delete는 어느 terminal도 자동 증명하지 않는다.
+뒤늦은 이벤트 계수기(late event counter)는 무조건 0이 찍혀야만 정상인 지표가 아니다. 일부러 지연을 주입한 시험 모형에서는 뒤늦게 도착한 `A3`의 `c3`이 1건 잡히고 `discard_generation_mismatch = 1`(세대 불일치로 안전 폐기 1건)이 찍히는 것이야말로 방어막이 제대로 작동했다는 반가운 증거다. 정말로 0이어야 하는 숫자는 '잘못 수락된 옛 세대 이벤트 수(`accepted old events = 0`)'이며, 이와 함께 현재 객체의 덮임·요약값 정합성과 자원 회수 수렴 여부를 확인한다. 따라서 운영 경보도 단순 지연 이벤트 발생 빈도와 '잘못 수락된 충돌 건수(0 초과 시 즉시 경보)'를 분리해 건다.
 
-**왜 prepare와 commit을 나누는가.** KV bytes가 도착했다는 사실만으로 decode가 읽어도 된다고 하면 부분 object, stale generation과 잘못된 position metadata가 보일 수 있다. prepare는 identity·size·destination을 예약하고 transfer completion은 byte 도착을, commit은 모든 child와 metadata가 같은 generation으로 검증됐음을 뜻한다. 왜 retry가 새 object ID를 가져야 하는지도 old completion이 새 attempt를 publish하지 못하게 하기 위해서다.
+폐기(abort) 과정 역시 단번에 끝나지 않고 `폐기 요청됨(REQUESTED) → 잔여 작업 비움 중(DRAINING) → 회수 가능(RECLAIMABLE) → 회수 완료(RECLAIMED)`의 네 단계로 나뉜다. 상위 API 시간 초과가 `REQUESTED`를 만들고, 커넥터의 모든 핸들 종료가 `DRAINING`을 끝내며, 가시성 및 소비자 참조 수가 0이 되어야 `RECLAIMABLE`로 넘어가고, 마지막으로 할당기에 여유 할당량이 돌아가야 `RECLAIMED`로 닫힌다. 파이썬 딕셔너리에서 요청 항목 하나를 `del`로 지웠다는 사실은 이 네 단계 가운데 어느 하나의 종결도 보장해 주지 않는다.
+
+**왜 준비(`prepare`)와 최종 확정(`commit`)을 굳이 두 단계로 나누는가?** 지금까지의 추적이 그 답을 명쾌하게 보여 준다. 메모리에 KV 바이트가 도착했다는 사실만으로 디코드가 읽어도 좋다고 문을 열어 주면, 반쯤 덜 찬 조각, 남의 옛날 세대 조각, 어긋난 위치 메타데이터가 그대로 노출된다. `prepare`는 신원과 크기와 목적지 그릇을 예약하는 단계이고, `transfer completion`은 바이트가 하역장에 내렸다는 소식이며, `commit`은 모든 하위 조각과 보조 메타데이터가 정확히 같은 한 세대로 검수 통과됐음을 보증하는 최종 도장이다. 재시도가 반드시 새 시도·객체 신원을 가져야 하는 이유 역시 뒤늦게 도착한 옛 조각이 새 시도의 확정 도장을 대신 찍지 못하게 막기 위해서다.
 
 ## 61.14 connector conformance와 rollback을 운영 계약으로 만든다
 
 ### 61.14.1 실행 가능한 transition rows
 
-Connector-independent conformance 표에는 여섯 transition이 있다. `identify`는 immutable object/incarnation, `prepare`는 destination
-generation과 capacity, `transfer-terminal`은 unique ranges와 attempts, `commit-visible`은 validated mapping과 consumer fence,
-`retry`는 same-intent dedupe/conflict, `abort-reclaim`은 late-event fencing과 credit conservation이다. 각 connector의 actual fields와
-functions를 이 열에 매핑한다.
+특정 커넥터 제품에 종속되지 않는 공통 적합성(conformance) 점검표는 여섯 개의 핵심 상태 전이 가로줄로 이루어진다.
+1. **신원 고정(`identify`)**: 변조 불가능한 객체 신원과 실행 세대 번호 부여
+2. **사전 준비(`prepare`)**: 목적지 등록 세대 번호와 용량 대여권 확보
+3. **전송 종료(`transfer-terminal`)**: 고유 구간 덮임 확인과 시도별 핸들 종료
+4. **확정 및 공개(`commit-visible`)**: 검수를 마친 블록 테이블 연결과 소비자 메모리 울타리 설치
+5. **재시도(`retry`)**: 동일 의도 효과 접기(dedupe)와 다른 내용 충돌 격리
+6. **폐기 및 회수(`abort-reclaim`)**: 뒤늦은 이벤트 차단 울타리(fencing)와 여유 할당량 보존
 
-vLLM에서 scheduler metadata와 worker finished를 찾았다고 identify→commit 전체가 증명되지는 않는다. Scheduler가 selected blocks와
-remote intent를 freeze하는 producer, worker가 handle/notification을 소비하는 boundary, upper caller가 remote KV ready와 request
-runnable을 여는 consumer를 함께 읽는다. Push/pull worker가 다르면 각 방향의 terminal/notification semantics를 따로 기록한다.
+새로운 커넥터를 검토할 때는 그 코드의 실제 변수와 함수들을 이 여섯 줄에 하나씩 대응시켜 빈칸이 없는지 확인한다.
 
-SGLang에서는 room/bootstrap, local/remote descriptors, bounded queue, outstanding handles, status와 cleanup을 같은 object row로
-잇는다. Sticky failure를 late success가 덮는지, room 재사용 범위가 process epoch를 넘는지, Success status가 destination consume
-visibility까지 포함하는지 caller chain으로 확인한다. 보이지 않는 security/durability 보장은 deployment gap으로 남긴다.
+앞서 보았듯 vLLM에서 스케줄러 메타데이터 생성 함수와 일꾼의 `get_finished` 함수를 찾았다고 해서 `identify → commit` 전 구간이 자동으로 증명되지는 않는다. 스케줄러가 블록과 원격 전송 의도를 얼리는 생산자, 일꾼이 핸들과 알림을 소화하는 경계, 그리고 상위 엔진 호출자가 원격 KV 대기를 풀고 요청을 실행 가능 상태로 여는 소비자까지 세 조각을 한 줄로 꿰어야 한다. 밀어내기(push)와 끌어오기(pull) 일꾼이 따로 있다면 각 방향의 종료·알림 의미를 별도 줄로 적는다.
+
+SGLang에서도 `room`/초기 연결, 로컬·원격 출입증, 크기 제한 대기열, 미완료 핸들 수, 방 상태와 뒷정리 함수를 하나의 객체 생애 줄로 이어 붙인다. 고정된 실패 상태(sticky failure)를 뒤늦은 성공 알림이 덮어쓰지 못하는지, 방 번호 재사용 범위가 프로세스 재시작 세대를 넘어가는지, `Success` 상태가 디코드 소비 가시성까지 포함하는지를 상위 호출 사슬에서 직접 확인하고, 소스 코드에 보이지 않는 보안·영속성 보장은 배포 환경 과제로 분리해 적는다.
 
 ### 61.14.2 Negative fixtures
 
-Conformance fixture는 정상, ACK/event loss, partial chunk, same-object retry, different-object same-client-id, abort-late-completion,
-destination exhaustion과 consumer stall을 포함한다. 각 cell은 expected physical bytes, unique coverage, commit count, first consume,
-late-event disposition과 final credits를 미리 쓴다. Runtime 결과가 exception 없음만 말하게 하지 않는다.
+적합성 시험 모형은 모든 것이 잘 풀리는 정상 경로 하나만 돌려서는 안 되며, ① 정상 완료, ② `ACK` 및 가시성 알림 유실, ③ 조각 일부 실패, ④ 동일 객체 재시도, ⑤ 동일 클라이언트 문자열 ID를 쓴 다른 객체 충돌, ⑥ 폐기 직후 뒤늦은 완료 신호 도착, ⑦ 목적지 용량 고갈, ⑧ 디코드 소비자 정체의 여덟 가지 역경 시나리오(negative fixtures)를 모두 포함해야 한다. 각 시험 칸에는 실행 전에 미리 기대되는 물리 전송 바이트, 고유 덮임 범위, 확정 횟수, 첫 소비 횟수, 뒤늦은 이벤트 처리 결과, 그리고 최종 반환된 여유 할당량 숫자를 적어 둔다. 시험 통과 기준이 고작 "파이썬 예외(exception)가 안 터졌다"는 수준에 머물러서는 안 된다.
 
-정상 K7은 submitted256 KiB, unique256 KiB, commits1, consumes1, duplicate0, final free8이다. Same-object retry가 c2/c3을
-재전송하면 submitted384 KiB, unique256 KiB, commits1, consumes1, duplicate accepted effect0이다. Different K8은 새 D13/C10으로
-commits1이며 K7 partial은 commits0/reclaimed다. 이 숫자가 idempotency를 눈에 보이게 한다.
+숫자로 적으면 기준이 한결 투명해진다. `256 KiB`짜리 `K7` 정상 시험은 `제출 256 KiB, 고유 덮임 256 KiB, 확정 1회, 소비 1회, 중복 수락 0건, 최종 빈 버퍼 8개`다. 동일 객체 재시도가 `c2`와 `c3`(`128 KiB`)를 한 번 더 보냈다면 `제출 384 KiB, 고유 덮임 256 KiB, 확정 1회, 소비 1회, 중복 효과 반영 0건`이 나와야 멱등성이 눈으로 증명된다. 내용이 바뀐 `K8` 교차 시험은 새 버퍼 `D13/C10`에서 `확정 1회`가 나오고 옛 `K7` 부분 버퍼는 `확정 0회 / 회수 완료`로 끝나야 한다.
 
-전송 성공·decode stall fixture의 expected는 transport terminal4, unique16 pages, commit1, visibility event initially lost,
-consume 0이다. Status query/replay 뒤 bytes 추가 0, visibility 1, consume 1이 된다. Full retransmit로 해결해도 output은 나올 수 있지만
-duplicate bytes256 KiB와 root event gap을 숨기므로 승인하지 않는다.
+'전송 완료 후 디코드 멈춤(가시성 이벤트 유실)' 시험 모형의 초기 기대 상태는 `전송 종료 4조각, 고유 덮임 16페이지, 확정 1회, 가시성 이벤트 유실, 소비 0회`다. 이어서 상태 조회 및 가시성 재발행(replay) 복구를 실행한 뒤에는 `추가 전송 바이트 0, 가시성 1회, 소비 1회`로 닫혀야 한다. 만약 데이터를 처음부터 전부 다시 보내는 전체 재전송으로 얼버무려도 화면에 답변은 나오겠지만, 불필요한 중복 전송 `256 KiB`가 발생하고 알림 유실이라는 진짜 근본 결함을 숨기게 되므로 합격으로 승인하지 않는다.
 
-Monitoring은 stage deltas를 가진다. `prepared_minus_terminal`, `terminal_minus_validated`, `validated_minus_committed`,
-`committed_minus_visible`, `visible_minus_consumed`, `terminal_minus_reclaimed` count/bytes와 oldest age를 본다. 전송 throughput 하나는
-어느 frontier가 막혔는지 말하지 못한다. Object identity는 trace에, bounded stage/reason은 metric label에 둔다.
+운영 모니터링 지표는 인접한 두 단계 사이의 차이(stage deltas)를 실시간으로 추적한다. `준비됨 - 전송 종료`, `전송 종료 - 검수 통과`, `검수 통과 - 확정됨`, `확정됨 - 공개됨`, `공개됨 - 소비됨`, `종료됨 - 회수됨`의 건수와 바이트 크기, 그리고 각 틈새에 가장 오래 끼어 있는 작업의 경과 시간을 본다. 초당 전송 대역폭 그래프 하나만 쳐다봐서는 여섯 관문 가운데 어디가 막혔는지 절대 알 수 없다. 개별 객체 신원은 추적 로그에 남기고, 제한된 단계 이름과 사유는 지표 라벨에 둔다.
 
-Alert triage는 가장 뒤 consumer에서 역방향으로 간다. First consume0이면 visible generation, commit record, validation/coverage,
-attempt terminal, prepare/metadata 순서로 본다. 각 단계가 증명되면 더 아래 transport를 다시 실행하지 않는다. Visibility만
-없다면 commit replay가 bounded recovery다. Coverage가 비면 selective retry 또는 abort policy로 간다.
+경보가 울렸을 때 원인을 좁혀 가는 분류(triage) 순서는 맨 뒷단인 소비자에게서 거꾸로 거슬러 올라간다. 첫 소비가 0건이면 ① 공개된 세대 번호 → ② 확정 기록 → ③ 검수 및 덮임 범위 → ④ 시도 핸들 종료 → ⑤ 사전 준비 및 메타데이터 순으로 짚어 본다. 어느 한 단계가 온전히 완료됐음이 증명되면 그보다 아래쪽인 하위 전송 계층을 공연히 다시 돌리지 않는다. 가시성 알림만 빠졌다면 확정 알림 재발행이 가장 작고 안전한 복구이며, 덮임 범위가 비었다면 선택적 조각 재시도나 폐기 정책으로 간다.
 
-Retry budget은 bytes와 deadline을 함께 센다.256 KiB fixture에서 full retry 하나는 additional256 KiB다. Production 1 GiB에서
-같은 정책은 큰 network/capacity cost다. Same-object status query, retained coverage resume, selective chunk retry, full new-generation
-retry 순으로 안전 predicate를 만족하는 가장 작은 work를 선택한다. Cost 때문에 different object를 old buffer에 합치지는 않는다.
+재시도 예산(retry budget)은 바이트 양과 마감 시한을 함께 따진다. 작은 `256 KiB` 연습 모형에서는 전체 재전송 한 번이 고작 `256 KiB` 추가에 그치지만, 실제 운영의 `1 GiB` 요청에서 똑같은 정책을 쓰면 엄청난 네트워크·메모리 압박으로 돌아온다. 따라서 안전 조건이 허락하는 한 ① 동일 객체 확정 상태 조회 → ② 보존된 부분 구간 이어받기 → ③ 빠진 조각만 선택 재시도 → ④ 새 세대 전체 재전송 순서로 가장 작업량이 작은 복구 수단을 고른다. 물론 바이트 비용을 아끼겠다고 내용이 다른 새 객체를 옛 버퍼에 억지로 합치는 일은 절대 금물이다.
 
-Tombstone/idempotency retention도 수치화한다. Peak commits2,000/s, late window60s면120,000 records working-set 후보다. Record당
-256 bytes라면 약29.3 MiB지만 index/allocator overhead는 별도다. Retention을5초로 줄이면 capacity는 줄어도 30초 late ACK를
-new request에 오인할 수 있다. Actual window와 conflict risk를 측정해 정한다.
+삭제 표식(tombstone)과 멱등성 기록의 보관 용량도 미리 산수로 따져 둔다. 최대 부하에서 초당 `2,000건`의 확정이 일어나고 뒤늦은 이벤트 차단 창을 `60초`로 잡으면 동시에 약 `120,000개`의 기록이 메모리에 머문다. 기록 하나당 `256 bytes`라면 순수 데이터 크기는 약 `29.3 MiB` 수준이지만 색인(index)과 메모리 할당기 부가 비용이 더 붙는다. 메모리를 아끼겠다고 보관 시간을 `5초`로 확 줄여 버리면 30초 뒤에 늦게 도착한 옛 `ACK`나 재시도를 새 요청으로 착각할 위험이 커진다. 실제 현장의 지연 분포와 충돌 위험을 측정해 균형점을 정한다.
 
-Abort storm에서 destination buffers가 bottleneck이 될 수 있다. Arrival500/s, abort10%, mean drain2s면 평균100 buffers가
-draining이다. Pool128이면 정상 active headroom이28밖에 남는다. Timeout을 줄여 abort를 늘리면 surface latency는 짧아져도
-resource pressure가 커질 수 있다. Drain latency와 admission capacity를 함께 본다.
+대량 취소 폭풍(abort storm)이 불 때는 목적지 버퍼의 비움 속도가 전체 시스템의 숨통을 쥐게 된다. 초당 `500건`의 요청이 들어오는데 그중 `10%`(초당 50건)가 시간 초과로 취소되고 취소된 버퍼 하나를 안전하게 비우는 평균 시간이 `2초`라면, 항상 평균 `100개`의 버퍼가 비움 대기(`DRAINING`) 상태로 묶여 있게 된다. 전체 버퍼 풀이 `128개`뿐인 서버라면 정상 요청을 받을 수 있는 여유 공간이 순식간에 `28개`로 쪼그라드는 셈이다. 응답을 빨리 끊어 주겠다며 시간 초과 기준을 성급히 줄여 취소율을 높이면 겉보기 실패 응답은 빨라질지 몰라도 뒤에서는 미정리 버퍼가 폭증해 서버 전체가 마비될 수 있다. 비움 지연 시간과 진입 허용 용량은 반드시 한 쌍으로 묶어 조율해야 한다.
 
 ### 61.14.3 Rollback 승인 조건
 
-Rollback은 protocol generation을 단위로 한다. New feature/session generation G8 admission을 막고 G8 requests와 attempts를
-drain한다. Prepared/committed records, visibility events, block mappings, source pins와 destination credits를 G8 tuple로 inventory한다.
-Known-good G7로 routing을 돌려도 G8 metadata/event를 G7 consumer가 읽지 못하게 namespace를 fence한다.
+배포 되돌리기(rollback)는 단순한 코드 교체가 아니라 **프로토콜 세대(protocol generation)** 단위로 깔끔하게 자르는 작업이다. 문제가 된 새 기능·세션 세대 `G8`의 신규 진입을 먼저 막고, 이미 들어온 `G8` 요청과 전송 시도가 모두 빠져나갈 때까지 비운다. 준비·확정 기록, 가시성 알림 이벤트, 블록 매핑, 출발지 고정 메모리, 목적지 여유 할당량을 `G8` 식별 묶음 기준으로 빠짐없이 재고 조사(inventory)한다. 검증된 이전 세대 `G7`로 트래픽 경로를 되돌린 뒤에도 `G8`이 남긴 메타데이터나 알림 이벤트를 구형 `G7` 소비자가 잘못 읽어 들이지 않도록 이름공간에 차단 울타리(namespace fence)를 친다.
 
-Partial rollout에서 G7 sender/G8 receiver와 반대 조합을 compatibility matrix로 검증한다. Required fields를 old peer가 모르면
-fail-closed 또는 explicit recompute fallback을 선택한다. Unknown metadata를 버리고 Success를 반환하지 않는다. Rollback 뒤 old/new
-sessions, descriptor caches와 idempotency records가 의도한 retention만 남는지 확인한다.
+부분 순차 배포 중에는 `G7 송신자 → G8 수신자`와 `G8 송신자 → G7 수신자` 양방향 조합을 호환성 표로 미리 검증한다. 구형 상대가 모르는 필수 항목이 있을 때는 안전 차단(fail-closed)하거나 명시적인 단일 서버 재계산 우회를 택해야지, 모르는 메타데이터를 슬그머니 버리고 `Success`를 돌려주어서는 안 된다. 되돌리기가 끝난 뒤에는 구형·신형 세션과 출입증 캐시, 멱등성 기록에 의도한 보관분만 정확히 남아 있는지 확인한다.
 
-Terminal은 active attempts0, prepared-without-owner0, ambiguous commits0, committed-not-visible oldest0, visible-not-consumed가 policy
-범위, late accepted generation0, source uncertain bytes0, destination partial bytes0, credits baseline이다. Reclaimed tombstones는
-active resource가 아니라 bounded audit state로 별 집계한다. 모두0으로 지워 evidence까지 잃지 않는다.
+되돌리기 완료 승인(terminal) 조건은 명확한 숫자로 닫힌다. 활성 전송 시도 `0`, 주인 없는 준비 버퍼 `0`, 모호한 확정 기록 `0`, 확정 후 미공개 적체 시간 `0`, 공개 후 미소비 건수는 정책 허용 범위 이내, 잘못 수락된 뒤늦은 옛 세대 이벤트 `0`, 출발지 결과 미상 바이트 `0`, 목적지 부분 채움 바이트 `0`, 그리고 여유 할당량 총합이 초기 기준값(baseline)으로 완벽히 복귀한 상태다. 이때 이미 회수가 끝난 버퍼의 감사용 삭제 표식(reclaimed tombstones)은 활성 자원 누수가 아니라 기한이 정해진 감사 기록이므로 별도 항목으로 집계하며, 숫자를 모두 0으로 만들겠다고 감사 증거까지 강제로 지워 버리지는 않는다.
 
-Correctness canary는 markers와 generations을 사용한다. K7 pages70–85, K8 pages80–95, D12/D13, C9/C10을 trace한다. Same client
-id fixture와 same object retry fixture를 나란히 둬 dedupe가 intent를 구분하는지 확인한다. Final token만 비교하면 wrong KV가
-우연히 같은 출력으로 mask될 수 있어 page digest/coverage와 first-consume generation을 직접 본다.
+정합성 카나리아 시험은 앞서 본 페이지 표식과 세대 번호를 그대로 활용한다. `K7` 페이지 표식 `70–85`, `K8` 페이지 표식 `80–95`, 버퍼 `D12/D13`, 확정 번호 `C9/C10`을 추적 기록에 심어 둔다. '클라이언트 문자열 ID만 같은 다른 객체' 시험과 '동일 객체 순수 재시도' 시험을 나란히 돌려 중복 제거기가 전송 의도를 정확히 가려내는지 확인한다. 최종 출력된 단어 몇 개만 비교하면 잘못된 KV를 읽고도 우연히 비슷한 첫 단어가 나와 버그가 가려질 수 있으므로, 반드시 페이지 요약값·덮임 범위와 첫 소비 세대 번호를 직접 대조한다.
 
-Security terminal도 protocol row에 붙는다. Peer/workload identity와 tenant/model authorization이 metadata prepare 전에 검증되고,
-descriptor/object capability가 exact scope와 expiry를 가지며 replayed old generation이 거절돼야 한다. Failure fallback이 compute
-DoS를 만들지 않도록 tenant retry/recompute budget을 둔다. Schema compatibility를 authorization으로 오해하지 않는다.
+보안 종결 조건 역시 같은 프로토콜 점검표 한 줄로 들어간다. 상대 작업 부하 신원 인증과 고객·모델 이름공간 권한 인가가 메타데이터 사전 준비(`prepare`)보다 앞단에서 검증되고, 출입증 권한이 정확한 허용 범위와 짧은 만료 기한을 가지며, 재전송된 옛 세대 메시지가 어김없이 거절돼야 한다. 실패 시 재계산 우회가 계산 용량 고갈 공격(compute DoS)의 통로가 되지 않도록 고객별 재시도·재계산 예산을 걸어 두며, 메시지 규격 호환성을 권한 인가로 착각하지 않는다.
 
-소스 갱신 review는 enum 이름보다 transition ownership을 diff한다. Scheduler metadata freeze 시점, worker terminal definition,
-status precedence, retry key, cleanup caller와 consumer readiness bridge가 바뀌었는지 본다. Pinned link가 이동하면 새 commit에서
-producer-consumer chain을 다시 anchor하고 16-page conformance fixture를 실행한다.
+새 판본의 소스 코드를 리뷰할 때는 상태 열거형(enum)의 글자 이름이 바뀌었는지보다 **상태 전이의 소유권이 이동했는지**를 비교(diff)한다. 스케줄러가 메타데이터를 얼리는 시점, 일꾼의 종료 판정 기준, 실패·성공 상태 우선순위, 재시도 구분 열쇠, 뒷정리 호출 주체, 소비자 가시성 연결 다리가 바뀌었는지 살핀다. 고정해 둔 커밋 링크의 줄 번호가 이동했다면 새 커밋에서 생산자-소비자 사슬을 다시 못 박고 16페이지 적합성 기준 모형을 다시 실행한다.
 
-61장의 범위는 여기서 끝난다. 58장의 registration/rkey/queue transport lifetime을 반복하지 않고, 62–64장의 cache product
-lookup·promotion·store policy를 설명하지 않는다. 이 장은 어떤 transport와 cache를 선택해도 object identity가 application
-consumer visibility와 reclaim까지 한 generation으로 닫히는지 묻는 protocol contract다.
+61장이 책임지는 범위는 정확히 여기까지다. 58장에서 다룬 메모리 등록·`rkey`·전송 대기열의 하드웨어 수명주기를 다시 반복하지 않고, 62장부터 64장까지 이어질 개별 캐시 제품의 조회·승격·저장 정책을 미리 끌어와 설명하지도 않는다. 이 장은 밑바탕에 어떤 전송 엔진과 어떤 캐시 제품을 끼워 넣더라도 **'기억 객체의 신원이 최종 소비자 가시성과 자원 회수까지 흔들림 없이 한 세대로 닫히는가'**를 묻는 프로토콜 계약서다.
 
-최종 incident 보고서는 이렇게 쓴다. “A3의 physical transfer four chunks와 K7 validation/C9 commit은 완료됐지만 visibility
-publisher가 client-id key를 사용해 R7 generation event를 잃었다. C9 query와 idempotent replay로 추가 data0 bytes에서 decode를
-시작했다. 별 retry incident에서는 old A3 c3가 K8/A4 D13에 도착했으나 object-generation check로 discard됐고 K8 markers80–95만
-C10으로 commit됐다. Rollback 뒤 attempts/partials/uncertain bytes0, credits8이었다.”
+모범적인 최종 장애 보고서는 이렇게 적힌다.
+> "시도 `A3`의 물리 전송 네 조각과 `K7` 검수 및 `C9` 최종 확정은 모두 정상 완료됐으나, 가시성 알림 발행기가 클라이언트 문자열 ID를 조인 열쇠로 쓰는 바람에 `R7` 세대 알림 이벤트를 잃어버렸다. `C9` 확정 상태 조회와 멱등 재발행을 통해 추가 데이터 전송 `0 bytes`로 디코드를 정상 출발시켰다. 별도로 발생한 재시도 사건에서는 옛 시도 `A3`의 뒤늦은 `c3` 조각이 새 요청 `K8/A4`의 버퍼 `D13` 경로로 도착했으나 객체 세대 번호 검증에서 안전하게 폐기됐고, 오직 `K8`의 페이지 표식 `80–95`만 `C10`으로 확정됐다. 되돌리기 및 정리 완료 후 미완료 시도·부분 버퍼·출발지 결과 미상 바이트는 모두 `0`이며 가용 여유 할당량은 기준치인 `8`로 복귀했다."
 
-이 문장은 network success, protocol commit과 consumer progress가 서로 다른 증거임을 보여 준다. 동시에 retry는 request 문자열이나
-address가 아니라 immutable object intent를 기준으로 접혀야 한다는 점을 보여 준다. 마지막 handle과 consumer ref가 닫혀 credit가
-돌아올 때까지 성공과 실패 모두 terminal이 아니다.
+이 짧은 보고서 안에 우리가 배운 모든 핵심이 녹아 있다. 네트워크 전송 성공, 프로토콜 최종 확정, 소비자 진행은 서로 다른 별개의 증거라는 점, 재시도는 단순한 요청 문자열이나 메모리 주소가 아니라 불변 객체 의도를 기준으로 접혀야 한다는 점, 그리고 마지막 작업 핸들과 소비자 참조가 닫혀 여유 할당량이 원래 자리로 돌아올 때까지는 성공도 실패도 아직 끝난 것이 아니라는 점이다.
 
-운영자가 이 contract를 실제 dashboard로 옮길 때는 object 한 행의 상태를 덮어쓰지 않는다. PREPARING, PREPARED,
-TRANSFERRING, VALIDATING, COMMITTED, VISIBLE, CONSUMING, RECLAIMING과 TERMINAL transition을 append-only event로 남기고 current
-projection을 만든다. Current state만 저장하면 late A3 event가 언제 K8 row에 들어왔는지 복원하기 어렵다. Event에는 object,
-destination, attempt, commit과 owner generation을 포함한다.
+운영자가 이 계약을 실제 관측 대시보드로 옮길 때는 객체 한 줄의 현재 상태 칸을 제자리에서 덮어쓰지(overwrite) 않는다. `PREPARING`(준비 중), `PREPARED`(준비됨), `TRANSFERRING`(전송 중), `VALIDATING`(검수 중), `COMMITTED`(확정됨), `VISIBLE`(공개됨), `CONSUMING`(소비 중), `RECLAIMING`(회수 중), `TERMINAL`(종결됨)로 이어지는 모든 상태 변화를 추가 전용 이벤트 기록(append-only event log)으로 차곡차곡 남기고, 그 위에서 현재 상태 요약본(current projection)을 뽑아낸다. 현재 상태 한 칸만 덮어쓰며 저장하면 뒤늦게 날아온 옛 `A3` 이벤트가 정확히 몇 시 몇 분에 `K8` 줄에 끼어들려 했는지 사후에 복원할 길이 없다. 모든 이벤트 기록에는 객체, 목적지 버퍼, 시도, 확정 번호, 소유자 세대 번호를 함께 남긴다.
 
-상태 transition은 monotonic이라고 단정하지 않는다. Retry가 새 attempt를 만들거나 visibility publish가 재실행될 수 있지만
-application effect는 monotonic해야 한다. C9 COMMITTED가 다시 PREPARED로 돌아가지 않고, duplicate visibility가 consumer ref를
-두 번 늘리지 않으며, FAILED/ABORTED generation을 late success가 current로 되살리지 않는다. 새 시도는 A4라는 별 child state로
-표현한다.
+개별 이벤트의 도착 순서는 항상 한 방향으로만 매끄럽게 흐른다고 단정하지 않는다. 네트워크 재시도가 새 시도를 열거나 가시성 알림 발행이 두 번 실행될 수는 있지만, **그로 인해 상위 애플리케이션에 반영되는 실질적 효과는 반드시 한 방향으로만 단조롭게(monotonic) 전진해야 한다.** 이미 `COMMITTED`에 도달한 `C9`가 거꾸로 `PREPARED`로 되돌아가지 않고, 중복 가시성 알림이 소비자 참조 수를 두 번 올리지 않으며, 이미 `FAILED`나 `ABORTED`로 종결된 세대를 뒤늦게 도착한 성공 패킷이 현재 활성 상태로 되살려 내지 못해야 한다. 새로운 재시도는 옛 상태를 뒤집는 대신 `A4`라는 별도의 하위 시도 상태로 깨끗하게 기록한다.
 
-Transition guard를 표로 쓴다. PREPARED→TRANSFERRING에는 matching K7/N12와 destination lease, TRANSFERRING→VALIDATING에는
-required attempts terminal과 unique coverage16, VALIDATING→COMMITTED에는 digest/layout/aux-state pass, COMMITTED→VISIBLE에는
-block mapping publish, VISIBLE→CONSUMING에는 scheduler admission과 device readiness, terminal reclaim에는 all refs0가 필요하다.
-Guard 없는 직접 jump는 metric과 trace에서 잡는다.
+각 상태 전이 앞에는 문지기 조건(transition guard)을 표로 걸어 둔다.
+- `PREPARED → TRANSFERRING`: 일치하는 `K7 / N12` 신원과 유효한 목적지 대여권 존재
+- `TRANSFERRING → VALIDATING`: 필수 시도 핸들 종료 및 고유 페이지 덮임 `16/16` 달성
+- `VALIDATING → COMMITTED`: 요약값·배치 구조·필수 보조 상태 검수 모두 통과
+- `COMMITTED → VISIBLE`: 블록 테이블 매핑 정식 공개 완료
+- `VISIBLE → CONSUMING`: 디코드 스케줄러 진입 허가 및 GPU 장치 준비 완료
+- `종결 회수(TERMINAL reclaim)`: 모든 작업 핸들 및 소비자 참조 수 `0` 확인
 
-Commit 저장소가 process memory뿐이면 crash 뒤 ACK-loss status query가 불가능할 수 있다. 이 경우 source uncertain request를
-무조건 same-effect로 복구할 수 없음을 명시한다. Destination restart가 committed mapping/KV를 잃었다면 new generation recompute가
-맞을 수 있다. Durable commit을 요구할지, crash 시 prepared/committed를 폐기할지는 제품/deployment tradeoff지만 protocol은 결과를
-모호하게 성공 처리하지 않는다.
+문지기 조건을 거치지 않고 중간 단계를 건너뛴 수상한 직접 점프가 나타나면 지표와 추적 기록에서 즉시 잡아낸다.
 
-Destination crash 뒤 source가 C9 ACK를 이미 받았지만 consumer가 D12를 잃은 경우도 있다. Source success knowledge가 future
-decode availability를 영구 보장하지 않는다. Failure domain과 lease를 commit record에 붙이고, decode admission 시 object owner가
-살아 있는지 확인한다. Replication/restore가 없다면 request를 retry/recompute한다. ACK semantics를 영구 storage durability로
-확대하지 않는다.
+만약 확정 기록 저장소가 오직 프로세스 내부 메모리에만 들어 있다면, 목적지 프로세스가 죽었다 살아난 뒤에는 출발지의 `ACK` 유실 상태 조회에 답해 줄 수 없게 된다. 이 경우에는 출발지가 결과 미상 상태에 빠진 요청을 무조건 '동일 효과 복구'로 살려 낼 수 없음을 문서에 솔직히 명시해야 한다. 목적지가 재시작되면서 확정됐던 블록 매핑과 KV 메모리 자체가 날아갔다면 새 세대 번호로 처음부터 다시 계산(recompute)하는 것이 올바른 복구다. 확정 기록을 비휘발성 저장소에 영구 보존할지, 아니면 프로세스 재시작 시 준비·확정 중이던 상태를 깔끔히 폐기하고 재계산할지는 제품과 배포 환경이 선택할 설계 타협점(tradeoff)이지만, 어느 쪽을 택하든 프로토콜이 결과를 어물쩍 성공으로 속여 넘기지만 않으면 된다.
 
-Consumer crash는 source/destination cleanup을 막을 수 있다. First consume 뒤 decode worker가 죽고 release ACK가 없으면 D12 ref가
-남는다. Session/consumer lease expiry 또는 coordinator failure detection이 reclaim을 허용하되, old consumer가 다시 접근하지 못하는
-epoch fence가 필요하다. Time-based reclaim만으로 stale process access를 막는다고 추정하지 않는다.
+목적지가 `C9`에 대한 `ACK`를 출발지에 무사히 보낸 직후, 디코드 소비자가 미처 다 읽기도 전에 목적지 프로세스가 비정상 종료되어 버퍼 `D12`를 잃어버리는 경우도 있다. 출발지가 "전송 성공 확인을 받았다"는 사실이 앞으로 영원히 디코드가 가능하다는 영구 저장소 보증을 뜻하지는 않는다. 따라서 확정 기록에는 장애 영향 범위(failure domain)와 대여 기한을 함께 붙여 두고, 디코드 진입 시점에 해당 기억 객체의 소유 프로세스가 여전히 살아 있는지 확인한다. 다중 복제본(replication)이나 복원 경로가 없다면 새 세대로 재시도하거나 재계산한다. 통신 `ACK`의 의미를 영구 디스크 저장 완료(storage durability)로 과장해 해석하지 않는다.
 
-Commit과 source release 사이 bytes pressure를 계산한다. 1 GiB objects가 초당20건 commit되고 source ACK/release가 평균500ms면
-source uncertain/pinned working set은 약10 GiB다. ACK path가5초로 늘면100 GiB다. Network data path가 정상이어도 control-plane
-knowledge 지연만으로 prefill capacity가 고갈될 수 있다. `committed_not_acknowledged_bytes`와 oldest age를 본다.
+반대로 디코드 소비자의 비정상 종료가 출발지와 목적지의 메모리 뒷정리를 가로막을 수도 있다. 첫 소비를 시작한 직후 디코드 일꾼이 죽어 버려 다 읽었다는 해제 확인(release ACK)이 영영 오지 않으면 목적지 버퍼 `D12`의 참조 수가 1로 묶여 남는다. 이때는 세션·소비자 대여 기한 만료나 상위 조율기(coordinator)의 장애 감지를 통해 강제 회수를 허용하되, 죽어가던 옛 소비자 프로세스가 뒤늦게 깨어나 그 메모리에 다시 손대지 못하도록 세대 차단 울타리(epoch fence)를 반드시 함께 걸어야 한다. 단순히 시계 시간만 흘렀다고 해서 옛 프로세스의 메모리 접근 가능성까지 저절로 사라졌다고 가정하지 않는다.
 
-Destination visibility 지연도 같은 식이다. Commit20/s, visible→consume 포함 wait2s면 평균40 GiB가 destination에 committed but
-not reclaimed 상태로 존재할 수 있다. Buffer capacity64 GiB라면 작은 tail 증가가 admission을 막는다. Transfer bandwidth를
-늘려 arrival만 높이면 오히려 queue를 악화시킬 수 있다. Credit는 commit/consume service rate에 맞춰야 한다.
+최종 확정과 출발지 메모리 해제 사이의 시간 틈새가 만드는 바이트 압박도 산수로 계산해 두자. `1 GiB`짜리 기억 객체가 초당 `20건`씩 확정되는데 출발지가 `ACK`를 받고 원본 고정을 푸는 데 평균 `500 ms`(0.5초)가 걸린다면, 출발지 서버에는 항상 약 `10 GiB`(`20 GiB/s × 0.5 s`)의 미해제 고정 메모리가 작업 집합(working set)으로 머물게 된다. 만약 제어 경로가 밀려 `ACK` 확인이 `5초`로 늘어지면 순식간에 `100 GiB`가 묶여 버린다! 데이터 전송 선로(data plane)가 아무리 멀쩡해도 제어 경로(control plane)의 완료 지식 전달이 늦어지는 것만으로 프리필 서버의 메모리가 고갈될 수 있는 것이다. 따라서 `committed_not_acknowledged_bytes`(확정됐으나 출발지가 아직 확인 못 한 바이트)와 가장 오래된 경과 시간을 핵심 지표로 감시한다.
 
-Four-queue model에 protocol frontier를 대응한다. Metadata/prepare queue, physical transfer queue, validation/commit queue,
-committed-waiting-consumer queue다. Arrival/departure와 bytes, oldest age를 각각 센다. Queue count가 낮아도 object size가 크면 bytes
-pressure가 높고, bytes가 작아도 one old object가 deadline을 깨뜨릴 수 있다. Count/bytes/age를 함께 둔다.
+목적지의 가시성·소비 대기 지연도 똑같은 곱셈 법칙(리틀의 법칙)을 따른다. 초당 `20건`(`1 GiB`)이 확정되는데 `공개 → 소비 완료 및 회수`까지 평균 `2초`를 기다린다면 목적지 메모리에는 항상 평균 `40 GiB`가 확정된 채 회수되지 않은 상태로 머문다. 목적지 버퍼 총용량이 `64 GiB`뿐인 서버라면 대기 시간 꼬리(tail latency)가 조금만 길어져도 금세 `64 GiB` 천장에 부딪혀 신규 진입이 막힌다. 이 상태에서 네트워크 대역폭만 더 키워 유입 속도만 높이면 대기열 적체를 오히려 악화시킬 뿐이므로, 예약권 발행 속도는 반드시 하류의 확정·소비 소화 속도에 맞춰 조율해야 한다.
 
-Backpressure owner는 가장 downstream bounded credit을 upstream admission에 반영한다. Decode credits0인데 prefill이 계속 K objects를
-prepare하면 committed queue가 쌓인다. Transfer slots만 보고 admit하지 않는다. Predicted output/decode residence가 길면 같은
-KV bytes라도 credit hold가 길다. Scheduler optimization은 protocol ownership을 보존한 채 offered load를 조절해야 한다.
+앞서 본 네 개의 대기열 모형에 프로토콜 경계선을 정확히 겹쳐 놓으면 ① 메타데이터·사전 준비 대기열, ② 물리 바이트 전송 대기열, ③ 검수·최종 확정 대기열, ④ 확정 후 소비자 대기열이 된다. 각 대기열마다 유입·유출 속도, 묶여 있는 총 바이트, 가장 오래된 경과 시간을 모두 따로 잰다. 대기 중인 요청 개수는 적더라도 객체 하나하나가 거대하면 바이트 압박이 위험 수위에 오르고, 반대로 총 바이트는 작더라도 오래된 요청 하나가 구석에 멈춰 있으면 마감 시한을 깨뜨리기 때문에 개수·바이트·경과 시간 세 축을 항상 함께 본다.
 
-Priority requests도 generation rules를 우회하지 않는다. High-priority R8이 D12를 빼앗으려면 K7/A3가 terminal abort/reclaim을
-완료해야 한다. Priority preemption이 buffer overwrite permission은 아니다. D13을 별 reserve에서 할당하거나 K7 drain 뒤 reuse한다.
-Latency SLO 때문에 late-write fence를 생략하지 않는다.
+역압력(backpressure) 제어기는 가장 하류에 있는 좁은 예약권 한도를 상류 진입 허가에 곧바로 반영해야 한다. 디코드 예약권이 `0`인데 프리필이 계속 새 기억 객체를 찍어 내 준비시키면 확정 후 대기열만 터져 나간다. 전송 슬롯이 비어 있다는 이유 하나만으로 진입을 허락하지 않는다. 또한 답변 길이가 길어 디코드 체류 시간이 길 것으로 예측되는 요청은 똑같은 `1 GiB` KV라도 예약권을 훨씬 오래 붙잡고 있으므로 이를 감안해 부하를 조절한다. 스케줄러의 어떤 영리한 최적화도 프로토콜의 상태 소유권을 훼손하지 않는 선에서 유입 부하를 조율해야 한다.
 
-Chunk size 변경 retry를 검증한다. A3 four64 KiB chunks에서 A4 two128 KiB chunks로 바꾸면 page coverage는 같을 수 있지만
-attempt geometry가 다르다. D12 prepare N12가 range-level writes를 허용하는지, old c3 late event와 new chunk1 overlap을 어떻게
-처리하는지 본다. 가장 단순한 contract는 new geometry를 새 prepare generation N13/D13에 묶는 것이다.
+긴급 우선순위 요청(high-priority request)이라 해서 세대 번호 안전 규칙을 가로질러 새치기할 수는 없다. 급한 요청 `R8`이 버퍼 `D12`를 차지하려면 그 자리에 있던 앞선 `K7/A3`이 종결 폐기와 비움 회수를 완전히 마친 뒤여야 한다. 우선순위 선점(preemption)이 곧 '남이 쓰고 있는 버퍼 위에 그냥 덮어써도 좋다는 허가증'은 아니다. 급한 요청을 위한 별도 비상 예비 풀에서 `D13`을 내주거나 `K7` 비움이 끝난 뒤 재사용해야지, 응답 목표 시간에 쫓긴다는 핑계로 뒤늦은 쓰기 차단 울타리(late-write fence)를 생략해서는 안 된다.
 
-Compression이나 serialization이 있으면 logical page coverage와 physical byte coverage를 분리한다. K7 logical256 KiB가 physical
-128 KiB여도 commit validation은 decompressed logical object identity를 확인해야 한다. Physical checksum pass만으로 KV layout을
-증명하지 않는다. Retry가 compression version을 바꾸면 feature negotiation과 object digest convention을 새 generation으로 처리한다.
+재시도할 때 조각 크기를 바꾸는(chunk size 변경) 경우도 꼼꼼히 검증한다. 앞선 시도 `A3`은 `64 KiB` 조각 네 개로 보냈는데 재시도 `A4`가 `128 KiB` 조각 두 개로 묶어 보낸다면, 전체 16페이지 덮임 범위는 같을지 몰라도 시도의 기하학적 분할 구조(geometry)가 달라진다. 기존 `D12`의 준비 계약 `N12`가 임의 구간 쓰기를 허용하는지, 뒤늦게 날아온 옛 `A3`의 세 번째 조각과 새 `A4`의 두 번째 큰 조각이 겹칠 때 어떻게 막아 내는지 따져야 한다. 가장 단순하고 안전한 계약은 분할 구조를 바꿀 때 기존 버퍼를 재사용하지 않고 새 준비 세대 `N13 / D13`에 깔끔하게 새로 묶는 것이다.
 
-Auxiliary state가 있는 object는 atomic bundle을 만든다. KV16 pages와 scale/position metadata2 pages가 모두 required라면 coverage
-16/16만으로 commit하지 않는다. Required components bitset을 두고 KV/aux canonical digest를 같은 C9에 검증한다. Old receiver가
-aux를 무시할 때 bytes success인데 wrong decode가 되는 사건을 fail-closed fixture로 잡는다.
+데이터 압축이나 직렬화 변환이 끼어들면 '논리적 페이지 덮임'과 '물리적 바이트 덮임'을 분리해 검산해야 한다. `K7`의 논리 크기 `256 KiB`가 압축되어 물리적으로 `128 KiB`만 날아왔더라도, 최종 확정 전 검수는 압축을 푼 뒤(또는 복원 가능한) 논리적 객체 신원과 텐서 배치를 확인해야 한다. 압축된 물리 바이트의 체크섬이 맞다는 사실만으로 복원된 KV 메모리 배치가 올바르다고 보장할 수 없다. 만약 재시도 과정에서 압축 알고리즘 버전을 바꾼다면 기능 협상과 요약값 계산 규칙도 새 세대로 다루어야 한다.
 
-Multi-rank KV는 component owner가 늘어난다. TP ranks0/1이 각각 K7.0/K7.1 eight pages를 보내고 decode가 둘 다 필요하면 parent
-K7 commit은 child commits 둘의 same model/layout generation을 요구한다. Rank0 success만 scheduler-visible로 만들지 않는다.
-Rank1 retry가 K8.1을 publish하면 parent object identity conflict다. Per-rank success율이 아니라 required rank set을 검증한다.
+보조 상태(auxiliary state)가 딸려 있는 기억 객체는 쪼갤 수 없는 원자적 묶음(atomic bundle)으로 다룬다. 본문 KV 16페이지와 양자화 배율·위치 메타데이터 2페이지가 모두 필수인 모델이라면 본문 16페이지가 다 찼다는 이유만으로 확정을 열어서는 안 된다. 필수 구성 요소 비트셋(required components bitset)을 두어 KV 본문과 보조 상태의 표준 요약값을 똑같은 `C9` 확정 단계에서 함께 검증한다. 구형 수신자가 보조 상태 2페이지를 몰래 무시해 바이트 전송은 성공인데 디코드 답이 틀리는 사고를 안전 차단 시험 모형으로 미리 잡아낸다.
 
-PP 또는 layer-partitioned cache도 같다. Layer ranges가 disjoint라도 request consumer가 필요한 complete layer set을 manifest에
-둔다. Total pages16이 맞아도 layer0을 두 번 받고 layer1이 빠질 수 있다. Coverage coordinate는 byte/page뿐 아니라 semantic
-layer/head/layout을 포함한다. Geometry digest는 ordered component identities를 보존한다.
+다중 GPU에 쪼개진 텐서 병렬화(multi-rank KV) 환경에서는 구성 요소 소유자가 여러 명으로 늘어난다. 예컨대 TP 순번(rank) `0`과 `1`이 각각 `K7.0`과 `K7.1` 이름으로 8페이지씩 나누어 보내고 디코드 계산이 두 조각을 모두 필요로 한다면, 상위 부모 객체 `K7`의 최종 확정은 두 자식 확정 모두가 똑같은 모델·배치 세대 번호로 완료될 것을 요구한다. 순번 `0`의 전송만 먼저 끝났다고 해서 스케줄러에 실행 가능 상태로 공개하지 않는다. 만약 순번 `1`이 재시도 과정에서 다른 세대인 `K8.1`을 올려 보냈다면 부모 객체 신원 충돌로 막아 세워야 한다. 개별 순번의 평균 성공률이 아니라 필수 순번 집합 전체의 일치를 검증한다.
 
-Notification reorder fixture를 둔다. C9 commit notification이 c3 terminal notification보다 source에 먼저 도착할 수 있다.
-Source는 destination C9 query가 authoritative하고 object identity/coverage를 증명하면 commit knowledge를 받아들일 수 있지만,
-자기 local A3 handle refs는 별도로 drain한다. Commit ACK가 왔다고 in-flight source buffer를 즉시 free하지 않는다.
+파이프라인 병렬화(PP)나 층별 분할 캐시도 원리는 똑같다. 각 장비가 맡은 층 구간이 서로 겹치지 않더라도 디코드 소비자가 필요로 하는 완전한 전체 층 집합을 명세서(manifest)에 못 박아 둔다. 총 도착 페이지 수가 16개로 딱 맞더라도 0번 층이 중복으로 두 번 오고 정작 1번 층이 통째로 빠졌을 수 있기 때문이다. 따라서 덮임 범위의 좌표계는 단순 바이트나 페이지 개수뿐만 아니라 의미상의 층·헤드·배치 좌표를 함께 품어야 하며, 구조 요약값은 정렬된 구성 요소 신원 전체를 보존해야 한다.
 
-반대로 abort notification 뒤 commit이 늦게 오면 generation terminal precedence를 확인한다. Destination이 abort 전에 이미 C9를
-atomic commit했고 abort가 consumer cancellation을 뜻한다면 C9 record는 존재할 수 있다. Source cleanup은 status를 query하고
-consumer policy에 따라 revoke/reclaim한다. 단순 last message wins로 SUCCESS/FAILED를 뒤집지 않는다.
+알림 도착 순서 뒤집힘(notification reorder) 시험 모형도 준비한다. 네트워크 경로에 따라 목적지의 `C9` 최종 확정 알림이 마지막 조각 `c3`의 로컬 핸들 종료 알림보다 출발지에 오히려 먼저 도착할 수도 있다. 이때 출발지는 목적지 `C9` 상태 조회가 권위 있는 진실이고 객체 신원과 덮임 범위를 완벽히 증명한다면 '목적지 확정 지식' 자체는 받아들일 수 있지만, 자기 로컬 네트워크 카드에 걸려 있는 `A3` 핸들의 참조 정리는 별도로 끝까지 비워 내야(drain) 한다. 확정 `ACK`가 먼저 왔다고 해서 아직 로컬 카드가 읽고 있을지도 모를 출발지 버퍼를 그 즉시 해제(free)해 버리면 안 된다.
 
-Status API는 query key와 response evidence를 명시한다. `(peer session,R7,K7,C9)`를 받아 UNKNOWN, PREPARED with coverage,
-COMMITTED with mapping generation, ABORTED/RECLAIMED와 terminal epoch를 반환한다. UNKNOWN을 failure와 같게 보지 않는다. Query
-timeout은 더 큰 uncertainty이며 new-generation retry 전 old handles/leases fencing이 필요하다.
+거꾸로 폐기(`abort`) 알림을 보낸 뒤에 확정(`commit`) 알림이 뒤늦게 도착하면 세대 종결 우선순위 규칙에 따라 판정한다. 목적지가 폐기 요청을 받기 직전에 이미 `C9`를 원자적으로 확정 완료했고 뒤따른 폐기가 단지 디코드 소비자 취소만을 뜻한다면 목적지 장부에 `C9` 기록 자체는 존재할 수 있다. 이때 출발지 뒷정리는 목적지 상태를 정확히 조회한 뒤 소비자 취소 정책에 맞춰 권한 회수와 메모리 정리를 수행해야지, 단순히 '가장 마지막에 도착한 메시지가 이긴다(last message wins)'는 식으로 성공과 실패를 엎치락뒤치락 뒤집어서는 안 된다.
 
-Idempotency conflict response는 관찰 가능해야 한다. Same key/different payload가 오면 generic internal error가 아니라 bounded
-`intent_conflict`를 기록하고 양 object를 자동 merge하지 않는다. Security 관점에서는 tenant/session authorization을 먼저 검사해
-공격자가 다른 tenant key 존재 여부를 oracle로 배우지 않게 한다. Detailed digest는 privileged trace에만 둔다.
+상태 조회 API는 질문 열쇠와 응답 증거 규격을 명확히 못 박는다. `(상대 세션, R7, K7, C9)`를 입력받아 `UNKNOWN`(기록 없음), `PREPARED`(현재 덮임 범위 포함), `COMMITTED`(매핑 세대 번호 포함), `ABORTED/RECLAIMED`(종결 시점 세대 포함) 중 하나를 명확히 돌려준다. 여기서 `UNKNOWN`을 곧바로 '전송 실패 확정'과 같은 뜻으로 읽지 않는다. 상태 조회 자체가 시간 초과된 경우는 불확실성이 훨씬 더 큰 상태이므로, 새 세대로 재시도하기 전에 반드시 옛 핸들과 대여권에 차단 울타리를 먼저 쳐야 한다.
 
-Reclaim garbage collector는 active request path와 별 owner일 수 있다. Scan cursor, generation predicate, refs/lease check,
-reclaim attempt와 failure/backoff를 metric으로 둔다. GC가 멈춰도 serving success율은 잠시 정상이라 zombie bytes가 조용히 쌓인다.
-Oldest reclaimable age와 free-credit delta를 alert한다.
+멱등성 충돌 응답은 운영자가 밖에서 또렷이 관측할 수 있어야 한다. 열쇠는 같은데 데이터 알맹이가 다른 요청이 들어오면 두루뭉술한 내부 서버 오류(`500 Internal Error`)로 숨기지 않고 명확히 제한된 `intent_conflict`(의도 충돌) 사유를 기록하며 두 객체를 임의로 병합하지 않는다. 단, 보안 관점에서는 고객·세션 권한 인가를 반드시 충돌 검사보다 먼저 수행해, 권한 없는 외부 공격자가 일부러 충돌 응답을 떠보며 다른 고객의 캐시 열쇠 존재 여부를 알아내는 스무고개 공격(oracle attack)을 막아야 한다. 상세 요약값은 권한이 인가된 내부 보안 추적 기록에만 남긴다.
 
-GC retry도 idempotent해야 한다. D12 remove가 성공했지만 ACK/record update 전 crash하면 next scan이 remove를 다시 호출할 수 있다.
-Already-reclaimed를 success-equivalent로 처리하되 D12 address가 D13으로 재사용됐다면 generation mismatch로 old GC가 new buffer를
-free하지 못하게 한다. Allocator handle과 generation을 reclaim token에 넣는다.
+회수 담당 쓰레기 수거기(reclaim garbage collector, GC)는 실시간 요청 처리 경로와 분리된 별도의 일꾼으로 돌 수 있다. 이때는 스캔 위치(cursor), 세대 판정 조건, 참조 수·대여 기한 확인, 회수 시도 횟수와 실패 시 재시도 대기(backoff)를 모두 지표로 열어 둔다. 쓰레기 수거기가 조용히 멈춰 버려도 당장 실시간 요청 성공률은 한동안 100%로 멀쩡히 찍히기 때문에 뒤에서 유령 바이트가 소리 없이 차오르다 한순간에 서버가 터진다. 회수 가능한 상태로 가장 오래 방치된 객체의 경과 시간(`oldest reclaimable age`)과 가용 할당량 변화량을 경보로 묶어 두어야 한다.
 
-Reference conservation은 source pin, destination prepare lease, transfer handles, committed registry, scheduler visibility, consumer와
-audit tombstone을 분리한다. Tombstone은 buffer ref를 갖지 않아야 한다. Current state count와 resource refcount가 다른 이유를
-표로 설명한다. `record exists`를 `memory pinned`로 집계하면 capacity를 과대평가하고 반대면 use-after-free 위험이 있다.
+쓰레기 수거기의 재시도 역시 멱등해야 한다. 버퍼 `D12`를 해제하는 작업은 성공했는데 장부 갱신 직전에 수거기가 죽었다 살아나면 다음 스캔 주기에 똑같은 해제 함수를 한 번 더 호출할 수 있다. 이때 '이미 회수된 상태'는 성공과 동등하게 부드럽게 넘기되, 만약 그사이 같은 메모리 주소가 새 버퍼 `D13`으로 재할당됐다면 세대 번호 불일치를 감지해 옛 수거기가 새 손님의 살아 있는 버퍼를 해제하지 못하도록 막아야 한다. 이를 위해 할당기 핸들과 세대 번호를 회수 토큰 안에 한 묶음으로 넣어 둔다.
 
-Conformance test instrumentation이 ordering을 바꾸지 않는지도 본다. 모든 transition에 synchronous log/fsync를 넣으면 event-loss
-race가 사라지거나 queue가 느려질 수 있다. Production에는 bounded counters와 sampled event ledger를 사용하고 deterministic test
-barriers로 late notification을 만든다. Debug mode의 state semantics가 production과 같은지 기록한다.
+참조 수 보존 장부는 출발지 고정(source pin), 목적지 준비 대여권, 전송 핸들, 확정 등록부, 스케줄러 가시성, 실제 디코드 소비자, 그리고 감사용 삭제 표식(audit tombstone)의 일곱 칸을 또렷이 분리한다. 특히 감사용 삭제 표식은 실제 대용량 메모리 버퍼에 대한 참조를 절대 붙잡고 있지 않아야 한다. 상태 기록 개수와 실제 물리 메모리 참조 개수가 왜 다른지를 표로 명시해 두어야, '기록이 남아 있다'는 사실을 '메모리가 고정돼 있다'고 잘못 집계해 가용 용량을 과소·과대평가하거나 사용 중 해제(use-after-free) 버그를 내는 일을 막을 수 있다.
 
-Fault injection은 transport byte corruption만이 아니다. Visibility event drop, status query timeout, duplicate commit notification,
-old-attempt late success, GC duplicate reclaim, consumer crash와 source ACK loss를 각각 한 경계에 주입한다. Expected object/credit
-terminal을 미리 쓴다. 여러 faults를 한 번에 넣기 전 single-boundary fixture가 원인을 제대로 보고하는지 확인한다.
+적합성 시험을 위해 심어 놓은 계측 코드(instrumentation) 자체가 원래의 비동기 실행 순서를 왜곡하지 않는지도 살펴야 한다. 모든 상태 전이마다 디스크 동기화 쓰기(`fsync`) 같은 무거운 로그를 넣으면 원래는 재현되던 미묘한 이벤트 유실 경합(race)이 느려진 속도 때문에 오히려 숨어 버리거나 대기열 지연이 부풀려질 수 있다. 따라서 실제 운영 환경에는 가벼운 제한 계수기와 표본 추출 원장을 쓰고, 시험 환경에서는 결정론적 장벽(deterministic test barriers)으로 뒤늦은 알림 상황을 정확히 연출하며 디버그 모드와 운영 모드의 상태 전이 의미가 동일함을 문서에 남긴다.
 
-Canary 승격은 opportunity count를 가진다. Same-client different-object100 cases, same-object retry100, late-event100,
-visibility-drop100에서 conflict acceptance0, duplicate commit effect0, bytes mismatch0와 credits baseline을 요구한다. 정상 request
-수만 많고 generation transition이 한 번도 없었다면 race 방어를 검증한 것이 아니다.
+장애 주입 시험은 네트워크 바이트 깨뜨리기 하나에 그치지 않는다. ① 가시성 알림 유실, ② 상태 조회 시간 초과, ③ 중복 확정 알림 도착, ④ 옛 시도의 뒤늦은 성공, ⑤ 쓰레기 수거기의 중복 회수 호출, ⑥ 디코드 소비자 강제 종료, ⑦ 출발지 `ACK` 유실을 한 번에 한 경계씩 차례로 주입하고 기대되는 객체·할당량 종결 상태를 미리 적어 대조한다. 여러 장애를 한꺼번에 섞어 넣기 전에 단일 경계 시험 모형이 정확한 최초 원인을 가리키는지부터 먼저 검증한다.
 
-성능 canary는 protocol work를 보여 준다. Metadata/prepare latency, bytes transfer, validation, commit publish, scheduler wake,
-first-consume와 cleanup을 분리한다. Optimization이 commit batching으로 throughput을 높이면 visibility wait tail과 destination credit
-residence가 어떻게 바뀌는지 본다. 평균 TTFT만 줄고 oldest committed wait가 늘면 overload에서 위험하다.
+카나리아 배포의 승격 기준에는 단순히 시간만 채우는 것이 아니라 충분한 경합 기회 횟수(opportunity count)를 요구한다. 동일 클라이언트·다른 객체 100건, 동일 객체 재시도 100건, 뒤늦은 이벤트 도착 100건, 가시성 알림 유실 100건의 시험에서 **충돌 오수락 `0건`, 중복 확정 효과 `0건`, 바이트 불일치 `0건`, 할당량 기준치 완벽 복귀**를 모두 확인해야 한다. 평온한 정상 요청만 백만 건 흘려보내고 세대 전환 경합이 단 한 번도 일어나지 않았다면 경합 방어막은 전혀 검증되지 않은 것이다.
 
-Session reuse는 handshake 비용을 줄이지만 peer incarnation을 숨기지 않아야 한다. Connection이 살아 있어도 remote model/layout
-generation이나 required feature가 바뀌면 new negotiation이 필요할 수 있다. Cached session key에 peer incarnation과 negotiated
-semantic digest를 넣는다. TCP/NIXL connection object가 같다는 이유로 protocol compatibility를 영구 캐시하지 않는다.
+성능 카나리아는 프로토콜의 각 마디가 쓰는 시간을 투명하게 펼쳐 보여 준다. 메타데이터·준비 지연, 바이트 전송, 검수, 확정 기록 발행, 스케줄러 깨우기, 첫 소비, 뒷정리 시간을 각각 나누어 잰다. 예를 들어 여러 확정 요청을 묶어 처리하는 배치 최적화(commit batching)로 초당 처리량을 높였다면, 그 대가로 가시성 대기 꼬리 시간과 목적지 예약권 체류 시간이 얼마나 늘어났는지 함께 확인해야 한다. 평균 첫 토큰 지연 시간(TTFT)만 살짝 줄고 가장 오래 기다린 확정 대기 시간이 길어졌다면 과부하 상황에서 오히려 더 위험해질 수 있다.
 
-Deployment rollback drill은 status store와 visibility queue도 포함한다. Binary만 G7로 내리고 G8 commit records/events가 남으면
-old code가 schema를 잘못 해석할 수 있다. Compatibility migration 또는 G8 drain/namespace fence를 한다. Cache directory를
-무조건 지우면 source uncertain objects가 full retry돼 storm을 만들 수 있어 capacity 계획이 필요하다.
+세션 재사용은 사전 합의 비용을 크게 덜어 주지만 상대방의 재시작 세대 변화를 가려서는 안 된다. 밑바탕 TCP나 NIXL 연결 객체가 아직 끊기지 않고 살아 있는 것처럼 보여도 원격 모델·배치 세대나 필수 기능이 바뀌었다면 새 협상을 열어야 한다. 따라서 캐시된 세션 열쇠에는 반드시 상대 프로세스의 실행 세대 번호와 협상된 의미 요약값을 함께 넣으며, 연결 소켓이 같다는 이유만으로 호환성을 영구 캐시하지 않는다.
 
-Incident terminal 뒤에는 regression narrative를 남긴다. 관측 `transfer_terminal=4, decode_wait_age↑`, 반증 `C9 query committed,
-additional bytes0 replay`, 원인 `visibility join key client-id`, 수정 `object/commit generation event`, 검증 `consume K7/C9`, cleanup
-`uncertain/partial0 credits8` 순이다. Retry 사고는 separate narrative로 K7/K8 conflict와 old event discard를 남긴다.
+배포 되돌리기 훈련(rollback drill)에는 상태 저장소와 가시성 알림 대기열도 빠짐없이 포함시킨다. 실행 파일만 옛날 `G7`로 내렸는데 저장소와 대기열에 신형 `G8`이 남긴 확정 기록과 알림 이벤트가 그대로 남아 있으면 구형 코드가 데이터 규격을 잘못 읽어 오동작할 수 있다. 호환 변환 절차를 두거나 `G8` 잔여분을 완전히 비우고 이름공간 울타리를 친다. 반대로 귀찮다고 캐시 디렉터리를 무작정 통째로 날려 버리면 출발지에서 결과 미상 상태에 빠진 수많은 요청이 일제히 전체 재전송 폭풍을 일으킬 수 있으므로 사전에 용량 충격 계획까지 세워 두어야 한다.
 
-두 narrative를 하나의 “NIXL timeout”으로 합치지 않는다. 첫 사건은 data complete 후 control visibility loss, 둘째는 intent
-identity/late event 문제다. Connector source가 같아도 다른 owner와 fix를 가진다. 공통점은 transfer result를 application commit과
-동일시한 관측 모델이 부족했다는 것이다.
+장애가 종결된 뒤에는 간결한 회귀 서사(regression narrative)를 남긴다.
+1. **관측**: `전송 종료 = 4조각, 디코드 대기 경과 시간 급증`
+2. **반증**: `C9 상태 조회에서 확정 완료 확인, 추가 바이트 전송 0으로 재발행 복구`
+3. **근본 원인**: `가시성 알림 조인 열쇠가 클라이언트 문자열 ID만 사용함`
+4. **수정**: `불변 객체·확정 세대 묶음 열쇠 기반 이벤트로 전환`
+5. **검증**: `K7 / C9 정상 소비 확인`
+6. **뒷정리**: `결과 미상 및 부분 바이트 0, 가용 여유 할당량 8 복귀`
 
-마지막 승인 checklist는 질문형이 좋다. 이 event가 어느 object/incarnation인가, 어느 destination/prepare generation인가, 어느
-attempt/chunk coverage인가, validation은 무엇을 포함했는가, commit을 누가 query할 수 있는가, scheduler와 first consumer가 같은
-generation을 봤는가, retry conflict는 어떻게 거절됐는가, abort 뒤 어떤 refs와 credits가0인가를 묻는다.
+앞서 다룬 재시도 세대 뒤섞임 사고는 이와 섞지 않고 `K7 / K8` 충돌과 옛 이벤트 안전 폐기를 다룬 별도의 독립 서사로 기록한다.
 
-모든 답이 채워지면 connector implementation 차이는 비교 가능해진다. Explicit ACK가 없어도 queryable commit/lease가 equivalent
-knowledge를 제공할 수 있고, chunk abstraction이 없어도 range coverage로 표현할 수 있다. Equivalent invariant가 없다면 gap이다.
-제품 이름이나 `Success` enum으로 빈칸을 채우지 않는다.
+이 두 사건을 "NIXL 타임아웃 장애"라는 두루뭉술한 제목 하나로 합쳐 버리지 않는다. 첫 번째 사건은 데이터 이동이 다 끝난 뒤 내부 제어 가시성 연결이 끊어진 문제이고, 두 번째 사건은 전송 의도 신원과 뒤늦은 이벤트 격리 문제다. 설령 같은 커넥터 파일 안에서 수정했더라도 책임 경계와 처방이 완전히 다르며, 두 사건을 관통하는 유일한 공통점은 '하위 전송 완료를 상위 애플리케이션 확정과 같은 것으로 오해한 허술한 관측 모델'뿐이다.
 
-이 protocol 관점이 주는 가장 큰 이점은 장애 탐색 순서다. Bytes terminal이면 아래 transport를 멈추고 validation/commit을,
-commit이면 visibility/scheduler를, visibility면 consumer admission/state를 본다. Different object가 섞였으면 성능 분석을 멈추고
-identity/attempt/reclaim을 본다. First divergence owner에서만 수정하고 나머지는 회귀 evidence로 사용한다.
+최종 배포 승인 점검표는 스스로에게 던지는 여덟 가지 질문 형태가 가장 실용적이다.
+- 이 이벤트는 어느 기억 객체와 어느 실행 세대 번호 소속인가?
+- 어느 목적지 버퍼와 어느 준비 세대 번호에 묶여 있는가?
+- 어느 시도의 어느 조각 덮임 범위를 증명하는가?
+- 검수 단계는 신원·모양·덮임·무결성 중 무엇을 실제로 확인했는가?
+- 최종 확정 사실을 누가 어떤 열쇠로 조회할 수 있는가?
+- 디코드 스케줄러와 첫 소비자가 정확히 같은 세대 번호를 보았는가?
+- 재시도 시 다른 알맹이 충돌은 어떻게 거절됐는가?
+- 폐기 뒤 어떤 참조 수와 여유 할당량이 0(또는 초기 기준치)으로 돌아왔는가?
 
-최종 terminal 한 줄은 `K7/C9 consumed exactly once; K8/C10 separate; A3/A4 terminal; D12 reclaimed; D13 released;
-source uncertain bytes=0; partial bytes=0; credits=8`이다. 이 상태를 source owner와 runtime trace가 함께 증명할 때 분리 서빙
-handoff가 닫힌다. Response가 나왔다는 사실이나 transfer queue가 비었다는 사실 하나로 대신하지 않는다.
+이 여덟 질문에 빈칸 없이 답이 채워지면 서로 다른 커넥터 구현체들의 차이도 공정하게 나란히 비교할 수 있다. 명시적인 `ACK` 패킷이 없더라도 조회 가능한 확정 기록과 대여 기한이 동등한 완료 지식을 줄 수 있고, 조각(`chunk`)이라는 추상 단위가 없더라도 바이트 구간 덮임(`range coverage`)으로 똑같이 표현할 수 있다. 반대로 동등한 안전 불변 조건이 아예 없다면 그것은 제품의 보장 공백이다. 유명한 제품 이름이나 코드 속의 `Success` 열거형 글자 하나로 이 빈칸을 얼버무려 채우지 않는다.
 
-Scheduler가 visibility event를 받고 runnable queue에 R7을 넣었지만 deadline이 지나 즉시 abort될 수도 있다. 이 경우
-visibility와 consume 사이 cancellation이다. C9 commit은 데이터 관점에서 성공했으나 consumer effect는0이며 cleanup이 필요하다.
-`visible_not_consumed`를 무조건 장애로 세지 않고 terminal cancel/reclaim reason과 age를 연결한다. Deadline expiry가 D12 leak를
-정당화하지는 않는다.
+이 프로토콜 관점이 현장 엔지니어에게 주는 가장 큰 선물은 명확한 **장애 탐색 순서**다. 바이트 전송이 정상 종료됐다면 하위 전송 계층 조사를 즉시 멈추고 검수와 확정을 보며, 확정이 끝났다면 가시성과 스케줄러를 보고, 가시성까지 열렸다면 소비자 진입과 상태를 본다. 만약 서로 다른 두 객체의 내용이 뒤섞였다면 속도 분석을 즉시 멈추고 신원·시도·회수 울타리를 조사한다. 최초로 어긋난 소유자 지점에서만 최소한으로 정확히 고치고 나머지 단계들은 회귀 검증 증거로 삼는다.
 
-Visibility event replay 두 번이 R7을 runnable queue에 두 번 넣으면 같은 D12를 두 runner step이 consume할 수 있다. Queue
-insertion idempotency key에 R7/K7/C9를 쓰고 already runnable/consuming/terminal이면 effect를 늘리지 않는다. Duplicate event
-counter는 증가해도 scheduler entries와 consumer refs는1이어야 한다.
+한 요청의 생애를 완벽히 닫는 최종 종결 선언문 한 줄은 다음과 같다.
+`K7/C9는 정확히 한 번 소비됨; K8/C10은 완전히 분리되어 처리됨; 시도 A3/A4 모두 종결 비움 완료; D12 회수 완료; D13 정상 해제; 출발지 결과 미상 바이트 = 0; 목적지 부분 채움 바이트 = 0; 가용 여유 할당량 = 8`
+이 상태를 소스 코드의 상태 소유자와 실제 런타임 추적 기록이 나란히 증명할 때 비로소 분리 서빙의 기억 인계가 안전하게 닫힌다. 화면에 답변 문자열이 찍혔다는 사실이나 전송 대기열이 비었다는 사실 하나만으로 이 종결 선언을 대신하지 않는다.
 
-First-consume 기록은 model runner가 실제 block mapping을 bind한 순간에 둔다. Scheduler dequeue만으로 consumer visibility를
-증명하면 queue→runner 사이 abort나 generation swap을 놓친다. 반대로 kernel completion까지 visible을 미루면 admission stall과
-compute failure를 섞는다. `scheduler_visible`, `runner_bound`, `first_kernel_consume`를 필요한 정밀도로 분리한다.
+세부 경계 상황들도 같은 원칙으로 매끄럽게 설명된다. 예컨대 스케줄러가 가시성 알림을 받고 실행 가능 대기열에 `R7`을 넣었지만, 차례가 오기 직전 사용자 마감 시한(deadline)이 지나 즉시 취소될 수도 있다. 이는 가시성 공개와 실제 소비 사이에서 일어난 정상 취소다. `C9` 확정은 데이터 관점에서 성공했으나 소비자 실행 효과는 `0`이며 깔끔한 메모리 뒷정리가 뒤따라야 한다. 따라서 `visible_not_consumed`(공개됐으나 소비 안 됨) 지표를 무조건 시스템 고장으로 세지 않고 마감 취소 사유 및 경과 시간과 연결하되, 마감 시한 만료가 버퍼 `D12` 누수의 핑계가 되지 않도록 회수를 끝까지 확인한다.
 
-CUDA graph가 block-table address를 capture했다면 mapping generation도 consumer state에 들어간다. D12 pointer가 같은데
-K7→K8로 content owner가 바뀌면 address validation은 통과한다. Replay 전에 object/block-table generation을 current request와
-맞추고 old graph work terminal 뒤 D12를 reclaim한다. Protocol은 graph 내부를 소유하지 않지만 consumer release predicate에
-그 ref가 포함된다.
+가시성 알림 재발행이 두 번 겹쳐 스케줄러 실행 가능 대기열에 `R7`이 두 번 들어가 버리면 똑같은 `D12` 버퍼를 두 번의 실행 단계가 중복 소비하는 사고가 날 수 있다. 따라서 대기열 삽입 멱등성 열쇠에 `(R7, K7, C9)`를 걸어 두어 이미 실행 가능·소비 중·종결 상태에 들어간 요청이라면 대기열 항목이나 소비자 참조 수를 중복으로 늘리지 않게 막는다. 중복 이벤트 도착 계수기는 올라가더라도 스케줄러 항목과 소비자 참조 수는 정확히 `1`로 유지되어야 한다.
 
-Prefix cache가 K7을 보존한다면 request R7 release와 object K7 release를 분리한다. Consumer request ref0라도 cache ref가
-있으면 D12를 바로 reclaim하지 않는다. 반대로 cache metadata만 남고 payload가 evict됐다면 new decode가 hit로 처리해서는 안
-된다. 62장의 policy를 반복하지 않고 protocol에는 payload owner ref와 visibility generation만 요구한다.
+첫 소비(`first-consume`) 기록은 모델 실행기가 실제 블록 매핑을 GPU 실행 문맥에 묶은(bind) 순간에 찍는다. 단순히 스케줄러 대기열에서 꺼낸(dequeue) 순간만으로 소비 가시성을 증명하려 하면 대기열에서 실행기로 넘어가는 짧은 틈새에서 일어난 취소나 세대 교체를 놓치게 되고, 거꾸로 GPU 커널 연산이 다 끝날 때까지 기록을 미루면 진입 정체와 연산 실패가 뒤섞인다. 필요한 정밀도에 맞춰 `scheduler_visible`(스케줄러 공개), `runner_bound`(실행기 바인딩), `first_kernel_consume`(첫 커널 소비) 세 지점을 또렷이 나누어 기록한다.
 
-Validation 뒤 corruption이 발견되면 invalidate transition이 필요하다. K7/C9 new admission을 막고 current consumers를 abort하며
-C9를 INVALIDATED로 표시한다. Late duplicate visibility와 status query가 COMMITTED success를 되살리지 않게 terminal precedence를
-정한다. Source ACK가 이미 갔더라도 recovery는 new generation recompute가 될 수 있다.
+만약 성능 가속을 위해 쓰는 CUDA 그래프(CUDA graph)가 블록 테이블의 메모리 주소를 미리 캡처해 두었다면, 매핑 세대 번호 역시 소비자 상태의 일부로 관리해야 한다. 버퍼 `D12`의 메모리 주소 포인터 숫자는 그대로인데 그 안의 내용 주인이 `K7`에서 `K8`로 바뀌었다면 단순 주소 유효성 검사는 그냥 통과해 버리기 때문이다. 그래프를 재실행(replay)하기 전에 객체·블록 테이블 세대 번호가 현재 요청과 일치하는지 맞추고, 옛 그래프 실행 작업이 완전히 종료된 뒤에야 `D12`를 회수한다. 전송 프로토콜이 CUDA 그래프 내부 구현까지 직접 소유하지는 않지만, 소비자 해제 조건(release predicate) 안에는 반드시 그래프의 참조 종료까지 포함되어야 한다.
 
-Repeated invalidate C9는 refs를 두 번 줄이지 않고 C10 new object를 old invalidation이 건드리지 않는다. Rollback에서 block
-mapping, cache refs, scheduler entries와 destination payload를 C9 tuple로 inventory한다. Dictionary key 하나 삭제하고 완료라
-하지 않는다.
+프리픽스 캐시(prefix cache)가 다음 요청에서도 재사용하기 위해 `K7`을 메모리에 남겨 두기로 했다면, '요청 `R7`의 해제'와 '기억 객체 `K7`의 해제'를 분리해야 한다. 현재 디코드 요청의 참조 수가 `0`이 됐더라도 캐시 보유 참조(cache ref)가 살아 있다면 버퍼 `D12`를 곧바로 회수하지 않는다. 반대로 캐시 색인에는 이름표만 남아 있고 실제 데이터 본문은 공간 부족으로 축출(evict)됐는데 새로 들어온 디코드가 적중(hit)으로 착각해 빈 메모리를 읽어서는 절대 안 된다. 62장에서 다룰 캐시 정책을 미리 앞당겨 설명할 필요 없이, 프로토콜 계층에서는 '실제 데이터 본문 소유자 참조'와 '가시성 세대 번호 일치' 두 가지만 엄격히 요구하면 된다.
 
-Metrics reconciliation도 필요하다. Prepared credits + free credits + quarantine credits 합이 pool total8과 맞는지, source
-pinned bytes가 active attempts + committed-unacknowledged leases와 맞는지, visible objects가 scheduler/consumer refs와 맞는지
-검산한다. Conservation mismatch는 lost transition을 조기에 드러내는 correctness·capacity 경보다.
+만약 검수를 통과해 공개된 뒤에 뒤늦게 메모리 오염(corruption)이 발견됐다면 즉시 무효화(`invalidate`) 상태 전이가 작동해야 한다. `K7 / C9`로의 신규 진입을 막고 현재 읽고 있는 소비자들을 중단시키며 `C9` 기록을 `INVALIDATED`로 못 박는다. 뒤늦게 도착한 중복 가시성 알림이나 상태 조회가 이미 무효화된 `C9`를 다시 `COMMITTED` 성공 상태로 되살리지 못하도록 종결 우선순위를 정해 둔다. 비록 출발지에 성공 `ACK`가 이미 날아갔더라도 이때의 올바른 복구는 새 세대 번호로 처음부터 다시 계산하는 것이다.
 
-마지막 negative test는 same K7이지만 model revision만 다른 경우다. Token digest와 page count가 같아도 KV 의미는 model
-weights/layout에 의존한다. Canonical identity가 model revision을 포함해 conflict를 내야 한다. Shape와 bytes equality를
-idempotent same intent로 오인하지 않는다. Adapter·quantization·layout generation도 의미를 바꾸면 같은 원칙이다.
+똑같은 `C9`에 대해 무효화 명령이 중복 호출되더라도 참조 수를 두 번 깎지 않아야 하고, 옛 `C9` 무효화 작업이 새로 만들어진 `C10` 객체를 건드려서도 안 된다. 되돌리기 과정에서는 블록 매핑, 캐시 참조, 스케줄러 항목, 목적지 데이터 본문을 모두 `C9` 식별 묶음 기준으로 전수 조사해 정리하며, 단순히 파이썬 딕셔너리 열쇠 하나만 지워 놓고 정리가 끝났다고 선언하지 않는다.
 
-이 경계까지 포함하면 commit은 끝이 아니라 안전한 소비의 관문이다. Visibility replay, deadline abort, graph/cache ref와
-invalidation을 거쳐도 한 object generation만 소비되고 credit가 보존돼야 한다. Connector conformance는 happy-path transfer가
-아니라 lifecycle 전체에서 identity와 effect가 흐트러지지 않는지를 판정한다.
+지표 간 보존 법칙 대조(metrics reconciliation)도 상시 가동한다. `준비 중 할당량 + 가용 할당량 + 격리 중 할당량`의 합계가 전체 풀 크기인 `8`과 항상 일치하는지, 출발지에 고정된 바이트 총량이 `활성 전송 시도 바이트 + 확정 미확인 대여 바이트` 합계와 맞는지, 공개된 객체 수가 스케줄러 및 소비자 참조 수와 아귀가 맞는지를 교차 검산한다. 이 보존 등식이 어긋나는 순간은 유실된 상태 전이를 가장 일찍 알려 주는 정합성·용량 조기 경보다.
 
-승인자는 마지막으로 recovery action의 범위를 확인한다. Visibility event만 잃었는데 transport와 destination allocation을 다시
-만들면 불필요한 bytes와 capacity pressure가 생긴다. Object identity conflict인데 notification만 replay하면 wrong object를
-더 빨리 publish한다. First divergence가 prepare, terminal, validation, commit, visibility, consume 또는 reclaim 중 어디인지에
-따라 가장 작은 안전 조치를 선택한다.
+마지막 역경 시험은 토큰 요약값과 페이지 개수는 완전히 똑같은 `K7` 모양인데 **모델 판본(model revision)만 다른 경우**다. 입력 단어 열이 백 퍼센트 똑같아도 모델 가중치나 메모리 배치 판본이 바뀌면 KV 텐서 숫자의 의미는 완전히 달라진다. 따라서 객체의 표준 신원(canonical identity) 안에 반드시 모델 판본을 포함시켜 명확한 충돌을 일으켜야지, 텐서 모양과 바이트 길이가 같다고 해서 똑같은 멱등 의도로 착각해서는 안 된다. LoRA 어댑터, 양자화 방식, 배치 세대가 바뀌어 숫자 의미가 달라지는 모든 경우에 똑같은 원칙이 적용된다.
 
-Runbook에는 이 선택을 decision table로 남긴다. Commit query hit·digest pass면 data retransmit 없이 visibility replay,
-retained same-object partial이면 missing coverage retry, identity conflict면 new destination generation, consumer generation mismatch면
-admission fence와 mapping rebuild, late handle이면 drain/quarantine다. Unknown 상태는 success로 추정하지 않고 old generation을
-fence한 뒤 bounded status query 또는 new-generation recompute로 간다.
+이 모든 경계까지 아우르고 나면 최종 확정(`commit`)은 작업의 끝이 아니라 **안전한 소비를 여는 출입문**임이 분명해진다. 가시성 재발행, 마감 시한 취소, CUDA 그래프 및 프리픽스 캐시 참조, 사후 무효화를 거치는 동안에도 오직 정당한 한 세대의 기억 객체만 소비되고 여유 할당량이 한 치의 누수 없이 보존되어야 한다. 커넥터 적합성 평가는 순탄한 꽃길 전송(happy-path transfer) 속도를 재는 일이 아니라, 거친 수명주기 전체에서 신원과 효과가 끝까지 흐트러지지 않는지를 판정하는 일이다.
 
-최종 evidence bundle은 K7/K8 canonical digests, N12/N13 destination inventories, A3/A4 chunk ledgers, C9/C10 commit records,
-visibility/first-consume events와 final credit reconciliation을 포함한다. 이 자료만으로 추가 payload 실행 없이 장애 sequence와
-rollback terminal을 재구성할 수 있어야 한다. 그래야 release upgrade에서 같은 protocol class를 deterministic fixture로 다시
-검증할 수 있다.
+승인권자는 마지막으로 복구 조치의 범위가 과하지도 모자라지도 않은지 점검한다. 가시성 알림 이벤트 하나만 유실됐는데 하위 바이트 전송과 목적지 메모리 할당까지 통째로 다시 일으키면 불필요한 네트워크 바이트와 용량 압박만 키운다. 반대로 객체 신원 충돌이 났는데 알림 이벤트만 다시 쏘아 주면 오염된 객체를 더 빨리 퍼뜨리는 꼴이 된다. 최초로 어긋난 지점이 준비, 전송 종료, 검수, 확정, 가시성, 소비, 회수 가운데 어디인지에 맞춰 **가장 작고 안전한 복구 조치**를 고른다.
 
-그 증거가 connector 교체 뒤에도 같은 protocol 질문으로 남는다.
+운영 런북에는 이 선택 규칙을 한눈에 보이는 의사결정표(decision table)로 남겨 둔다.
+- 확정 상태 조회 적중 및 요약값 일치 → 데이터 재전송 없이 가시성 알림만 재발행
+- 동일 객체의 불변 부분 구간 보존 확인 → 빠진 덮임 구간만 선택 재시도
+- 객체 신원 충돌 감지 → 새 목적지 세대 할당 후 재전송
+- 소비자 세대 불일치 → 진입 차단 울타리 설치 후 블록 매핑 재구축
+- 뒤늦게 살아 있는 옛 핸들 발견 → 비움 대기 및 버퍼 격리(quarantine)
+- 진실을 알 수 없는 미확인(`unknown`) 상태 → 임의로 성공 추정 금지, 옛 세대 차단 후 제한 시간 상태 조회 또는 새 세대 재계산
+
+최종 제출할 증거 묶음(evidence bundle)에는 `K7 / K8` 표준 요약값, `N12 / N13` 목적지 재고 장부, `A3 / A4` 조각 원장, `C9 / C10` 확정 기록, 가시성 및 첫 소비 이벤트 기록, 그리고 최종 여유 할당량 보존 검산표를 담는다. 실제 대용량 페이로드를 다시 돌려 보지 않고 이 기록 묶음만 읽어도 장애가 흘러간 순서와 되돌리기 종결 상태를 제3자가 완벽히 재구성할 수 있어야 한다. 그래야 다음 버전을 배포할 때도 똑같은 부류의 프로토콜 경합을 결정론적 시험 모형으로 언제든 다시 검증할 수 있다.
+
+그 단단한 증거 묶음이야말로 나중에 밑바탕 커넥터 제품을 다른 것으로 통째로 교체한 뒤에도 변함없이 살아남는 프로토콜 질문이다.

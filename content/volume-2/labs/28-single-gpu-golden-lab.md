@@ -1,6 +1,11 @@
 # Lab 28. 단일 GPU golden run
 
-이 lab은 실행 명세다. 저장소에 실제 로그가 추가되기 전 모든 결과 칸은 `실행 예정`이다.
+> **이 장의 킥** — 수백 장짜리 멀티노드 클러스터 장애의 절반은 사실 GPU 한 장에서도 이미 조용히 틀어져 있던 배관 결함이다. 단일 GPU에서 고정 배치 하나로 `사전 토큰 검산 → 층별 순전파 지문 → AMP 스케일·클리핑 → 마이크로배치 누적 등가성 → 3+2 스텝 중단·재개 일치`까지 빈틈없는 기준선(Golden Run)을 세워 두면, 이후 어떤 분산·어댑터 실험을 얹어도 무엇이 범인인지 즉시 대조할 수 있다.
+>
+> - **왜 읽는가:** 마이크로배치마다 유효 정답 토큰 수가 다른데 단순 평균으로 누적해 큰 배치 한 번과 기울기가 달라지는 버그, AMP에서 스케일을 풀기(unscale) 전에 클리핑해 버려 실제 임계값이 뒤틀리는 실수, 중단 후 재개했을 때 가중치만 같고 데이터 커서나 스케일러가 어긋나 두 번째 스텝부터 궤적이 갈라지는 문제를 잡아 준다.
+> - **읽기 가이드:** **꼭 읽을 때** — 새 학습 코드베이스나 커스텀 트레이너를 멀티노드로 키우기 전에 단일 GPU 기준 실행(`GR-001`)의 수치·상태 정합성을 완결할 때 · **건너뛰어도 될 때** — 단일 GPU 배관 검증은 이미 통과했고 노드 간 통신 멈춤이나 프로세스 사망 복구 시험이 목적이라면 [Lab 29](29-multinode-failure-lab.md)로 넘어가도 좋다.
+
+이 lab은 직접 돌려 보고 빈칸을 채워 나가는 실행 명세서다. 저장소에 실제 실행 로그가 추가되기 전까지 모든 결과 칸은 `실행 예정`(`Proposed`) 상태로 남긴다.
 
 ## 목표와 입력
 
@@ -181,9 +186,9 @@ raw/scaled/unscaled gradient를 구분한다. selected parameters에서 norm, fi
 
 ### 두 경로를 같은 objective로 만든다
 
-Run A는 concatenated 큰 batch 한 번, Run B는 동일 samples를 K microbatches로 나눈다. dropout을 끄고 sample order, initial model/optimizer state를 같게 한다. microbatch valid counts가 일부러 다르도록 만든다.
+Run A는 샘플들을 한데 이어 붙인 큰 배치로 한 번에 돌리고, Run B는 똑같은 샘플들을 순서대로 $K$개의 마이크로배치로 쪼개어 누적(gradient accumulation)한다. 무작위 드롭아웃을 끄고 샘플 순서와 초기 모델·옵티마이저 상태를 똑같이 맞춘 뒤, 마이크로배치마다 유효 정답 토큰 개수가 일부러 서로 다르게 들어가도록 구성한다.
 
-각 microbatch numerator `S_k`, count `N_k`에서 global objective는 `ΣS_k/ΣN_k`다. microbatch means의 단순 평균을 wrong reference로 함께 실행한다. correct accumulation의 gradient와 first parameter delta가 concatenated reference tolerance 안에 있어야 한다.
+각 마이크로배치의 손실 합을 `S_k`, 유효 정답 개수를 `N_k`라 할 때 우리가 맞춰야 할 전체 목적함수는 `(ΣS_k)/(ΣN_k)`다. 마이크로배치별 평균을 먼저 내고 다시 $K$로 나누는 흔한 오답 경로도 대조군으로 함께 돌려 본다. 올바른 누적 경로에서 나온 기울기와 첫 매개변수 변화량(delta)만이 큰 배치 기준선과 허용 오차 안에서 일치해야 한다.
 
 다음 failure를 주입한다.
 

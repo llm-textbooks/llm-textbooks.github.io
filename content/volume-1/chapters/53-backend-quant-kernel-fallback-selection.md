@@ -1,12 +1,17 @@
 # 53장. 설정한 backend와 실제 실행된 kernel 사이
 
-서버 설정에는 FlashInfer를 적었다. Python에서 package import도 성공한다. Startup log에도 FlashInfer라는 이름이 찍힌다. 그런데 Nsight Systems에서 decode 구간을 보면 기대한 kernel이 없다. 어떤 요청은 다른 attention kernel을 실행하고, prompt가 길어지면 또 다른 경로로 바뀐다. Quantized linear도 비슷하다. Marlin을 기대했지만 TP를 4로 올린 뒤 generic kernel이 나타나거나, 더 나쁘게는 repack된 weight를 맞지 않는 fallback이 읽어 응답만 조용히 틀린다.
+> **이 장의 킥** — 설정 파일에 `FlashInfer`나 `Marlin`을 적고 파이썬 `import`에 성공했다는 사실은 입구 검표소를 통과했다는 뜻일 뿐이며, 실제로는 **`요청값(requested) → 정규화(normalized) → 후보군(candidates) → 유효 선택(effective) → 실제 디스패치(dispatched)`라는 다섯 관문**을 거치면서 프리필·디코드 단계나 레이어 조각 모양에 따라 전혀 다른 폴백 커널이 조용히 실행될 수 있다.
+>
+> - **왜 읽는가:** 기대했던 고속 커널이 프로파일러에 전혀 찍히지 않는 성능 미스터리와, 이미 Marlin 전용으로 재포장(`repack`)된 가중치를 일반 폴백 커널이 원본 포맷인 줄 알고 잘못 읽어 응답만 조용히 틀리는 무언의 재해석 사고를 막을 수 있다.
+> - **읽기 가이드:** **꼭 읽을 때** — 어텐션·양자화 백엔드 설정이 실제 GPU에서 어떤 커널 심볼로 내려가는지 확인하거나 TP 변경·엔진 업그레이드 뒤 폴백 원인을 추적해야 할 때 · **건너뛰어도 될 때** — 커널 선택 로직보다 CPU 메모리에서 NUMA·PCIe를 거쳐 GPU HBM으로 데이터가 흘러가는 물리 경로가 급하다면 54장으로 바로 넘어가도 좋다.
 
-이 사건을 “backend가 fallback했다”는 한 문장으로 끝내면 다음 장애를 막을 수 없다. 요청된 이름, registry에 등록된 후보, capability 검사를 통과한 후보, 최종 선택된 method, 실제 dispatch된 kernel은 서로 다른 사실이다. 그 사이에는 package와 build, CUDA toolkit, GPU SM, dtype과 quant format, local shape, memory layout, prefill/decode phase, CUDA graph와 feature composition이 있다.
+서버 설정 파일에는 분명 `FlashInfer`를 적어 넣었다. 파이썬 프롬프트에서 패키지를 `import`해 봐도 에러 하나 안 나고, 서버 시작 로그에도 `FlashInfer`라는 이름이 반듯하게 찍힌다. 그런데 막상 Nsight Systems 타임라인을 열어 디코드 구간을 들여다보면 기대했던 커널이 보이지 않는다. 어떤 요청은 엉뚱한 어텐션 커널을 타더니, 프롬프트가 길어지자 또 다른 경로로 갈아탄다. 양자화 선형 레이어도 마찬가지다. `Marlin`을 기대하고 모델을 올렸는데 텐서 병렬도(TP)를 4로 키우자 슬그머니 일반 커널이 나타나거나, 더 심각하게는 이미 Marlin 규격으로 재포장된 가중치를 호환되지 않는 폴백 커널이 그대로 읽어들여 에러 한 줄 없이 틀린 답만 내보낸다.
 
-이 장은 한 요청을 그 사슬 끝까지 따라간다. Raw config에서 시작해 normalization과 override를 기록하고 후보 목록을 만든다. 후보마다 predicate input과 reject reason을 확인한다. 선택이 tensor를 repack하거나 scale을 permute하면 representation owner가 바뀐 사실을 기록한다. Runtime shape가 다시 후보를 거절할 때 fallback consumer가 현재 representation을 읽을 수 있는지도 확인한다. 마지막에는 실제 CUDA symbol, copy와 workspace, output reference를 대조한다.
+항공권 예매에 비유해 보면 이해가 빠르다. 예약 화면에서 특정 직항편을 고르고 공항 입구(`import` 성공)를 통과했다고 해서 그 비행기에 실제로 탑승했다는 보장은 없다. 항공기 기종(GPU SM 아키텍처), 수하물 크기 제한(헤드 차원·타일 배수), 좌석 등급 조합(자료형·양자화 포맷·페이지 레이아웃), 경유 구간(프리필 단계 vs 디코드 단계)이라는 검문소를 하나씩 지날 때마다 조건이 맞지 않으면 시스템이 조용히 대체 항공편(폴백 커널)으로 표를 바꿔 버릴 수 있기 때문이다. 이 사건을 “백엔드가 폴백했나 보다”라는 한 줄로 덮어 두면 다음 장애도 똑같이 반복된다.
 
-핵심 원칙은 간단하다. Import는 code가 보인다는 뜻이지 이 요청을 처리할 수 있다는 뜻이 아니다. Registration은 후보가 됐다는 뜻이지 선택됐다는 뜻이 아니다. Selection은 effective method가 정해졌다는 뜻이지 모든 phase와 layer가 같은 kernel을 실행했다는 뜻이 아니다. Kernel launch는 계산이 수행됐다는 뜻이지 input representation이 올바르다는 뜻이 아니다.
+이 장은 요청 하나가 그 다섯 관문을 끝까지 통과하는 발자취를 낱낱이 기록한다. 원본 설정값에서 출발해 정규화와 강제 덮어쓰기(override)를 적고, 후보 커널마다 어떤 조건식(predicate)에서 왜 탈락했는지 사유 카드를 남긴다. 특히 양자화 백엔드처럼 선택 직후 가중치 텐서를 재배열(`repack`)해 데이터의 물리 소유자(representation owner) 자체가 바뀌어 버린 경우, 런타임에 다시 폴백이 일어날 때 다음 소비자가 그 재포장된 상태를 안전하게 읽을 수 있는지까지 끝까지 대조한다.
+
+기억해야 할 네 줄 원칙은 아주 명쾌하다. `import` 성공은 코드가 보인다는 뜻이지 이 요청을 처리할 수 있다는 뜻이 아니다. 레지스트리 등록은 후보 명단에 올랐다는 뜻이지 최종 선택됐다는 뜻이 아니다. 유효 백엔드 선택은 대표 방식이 정해졌다는 뜻이지 모든 단계와 모든 레이어가 똑같은 커널을 실행했다는 뜻이 아니다. 그리고 커널이 무사히 실행됐다는 사실조차 입력 데이터의 포장 규격이 맞았다는 뜻은 아니다.
 
 ## 53.1 forced와 auto 요청 하나를 effective backend까지 추적한다
 
@@ -52,7 +57,7 @@ Cache hit 자체는 correctness 증거가 아니다. Key material과 effective b
 
 ## 53.3 vLLM attention selector를 따라간다
 
-vLLM의 [`get_attn_backend`](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/v1/attention/selector.py#L101-L207)는 attention config와 layer parameters에서 backend를 결정하는 중심 경계다. Selected backend가 요구하는 KV cache layout에 맞춰 config를 조정하는 부분도 있으므로 selection이 class 이름만 바꾸는 일이 아니다.
+vLLM의 [`get_attn_backend`](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/v1/attention/selector.py#L111-L232)는 attention config와 layer parameters에서 backend를 결정하는 중심 경계다. Selected backend가 요구하는 KV cache layout에 맞춰 config를 조정하는 부분도 있으므로 selection이 class 이름만 바꾸는 일이 아니다.
 
 **Selector input snapshot.**
 
@@ -78,7 +83,7 @@ Quant backend 선택은 attention보다 위험한 추가 단계를 가진다. Ca
 
 **Marlin shape gate.**
 
-vLLM의 [`verify_marlin_supports_shape`](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/model_executor/layers/quantization/utils/marlin_utils.py#L172-L230)는 partitioned N/K와 group size가 kernel 제약을 만족하는지 검증한다. Global hidden size가 아니라 layer parameter의 local partition이 input이다.
+vLLM의 [`verify_marlin_supports_shape`](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/model_executor/layers/quantization/utils/marlin_utils.py#L172-L230)는 partitioned N/K와 group size가 kernel 제약을 만족하는지 검증한다. Global hidden size가 아니라 layer parameter의 local partition이 input이다.
 
 Fixture는 N=4096, K=4096, group size 128에서 TP=1/2/4와 irregular output projection을 비교한다. 각 rank의 local N/K, padding과 group boundary를 표로 만든다. Support가 false면 어떤 generic method가 checkpoint-native tensor를 소유하는지 확인한다.
 
@@ -100,13 +105,13 @@ SGLang에는 global attention backend뿐 아니라 prefill/decode backend와 MoE
 
 **Override는 mutation log를 남긴다.**
 
-NVFP4/MXFP4와 device 조건이 특정 MoE backend를 요구하거나 금지할 수 있다. [`overrides.py`](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/arg_groups/overrides.py#L1270-L1305)는 이런 조정의 고정점이다. Raw requested, predicate inputs, effective value, owner function과 reason을 기록한다.
+NVFP4/MXFP4와 device 조건이 특정 MoE backend를 요구하거나 금지할 수 있다. [`overrides.py`](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/arg_groups/overrides.py#L1905-L1985)는 이런 조정의 고정점이다. Raw requested, predicate inputs, effective value, owner function과 reason을 기록한다.
 
 사용자 강제값을 override한다면 warning과 final config dump가 필요하다. Auto default를 materialize한 것과 incompatible forced value를 바꾼 것을 같은 mutation으로 세지 않는다. Forced 값이 의미상 strict라면 reject가 더 맞을 수 있다.
 
 **FP4 runner backend.**
 
-[`fp4_utils.py`](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/layers/quantization/fp4_utils.py#L124-L166)의 effective runner backend는 FlashInfer 내부에서도 CUTLASS와 CuteDSL 같은 구현을 구분할 수 있다. “FlashInfer 사용”이라는 상위 label만으로 actual kernel family를 알 수 없다.
+[`fp4_utils.py`](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/layers/quantization/fp4_utils.py#L125-L167)의 effective runner backend는 FlashInfer 내부에서도 CUTLASS와 CuteDSL 같은 구현을 구분할 수 있다. “FlashInfer 사용”이라는 상위 label만으로 actual kernel family를 알 수 없다.
 
 Package availability, SM과 format/layout predicate를 따라 runner가 어떤 data/scale interleave를 기대하는지 확인한다. Backend 변경이 conversion owner를 바꾸면 load-time preprocess와 runtime runner가 같은 effective value를 사용해야 한다.
 
@@ -670,10 +675,10 @@ Review 결과는 layer family별로 남긴다. Attention 한 layer의 acceptance
 
 이 diff는 성능 회귀뿐 아니라 재현성의 기준이다. 동일 revision과 device에서 결과가 다르면 environment override, selector cache, lazy JIT artifact, visible device 또는 stale graph처럼 아직 manifest에 들어오지 않은 숨은 입력을 찾는다. 입력을 발견하면 다음 비교부터 정식 key로 승격한다.
 
-- [vLLM v0.27.1 — attention backend selector](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/v1/attention/selector.py#L101-L207)
-- [vLLM v0.27.1 — Marlin shape support](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/model_executor/layers/quantization/utils/marlin_utils.py#L172-L230)
-- [SGLang v0.5.18 — backend overrides](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/arg_groups/overrides.py#L1270-L1305)
-- [SGLang v0.5.18 — FP4 runner backend](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/layers/quantization/fp4_utils.py#L124-L166)
+- [vLLM v0.36.0 — attention backend selector](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/v1/attention/selector.py#L111-L232)
+- [vLLM v0.36.0 — Marlin shape support](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/model_executor/layers/quantization/utils/marlin_utils.py#L172-L230)
+- [SGLang v1.0.1 — backend overrides](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/arg_groups/overrides.py#L1905-L1985)
+- [SGLang v1.0.1 — FP4 runner backend](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/layers/quantization/fp4_utils.py#L125-L167)
 - [llama.cpp v0.2.0 — CUDA backend support boundary](https://github.com/ggml-org/llama.cpp/blob/bb4caa7540188872173c44d161602d9271386413/ggml/src/ggml-cuda/ggml-cuda.cu#L3267-L3310)
 
 ## 53.12 종합 회고: 실제 kernel까지 닫힌 선택만 믿는다

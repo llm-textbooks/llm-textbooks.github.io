@@ -1,12 +1,17 @@
 # 26장. 정적 배치에서 continuous batching으로
 
-같은 GPU에 요청 A와 B를 함께 넣었다. A prompt는 1,000 tokens이고 output은 10, B prompt는 20이고 output은 200이다. 정적 batch가 두 요청을 처음부터 끝까지 묶으면 A는 B의 긴 decode가 끝날 때까지 batch row를 차지하고, B는 A의 긴 prefill padding과 계산에 끌려간다. GPU가 바쁜 것과 유효한 request work를 효율적으로 처리하는 것은 다르다.
+> **이 장의 킥** — 정적 배칭(`static batching`)이 일행 전원이 식사를 마칠 때까지 먼저 다 먹은 사람도 빈 접시(`dummy/pad row`) 앞에 묶여 있어야 하는 **단체 예약석**이라면, 연속 배칭(`continuous batching`)은 매 스텝(`iteration`) 안전선마다 다 먹은 손님을 내보내고 대기 손님을 즉시 합석시키는 **회전 좌석제**다 — 단, 자리를 당겨 앉힐 때(`compaction`) 토큰·위치·KV 블록표·샘플러·스트림 주소라는 '다섯 개 짐 꾸러미'가 단 하나라도 어긋나면 옆 사람 답이 내 화면에 찍힌다.
+>
+> - **왜 읽는가:** GPU 사용률(`utilization`)은 95%인데 정작 30% 이상이 패딩과 이미 끝난 빈자리 계산에 낭비되는 착시, `CUDA Graph` 고정 버퍼 꼬리(`stale tail`)에 남은 이전 손님 데이터가 새 손님 캐시를 덮어쓰는 사고, 그리고 배치 압축(`compaction`) 중 정지 문구(`stop phrase`)가 옆 요청으로 옮겨 붙는 조용한 정합성 버그를 잡기 위해 읽는다.
+> - **읽기 가이드:** **꼭 읽을 때** — 왜 현대 LLM 서빙 엔진이 모두 `iteration-level` 재배치를 쓰는지, 그리고 시시각각 변하는 배치 크기와 고정 모양을 요구하는 `CUDA Graph` 사이의 긴장을 어떻게 푸는지 이해하고 싶을 때 · **건너뛰어도 될 때** — 연속 배칭과 배열 압축(`permutation`) 원리를 이미 숙지했고 구체적인 입장 예산 수식(`token/sequence/KV/workspace`)이 궁금하다면 27장으로 바로 넘어가도 좋다.
 
-Continuous batching은 token을 더 큰 tensor에 넣는 기법 하나가 아니다. 각 model iteration 뒤 finished requests를 제거하고 waiting requests를 admission하며, 다음 iteration에 실행할 token rows와 cache metadata를 다시 만드는 service-level schedule이다. 이 장은 그 전환을 latency·padding·shape·lifetime 관점에서 설명한다.
+같은 GPU에 요청 A와 B를 한 묶음으로 함께 넣었다고 해 보자. A는 프롬프트가 1,000토큰으로 길지만 답변은 10토큰이면 끝나고, 반대로 B는 프롬프트가 20토큰으로 짧지만 답변을 200토큰이나 길게 이어 간다. 처음부터 끝까지 두 요청을 한 틀에 묶어 두는 정적 배치(`static batch`)에서는 기막힌 상호 발목 잡기가 벌어진다. 출발할 때 B는 A의 1,000토큰 길이에 맞춘 거대한 빈칸(`padding`)과 긴 프리필 계산에 끌려다니고, 답변 단계(`decode`)에 들어가서는 10토큰 만에 할 말을 다 끝낸 A가 B의 나머지 190토큰이 끝날 때까지 빈 좌석을 차지한 채 놓여나지 못한다. **GPU가 쉼 없이 바쁘게 돌아가는 것과, 실제 손님에게 쓸모 있는 유효 작업(`valid work`)을 효율적으로 처리하는 것은 전혀 다른 이야기다.**
 
-27장은 구체적인 token/sequence budget과 policy를, 28장은 waiting/running/preempted/finished 상태 기계를 소유한다. 이 장에서는 왜 iteration-level 재배치가 필요한지, physical batch가 어떻게 바뀌며 어떤 비용과 오류를 만드는지만 닫는다.
+연속 배칭(`continuous batching`)은 단순히 토큰을 더 큰 텐서에 우겨 넣는 요령이 아니다. 모델이 한 걸음(`iteration`) 계산을 마칠 때마다 방금 끝난 요청을 좌석에서 빼내고, 줄 서 기다리던 새 요청을 빈자리에 입장(`admission`)시키며, 다음 걸음에 실행할 토큰 행(`token rows`)과 캐시 주소표를 매번 새로 짜 맞추는 **서비스 수준의 회전 스케줄링**이다. 이 장은 정적 배치에서 연속 배치로의 전환을 지연 시간(`latency`), 빈칸 낭비(`padding`), 텐서 모양(`shape`), 객체 수명(`lifetime`)이라는 네 가지 렌즈로 선명하게 해부한다.
 
-고정 source는 vLLM `v0.27.1` commit `6e448d0ea9bf3d88d898b65449ca6dc2aec170ac`, SGLang `v0.5.18` commit `71de97b264b04dcd514cf904003028aefe9775c8`, Transformers `v5.15.1` commit `550d7b3834670483a4df436541272c055dc364bf`, llama.cpp `v0.2.0` commit `bb4caa7540188872173c44d161602d9271386413`이다. runtime은 실행하지 않는다.
+구체적인 토큰·시퀀스 예산 수식과 공정성 정책은 27장이, `WAITING`·`RUNNING`·`PREEMPTED`·`FINISHED` 상태 기계는 28장이 이어받아 다룬다. 이 장에서는 왜 매 스텝 단위의 재배치가 필수적인지, 물리 배치가 재조립될 때 어떤 비용과 교차 오염 위험이 생기는지에 집중해 경계를 닫는다.
+
+고정 소스는 vLLM `v0.36.0` commit `770a0d5eab903ce8c34f7fd24334cb190dabae94`, SGLang `v1.0.1` commit `48602b700b00aab999a28a1925c8012bec4c604a`, Transformers `v5.15.1` commit `550d7b3834670483a4df436541272c055dc364bf`, llama.cpp `v0.2.0` commit `bb4caa7540188872173c44d161602d9271386413`이며 런타임은 직접 실행하지 않는다.
 
 ## 26.1 정적 batch가 만드는 두 종류의 낭비
 
@@ -38,7 +43,7 @@ continuous 방식은 A와 B의 initial prefill 표현이 padded인지 packed인�
 
 ### 길이 bucketing이 해결하는 것과 남기는 것
 
-정적 배치도 무방비로 서로 다른 길이를 섞을 필요는 없다. prompt 길이가 1~64, 65~128처럼 가까운 요청을 bucket으로 모으면 prefill padding을 줄일 수 있다. output length 예측치까지 이용하면 decode 종료 시점도 가까워진다. offline 평가처럼 모든 입력을 미리 알고 있으면 정렬 후 batch를 만드는 것만으로 상당한 이득을 얻는다.
+정적 배치도 무방비로 서로 다른 길이를 섞을 필요는 없다. prompt 길이가 1–64, 65–128처럼 가까운 요청을 bucket으로 모으면 prefill padding을 줄일 수 있다. output length 예측치까지 이용하면 decode 종료 시점도 가까워진다. offline 평가처럼 모든 입력을 미리 알고 있으면 정렬 후 batch를 만드는 것만으로 상당한 이득을 얻는다.
 
 그러나 online traffic에서는 bucket을 채우려고 기다린 시간이 새 queueing delay가 된다. 정확한 output length는 생성 전에는 모르며 `max_new_tokens=512`가 실제 9 tokens 종료를 뜻할 수도 있다. prompt 길이가 같아도 tool call, stop string, speculative path와 sampling 결과 때문에 종료 시점이 갈라진다. bucketing은 분산을 좁히지만 lifetime을 독립시키지는 않는다. 따라서 “길이 bucket을 썼으니 continuous가 필요 없다”와 “continuous이니 bucket이 필요 없다”는 둘 다 성급하다. 전자는 finished row 회수를 놓치고, 후자는 매 iteration의 shape locality를 놓친다.
 
@@ -50,7 +55,7 @@ continuous 방식은 A와 B의 initial prefill 표현이 padded인지 packed인�
 
 첫 번째 방식은 A와 B를 완전히 닫은 뒤 C와 D를 처리하는 fixed static batch다. A/B prefill은 `2×8=16` physical rows, valid는 10이다. decode는 두 rows를 다섯 번 실행해 10 physical rows, valid는 6이다. 첫 묶음은 physical 26, valid 16이다. C/D prefill은 `2×7=14`, valid는 10이다. decode는 두 rows를 두 번 실행해 physical 4, valid 3이다. 둘째 묶음은 physical 18, valid 13이다. 전체는 physical 44, valid 29, dummy 또는 padding 15다. row utilization은 약 65.9%다.
 
-요청 완료 시점은 더 불리하다. iteration을 prefill 한 번과 decode 한 번씩의 논리 단위로 세면 A/B prefill은 step 0, decode는 step 1~5다. A는 step 1에 의미상 끝나지만 fixed tensor에는 step 5까지 남는다. C와 D는 arrival가 빨라도 둘째 묶음 prefill이 step 6에 시작되고, C는 step 8에 끝난다. D는 step 7에 끝나지만 batch 전체 반환 방식이면 C를 기다린다. streaming이면 final 전달은 앞당길 수 있어도 둘째 decode의 D row 하나는 dummy가 된다.
+요청 완료 시점은 더 불리하다. iteration을 prefill 한 번과 decode 한 번씩의 논리 단위로 세면 A/B prefill은 step 0, decode는 step 1–5다. A는 step 1에 의미상 끝나지만 fixed tensor에는 step 5까지 남는다. C와 D는 arrival가 빨라도 둘째 묶음 prefill이 step 6에 시작되고, C는 step 8에 끝난다. D는 step 7에 끝나지만 batch 전체 반환 방식이면 C를 기다린다. streaming이면 final 전달은 앞당길 수 있어도 둘째 decode의 D row 하나는 dummy가 된다.
 
 두 번째 방식은 prompt 길이 bucketing을 하되 batch lifetime은 고정한다. A와 D의 prompt 길이 8과 7을 한 bucket, B와 C의 2와 3을 다른 bucket으로 묶고 싶다. 그러나 D와 C는 나중에 도착한다. bucket을 채우기 위해 A/B를 기다리게 하지 않는다면 결국 첫 static 묶음과 같다. 반대로 모든 요청이 올 때까지 기다리면 prefill physical rows는 A/D가 16에 valid 15, B/C가 6에 valid 5여서 padding이 7에서 2로 줄어든다. decode physical은 A/D가 2에 valid 2, B/C가 10에 valid 7이다. 전체 physical 34, valid 29, utilization 85.3%다. compute 장부는 좋아졌지만 A와 B는 C/D arrival까지 queue에서 기다렸다. online latency 목표에서는 이 대기 비용이 padding 절감보다 클 수 있다.
 
@@ -112,9 +117,9 @@ output demux보다 compaction을 먼저 해 active 배열을 `[C,D]`로 바꾸�
 
 ## 26.3 compaction은 tensor row와 request identity를 함께 옮긴다
 
-세 requests의 next-token rows가 physical slots 0,1,2에 있고 slot 1 request가 finish했다고 하자. next batch는 slot 2를 slot 1로 compact할 수 있다. request C의 row index는 2에서 1로 바뀌지만 logical position, RNG와 output stream identity는 같다.
+기차 좌석 0번, 1번, 2번에 각각 승객 A, B, C가 앉아 다음 토큰을 기다리다가 1번 좌석의 B가 먼저 내렸다고 상상해 보자. 빈자리를 없애려고 다음 배치에서 2번 좌석의 C를 1번 좌석으로 한 칸 당겨 앉히는 작업이 바로 **배치 압축(`compaction`)**이다. 이때 C의 물리 좌석 번호(`row index`)는 2에서 1로 바뀌지만, C가 지금까지 읽은 문장 위치(`logical position`), 전용 주사위(`RNG`), 결과를 받아 볼 출력 통로(`output stream`)라는 본래 신원은 그대로 유지되어야 한다.
 
-model input IDs뿐 아니라 positions, attention metadata, slot mapping, block table row, multimodal/recurrent state와 logits sampling params가 같은 permutation을 따라야 한다. 하나만 old order를 유지하면 shape가 맞은 cross-request 오류가 난다.
+문제는 승객 한 명이 가방 하나만 들고 타지 않는다는 점이다. 모델 입력 토큰(`input IDs`)뿐 아니라 위치 번호(`positions`), 어텐션 메타데이터, 슬롯 매핑, KV 블록 테이블 행, 멀티모달·순환 상태(`recurrent state`), 그리고 온도·정지 조건 같은 샘플링 파라미터 꾸러미가 **전부 똑같은 자리바꿈 규칙(`permutation`)을 따라 한 몸처럼 이사해야 한다**. 만약 승객 몸은 1번 좌석으로 옮겼는데 머리 위 선반의 짐 하나만 옛날 순서 그대로 남아 있으면, 텐서 모양과 자료형은 완벽히 맞아떨어져 프로그램이 죽지조차 않은 채 남의 가방으로 계산하는 심각한 교차 요청 오류(`cross-request corruption`)가 터진다.
 
 compaction은 physical copy일 수도 있고 index/select view, metadata rebuild일 수도 있다. runner가 persistent input buffers를 쓴다면 active prefix에 rows를 rewrite한다. CUDA Graph는 fixed capacity buffer와 active counts를 사용해 shape variants를 줄일 수 있다.
 
@@ -164,7 +169,7 @@ correctness gate는 eager와 graph selected IDs/output parity, unused-tail isola
 
 capture sizes가 1, 2, 4, 8, 16, 32라고 하자. active rows 13은 16 graph를 골라 dummy 3 rows, 81.25% row utilization을 만든다. 다음 step에 다섯 요청이 종료해 active 8이면 정확히 8 graph를 쓴다. 새 요청 하나가 들어와 9가 되면 다시 16을 골라 dummy 7 rows, 56.25%가 된다. membership을 빨리 채우는 것이 항상 compute를 줄이지 않는 흥미로운 경계다.
 
-반대로 capture sizes를 모든 정수 1~32로 만들면 dummy row는 거의 사라진다. 하지만 각 graph가 필요한 memory pool, warmup 시간, executable 관리와 검증 범위가 늘어난다. 실제 active histogram에서 9가 드물고 8과 16이 많다면 9 전용 graph는 가치가 작다. graph set은 maximum batch size만으로 정하는 옵션이 아니라 traffic 분포를 압축한 설계다.
+반대로 capture sizes를 모든 정수 1–32로 만들면 dummy row는 거의 사라진다. 하지만 각 graph가 필요한 memory pool, warmup 시간, executable 관리와 검증 범위가 늘어난다. 실제 active histogram에서 9가 드물고 8과 16이 많다면 9 전용 graph는 가치가 작다. graph set은 maximum batch size만으로 정하는 옵션이 아니라 traffic 분포를 압축한 설계다.
 
 padding row가 안전하려면 token ID 하나를 0으로 쓰는 것으로 충분하지 않다. length가 0인지, attention metadata가 어느 cache도 가리키지 않는지, logits output이 gather되지 않는지, collective에 포함될 때 값이 의미를 오염시키지 않는지 확인한다. persistent buffer tail은 이전 request의 valid 값이 남기 쉬우므로 매번 전부 zeroing할지, valid count로 kernel을 제한할지, dummy descriptor를 명시할지 source contract가 필요하다.
 
@@ -178,13 +183,13 @@ active 9를 16으로 pad하고, 새 요청을 받지 않은 채 8까지 내려�
 
 ## 26.5 네 구현에서 batch owner를 찾는다
 
-vLLM은 EngineCore scheduler가 requests를 schedule하고 model runner input이 flattened scheduled tokens와 attention/cache metadata를 만든다. 고정 source의 [`vllm/v1/core/sched/scheduler.py:1-360`](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/v1/core/sched/scheduler.py#L1-L360)에서 schedule entry, running/waiting collections와 output update를 찾는다. 27·28장에서 policy/state를 깊게 다룬다.
+vLLM은 EngineCore scheduler가 requests를 schedule하고 model runner input이 flattened scheduled tokens와 attention/cache metadata를 만든다. 고정 source의 [`vllm/v1/core/sched/scheduler.py:1-538`](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/v1/core/sched/scheduler.py#L1-L538)에서 schedule entry, running/waiting collections와 output update를 찾는다. 27·28장에서 policy/state를 깊게 다룬다.
 
-runner batch update는 [`vllm/v1/worker/gpu_model_runner.py:1-420`](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/v1/worker/gpu_model_runner.py#L1-L420)에서 cached request state, input preparation과 execute 경계를 따라간다. exact symbol과 lines는 fixed tree에서 좁힌다.
+runner batch update는 [`vllm/v1/worker/gpu/model_runner.py:1-414`](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/v1/worker/gpu/model_runner.py#L1-L414)와 영구 배치 컨테이너인 [`gpu/input_batch.py:23-138`](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/v1/worker/gpu/input_batch.py#L23-L138)에서 cached request state(`add_requests`, `update_requests`), input preparation(`prepare_inputs`)과 execute 경계를 따라간다. exact symbol과 lines는 fixed tree에서 좁힌다.
 
-SGLang 스케줄러는 요청 풀과 실행 배치를 반복마다 갱신한다. [`python/sglang/srt/managers/scheduler.py:1-420`](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/managers/scheduler.py#L1-L420)에서는 이벤트 루프, 배치 선택, 결과 처리를 찾는다.
+SGLang 스케줄러는 요청 풀과 실행 배치를 반복마다 갱신한다. [`python/sglang/srt/managers/scheduler.py:1-525`](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/managers/scheduler.py#L1-L525)에서는 이벤트 루프, 배치 선택, 결과 처리를 찾는다.
 
-그다음 [`schedule_batch.py:1-420`](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/managers/schedule_batch.py#L1-L420)에서 배치 객체와 필터링·병합을 읽는다.
+그다음 요청 전체 수명을 담는 [`req.py:315-515`](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/managers/req.py#L315-L515)(보조 타입은 [`req_types.py:7-288`](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/managers/req_types.py#L7-L288))와 반복 단위 배치 객체인 [`schedule_batch.py:516-783`](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/managers/schedule_batch.py#L516-L783)을 나란히 읽는다.
 
 Transformers continuous batching manager는 classic `generate`와 다른 process-level owner를 추가한다. 고정 source의 [`generation/continuous_batching/continuous_api.py:553-900`](https://github.com/huggingface/transformers/blob/550d7b3834670483a4df436541272c055dc364bf/src/transformers/generation/continuous_batching/continuous_api.py#L553-L900)에서 incoming/cancel queues, active slots와 iteration을 찾는다. exact package path와 symbol은 v5.15.1 tree에서 확인한다.
 
@@ -212,13 +217,13 @@ source 차이를 성능 순위로 곧장 번역해서도 안 된다. pool indire
 
 vLLM에서는 스케줄러 파일 하나만 읽고 연속 배치를 이해했다고 말할 수 없다. 스케줄 결과를 실행기가 어떤 캐시 요청 상태와 합치는지, 실행기 출력을 스케줄러가 어떻게 반영하는지까지 이어야 한다.
 
-[`scheduler.py:361-760`](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/v1/core/sched/scheduler.py#L361-L760)에서 후속 스케줄링과 갱신 경계를 좁힌다. 이어 [`gpu_model_runner.py:421-900`](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/v1/worker/gpu_model_runner.py#L421-L900)에서 요청 상태 갱신과 입력 준비의 연결을 확인한다.
+[`scheduler.py:645-1190`](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/v1/core/sched/scheduler.py#L645-L1190)에서 후속 스케줄링과 갱신 경계를 좁힌다. 이어 [`gpu/model_runner.py:415-940`](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/v1/worker/gpu/model_runner.py#L415-L940)에서 요청 상태 갱신과 입력 준비의 연결을 확인한다.
 
-그래프 디스패치는 같은 파일의 [`gpu_model_runner.py:901-1320`](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/v1/worker/gpu_model_runner.py#L901-L1320)까지 내려가 실제 모양 선택과 버퍼 수명을 찾는다.
+그래프 디스패치는 같은 파일의 [`gpu/model_runner.py:1199-1459`](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/v1/worker/gpu/model_runner.py#L1199-L1459)까지 내려가 실제 모양 선택과 버퍼 수명을 찾는다.
 
-SGLang은 scheduler loop와 batch 객체의 책임을 나눠 읽는다. loop가 언제 새 batch를 만들고 running batch를 갱신하는지 [`scheduler.py:421-900`](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/managers/scheduler.py#L421-L900)에서 추적한다. batch filtering과 merge가 어떤 request-owned 배열을 옮기는지는 [`schedule_batch.py:421-900`](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/managers/schedule_batch.py#L421-L900)에서 확인한다.
+SGLang은 scheduler loop와 batch 객체의 책임을 나눠 읽는다. loop가 언제 새 batch를 만들고 running batch를 갱신하는지 [`scheduler.py:610-1179`](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/managers/scheduler.py#L610-L1179)에서 추적한다. `ScheduleBatch.filter_batch`와 `merge_batch`가 어떤 request-owned 배열을 옮기는지는 [`schedule_batch.py:1839-1998`](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/managers/schedule_batch.py#L1839-L1998)에서 확인한다.
 
-이름이 `filter`라고 해서 Python list만 줄이는 것으로 가정하지 않고 cache와 sampling metadata의 동행을 본다. model worker로 내려가는 경계는 [`tp_worker.py:1-360`](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/managers/tp_worker.py#L1-L360)에서 찾아 scheduler와 device runner 사이의 ownership transfer를 표시한다.
+이름이 `filter`라고 해서 Python list만 줄이는 것으로 가정하지 않고 cache와 sampling metadata의 동행을 본다. model worker로 내려가는 경계는 [`tp_worker.py:1-368`](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/managers/tp_worker.py#L1-L368)에서 찾아 scheduler와 device runner 사이의 ownership transfer를 표시한다.
 
 Transformers 매니저는 고전 생성 루프와 서비스형 매니저를 비교하기 좋은 기준점이다. [`continuous_api.py:901-1082`](https://github.com/huggingface/transformers/blob/550d7b3834670483a4df436541272c055dc364bf/src/transformers/generation/continuous_batching/continuous_api.py#L901-L1082)에서 활성 모음의 갱신과 반복 결과 처리를 찾는다.
 
@@ -288,7 +293,7 @@ fairness와 budget policy는 27장 owner다. 이 장에서는 active set 변화�
 
 운영자가 처음 보는 것은 흔히 request latency histogram이다. p95가 나빠졌다면 곧장 batch size를 바꾸기 전에 같은 시간 구간의 request, queue, iteration과 physical work를 연결한다. request record에는 arrival, tokenize 완료, waiting 진입, admission, first scheduled token, first output, terminal과 resource release가 있다. iteration record에는 epoch, active before/after, admitted/finished IDs, valid prefill/decode rows, selected execution capacity, graph/eager path와 duration이 있다.
 
-시각 12:00:00~12:01:00에서 C의 TTFT가 800ms라고 하자. arrival부터 waiting 진입이 5ms이고 waiting부터 admission이 700ms라면 tokenizer나 model forward부터 파는 것은 순서가 틀렸다. 같은 구간 iteration은 40ms씩 정상이고 graph replay도 안정적이다. active before/after를 보면 finished IDs가 있는데 admitted가 세 epochs 뒤에야 나타난다. 이때 질문은 CUDA kernel이 느린가가 아니라 membership owner가 어느 경계에서 queue를 다시 보는가다.
+시각 12:00:00–12:01:00에서 C의 TTFT가 800ms라고 하자. arrival부터 waiting 진입이 5ms이고 waiting부터 admission이 700ms라면 tokenizer나 model forward부터 파는 것은 순서가 틀렸다. 같은 구간 iteration은 40ms씩 정상이고 graph replay도 안정적이다. active before/after를 보면 finished IDs가 있는데 admitted가 세 epochs 뒤에야 나타난다. 이때 질문은 CUDA kernel이 느린가가 아니라 membership owner가 어느 경계에서 queue를 다시 보는가다.
 
 반대로 waiting은 2ms인데 admission부터 first output이 700ms라면 physical plan을 본다. C의 prompt가 long prefill과 함께 padded됐는지, chunked/mixed plan에서 어느 rows를 받았는지, graph fallback과 runner preparation gap이 있었는지 나눈다. model forward duration이 길어도 C 자체 prompt 때문인지 neighbor의 physical rows 때문인지 schedule row range가 있어야 답할 수 있다.
 
@@ -320,7 +325,7 @@ compaction overhead는 event-loop gap에 숨는다. iteration `t` device complet
 
 첫 결함은 wrong permutation이다. B finish 뒤 C row를 compact했지만 sampling params는 old index에 남는다. C가 B의 temperature/stop을 사용한다. raw model output는 C지만 selected token/finish부터 다르다.
 
-둘째는 stale graph tail이다. active rows 13을 graph 16 buffer에 넣고 unused 13~15를 reset하지 않는다. kernel이 length/mask 오류로 old request tail을 읽는다. digit-coded dummy values와 valid length assertion으로 잡는다.
+둘째는 stale graph tail이다. active rows 13을 graph 16 buffer에 넣고 unused 13–15를 reset하지 않는다. kernel이 length/mask 오류로 old request tail을 읽는다. digit-coded dummy values와 valid length assertion으로 잡는다.
 
 셋째는 output map generation 오류다. current iteration outputs를 next iteration compacted map으로 demux해 C token을 D stream에 보낸다. output batch plan ID와 request IDs를 함께 운반해야 한다.
 
@@ -368,7 +373,7 @@ metrics bug를 반증하려고 allocator free-block count와 새 request allocat
 
 memory pressure 가설은 allocator headroom과 page fault 부재로 약해지고, compile 가설은 새로운 compile event가 없으므로 탈락한다. prefill 자체 비용은 영향을 주지만 같은 prompt length에서도 active 8과 9 경계에서 불연속이 남는다. graph enabled라는 boolean 대신 requested rows, selected capacity, dummy rows, path와 fallback reason을 한 event에 기록했기 때문에 찾을 수 있다.
 
-복구 후보는 9~12 graph variant 추가, admission을 이용한 shape locality, mixed path 분리 또는 eager 유지다. 어느 하나가 보편 답은 아니다. traffic histogram에서 9~12가 충분히 잦고 capture memory가 감당되면 variant가 맞다. 드물다면 variant 비용이 더 크다. 검증은 평균 throughput만 보지 않고 bucket boundary 양쪽의 TTFT, iteration duration, dummy ratio와 queue age를 비교한다. 정책 선택의 상세는 다음 장으로 넘기되 물리 원인은 이 장에서 닫는다.
+복구 후보는 9–12 graph variant 추가, admission을 이용한 shape locality, mixed path 분리 또는 eager 유지다. 어느 하나가 보편 답은 아니다. traffic histogram에서 9–12가 충분히 잦고 capture memory가 감당되면 variant가 맞다. 드물다면 variant 비용이 더 크다. 검증은 평균 throughput만 보지 않고 bucket boundary 양쪽의 TTFT, iteration duration, dummy ratio와 queue age를 비교한다. 정책 선택의 상세는 다음 장으로 넘기되 물리 원인은 이 장에서 닫는다.
 
 fixture는 A/B/C active, B finish, D admission과 active sizes graph boundary `N-1,N,N+1`을 둔다. model execution 없이 source permutation과 expected state를 적는다.
 
@@ -390,7 +395,7 @@ source 지도는 vLLM scheduler/runner, SGLang scheduler/batch, Transformers man
 
 ### 선택을 문장으로 설명하는 법
 
-좋은 설계 기록은 “continuous batching을 활성화했다”로 끝나지 않는다. 예를 들어 이렇게 쓴다. “우리 traffic은 prompt p50 180, p99 6,000이고 output 분산이 크며 streaming TTFT가 목표다. fixed batch에서 finished rows가 submitted decode rows의 31%였고 short requests가 longest partner completion을 기다렸다. iteration boundary admission으로 lifetime 결합을 끊되 active 9~12가 잦아 graph variants를 보강한다. mapping epoch와 slot generation assertion을 correctness gate로 둔다.” 이 문장은 workload, observed waste, mechanism, 새 비용과 안전 장치를 연결한다.
+좋은 설계 기록은 “continuous batching을 활성화했다”로 끝나지 않는다. 예를 들어 이렇게 쓴다. “우리 traffic은 prompt p50 180, p99 6,000이고 output 분산이 크며 streaming TTFT가 목표다. fixed batch에서 finished rows가 submitted decode rows의 31%였고 short requests가 longest partner completion을 기다렸다. iteration boundary admission으로 lifetime 결합을 끊되 active 9–12가 잦아 graph variants를 보강한다. mapping epoch와 slot generation assertion을 correctness gate로 둔다.” 이 문장은 workload, observed waste, mechanism, 새 비용과 안전 장치를 연결한다.
 
 static을 유지하는 결정도 같은 수준으로 설명할 수 있다. “입력이 사전에 준비된 offline embedding workload이고 sequence lengths를 정렬할 수 있으며 독립 streaming completion이 없다. bucket sealing wait는 사용자 latency가 아니며 fixed shapes가 compile/graph reuse를 단순화한다. padding ratio가 4% 이하이므로 continuous membership machinery의 복잡성을 추가하지 않는다.” continuous가 최신이라는 이유보다 훨씬 강한 결정이다.
 
@@ -428,7 +433,7 @@ in-place compaction은 순서가 중요하다. `[A,B,C]`에서 A를 제거하려
 
 여러 row를 제거할 때 ascending index로 하나씩 shift하면 다음 index가 바뀐다. `[A,B,C,D,E]`에서 indices `[1,3]`을 순서대로 제거하면 B 제거 뒤 원래 D는 index 2가 된다. 여전히 3을 지우면 E가 빠진다. bitmap으로 survivors `[A,C,E]`를 한 번 gather하거나 indices를 descending으로 처리하고, 최종 permutation을 모든 열에 한 번 적용한다. 어떤 방법이든 fixture는 인접 제거, 첫/끝 제거, 모두 제거, remove와 add 동시 발생을 포함한다.
 
-capacity tail은 의미 없는 공간처럼 보여도 CUDA Graph input buffer에서는 이전 iteration 값이 남아 있다. active rows가 8에서 5로 줄었는데 kernel이 graph capacity 8을 읽는다면 tail 5~7을 mask하거나 deterministic dummy로 덮어야 한다. length만 5로 바꾸고 stale slot mapping을 그대로 두면 backend가 padded rows를 실행할 때 이전 request의 KV를 건드릴 수 있다. padding은 계산 낭비뿐 아니라 쓰기 권한 문제다.
+capacity tail은 의미 없는 공간처럼 보여도 CUDA Graph input buffer에서는 이전 iteration 값이 남아 있다. active rows가 8에서 5로 줄었는데 kernel이 graph capacity 8을 읽는다면 tail 5–7을 mask하거나 deterministic dummy로 덮어야 한다. length만 5로 바꾸고 stale slot mapping을 그대로 두면 backend가 padded rows를 실행할 때 이전 request의 KV를 건드릴 수 있다. padding은 계산 낭비뿐 아니라 쓰기 권한 문제다.
 
 ## 26.10 add·remove·swap을 한 iteration transaction으로 읽는다
 
@@ -452,9 +457,9 @@ rollback도 transaction의 일부다. survivors compact 후 E slot 초기화가 
 
 둘째 층은 decode finished padding이다. 네 요청 output lengths가 `[1,4,20,100]`이고 fixed batch가 100 iterations를 네 rows로 실행하면 submitted decode rows 400, valid rows 125, dummy 275다. continuous removal이 이상적으로 valid 125만 실행하면 row 기준 68.75%를 줄인다. 새 요청을 빈 자리에 넣으면 submitted rows는 다시 커질 수 있지만 그것은 dummy가 아니라 다른 request의 유효 work다. throughput 분모에 completed useful tokens를 써야 구분된다.
 
-셋째 층은 graph capacity padding이다. active sequence histogram이 size 1~8에 70%, 9~12에 25%, 13~16에 5%이고 buckets가 8과16뿐이라고 하자. 구간 대표 평균을 각각 6,10.5,14.5로 잡으면 expected valid rows는 `0.70×6+0.25×10.5+0.05×14.5=7.55`다. expected capacity는 `0.70×8+0.30×16=10.4`, dummy는 2.85, capacity utilization은 약72.6%다.
+셋째 층은 graph capacity padding이다. active sequence histogram이 size 1–8에 70%, 9–12에 25%, 13–16에 5%이고 buckets가 8과 16뿐이라고 하자. 구간 대표 평균을 각각 6, 10.5, 14.5로 잡으면 expected valid rows는 `0.70×6+0.25×10.5+0.05×14.5=7.55`다. expected capacity는 `0.70×8+0.30×16=10.4`, dummy는 2.85, capacity utilization은 약 72.6%다.
 
-bucket 12를 추가하면 expected capacity는 `0.70×8+0.25×12+0.05×16=9.4`, dummy 1.85, utilization 약80.3%다. iteration당 capacity 한 row를 줄이는 셈이다. 그러나 새 graph는 capture memory, warm-up time와 code path를 늘린다. 9~12 traffic이 하루 중 짧게만 나타나면 이득이 비용을 갚지 못할 수 있다. histogram을 시간대·phase·model별로 봐야 한다.
+bucket 12를 추가하면 expected capacity는 `0.70×8+0.25×12+0.05×16=9.4`, dummy 1.85, utilization 약 80.3%다. iteration당 capacity 한 row를 줄이는 셈이다. 그러나 새 graph는 capture memory, warm-up time와 code path를 늘린다. 9–12 traffic이 하루 중 짧게만 나타나면 이득이 비용을 갚지 못할 수 있다. histogram을 시간대·phase·model별로 봐야 한다.
 
 혼합 prefill/decode에서는 token row와 sequence row가 다르다. 세 decode requests 각1 token과 한 prefill request 128-token chunk를 합치면 sequences4, scheduled tokens131이다. graph bucket이 sequence count 기준이면 capacity4가 맞지만 token buffer는131을 담아야 한다. token count 기준 graph라면 128 다음 bucket256을 골라125 dummy capacity가 생길 수 있다. source의 capture key와 buffer dimensions를 확인하지 않고 `batch=4`로 비용을 말하지 않는다.
 
@@ -556,7 +561,7 @@ baseline과 candidate마다 logical workload fingerprint, request arrival, promp
 
 candidate가 submitted rows를30% 줄였지만 compaction CPU가 iteration당0.4ms 늘고 GPU step이1ms라면 scheduler가 새 bottleneck이 될 수 있다. GPU utilization은 내려가도 goodput이 오를 수 있고, 반대로 dummy rows가 줄어도 host gap 때문에 device가 쉰다. timeline에서 plan build, H2D metadata, graph launch, compute, output processing을 나눈다.
 
-batch 평균만 보지 않고 churn cohort를 만든다. iteration당 add/remove0, 1~2, 3+ 그룹에서 비용을 비교한다. stable long-running batch에서는 continuous machinery overhead만 보이고, high churn에서 padding 회수 이득이 나타난다. traffic weighted 결과가 deployment 결론이다. synthetic worst case 하나를 전체 workload 결론으로 쓰지 않는다.
+batch 평균만 보지 않고 churn cohort를 만든다. iteration당 add/remove 0, 1–2, 3+ 그룹에서 비용을 비교한다. stable long-running batch에서는 continuous machinery overhead만 보이고, high churn에서 padding 회수 이득이 나타난다. traffic weighted 결과가 deployment 결론이다. synthetic worst case 하나를 전체 workload 결론으로 쓰지 않는다.
 
 TTFT와 ITL도 요청 길이별로 본다. 새 prefill을 즉시 넣어 short request TTFT가 좋아졌지만 기존 decode의 ITL이 흔들릴 수 있다. policy는 다음 장이 소유하지만 이 장에서는 새 rows가 물리 iteration duration을 얼마나 늘렸는지 기록한다. scheduling fairness와 kernel cost를 분리할 수 있어야 한다.
 

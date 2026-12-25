@@ -1,10 +1,15 @@
 # 46장. 4비트 packed weight가 정확한 답이 되기까지: Marlin과 MoE kernel의 데이터 생애
 
-모델 서버가 시작되지 않는다. 로그에는 “Marlin이 이 shape를 지원하지 않는다”는 문장이 나온다. 다른 모델은 시작하지만 첫 token부터 reference와 값이 다르다. 세 번째 모델은 정답은 맞는데 BF16 모델보다 오히려 느리다. 세 모델의 디렉터리에는 모두 “4bit”가 적혀 있다. 운영자는 quantization을 하나의 기능으로 생각했지만, 실제 실패 지점은 서로 다르다.
+> **이 장의 킥** — “4비트 양자화 모델”이라는 이름표 뒤에서는 4비트 숫자 8개를 32비트 상자 하나에 구겨 넣고 묶음마다 눈금자(`scale`)와 영점(`zero-point`)을 따로 매단 뒤 워프가 집기 좋은 순서로 미리 재배열(`repack`)하는 정교한 포장 계약이 돌아가며, MoE에서는 여기에 토큰을 전문가별 작업대로 모았다가 원래 자리로 되돌리는 분류소 공정까지 겹친다.
+>
+> - **왜 읽는가:** 같은 4비트 체크포인트인데 어떤 모델은 기동조차 거부하고, 어떤 모델은 첫 토큰부터 엉뚱한 숫자를 내며, 어떤 모델은 BF16보다 오히려 느려지는 현상을 커널 타일 정렬·스케일 재배열·MoE 패딩 증폭이라는 정확한 물리 좌표에서 진단할 수 있다.
+> - **읽기 가이드:** **꼭 읽을 때** — W4A16 Marlin 커널의 패킹·디퀀타이즈 원리나 Fused MoE의 토큰 정렬·패딩·결합 비용과 오답 원인을 파헤쳐야 할 때 · **건너뛰어도 될 때** — 양자화 커널 내부보다 전반적인 커널 병목·레이스 진단 도구 사용법이 급하다면 47장으로, 포맷별 스케일 규격 비교부터 보고 싶다면 50장으로 넘어가도 좋다.
 
-첫 모델은 tensor-parallel shard 뒤의 K 또는 N이 kernel tile 제약과 맞지 않았다. 둘째 모델은 AWQ zero-point를 GPTQ symmetric weight처럼 해석하거나 scale을 Marlin이 기대하는 순서로 재배치하지 않았다. 셋째 모델은 작은 weight byte에서 얻은 이득보다 activation, dequantization, workspace reduction과 큰 batch의 compute 비용이 더 컸다. “4비트”는 원인도 kernel 이름도 아니다. value encoding, scale granularity, zero-point, group index, packed layout, activation dtype, architecture gate가 함께 있어야 하나의 실행 계약이 된다.
+모델 서버가 시작조차 되지 않는다. 로그에는 “Marlin이 이 shape를 지원하지 않는다”는 한 줄만 찍혀 있다. 옆 서버의 다른 모델은 무사히 올라왔지만 첫 토큰부터 기준 모델과 전혀 다른 값을 낸다. 세 번째 모델은 정답은 잘 맞는데 원래의 16비트(BF16) 모델보다 오히려 응답이 느리다. 세 모델 폴더 이름에는 똑같이 “4bit”가 적혀 있다. 운영자는 양자화를 스위치 하나로 켜고 끄는 단일 기능이라 생각하기 쉽지만, 실제로 세 서버가 멈추거나 틀리거나 느려진 지점은 완전히 다르다.
 
-MoE 모델에서는 문제가 한 단계 더 늘어난다. router가 token마다 top-k expert를 고르면 dense batch가 곧바로 expert GEMM이 되는 것이 아니다. `(token, expert)` pair를 세고, expert별로 모으고, block 크기에 맞춰 padding하고, 정렬된 row와 원래 token의 관계를 보존해야 한다. gate/up GEMM과 activation, down GEMM을 지난 결과는 router weight를 정확히 한 번 적용해 원래 token 순서로 합쳐야 한다. packed expert weight가 맞아도 permutation이나 combine이 틀리면 최종 답은 틀린다.
+비유하자면 4비트 양자화는 큰 짐을 4분의 1 크기 압축팩에 넣는 작업과 비슷하다. 짐만 줄인다고 끝이 아니라, 32비트 상자 하나에 4비트 조각 8개를 어떤 순서로 차곡차곡 채웠는지, 몇 개 묶음마다 원래 크기로 되돌릴 눈금자(`scale`)와 영점(`zero-point`) 라벨을 붙였는지, 그리고 실제 조립 라인(GPU 워프와 텐서 코어)이 한 번에 집어 들기 좋게 상자 배열을 미리 다시 정리(`repack`)해 두었는지가 한 치의 오차도 없이 맞아야 한다. 첫 번째 모델은 텐서 병렬(TP)로 가중치를 나눈 뒤의 가로·세로 길이가 조립 라인의 최소 타일 규격과 맞지 않아 입구에서 거절된 것이다. 두 번째 모델은 비대칭 영점(AWQ zero-point)을 대칭 가중치(GPTQ)처럼 읽었거나 눈금자 순서를 Marlin 커널이 기대하는 순서로 바꿔 끼우지 않아 숫자가 체계적으로 밀렸다. 세 번째 모델은 가중치 상자를 작게 줄여서 아낀 배달 시간보다, 매 단계 압축을 풀고(dequantization) 작업 공간을 합치며 큰 배치를 계산하는 비용이 더 커진 경우다. 결국 “4비트”는 원인도 커널 이름도 아니다. 값 인코딩, 눈금 단위(group size), 영점, 그룹 번호, 패킹 배치, 활성값 자료형, GPU 아키텍처 조건이 모두 맞물려야 비로소 하나의 실행 계약이 완성된다.
+
+전문가 혼합(MoE, Mixture-of-Experts) 모델에서는 여기에 우편 분류소 공정까지 한 단계 더 얹힌다. 라우터(router)가 토큰마다 가장 알맞은 전문가 창구 `top-k`곳의 번호표를 뽑아 주더라도, 원래 토큰 순서 그대로는 전문가 행렬곱(GEMM)을 돌릴 수 없다. 어떤 전문가가 몇 개의 토큰을 받았는지 세고, 같은 전문가를 찾아가는 토큰끼리 한 줄로 다시 모으고, 커널의 작업 블록 크기(`B_M`)에 맞춰 빈자리에 더미 칸(padding)을 채워 넣은 뒤, 이 정렬된 줄과 원래 토큰 번호의 대응표를 끝까지 들고 가야 한다. 전문가 내부의 `gate`/`up` 행렬곱과 활성화 함수, `down` 행렬곱을 모두 통과한 뒤에는 라우터 가중치를 정확히 한 번만 곱해 원래 토큰 자리로 다시 합쳐 주어야 한다. 압축된 전문가 가중치가 완벽하게 맞더라도 중간 분류표(permutation)나 마지막 합산(combine)이 한 칸만 어긋나면 최종 답은 틀어진다.
 
 두 canonical fixture가 packing과 expert routing의 좌표 보존을 끝까지 연결한다.
 
@@ -19,11 +24,11 @@ code·scale·zero point·packed word·kernel lane으로 바뀌는 생애를 따�
 
 ### 46.1.1 수식은 같지만 저장 계약은 달라진다
 
-Dense linear layer를 `X[M,K] · W[K,N] = Y[M,N]`으로 쓰자. BF16이라면 X와 W의 각 원소는 2 byte이고 accumulator는 구현에 따라 FP32일 수 있다. row-major인지 column-major인지, transpose view인지, tensor core tile에 어떻게 공급하는지는 별도지만 logical element `(k,n)`의 값은 `W[k,n]` 하나다.
+일반적인 밀집(dense) 선형 레이어를 `X[M,K] · W[K,N] = Y[M,N]`으로 써 보자. BF16이라면 입력 `X`와 가중치 `W`의 각 칸은 2바이트짜리 숫자 하나씩이고, 누적기(accumulator)는 구현에 따라 FP32를 쓴다. 행 우선인지 열 우선인지, 전치(transpose) 뷰인지에 따라 메모리 주소 계산은 달라져도, 논리 좌표 `(k,n)`에 대응하는 가중치는 `W[k,n]` 숫자 하나뿐이다.
 
-Quantized weight에서는 logical element와 저장 element가 갈라진다. 4-bit code 두 개가 한 byte에 들어갈 수 있고 여덟 code가 int32 하나에 pack될 수 있다. code `q`만으로 원래 weight를 복원하지 못한다. symmetric group quantization이면 대략 `w=s·q`, asymmetric이면 `w=s·(q-z)`다. 어느 `s`와 `z`를 쓸지는 group coordinate가 정한다.
+반면 양자화된 가중치에서는 **논리적인 숫자 한 칸과 메모리에 저장되는 물리적인 칸이 완전히 갈라진다.** 1바이트 안에 4비트 코드 두 개가 나란히 들어가고, 32비트 정수(`int32`) 상자 하나에는 여덟 개의 4비트 코드가 빽빽하게 패킹된다. 게다가 상자 안에서 4비트 코드 `q` 하나만 달랑 꺼내서는 원래 가중치가 얼마인지 알 도리가 없다. 대칭 그룹 양자화라면 `w=s·q`, 비대칭 양자화라면 `w=s·(q-z)` 공식을 써서 눈금자(`s`)와 영점(`z`)을 함께 적용해야 비로소 원래 실수 가중치가 살아나는데, 어떤 눈금자와 영점을 가져올지는 다시 그룹 좌표가 결정한다.
 
-따라서 최소 네 좌표가 필요하다. 첫째 logical matrix coordinate `(k,n)`다. 둘째 packed-word 안의 nibble 또는 bit-field coordinate다. 셋째 scale/zero-point의 group coordinate `(floor(k/G),n)` 또는 format이 정한 block coordinate다. 넷째 kernel tile에서 lane과 shared/register fragment가 맡는 execution coordinate다. repack은 logical 값은 보존하면서 둘째와 넷째 좌표의 대응을 바꾸는 과정이다.
+따라서 숫자 하나를 제대로 읽으려면 최소 네 종류의 좌표를 동시에 맞춰야 한다. 첫째는 수식 위의 논리 행렬 좌표 `(k,n)`이다. 둘째는 32비트 패킹 상자 안에서 몇 번째 4비트 칸(nibble)에 들어 있는지를 뜻하는 비트 필드 좌표다. 셋째는 몇 개씩 묶어 같은 눈금자를 쓰는지를 가리키는 스케일·영점 그룹 좌표 `(floor(k/G),n)`(또는 포맷별 블록 좌표)다. 넷째는 GPU 커널 타일 안에서 어느 스레드(lane)와 레지스터 조각이 그 값을 집어 드는지를 뜻하는 실행 좌표다. 모델 로딩 시 수행하는 재배열(`repack`)이란, 첫째 논리 값은 털끝 하나 바꾸지 않으면서 둘째 저장 좌표와 넷째 워프 실행 좌표가 한 번에 착 맞물리도록 상자 속 배치를 미리 바꿔 놓는 작업이다.
 
 오답을 찾을 때 이 네 좌표를 한꺼번에 보면 안 된다. checkpoint qweight의 int32 word에서 특정 `(k,n)` code를 먼저 복원한다. 그다음 scale과 zero-point group을 적용해 reference float weight를 얻는다. repacked Marlin tile에서 같은 logical element를 다시 복원한다. 마지막에 kernel의 lane mapping과 MMA output을 본다. 첫 divergence를 앞에서부터 찾으면 packing 오류와 GEMM 오류를 구분할 수 있다.
 
@@ -73,7 +78,7 @@ TP shard에서도 같은 검사를 한다. packed dimension의 shard offset은 l
 
 ### 46.2.3 scale permutation과 zero-point packing
 
-현재 vLLM의 [`marlin_utils.py` 460–533행](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/model_executor/layers/quantization/utils/marlin_utils.py#L460-L533)은 scale permutation을 만든다. groupwise W4와 channelwise 또는 activation-8bit 경로에서 permutation 모양이 다르다. 마지막에는 `(-1,size_n)` contiguous tensor로 만든다.
+현재 vLLM의 [`marlin_utils.py` 509–574행](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/model_executor/layers/quantization/utils/marlin_utils.py#L509-L574)은 scale permutation을 만든다. groupwise W4와 channelwise 또는 activation-8bit 경로에서 permutation 모양이 다르다. 마지막에는 `(-1,size_n)` contiguous tensor로 만든다.
 
 zero-point는 scale과 비슷한 group order를 따르지만 동일 객체가 아니다. 4-bit이면 `[0,2,4,6,1,3,5,7]`, 8-bit이면 `[0,2,1,3]` 같은 column interleave를 적용하고 int32로 pack한다. kernel의 dequant code가 MMA operand 조각마다 원하는 ZP를 바로 가져오게 하기 위한 배치다.
 
@@ -93,7 +98,7 @@ row-parallel shard에서 K 전체가 한 rank에 없으면 act-order permutation
 
 ### 46.3.1 Python call이 넘기는 완전한 상태
 
-현재 vLLM의 [`apply_gptq_marlin_linear` 698–765행](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/model_executor/layers/quantization/utils/marlin_utils.py#L698-L765)은 input을 2D로 펴고 repacked weight에서 padded N/K를 복원한다. X의 K도 padded K로 맞춘다. M/N/K와 device/dtype에 따라 atomic add reduction을 선택할 수 있다.
+현재 vLLM의 [`apply_gptq_marlin_linear` 692–736행](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/model_executor/layers/quantization/utils/marlin_utils.py#L692-L736)은 input을 2D로 펴고 repacked weight에서 padded N/K를 복원한다. X의 K도 padded K로 맞춘다. M/N/K와 device/dtype에 따라 atomic add reduction을 선택할 수 있다.
 
 kernel argument에는 X, packed weight, optional bias, weight scale, optional activation scale, optional global scale, weight zero-point, `g_idx`, sort indices, workspace, scalar type가 함께 들어간다. `size_m/n/k`, `is_k_full`, atomic과 FP32 reduction flag도 전달된다. “Marlin weight tensor 하나”가 kernel 계약 전부가 아니다.
 
@@ -101,7 +106,7 @@ activation이 INT8 또는 FP8인 mixed path에서는 X를 per-token quantize하�
 
 ### 46.3.2 workspace는 scratch byte 이상이다
 
-[`marlin_make_workspace_new` 408–433행](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/model_executor/layers/quantization/utils/marlin_utils.py#L408-L433)은 SM 수와 `max_blocks_per_sm`의 곱만큼 int32 workspace를 만든다. 여러 threadblocks가 output tile을 나누어 계산할 때 lock/counter 또는 reduction coordination에 쓰이는 state다.
+[`marlin_make_workspace_new` 407–414행](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/model_executor/layers/quantization/utils/marlin_utils.py#L407-L414)은 SM 수와 `max_blocks_per_sm`의 곱만큼 int32 workspace를 만든다. 여러 threadblocks가 output tile을 나누어 계산할 때 lock/counter 또는 reduction coordination에 쓰이는 state다.
 
 weight reload에서 기존 workspace storage를 재사용한다. device, dtype, numel이 기대와 다르면 오류를 내고 같으면 zero한다. graph capture가 workspace 주소를 기억할 수 있기 때문이다. 내용만 같은 새 tensor를 만들면 pointer identity가 바뀌어 captured graph가 오래된 주소를 참조할 수 있다. workspace의 correctness invariant는 크기뿐 아니라 주소 안정성이다.
 
@@ -109,9 +114,9 @@ MoE Marlin은 `max_blocks_per_sm=4` 같은 더 큰 coordination 예산과 FP32 t
 
 ### 46.3.3 global packed load와 staging
 
-native source의 [`kernel.h` 1–43행](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/csrc/libtorch_stable/quantization/marlin/kernel.h#L1-L43)은 `Marlin` kernel entry의 ABI와 template 축을 선언한다.
+native source의 [`csrc/quantization/marlin/kernel.h` 1–41행](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/csrc/quantization/marlin/kernel.h#L1-L41)은 `Marlin` kernel entry의 ABI와 template 축을 선언한다.
 
-실제 async-copy helper와 stage 상수는 포함된 [`marlin.cuh` 23–166행](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/csrc/libtorch_stable/quantization/marlin/marlin.cuh#L23-L166)에서 확인한다. generated specialization은 quant type, thread tile, group과 zero-point/act-order/reduction option을 compile-time 또는 dispatch parameter로 고정한다.
+실제 async-copy helper와 stage 상수는 포함된 [`csrc/quantization/marlin/marlin.cuh` 22–142행](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/csrc/quantization/marlin/marlin.cuh#L22-L142)에서 확인한다. generated specialization은 quant type, thread tile, group과 zero-point/act-order/reduction option을 compile-time 또는 dispatch parameter로 고정한다.
 
 packed B는 dense BF16보다 적은 global byte로 load된다. threadblock은 X tile, packed B tile, scale/ZP를 shared/register pipeline에 staging한다. asynchronous copy와 double buffering은 다음 tile movement를 현재 MMA와 겹치려는 의도다. stage가 늘면 shared와 register address state가 늘어난다는 41장의 trade-off가 그대로 적용된다.
 
@@ -119,7 +124,7 @@ packing 순서는 vector load가 필요한 contiguous word를 가져오고 warp�
 
 ### 46.3.4 unpack과 dequant
 
-[`dequant.h` 1–240행](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/csrc/libtorch_stable/quantization/marlin/dequant.h#L1-L240)은 packed code를 MMA operand가 소비할 fragment로 바꾸는 중심이다. bit mask, shift, permutation으로 low-bit values를 분리하고 scalar type의 bias와 ZP를 적용한 뒤 scale을 곱는다.
+[`csrc/quantization/marlin/dequant.h` 1–240행](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/csrc/quantization/marlin/dequant.h#L1-L240)은 packed code를 MMA operand가 소비할 fragment로 바꾸는 중심이다. bit mask, shift, permutation으로 low-bit values를 분리하고 scalar type의 bias와 ZP를 적용한 뒤 scale을 곱는다.
 
 중요한 점은 dense dequantized W matrix를 global에 쓰지 않는다는 것이다. packed global byte를 load해 register/shared 범위에서 필요한 tile만 복원하고 곧바로 MMA에 넣는다. weight storage 절감이 실행 traffic 절감으로 이어지려면 dequant intermediate의 lifetime을 on-chip tile에 제한해야 한다.
 
@@ -129,7 +134,7 @@ zero-point가 없으면 symmetric specialization이 subtraction과 ZP load를 �
 
 ### 46.3.5 MMA와 accumulator
 
-[`marlin_mma.h` 1–220행](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/csrc/libtorch_stable/quantization/marlin/marlin_mma.h#L1-L220)은 operand fragment와 MMA wrapper를 정의한다. dequantized B fragment와 X fragment가 MMA instruction이 요구하는 lane layout으로 들어가고 partial output accumulator가 register에 남는다.
+[`csrc/quantization/marlin/marlin_mma.h` 1–145행](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/csrc/quantization/marlin/marlin_mma.h#L1-L145)은 operand fragment와 MMA wrapper를 정의한다. dequantized B fragment와 X fragment가 MMA instruction이 요구하는 lane layout으로 들어가고 partial output accumulator가 register에 남는다.
 
 W4A16이라는 이름은 MMA가 4-bit integer weight를 그대로 FP16 activation과 곱하는 단일 instruction이라는 뜻이 아니다. Marlin path는 packed weight를 복원해 지원되는 MMA operand representation으로 공급한다. architecture와 scalar type에 따라 instruction path가 다를 수 있다. PTX/SASS instruction을 확인하지 않고 tensor core opcode를 단정하지 않는다.
 
@@ -173,7 +178,7 @@ sentinel padded token은 X를 load하지 않거나 zero를 공급해야 한다. 
 
 ### 46.4.4 Marlin MoE intermediate cache 손계산
 
-current vLLM의 [`marlin_moe.py` 57–126행](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/model_executor/layers/fused_moe/experts/marlin_moe.py#L57-L126)은 `M,K,N`과 gated activation shard 수를 얻는다. top-k pair마다 gate/up output과 activated intermediate, down output을 보관할 cache view를 만든다.
+current vLLM의 [`marlin_moe.py` 67–125행](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/model_executor/layers/fused_moe/experts/marlin_moe.py#L67-L125)은 `M,K,N`과 gated activation shard 수를 얻는다. top-k pair마다 gate/up output과 activated intermediate, down output을 보관할 cache view를 만든다.
 
 `M=5`, `T=2`, `K=4096`, `N=14336`, gated activation이라 gate/up shard가 2라고 하자. BF16 `intermediate_cache1` logical shape는 `(10,28672)`이고 payload는 `10×28672×2 = 573,440 byte`. cache2 `(10,14336)`은 286,720 byte, cache3 `(10,4096)`은 81,920 byte다.
 
@@ -183,11 +188,11 @@ cache2는 activation output으로 GEMM2 input이다. activation을 INT8/FP8로 o
 
 ### 46.4.5 GEMM1, activation, GEMM2
 
-[`marlin_moe.py` 128–178행](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/model_executor/layers/fused_moe/experts/marlin_moe.py#L128-L178)은 optional activation quantization 후 W1 gate/up expert GEMM을 호출한다. argument에는 sorted token IDs, expert IDs, padded token count와 top-k weights가 포함된다. output N은 gated activation이면 `2N`이다.
+[`marlin_moe.py` 127–173행](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/model_executor/layers/fused_moe/experts/marlin_moe.py#L127-L173)은 optional activation quantization 후 W1 gate/up expert GEMM을 호출한다. argument에는 sorted token IDs, expert IDs, padded token count와 top-k weights가 포함된다. output N은 gated activation이면 `2N`이다.
 
 activation은 SiLU와 multiply 같은 gated function을 적용해 `2N`을 N으로 줄인다. gate half와 up half의 layout이 interleaved인지 concatenated인지 kernel contract에 맞아야 한다. clamp나 model-specific SwiGLU variant가 있으면 generic `silu(gate)*up`으로 바꾸지 않는다.
 
-[`marlin_moe.py` 180–224행](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/model_executor/layers/fused_moe/experts/marlin_moe.py#L180-L224)은 activated intermediate를 필요하면 다시 quantize하고 W2 down GEMM을 호출한다. GEMM2의 logical M은 `M×T`, N은 original K, K는 intermediate N이다. output은 각 token-expert pair의 K-dimensional contribution이다.
+[`marlin_moe.py` 175–203행](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/model_executor/layers/fused_moe/experts/marlin_moe.py#L175-L203)은 activated intermediate를 필요하면 다시 quantize하고 W2 down GEMM을 호출한다. GEMM2의 logical M은 `M×T`, N은 original K, K는 intermediate N이다. output은 각 token-expert pair의 K-dimensional contribution이다.
 
 `apply_router_weight_on_input`가 거짓이면 GEMM2 쪽 `mul_topk_weights`가 참이 될 수 있다. 참이면 앞 단계에 적용하고 GEMM2에서 중복 적용하지 않는다. activation의 nonlinear 위치 때문에 weight 적용 방식을 바꿀 때 algebraic equivalence를 확인해야 한다. source comment와 model architecture contract가 필요하다.
 
@@ -447,7 +452,7 @@ AWQ와 GPTQ 둘 다 W4A16으로 실행될 수 있지만 offline weight 생성의
 
 Marlin은 packed weight-only 또는 mixed input을 효율적으로 소비하는 kernel family와 layout이다. 어떤 logical quantized value를 선택했는지가 아니라, 그 value를 GPU tile과 lane이 어떻게 읽고 dequant하며 MMA에 공급할지를 결정한다. weight와 scale을 소비 순서에 맞게 미리 permute하면 hot loop의 gather와 address overhead를 줄일 수 있다.
 
-Marlin은 shape 제약을 갖는다. 현재 vLLM의 [`marlin_utils.py` 153–230행](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/model_executor/layers/quantization/utils/marlin_utils.py#L153-L230)은 partitioned N과 K, group size를 검증하고 `(N%64,K%128)` 또는 `(N%128,K%64)` thread-tile family에 맞도록 padding 후보를 만든다. tensor parallelism 뒤의 shard shape가 이 제약을 만족하는지가 중요하다.
+Marlin은 shape 제약을 갖는다. 현재 vLLM의 [`marlin_utils.py` 153–230행](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/model_executor/layers/quantization/utils/marlin_utils.py#L153-L230)은 partitioned N과 K, group size를 검증하고 `(N%64,K%128)` 또는 `(N%128,K%64)` thread-tile family에 맞도록 padding 후보를 만든다. tensor parallelism 뒤의 shard shape가 이 제약을 만족하는지가 중요하다.
 
 padding된 quantized region은 output에 기여하지 않아야 한다. integer format에서는 padded scale/zero-point와 code가 함께 0 contribution을 만들어야 하고 FP4/FP8 format은 zero code의 dequant 의미를 확인해야 한다. output N을 padding했으면 GEMM 뒤 원래 N으로 unpad한다. K padding은 activation에도 같은 zero columns를 붙여 dot product를 보존해야 한다.
 
@@ -506,7 +511,7 @@ Blackwell 계열에서도 compute capability 10.0과 12.0을 구분한다. backe
 
 ### 46.9.1 vLLM: format loader와 modular MoE
 
-vLLM current pin은 quantization config, layer method, Marlin utilities, custom ops, stable-ABI native source를 연결한다. source walk의 시작은 model config의 method 선택이고, weight load 뒤 repack과 scale/ZP permutation을 거쳐 `apply_gptq_marlin_linear` 또는 Marlin MoE expert runner로 들어간다.
+vLLM current pin은 quantization config, layer method, Marlin utilities, custom ops, 그리고 최상위 `csrc/quantization/marlin/`으로 승격된 native CUDA source를 연결한다. source walk의 시작은 model config의 method 선택이고, weight load 뒤 repack과 scale/ZP permutation을 거쳐 `apply_gptq_marlin_linear` 또는 Marlin MoE expert runner로 들어간다.
 
 linear와 MoE는 weight tensor axis가 다르다. dense packed weight는 K/N이고 MoE weight는 expert axis E가 앞에 붙는다. `marlin_moe_permute_scales`는 expert마다 scale permutation을 적용한다. expert weight repack peak memory를 줄이려 chunk할 수 있어도 final layout invariant는 같아야 한다.
 
@@ -514,11 +519,11 @@ vLLM의 current code에는 Marlin 외에도 CUTLASS, DeepGEMM, FlashInfer, Trito
 
 ### 46.9.2 SGLang: JIT specialization과 override
 
-SGLang current pin의 [`moe_wna16_marlin.py` 18–130행](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/kernels/ops/moe/moe_wna16_marlin.py#L18-L130)은 dtype, expert-parallel 여부, bias 존재를 JIT module key로 만들고 CUDA wrapper를 load한다. Python wrapper는 packed weight, scale/ZP, g_idx/permutation, workspace, sorted token/expert IDs, top-k weight를 받는다.
+SGLang current pin의 [`moe_wna16_marlin.py` 19–181행](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/kernels/ops/moe/moe_wna16_marlin.py#L19-L181)은 dtype, expert-parallel 여부, bias 존재를 JIT module key로 만들고 CUDA wrapper를 load한다. Python wrapper는 packed weight, scale/ZP, g_idx/permutation, workspace, sorted token/expert IDs, top-k weight를 받는다.
 
 wrapper는 act-order가 있는지 non-empty tensors로 판단하고 scale shape에서 num groups와 group size를 복원한다. FP32 reduce와 non-atomic path에서는 SM 수, sorted token storage와 block size를 사용해 temporary 크기를 제한한다. vLLM과 이름이 유사해도 allocation 코드와 JIT ABI를 line-by-line 비교해야 한다.
 
-[`overrides.py` 1270–1305행](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/arg_groups/overrides.py#L1270-L1305)은 특정 NVFP4/MXFP4 MoE 조건에서 backend를 Marlin으로 조정한다. 다른 SM에서는 TRTLLM-gen/FlashInfer path가 유리하거나 필수일 수 있다. SGLang 정책을 vLLM의 자동 선택 규칙으로 옮기지 않는다.
+[`overrides.py` 1905–1985행(`_moe_runner_backend_quant_constraints`)](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/arg_groups/overrides.py#L1905-L1985)은 특정 NVFP4/MXFP4 MoE 조건에서 backend를 Marlin으로 조정한다. 다른 SM에서는 TRTLLM-gen/FlashInfer path가 유리하거나 필수일 수 있다. SGLang 정책을 vLLM의 자동 선택 규칙으로 옮기지 않는다.
 
 ### 46.9.3 llama.cpp: GGUF block quant와 MMQ
 
@@ -809,7 +814,7 @@ reviewer는 새 branch가 fallback과 같은 parameter representation을 소비�
 
 ## 46.12 종합 회고
 
-구현 좌표는 vLLM v0.27.1 commit `6e448d0ea9bf3d88d898b65449ca6dc2aec170ac`, SGLang v0.5.18 commit `71de97b264b04dcd514cf904003028aefe9775c8`, llama.cpp v0.2.0 commit `bb4caa7540188872173c44d161602d9271386413`, FlashInfer v0.6.17 commit `a0a6b019b9b27d49d209f85d028a1ae5a9b347d7`에 고정했다.
+구현 좌표는 vLLM v0.36.0 commit `770a0d5eab903ce8c34f7fd24334cb190dabae94`, SGLang v1.0.1 commit `48602b700b00aab999a28a1925c8012bec4c604a`, llama.cpp v0.2.0 commit `bb4caa7540188872173c44d161602d9271386413`, FlashInfer v0.6.17 commit `a0a6b019b9b27d49d209f85d028a1ae5a9b347d7`에 고정했다.
 
 논문의 역할은 구현 ABI와 다르다. [MARLIN `2408.11743v1`](https://arxiv.org/abs/2408.11743v1)은 mixed-precision autoregressive linear kernel의 설계 의도를, [GPTQ `2210.17323v2`](https://arxiv.org/abs/2210.17323v2)는 approximate second-order one-shot weight quantization을, [AWQ `2306.00978v4`](https://arxiv.org/abs/2306.00978v4)는 activation-aware salient-channel scaling을 설명한다. 논문의 quantizer, 현재 packed ABI와 source 좌표의 성능 수치는 서로 대신하지 않는다.
 

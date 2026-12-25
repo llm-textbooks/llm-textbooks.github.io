@@ -1,46 +1,55 @@
 # 73장. API에서 CUDA까지 15분에 지도를 만드는 법
 
-이 장은 한 사건에서 API→scheduler→worker→native/CUDA로 이어지는 **최소 실행 지도**를 만드는 법을 소유한다. 74장은 이 지도에서 옵션 하나를 골라 requested value가 실제 consumer state를 바꾸는 경로를 추적하고, 77장은 사건이 바뀌어도 owner 좌표를 다시 찾게 하는 검색용 source atlas를 소유한다. 지도, option trace와 atlas는 같은 symbol을 쓸 수 있지만 산출물이 다르다.
+> **이 장의 킥** — 수십만 줄짜리 낯선 서빙 엔진 저장소 앞에서 첫 파일부터 읽다가는 15분이 입구 구경으로 끝나 버린다. 요청 하나가 들고 가는 신분증과 실제로 값이 바뀌는 여섯 개의 소유권 인계 지점만 3분씩 찍어 나가면, 단 15분 만에 웹 API 입구부터 실제 GPU 커널 호출 경계까지 이어지는 최소 실행 지도를 손에 쥐고 다음 두 시간의 디버깅 범위를 한 줄기 코드로 좁힐 수 있다.
+>
+> - **왜 읽는가:** 새 버전 배포 직후 지연 시간이 튀었을 때 시작 로그의 백엔드 이름이나 README 그림만 믿고 엉뚱한 커널 코드를 몇 시간씩 뒤지거나, 서로 다른 프로세스와 버전의 로그를 잘못 이어 붙여 가짜 원인을 쫓는 시간 낭비를 막아 준다.
+> - **읽기 가이드:** **꼭 읽을 때** — vLLM·SGLang·llama.cpp·Transformers 같은 대형 추론 코드베이스에서 실제 장애 요청이 어느 프로세스·큐·배치·선택기·커널을 탔는지 빠르게 길을 잡아야 할 때 읽는다 · **건너뛰어도 될 때** — 요청의 여섯 경계 지도는 이미 손에 잡혀 있고 특정 CLI 옵션이 내부에서 왜 다른 값으로 덮어써졌는지 끝까지 추적하는 법이 궁금하다면 74장으로 바로 넘어가도 좋다.
 
-새 revision을 배포한 뒤 long-context TTFT가 악화됐다. 로그에는 `attention backend` 이름만 보인다. 낯선 저장소를 연 운영자가 모든 코드를 이해하려 하면 15분은 입구 파일을 읽는 데 끝난다. `MAP73`의 목표는 원인을 맞히는 것이 아니다. 한 요청의 owner, queue transition, batch producer, effective selector, native launch와 completion owner를 표시해 다음 두 시간의 질문을 안전하게 줄이는 것이다.
+이 장은 하나의 장애 사건 앞에서 `웹 API 입구 → 스케줄러 → 워커 실행기 → 네이티브·CUDA 커널`로 이어지는 **최소 실행 지도**를 15분 안에 그리는 법을 다룬다. 이어지는 74장은 이 지도 위에서 옵션 하나를 골라 사용자가 적어 넣은 요청값이 실제 소비자 코드의 내부 상태를 어떻게 바꾸는지 두 시간 동안 깊게 추적하고, 77장은 사건이 바뀌어도 책임 코드 좌표를 다시 찾아가게 해 주는 검색용 소스 지도책(atlas)을 다룬다. 세 장은 똑같은 함수 이름을 만날 수 있지만 손에 남기는 산출물이 서로 다르다.
 
-## 73.1 PID·container·revision·effective backend 사건을 15분에 닫는다
+새 버전을 배포한 직후 긴 문맥(long-context) 요청의 첫 토큰 지연 시간(`TTFT`)이 갑자기 나빠졌다고 해 보자. 로그 창에는 달랑 `attention backend` 이름 한 줄만 찍혀 있다. 처음 열어 보는 거대한 코드 저장소 앞에서 모든 파일을 처음부터 끝까지 이해하려 들면 15분은 입구 파일 하나 읽는 데 다 날아간다.
 
-대표 사건은 같은 service 이름인데 replica 하나만 다른 backend를 선택한 배포다. 0분에 request와 응답을 고정하고, process PID·container digest·source revision·loaded binary·effective backend를 차례로 결합한다. 그 뒤 route→engine→scheduler→runner→native enqueue→completion을 15분 시간 상자에 놓는다. 저장소별 pinned walk는 이 사건에서 빈 좌표를 찾을 때 여는 참고표이며 본문 spine을 대신하지 않는다.
+손님이 북적이는 대형 식당에서 갑자기 요리 하나가 늦게 나온 상황을 떠올려 보자. 주방에 들어가 두꺼운 조리법 백과사전을 1쪽부터 읽을 시간이 없다. 지금 당장 해야 할 일은 문제의 주문서 한 장을 집어 들고 ① 카운터 접수대(`API 입구`)에서 주문 번호가 어떻게 매겨졌는지, ② 주방 주문 레일(`대기열과 스케줄러`)에서 언제 조리 순서로 뽑혔는지, ③ 재료 손질 도마(`배치·텐서 준비`)에서 몇 인분 단위로 묶였는지, ④ 주방장의 화구 배정판(`유효 백엔드·그래프 선택기`)이 어느 조리대를 골랐는지, ⑤ 실제 가스 화구(`네이티브·CUDA 실행`)에 언제 불이 붙었고, ⑥ 배식 쟁반(`완료 확인과 응답 반환`)으로 언제 넘어왔는지 여섯 지점에만 압정을 꽂는 것이다.
 
-### 73.1.1 repository 관광을 멈추는 질문
+이 장의 `MAP73` 절차가 노리는 목표도 단번에 범인을 맞히는 요행이 아니다. 요청 하나의 소유자, 대기열 전이, 배치 생성자, 실제 작동한 선택기(effective selector), 네이티브 실행 경계, 완료 관측자를 또렷이 표시해 **다음 두 시간 동안 파고들 질문을 안전하고 좁게 압축하는 것**이다.
 
-첫 질문은 “파일이 어디에 있는가?”가 아니라 “long-context request가 어느 identity로 들어와 어느 state를 바꾸며, 누가 다음 consumer에 넘기는가?”다. Architecture diagram은 후보 경계를 알려 줄 수 있지만 pinned revision의 current call graph 증거가 아니다.
+## 73.1 프로세스 ID·컨테이너·리비전·유효 백엔드 사건을 15분 안에 닫는다
 
-### 73.1.2 여섯 좌표
+대표 사건은 서비스 이름은 똑같은데 복제본 서버 하나만 엉뚱한 백엔드를 골라 느려진 배포 사고다. 시계를 켜자마자 **0분**에 문제 요청과 응답 한 쌍을 고정하고, 실제 실행 중인 프로세스 ID(`PID`) · 컨테이너 해시 요약 · 소스 코드 리비전 · 메모리에 올라간 바이너리 · 실제로 선택된 유효 백엔드를 한 줄로 엮는다. 그 뒤 `라우트 입구 → 엔진 제출 → 스케줄러 → 모델 실행기 → 네이티브 대기열 등록 → 완료 및 반환` 여섯 구간을 15분짜리 시간 상자 안에 배치한다. 장 뒷부분에 실린 프레임워크별 고정 소스 산책(pinned walk)은 이 사건에서 빈 좌표를 채울 때 펼쳐 보는 참고표일 뿐 본문의 뼈대를 대신하지 않는다.
+
+### 73.1.1 코드 저장소 유람을 멈추게 하는 첫 질문
+
+저장소를 열자마자 던져야 할 첫 질문은 "어텐션 파일이 어느 폴더에 있지?"가 아니다. **"이 긴 문맥 요청이 어떤 신분증을 달고 들어와 어느 내부 상태를 바꾸며, 누가 그 바통을 다음 소비자 코드에 넘기는가?"**다. 문서에 그려진 깔끔한 아키텍처 블록도는 대략적인 동네 경계는 알려 줄지 몰라도, 지금 서버에서 돌고 있는 고정 버전의 실제 함수 호출 그래프 증거는 될 수 없다.
+
+### 73.1.2 지도에 찍어야 할 여섯 개의 좌표
 
 ```mermaid
 flowchart LR
-  I[request identity/API ingress] --> A[normalization/admission owner]
-  A --> Q[queue/scheduler transition]
-  Q --> B[batch/model-input producer]
-  B --> S[backend/graph selector]
-  S --> K[native/CUDA launch]
-  K --> R[completion/output return]
+  I[요청 신분 / API 입구] --> A[보정·입장 허가 책임자]
+  A --> Q[대기열 / 스케줄러 전이]
+  Q --> B[배치 / 모델 입력 생성자]
+  B --> S[유효 백엔드 / 그래프 선택기]
+  S --> K[네이티브 / CUDA 실행 등록]
+  K --> R[완료 확인 / 응답 반환]
 ```
 
-각 화살표에는 symbol, `file:line`, input/output type, mutated state, sync/async handoff, next consumer와 evidence gap을 쓴다. Import 관계는 호출 관계가 아니며 class 이름은 runtime instance가 아니다.
+각 화살표 옆에는 함수·심벌 이름, `파일:줄 번호`, 입력과 출력 자료형, 실제로 값이 바뀌는 상태(mutated state), 동기 호출인지 비동기 인계인지, 다음 소비자 코드, 그리고 아직 확인하지 못한 증거 빈틈(evidence gap)을 적는다. 파일 맨 위에 `import` 문이 적혀 있다는 사실은 실제로 그 함수를 호출했다는 뜻이 아니며, 클래스 선언 이름은 런타임에 살아 움직이는 실제 인스턴스와 같지 않다.
 
-### 73.1.3 MAP73 scope
+### 73.1.3 MAP73의 조사 범위
 
-입력은 72장의 `long-context TTFT regression`, fixed source revision, first divergence 후보다. CUDA lane만 추적하고 CPU/XPU/legacy/test 구현은 side branch로 표시한다. 결과는 원인명이 아니라 “long-prefill shape가 어떤 normalized selector key를 만들고 어느 backend/graph mode를 선택하며 queue/prefill timestamp가 어디서 갈라지는가?”라는 두 시간 질문이다.
+출발 입력은 72장에서 넘어온 '긴 문맥 `TTFT` 회귀 증상', 고정된 소스 리비전, 그리고 최초 분기 후보 지점이다. 지금 당장 서버에서 돌고 있는 CUDA 실행 경로만 좁게 추적하고, CPU·XPU·구버전 유산(legacy)·테스트 전용 구현은 곁가지로만 표시해 제쳐 둔다. 15분이 끝났을 때 손에 쥐어야 할 결과물은 성급한 원인 단정이 아니라, **"긴 프리필 모양이 어떤 정규화 선택 키를 만들고 어느 백엔드와 그래프 모드를 고르며, 대기열 시각과 프리필 실행 시각이 정확히 어느 줄에서 갈라지는가?"**라는 뾰족한 두 시간짜리 질문 하나다.
 
-## 73.2 0~3분 — route에서 engine submission까지
+## 73.2 0–3분 — 웹 라우트 입구에서 엔진 제출까지
 
-### 73.2.1 ingress owner와 request identity
+### 73.2.1 입구 책임자와 요청 신분증 분리
 
-Public route 또는 RPC handler에서 protocol model validation, tokenization/template, normalized engine request와 submit symbol을 연결한다. Request 문자열이 gateway retry, engine request, P/D transfer와 output stream에서 같은 의미인지 확인한다. Server-issued incarnation과 attempt를 구분한다.
+외부에 열린 웹 경로(route)나 원격 호출(RPC) 핸들러에서 출발해 통신 규약 입력 검증, 토크나이저·대화 템플릿 적용, 정규화된 엔진 요청 객체 생성, 그리고 엔진 제출 함수를 한 줄로 잇는다. 이때 요청 ID 문자열 하나가 앞단 게이트웨이 재시도, 엔진 내부 요청, 프리필·디코드 전송, 출력 스트림에서 모두 똑같은 대상을 가리키는지 반드시 확인하고, 서버가 발급한 환생 번호(incarnation)와 재시도 회차(attempt)를 구분해 적는다.
 
-### 73.2.2 bad map을 고친다
+### 73.2.2 나쁜 지도를 30초 만에 고쳐 그린다
 
-나쁜 지도는 `HTTP server → model`이다. 이는 validation, tokenization과 engine admission owner를 숨긴다. 고친 지도는 `route handler → normalized request object/request incarnation → engine add/submit → cancellation callback`이다. 30초 반증은 handler가 실제 engine submission symbol을 참조하는지 definition/reference로 확인하는 것이다.
+가장 흔한 나쁜 지도는 `HTTP 서버 → 언어 모델`처럼 화살표 하나로 퉁치는 그림이다. 이 그림 속에는 입력 검증도, 토큰화도, 엔진 입장 허가 책임자도 모두 숨어 버린다. 올바르게 고친 지도는 `라우트 핸들러 → 정규화된 요청 객체와 환생 번호 → 엔진 등록·제출 함수 → 요청 취소 콜백`으로 이어진다. 30초 반증법은 간단하다. 핸들러 함수가 정말로 엔진 제출 심벌을 직접 부르는지 코드 정의와 참조 검색으로 즉시 확인하는 것이다.
 
-### 73.2.3 첫 worksheet 행
+### 73.2.3 첫 3분 작업 기록지(worksheet) 채우기
 
 ```yaml
 ingress:
@@ -53,109 +62,103 @@ ingress:
   cancellation: null
 ```
 
-빈칸은 추정하지 않는다. Tokenizer가 별 process라면 sync call처럼 직선을 긋지 않고 queue/RPC handoff를 표시한다.
+확인하지 못한 칸은 절대 추측으로 메우지 않고 `null`로 비워 둔다. 토크나이저가 별도 프로세스로 떨어져 있다면 마치 같은 스레드의 일반 함수 호출인 것처럼 실선을 긋지 않고 프로세스 간 큐나 소켓 인계 경계를 또렷이 표시한다.
 
-시계가 시작되면 MAP73 조사자는 long-context request 한 건의 protocol type과 route 문자열을 고정한다. 검색 결과가 수백 개여도 handler definition, handler가 만드는 normalized object, engine submission 호출의 세 symbol만 남긴다. Middleware와 decorator는 request를 실제로 mutate하거나 reject할 때만 지도에 넣는다.
+초시계가 출발하면 `MAP73` 조사자는 느려진 긴 문맥 요청 한 건의 입력 규약 자료형과 경로 문자열을 먼저 고정한다. 코드 검색 결과가 수백 줄 쏟아져 나와도 ① 핸들러 정의, ② 핸들러가 조립하는 정규화 요청 객체, ③ 엔진 제출 호출의 딱 세 심벌만 남긴다. 중간을 스쳐 지나가는 미들웨어나 데코레이터는 요청 내용을 실제로 고치거나 거절할 때만 지도에 올린다.
 
-Identity 표에는 client ID, server incarnation, retry attempt와 engine ID를 분리한다. Long request가 gateway retry되면 같은 client ID가 두 engine request를 만들 수 있다. 로그 문자열만 join하면 queue wait를 두 번 더하거나 다른 attempt의 backend selection을 붙인다. Cancellation callback이 어느 identity를 받는지도 이 단계에서 찾는다.
+신분 대조표에는 클라이언트 요청 ID, 서버 환생 번호, 재시도 회차, 엔진 내부 ID를 분리한다. 긴 요청이 느려서 앞단 게이트웨이가 재전송을 걸면 똑같은 클라이언트 ID 하나가 엔진 내부 요청 두 개를 만들어 낼 수 있다. 로그 문자열만 대충 이어 붙이면 대기열 시간을 두 번 중복해서 더하거나 첫 시도의 지연에 두 번째 시도의 백엔드 선택 기록을 잘못 갖다 붙이게 된다. 취소 콜백이 어느 신분증을 들고 엔진으로 들어가는지도 이 3분 안에 함께 짚어 둔다.
 
-3분 stop rule은 engine submission의 concrete argument type과 cancellation edge를 찾았는가다. Tokenization 내부 알고리즘이나 모든 API option을 읽느라 이를 놓치면 지도가 실패한다. Tokenizer가 별 process이고 receive symbol이 아직 없다면 `handoff unknown`과 normalized request type을 다음 검색으로 남긴다.
+**3분 정지 규칙**: 엔진 제출 함수가 받는 구체적인 인자 자료형과 취소 연결선을 찾았으면 즉시 다음 구간으로 넘어간다. 토크나이저 내부 알고리즘이나 수많은 API 부가 옵션을 구경하느라 이 두 가지를 놓치면 첫 단추부터 지도가 실패한다. 토크나이저가 별도 프로세스인데 반대편 수신 함수를 아직 못 찾았다면 `인계 수신자 미확인(handoff unknown)`과 정규화된 요청 자료형만 적어 두고 다음 3분으로 넘긴다.
 
-## 73.3 3~6분 — queue 이름보다 mutation을 찾는다
+## 73.3 3–6분 — 대기열 변수 이름보다 상태를 바꾸는 코드 줄을 찾는다
 
-### 73.3.1 waiting에서 running으로
+### 73.3.1 대기(waiting)에서 실행(running)으로 옮겨 가는 순간
 
-`waiting`, `running`, `deferred`, `preempted`, `finished` container를 찾은 뒤 request를 옮기는 `add/append`, selection/pop, status assignment와 scheduler output construction을 잇는다. Container 선언은 transition owner가 아니다.
+`waiting`, `running`, `deferred`, `preempted`, `finished` 같은 대기열 그릇(container) 변수를 찾았다면, 거기서 멈추지 말고 실제로 요청을 넣고(`add/append`) 뽑아내며(`pop/select`) 상태 필드를 고쳐 쓰고 스케줄러 출력 객체를 조립하는 코드 줄을 잇는다. 그릇 변수가 선언된 줄은 상태 전이의 책임자가 아니다.
 
-### 73.3.2 loop iteration과 request lifetime
+### 73.3.2 스케줄러 루프 한 바퀴와 요청 한 건의 전체 수명은 다르다
 
-Continuous batching scheduler loop 한 번은 request lifetime 전체가 아니다. 같은 request가 여러 iteration의 batch에 들어갈 수 있다. MAP73 long prefill이 chunked/deferred되는지, decode request와 같은 queue owner를 쓰는지 표시한다.
+연속 배칭(continuous batching) 스케줄러가 도는 루프 한 바퀴는 요청 한 건의 일생 전체가 아니다. 하나의 긴 요청은 여러 번의 반복 단계에 걸쳐 쪼개져 배치에 실릴 수 있다. `MAP73`의 긴 프리필 요청이 조각나거나 뒤로 미뤄지는지(deferred), 이미 글자를 생성 중인 디코드 요청들과 같은 대기열 책임자를 공유하는지 지도에 표시한다.
 
-### 73.3.3 60초 falsifier
+### 73.3.3 60초 반증으로 가짜 화살표를 걷어 낸다
 
-나쁜 지도 `waiting queue → GPU`는 allocation, budget selection과 batch output producer를 잃는다. Mutation call의 caller와 returned scheduler output type을 60초 안에 찾는다. Request status가 바뀌지 않는데 container만 이동한다면 status field를 진실 원장으로 쓰지 않는다.
+`대기열 → GPU`라는 나쁜 지도는 메모리 블록 할당, 토큰 예산 배분, 배치 출력 생성자를 통째로 날려 버린다. 상태를 실제로 바꾸는 호출자와 그 함수가 반환하는 스케줄러 출력 자료형을 60초 안에 찾아낸다. 만약 그릇 사이로 요청 객체만 옮겨 다니고 정작 요청 내부의 `status` 필드는 갱신되지 않는 구조라면, `status` 필드를 상태 판정의 절대 원장으로 믿어서는 안 된다.
 
-MAP73 long request가 engine에 들어온 뒤 첫 state mutation을 찾는다. `waiting.append(req)` 같은 줄만 인용하지 않고 caller가 admission limit과 duplicate identity를 검사하는지, request timestamp를 함께 쓰는지 본다. Queue timestamp producer가 TTFT 분석의 기준점이므로 metric 이름보다 mutation line이 중요하다.
+엔진에 들어온 긴 요청이 겪는 첫 상태 변경 줄을 찍어 보자. `waiting.append(req)` 한 줄만 덜렁 인용하지 말고, 그 함수를 부른 쪽이 동시 입장 한도와 중복 신분을 검사하는지, 대기열 진입 시각을 어느 줄에서 기록하는지 함께 본다. 대기열 시각을 찍는 바로 그 줄이 `TTFT` 분해의 출발점이 되므로 대시보드 지표 이름보다 상태 변경 줄이 훨씬 중요하다.
 
-Bad map 두 번째 예는 `Scheduler.schedule → model runner`다. Corrected map은 `waiting owner → budget/blocks predicate → selected request set → scheduler output object → deferred/preempted remainder`다. 이 지도를 사용하면 long-prefill이 queue에서 오래 있었는지, 선택된 뒤 chunk가 작았는지 구분할 timestamp 후보가 생긴다.
+두 번째 나쁜 지도는 `Scheduler.schedule → 모델 실행기`다. 바로잡은 지도는 `대기열 소유자 → 토큰 예산·블록 조건식 → 선택된 요청 집합 → 스케줄러 출력 객체 → 뒤로 밀리거나 선점된 나머지 요청`이다. 이 지도가 손에 있어야 긴 프리필 요청이 아예 선택조차 못 받고 줄만 서 있었는지, 선택은 빨리 됐는데 한 번에 잘라 준 조각이 너무 작았는지 가려낼 시각 좌표가 생긴다. 30–90초 반증법은 스케줄러 출력 자료형의 참조 위치를 검색해 실제 소비자 클래스를 확인하는 것이다. 이름이 똑같은 구버전 스케줄러가 함께 검색되면 현재 CUDA 실행 경로의 생성자 호출을 확인해 걸러 내고, 테스트 코드에서만 쓰이는 모의 클래스는 실행 지도에 올리지 않는다.
 
-30~90초 falsifier는 scheduler output type의 references를 찾아 실제 consumer를 확인하는 것이다. 같은 이름의 legacy scheduler가 잡히면 pinned CUDA lane import와 constructor call로 제외한다. Test fixture에서만 쓰이는 class는 실행 지도에 넣지 않는다.
+## 73.4 6–9분 — 스케줄러 출력이 실제 GPU 텐서로 탈바꿈하는 자리
 
-## 73.4 6~9분 — scheduler output이 tensor가 되는 자리
+### 73.4.1 배치와 메타데이터 생성자
 
-### 73.4.1 batch producer
+스케줄러 출력 객체에서 출발해 실제 토큰 수(`num_tokens`), 시퀀스 길이 배열, 위치 번호(`positions`), 슬롯·페이지 테이블, 어댑터·문법 메타데이터 텐서를 빚어내는 생성자 코드를 찾는다. 이때 논리적 토큰 수와 그래프 버킷에 맞추려 빈칸을 덧댄 패딩(padded)·갈무리 토큰 수를 반드시 구분한다. 긴 프리필 모양이 정확히 어느 줄에서 조각이나 버킷 크기로 보정·정규화되는지가 `MAP73`의 핵심 승부처다.
 
-Scheduler output에서 `num_tokens`, sequence lengths, positions, slot/page table, adapter·grammar metadata를 만드는 producer를 찾는다. Logical tokens와 padded/captured tokens를 구분한다. Long prefill shape가 어느 단계에서 chunk 또는 bucket으로 정규화되는지가 MAP73의 핵심이다.
+### 73.4.2 모델 실행기(model runner) 소비자
 
-### 73.4.2 runner consumer
+모델 실행기가 넘겨받는 구체적인 배치·입력 객체와 GPU 장치 버퍼 갱신 코드를 잇는다. 호스트 CPU 쪽에서 실행 계획을 짜는 단계와 비동기 호스트→장치 복사(`H2D`) 및 장치 버퍼 갱신 단계를 분리하고, CUDA 그래프 재생 경로라면 고정된 정적 버퍼 주소와 매 반복마다 그 주소 안의 내용물을 새로 채워 넣는 생산자를 나란히 적는다.
 
-Model runner가 받는 concrete batch/input object와 device buffer update를 연결한다. CPU-side plan 생성과 async H2D/device-side update를 분리한다. Graph replay면 static address와 per-iteration content producer를 함께 쓴다.
-
-### 73.4.3 shape ledger
+### 73.4.3 텐서 모양 변환 원장(shape ledger)
 
 ```mermaid
 flowchart LR
-  SO[SchedulerOutput num_tokens] --> FB[ForwardBatch]
-  FB --> POS[positions]
-  FB --> PT[slot/page table]
-  FB --> META[attention metadata]
-  POS --> MR[model runner]
+  SO[스케줄러 출력 num_tokens] --> FB[순전파 배치 객체]
+  FB --> POS[위치 번호 positions]
+  FB --> PT[슬롯 / 페이지 테이블]
+  FB --> META[어텐션 메타데이터]
+  POS --> MR[모델 실행기]
   PT --> MR
   META --> MR
 ```
 
-Shape `request tokens→scheduled tokens→padded tokens→kernel logical dimensions`를 한 줄로 둔다. 단위가 바뀌는 화살표에 producer를 표시한다.
+모양 변환 원장에는 `원래 요청 총토큰 → 이번 단계 배정 토큰 → 버킷 패딩 토큰 → 커널 논리 차원`을 한 줄로 나란히 적고, 숫자의 단위가 바뀌는 화살표마다 그 변환을 수행한 코드 주인을 표시한다.
 
-6분 시점에는 scheduler가 만든 logical work가 아직 CUDA tensor가 아닐 수 있다. Adapter가 request IDs와 scheduled tokens를 읽어 positions, slot mapping과 page table을 만든다. 이 producer를 놓치면 kernel grid의 `num_tokens`와 scheduler budget의 `num_tokens`가 같은 단위라고 착각한다.
+6분 시점에 스케줄러가 내놓은 결과물은 아직 GPU 텐서가 아닌 파이썬 숫자 목록일 수 있다. 중간 어댑터 코드가 요청 ID와 배정 토큰 수를 읽어 위치 텐서, 슬롯 매핑, 페이지 테이블을 조립한다. 이 변환 주인을 놓치면 커널 격자(grid)가 보는 `num_tokens`와 스케줄러 예산이 말하는 `num_tokens`를 똑같은 숫자로 착각하게 된다.
 
-MAP73 fixture에서 prompt 32,769 tokens가 scheduler에서 8,192-token chunk로 선택되고 graph bucket 때문에 8,256 rows로 pad된다고 하자. Kernel selector가 보는 값이 request total 32,769인지 scheduled 8,192인지 padded 8,256인지 확인한다. 세 값을 모두 `long_prefill_length`라고 부르면 selector 원인을 오진한다.
+`MAP73`의 구체적 예시를 보자. 총 `32,769` 토큰짜리 긴 프롬프트가 스케줄러에서 `8,192` 토큰 조각으로 잘려 선택됐고, CUDA 그래프 버킷 규격에 맞추느라 `8,256` 행으로 패딩됐다고 하자. 뒤따르는 커널 선택기가 들여다보는 숫자가 원래 요청 길이 `32,769`인지, 배정 조각 `8,192`인지, 패딩된 `8,256`인지 확인해야 한다. 이 세 숫자를 뭉뚱그려 모두 `긴 프리필 길이`라고 부르면 선택기 분기 원인을 엉뚱하게 오진한다.
 
-Page size 16이면 전체 prompt의 단순 ceiling은 2,049 pages와 tail 1 token이지만 현재 chunk가 기존 prefix 뒤 어느 page range를 쓰는지는 cache state에 달려 있다. Page-table producer와 attention metadata consumer를 연결한다. Logical 계산을 runtime mapping으로 대체하지 않는다.
+페이지 크기가 `16` 토큰이라면 `32,769` 토큰 전체를 담는 단순 올림 계산은 `2,049` 페이지(마지막 페이지는 `1` 토큰)지만, 이번 `8,192` 조각이 기존 접두사 캐시 뒤쪽의 어느 물리 페이지 범위를 쓰는지는 런타임 캐시 상태에 달려 있다. 머릿속 산수 계산으로 런타임 페이지 테이블 생성자 확인을 대신하지 않는다. 또한 그래프 재생 경로라면 고정된 `positions` 버퍼 주소만 보지 말고 매 단계 누가 `8,192`개의 새 위치 값을 써 넣는지, 복사 스트림과 그래프 재생 스트림이 다를 때 어떤 완료 이벤트가 순서를 지켜 주는지까지 좌표에 적는다.
 
-Graph replay라면 static buffer address와 current content를 나눈다. Runner가 positions 주소를 capture해도 매 iteration 어느 producer가 8,192 positions를 쓰는지 표시한다. Producer와 replay stream이 다르면 completion event가 coordinate에 들어간다.
+## 73.5 9–12분 — 지원 목록(registry)이 아니라 실제로 고르는 유효 선택기를 찾는다
 
-## 73.5 9~12분 — registry가 아니라 effective selector를 찾는다
+### 73.5.1 선택기에 들어가는 입력 조건들
 
-### 73.5.1 selector input
+백엔드 등록부(registry)에 적힌 지원 클래스 목록은 서버가 런타임에 실제로 내린 선택이 아니다. 하드웨어 지원 조건식(capability predicate), 모델·캐시·양자화 자료형, 어텐션 헤드 차원, GPU 세대, 그래프 모드, 그리고 현재 요청 모양이 합쳐져 선택 키(selector key)를 만드는 바로 그 코드 지점을 찾는다.
 
-Backend registry의 지원 목록은 runtime choice가 아니다. Capability predicate, model/cache/quant dtype, head dimension, GPU architecture, graph mode와 request shape가 selector key를 만드는 지점을 찾는다.
+### 73.5.2 폴백(fallback)과 그래프 모드의 갈림길
 
-### 73.5.2 fallback과 graph mode
+아예 지원 불가 거부, 명시적 안전 폴백, 실행 중 컴파일·갈무리(`JIT/compile/capture`), 미리 빌드된 네이티브 경로를 서로 다른 결과로 적는다. 설정 기본값이 최신 백엔드라도 긴 프리필 모양 하나만 조건식에 걸려 느린 기준선 경로로 미끄러질 수 있다. 어떤 경로가 선택됐는지 남기는 로그가 없다면 '최소 계측 추가 후보 빈틈'으로 기록해 둔다.
 
-Unsupported, explicit fallback, JIT/compile/capture와 native prebuilt path를 다른 결과로 둔다. Config default가 new backend라도 long-prefill shape가 reference로 떨어질 수 있다. Selected-path log가 없다면 최소 계측 gap으로 남긴다.
+### 73.5.3 나쁜 선택기 지도를 고친다
 
-### 73.5.3 bad selector map
+`--attention-backend=flashinfer → FlashInfer 커널 실행`이라는 지도는 옵션 문자열 선언과 실제 유효 객체 사이의 검증·폴백 구간을 통째로 지워 버린 나쁜 지도다. 고친 지도는 `옵션·설정 필드 → 정규화된 선택기 입력 → 지원 조건식 → 유효 백엔드 인스턴스 → 그래프 모드·특화 분기`다. 90초 반증법은 선택된 객체를 실제로 생성하는 호출 지점과 조건식이 거짓일 때 빠지는 폴백 분기를 코드에서 직접 여는 것이다.
 
-나쁜 지도 `--attention-backend=flashinfer → FlashInfer kernel`은 문자열 definition과 effective object 사이 validation·fallback을 생략한다. 고친 지도는 `option/config field → normalized selector inputs → capability predicate → effective backend object → graph mode/specialization`이다. 90초 falsifier는 selected object 생성 call site와 fallback branch를 찾는 것이다.
-
-9분부터는 selector call site 하나로 좁힌다. Registry 선언에서 backend 클래스 목록을 읽는 대신 model runner가 normalized metadata와 configuration을 넘겨 selected object를 얻는 호출을 찾는다. False branch와 fallback reason이 지도에서 중요하다.
-
-MAP73 경쟁 가설은 selector 변경과 queue 변경이다. New revision에서 long prefill만 reference backend로 fallback한다면 effective-path event와 latency cohort가 맞아야 한다. Backend는 그대로인데 graph mode가 FULL에서 NONE으로 바뀌었다면 capture eligibility를 본다. 둘 다 같고 scheduler chunk만 줄었다면 selector 가설은 약해진다.
+9분부터는 등록부 선언 파일에서 클래스 이름 구경하는 일을 멈추고 모델 실행기가 정규화된 메타데이터와 설정을 넘겨 유효 객체를 받아 오는 호출 한 곳으로 좁힌다. `MAP73`에서 맞붙는 두 경쟁 가설은 '선택기 경로 변경'과 '앞단 대기열 변경'이다. 새 버전에서 유독 긴 프리필만 기준선 백엔드로 폴백했다면 선택 경로 이벤트와 느려진 요청 집단이 정확히 포개져야 한다. 백엔드는 그대로인데 그래프 모드가 전체 갈무리(`FULL`)에서 즉시 실행(`NONE`)으로 떨어졌다면 갈무리 자격 조건식을 본다. 둘 다 그대로인데 스케줄러 조각 크기만 줄었다면 선택기 가설은 우선순위에서 내려간다.
 
 ```mermaid
 flowchart TD
-  C[Config request] --> N[Normalized selector inputs]
-  N --> P{Capability predicate}
-  P -->|supported| E[Effective backend]
-  P -->|unsupported| F[Fallback + reason]
-  E --> G{Graph eligibility}
-  G -->|yes| K[Graph key/specialization]
-  G -->|no| X[Eager path]
+  C[설정 요청값] --> N[정규화된 선택기 입력]
+  N --> P{지원 조건식 통과?}
+  P -->|지원됨| E[유효 백엔드 객체]
+  P -->|미지원| F[폴백 + 사유 코드]
+  E --> G{그래프 갈무리 가능?}
+  G -->|예| K[그래프 키 / 특화 경로]
+  G -->|아니오| X[즉시 실행 경로]
 ```
 
-각 diamond에 source predicate가 없으면 registry 그림일 뿐이다. Selected class만 보이고 specialization/key가 없으면 최소 event 후보를 gap에 적는다. Request ID를 metric label로 넣어 해결하지 않는다.
+위 그림의 마름모마다 실제 코드의 조건식 위치가 적혀 있지 않다면 그냥 예쁜 개념도일 뿐이다. 선택된 클래스 이름만 보이고 내부 특화 키가 안 보이면 최소 계측 후보로 빈틈 칸에 적되, 개별 요청 ID를 모니터링 지표 라벨로 박아 넣어 시계열 데이터베이스를 터뜨리는 방식은 절대 쓰지 않는다.
 
-## 73.6 12~15분 — native enqueue 뒤 돌아오는 길
+## 73.6 12–15분 — 네이티브 실행 등록 뒤 응답이 돌아오는 길
 
-### 73.6.1 binding에서 launch까지
+### 73.6.1 파이썬·C++ 바인딩에서 커널 실행 등록까지
 
-Python/C++ binding, workspace/plan, native dispatch와 CUDA kernel 또는 collective enqueue의 마지막 concrete boundary를 찾는다. Grid/block을 전부 해설하지 않고 logical dimensions, pointer/stride/workspace owner, stream을 기록한다.
+파이썬·C++ 바인딩, 작업 공간과 실행 계획(`workspace/plan`), 네이티브 분기 선택기, 그리고 실제 CUDA 커널이나 집합 통신을 스트림에 올리는 마지막 구체 경계를 찾는다. 15분 안에 커널 내부의 스레드 격자와 블록 수식을 한 줄씩 다 해독하려 들지 말고, 논리 차원, 포인터·보폭·작업 공간 소유자, 실행 스트림만 또렷이 기록한다.
 
-### 73.6.2 enqueue는 completion이 아니다
+### 73.6.2 스트림에 올린 것(enqueue)은 계산이 끝난 것(completion)이 아니다
 
-Launch call return을 완료로 쓰지 않는다. Completion/error가 어느 synchronization, event, dependent op에서 관측되는지 표시한다. Output tensor가 logits/sampling/detokenization과 streaming response로 돌아가는 consumer path를 한 줄로 잇는다.
+커널 실행 함수(`launch`)가 파이썬이나 C++로 즉시 반환됐다고 해서 GPU 계산이 끝났다고 적지 않는다. 실제 연산 완료와 비동기 오류가 어느 동기화 지점, 이벤트 대기, 혹은 뒤따르는 의존 연산에서 관측되는지 표시하고, 출력 텐서가 로짓 처리·샘플링·역토크나이저를 거쳐 스트리밍 응답으로 나가는 귀환 소비자 사슬을 한 줄로 잇는다.
 
-### 73.6.3 완성된 15분 시간축
+### 73.6.3 완성된 15분 조사 시간표
 
 ```mermaid
 gantt
@@ -170,63 +173,57 @@ gantt
   native/completion/return :12, 3
 ```
 
-시간 제한은 답을 얕게 만들기 위한 것이 아니다. 모르는 branch를 gap으로 남기고 다음 두 시간의 search space를 제한하기 위한 stop rule이다.
+엄격한 3분씩의 시간 제한은 대충 얕게 보고 넘어가려는 꾀가 아니다. 아직 확인하지 못한 가지를 정직하게 빈틈(`gap`)으로 남겨 두고, 이어질 두 시간짜리 정밀 조사의 탐색 공간을 한 줌으로 묶어 두기 위한 정지 규칙(stop rule)이다.
 
-12분에는 Python wrapper 이름을 kernel로 부르는 습관을 멈춘다. Wrapper가 plan/workspace를 만들고 custom op나 C++ binding을 호출하며 native dispatcher가 specialization을 고를 수 있다. 지도는 마지막으로 확인된 concrete symbol까지만 실선으로 그리고 나머지는 gap으로 둔다.
+12분 구간에서는 파이썬 래퍼 함수 이름을 곧바로 GPU 커널 이름인 양 부르는 습관을 멈춘다. 래퍼가 실행 계획과 작업 공간을 만든 뒤 커스텀 연산자나 C++ 바인딩을 부르고, 그 아래 네이티브 분기기가 다시 세부 특화 커널을 고르는 다단계 구조가 흔하기 때문이다. 지도는 내 눈으로 직접 확인한 마지막 구체 심벌까지만 실선으로 긋고 그 아래는 점선 빈틈으로 남긴다. 격자 크기 `(128, 32, 1)` 같은 숫자를 보았더라도 `x`축이 토큰 타일인지 배치 차원인지 런처 매핑 코드를 확인하기 전에는 지레짐작해 적지 않으며, 귀환 경로에서는 `TTFT` 시각 도장이 커널 완료 직후, 토큰 샘플링 직후, 네트워크 소켓 쓰기 직후 가운데 정확히 어디서 찍히는지 표시한다. 15분 종료 시점에 실제 CUDA 커널 함수 이름까지 못 내려갔더라도 `래퍼 → 바인딩 확인 완료; 네이티브 분기 미확인; 다음 검색 범위 = 커스텀 연산 등록부와 CUDA 런처; 영향 = 유효 커널 귀속`이라고 적으면 어설프게 추측한 커널 이름보다 백배 더 유익하다.
 
-Launch 좌표에는 logical dimensions, pointer/stride, workspace owner, stream과 error observer가 있다. Grid `(128,32,1)`을 발견해도 x가 token tile인지 batch인지 launcher mapping 전에는 의미를 쓰지 않는다. Enqueue 후 output consumer가 어느 event나 stream order로 logits를 읽는지 연결한다.
+## 73.7 현장에서 가장 흔한 지도 작성 실패 열 가지를 90초 안에 반증하기
 
-Return path에서는 model output이 logits processor/sampler에 전달되고 selected token이 detokenizer와 stream response owner로 가는 symbol을 찾는다. TTFT timestamp가 kernel completion, sampled token 또는 network write 가운데 어디서 찍히는지 표시한다.
+### 73.7.1 실패 1–5: 입구와 선택기에서 길을 잃는 경우
 
-15분 terminal은 native kernel 이름을 반드시 찾는 것이 아니다. Wrapper→binding까지만 확인했다면 `native dispatch unknown; bounded search=custom op registration and CUDA sources; impact=effective kernel attribution`으로 남긴다. 추측한 kernel 이름보다 유용하다.
+README에 실린 아키텍처 그림을 실제 함수 호출 그래프로 믿으면 고정된 라우트 핸들러 참조 검색으로 30초 안에 반증한다. 프로그램 시작점인 `main` 함수부터 깊숙이 읽어 내려가다 길을 잃으면 공개 웹 경로의 엔진 제출 참조로 되돌아온다. 구버전 유산 코드나 CPU·테스트 코드가 섞이면 런타임 경로 조건식과 실제 호출 지점을 확인하고, 설정 변수 선언부에서 멈췄다면 그 필드를 읽고 상태를 고치는 소비자를 찾는다. 지원 등록부(registry)의 목록을 실제 런타임 선택으로 읽었다면 객체가 생성되는 분기문을 찾는다.
 
-## 73.7 흔한 실패 열 가지를 90초 안에 반증하기
+첫 번째 실패의 대표적인 나쁜 지도는 `API → 스케줄러 → GPU`라고 적힌 README 화살표다. 이 뭉뚱그린 그림 한 장으로는 토크나이저 프로세스와 엔진 제출 큐가 같은 스레드의 동기 호출인지 프로세스 간 비동기 전달인지조차 알 수 없다. 30초 동안 라우트 핸들러가 실제로 부르는 구체적인 클라이언트·엔진 메서드를 열어 본다. 직접 파이썬 함수를 부르는 것이 아니라 프로세스 간 소켓 송신(`IPC send`)이라면 바로잡은 연결선에 직렬화되는 메시지 자료형과 반대편 수신 측 빈틈을 적어 넣는다.
 
-### 73.7.1 실패 1~5
+두 번째 실패는 명령줄 진입점 `main`에서 객체가 조립되는 과정을 위에서 아래로 끝없이 따라가다 정작 문제의 요청 한 건을 놓쳐 버리는 경우다. 45초 반증법은 이미 알고 있는 웹 경로 문자열이나 입력 규약 자료형의 참조 검색을 통해 곧장 요청 핸들러로 점프하는 것이다. `main` 함수는 서버가 어느 런타임 경로를 켜고 떴는지 확인하는 증거로만 남겨 두고, 요청의 상태 변경은 반드시 핸들러 이후 구간에서 찾는다.
 
-README diagram을 call graph로 믿으면 pinned handler reference로 30초 반증한다. `main`부터 깊이 읽으면 public route의 engine submission reference로 돌아온다. Legacy/CPU/test가 섞이면 runtime lane predicate와 import/call site를 확인한다. Config definition에서 멈추면 field reference의 mutation consumer를 찾는다. Registry 목록을 effective choice로 읽으면 runtime object construction branch를 찾는다.
+세 번째 실패는 클래스 이름만 똑같은 구버전 유산 스케줄러와 현재 CUDA V1 스케줄러의 코드를 한 사슬에 섞어 버리는 일이다. 바로잡은 지도에는 실제 프로세스·클래스 생성 지점과 고정된 설정 조건식을 함께 붙인다. 만약 60초 안에 유효 스케줄러 인스턴스를 만드는 호출 지점을 못 찾았다면 두 갈래를 나란히 병렬 후보로 남겨 둘지언정 서로 다른 클래스의 메서드를 하나의 호출 사슬에 이어 붙이지 않는다.
 
-실패 1의 bad map은 `API→scheduler→GPU`라는 README 화살표다. 이 그림으로는 tokenizer process와 engine submission queue가 sync인지 async인지 알 수 없다. 30초 동안 route handler가 호출하는 concrete client/engine method를 찾는다. Direct call이 아니라 IPC send라면 corrected edge에 serialized type과 receiver gap을 넣는다.
+네 번째 실패는 `--attention-backend` 인자를 읽어들이는 명령줄 해석기(parser) 줄을 가리켜 '선택기'라고 부르는 일이다. 해석기는 바깥 문자열을 설정 객체의 필드에 담아 둘 뿐 런타임에 실제로 돌아갈 객체를 고르지 않을 때가 많다. 그 설정 필드를 참조하는 곳들을 따라가 유효성 검증·보정, 선택기 조건식, 실제 객체 생성 줄을 찾는다. 15분 안에 다음 소비자가 보이지 않으면 옵션의 세부 의미는 74장의 두 시간 추적 질문으로 깨끗이 넘긴다.
 
-실패 2는 CLI `main`의 object construction을 따라가다 request 한 건을 잃는 경우다. 45초 반증은 known route path 또는 protocol request type의 references에서 handler로 이동하는 것이다. Main은 runtime lane 선택 증거로만 남기고 request state mutation은 handler 이후에서 찾는다.
+다섯 번째 실패는 백엔드 등록부에 `FlashInfer` 이름이 등록되어 있으니 `MAP73` 요청도 당연히 `FlashInfer`로 돌았을 것이라 적어 넣는 일이다. 90초 동안 모델 실행기의 선택기 호출과 지원 조건식이 거짓일 때 빠지는 폴백 분기를 열어 본다. 실제 그 경로가 선택됐다는 런타임 증거가 없다면 '지원 가능한 후보(`supported candidate`)'와 '실제 선택 미확인(`effective unknown`)'을 엄격히 구분해 적는다.
 
-실패 3은 이름이 같은 legacy scheduler와 CUDA V1 scheduler의 code를 합치는 것이다. Corrected map에는 process/class construction과 pinned config predicate를 붙인다. 60초 안에 effective scheduler instance를 만드는 call site를 못 찾으면 두 branch를 parallel candidate로 두고 서로의 methods를 한 call chain에 넣지 않는다.
+### 73.7.2 실패 6–10: 대기열·단위·네이티브 완료에서 착각하는 경우
 
-실패 4는 `--attention-backend` parser line을 selector라고 부르는 것이다. Parser는 문자열을 config field로 바꿀 뿐 runtime object를 고르지 않을 수 있다. Field references에서 validation/normalization, selector predicate와 object construction을 찾는다. 다음 consumer가 보이지 않으면 option semantics는 74장 질문으로 넘긴다.
+대기열 그릇 변수만 찾고 멈췄다면 실제로 요청을 넣고 빼는 호출자를 찾는다. 스케줄러 토큰 수와 커널 격자 단위를 같은 숫자로 보았다면 중간 단위 변환 생성자를 찾는다. 파이썬 래퍼를 곧바로 GPU 커널이라 불렀다면 네이티브 바인딩과 모듈 심벌까지 한 계단 더 내려가고, 스트림 등록(`enqueue`)을 연산 완료(`completion`)라 불렀다면 이벤트·동기화·오류 관측자를 찾는다. 빈칸을 어림짐작으로 메웠다면 즉시 `미확인 + 범위가 좁혀진 다음 검색 + 영향`으로 되돌려 놓는다.
 
-실패 5는 registry에 FlashInfer가 있으므로 MAP73도 FlashInfer라고 쓰는 것이다. 90초 동안 runner의 selector call과 capability false branch를 찾는다. Selected-path runtime evidence가 없으면 `supported candidate`와 `effective unknown`을 구분한다.
+여섯 번째 실패의 나쁜 지도는 `waiting deque` 같은 그릇 변수를 스케줄러 책임자로 적는 것이다. 그릇 자체는 스스로 상태를 바꾸지 못한다. 요청을 추가·제거·선택하는 호출자 함수, 요청 상태 필드 변경, 시각 도장 기록 줄을 한 묶음으로 이어야 한다. 45초 안에 큐에서 꺼내거나(`pop`) 선택 집합을 조립하는 참조를 찾아 다음 소비자 자료형을 적는다.
 
-### 73.7.2 실패 6~10
+일곱 번째 실패는 스케줄러가 배정한 `num_tokens=8192`를 GPU 커널 격자의 토큰 차원에 그대로 베껴 적는 것이다. 중간 배치 생성자가 그래프 버킷에 맞추려 `8,256`으로 패딩하거나 타일 개수 `65`개로 단위를 바꿀 수 있다. 60초 반증법은 변수 선언부가 아니라 스케줄러 출력을 읽는 소비자와 단위 변환 코드 줄을 직접 찾는 것이며, 단위를 아직 확인하지 못했으면 화살표 위에 `논리 단위 → 미확인`이라고 솔직하게 적는다.
 
-Queue container만 찾았으면 request를 넣고 빼는 caller를 찾는다. Scheduler token과 kernel grid 단위를 같다고 보면 conversion producer를 찾는다. Python wrapper를 kernel이라 부르면 native binding/module symbol까지 내려간다. Enqueue를 completion이라 부르면 event/sync/error observer를 찾는다. 빈칸을 추정으로 채웠다면 `unknown + bounded next search + impact`로 되돌린다.
+여덟 번째 실패는 `FlashInferWrapper.run`이나 PyTorch 연산자 이름을 곧바로 CUDA 커널 심벌이라 적는 것이다. 래퍼 안쪽에서 부르는 커스텀 연산자나 C++ 모듈 호출을 찾아 연산자 등록부와 네이티브 소스 쪽으로 한 단계 내려간다. 90초 안에 끝까지 못 내려갔다면 바인딩 좌표까지만 실선으로 긋고 네이티브 분기는 점선 빈틈으로 남긴다.
 
-실패 6의 bad map은 `waiting deque`를 scheduler owner로 쓰는 것이다. Container는 mutation을 수행하지 않는다. Add/remove/select caller, request state와 timestamp write를 연결한다. 45초 안에 pop 또는 selected-set construction reference를 찾고 next consumer type을 적는다.
+아홉 번째 실패는 커널 실행 API가 호스트로 반환된 시각을 GPU 연산 완료 시각으로 쓰는 것이다. CUDA 스트림에 작업을 올린 뒤 출력 소비자가 같은 스트림에서 순서대로 읽는지, 별도 이벤트 대기나 명시적 동기화가 끼어 있는지 확인한다. 비동기 오류를 포착하는 관측 코드가 다른 함수 호출에 떨어져 있다면 실행 등록과 완료 관측을 별도 좌표로 분리해 적는다.
 
-실패 7은 scheduler의 `num_tokens=8192`를 kernel grid token dimension으로 복사하는 것이다. Batch producer가 padding 8256 또는 tile count 65로 바꿀 수 있다. 60초 falsifier는 field definition이 아니라 scheduler output consumer와 conversion line을 찾는 것이다. 단위가 모르면 화살표에 `logical→unknown`을 쓴다.
-
-실패 8은 `FlashInferWrapper.run` 또는 PyTorch op를 CUDA kernel symbol로 쓰는 것이다. Wrapper 내부 custom op/module call을 찾고 registration/native source로 한 단계 내려간다. 90초 안에 못 찾으면 binding 좌표까지 실선, native dispatch를 gap으로 둔다.
-
-실패 9는 launch API return을 completion timestamp로 쓰는 것이다. Stream enqueue 뒤 output consumer가 같은 stream인지, event wait 또는 synchronization이 있는지 찾는다. Async error observer가 다른 call에 있다면 launch와 observation을 별 좌표로 쓴다.
-
-실패 10은 지도 품질을 높이려 unknown을 추측으로 채우는 것이다. Corrected gap은 question, bounded symbol/search와 impact를 가진다. `kernel unknown`보다 `selected backend forward의 custom-op registration→CUDA launcher; impact=TTFT attribution`이 다음 조사를 실제로 시작하게 한다.
+열 번째 실패는 지도 완성도를 높여 보이려고 모르는 칸을 그럴듯한 추측으로 메우는 일이다. 올바르게 고친 빈틈 칸은 반드시 **구체적 질문, 범위가 제한된 검색 심벌, 판정에 미치는 영향** 세 요소를 갖춘다. 막연히 `커널 미확인`이라 적는 것보다 `선택된 백엔드 순전파의 커스텀 연산 등록부 → CUDA 런처 추적; 영향 = TTFT 지연 구간 귀속`이라고 적어야 다음 두 시간 조사가 헤매지 않고 즉시 출발한다.
 
 ```mermaid
 flowchart TD
-  B[Bad map claim] --> Q{30~90s falsifier}
-  Q -->|reference/call found| C[Corrected owner edge]
-  Q -->|only import/name| G[Evidence gap]
-  G --> N[Next bounded question]
+  B[의심스러운 지도 주장] --> Q{30–90초 반증 검색}
+  Q -->|실제 참조·호출 확인| C[바로잡은 책임 연결선]
+  Q -->|단순 import·이름만 존재| G[명시적 증거 빈틈]
+  G --> N[범위가 좁혀진 다음 질문]
 ```
 
-## 73.8 MAP73 완성 worksheet와 두 시간 질문
+## 73.8 MAP73 완성 작업 기록지와 두 시간 인계 질문
 
-이 절의 YAML은 첫 화면에서 모든 칸을 채우라는 양식이 아니다. 앞에서 따라온 long-context TTFT 사건의 다음 질문을 두 시간 조사로 넘기는 인계서다. 15분 안에는 요청 `map73-i4`가 ingress에서 scheduler로 넘어갔고, scheduled chunk가 8,192이며 runner padded rows가 8,256이라는 경로까지만 닫혀 있다. effective backend·graph mode와 native completion owner는 아직 모른다.
+이 절에 실린 YAML 기록지는 첫 화면에서 모든 칸을 빈틈없이 다 채워 넣으라는 압박용 양식이 아니다. 앞에서 따라온 긴 문맥 `TTFT` 회귀 사건의 다음 질문을 두 시간 정밀 조사로 매끄럽게 넘겨주는 **인계서**다. 15분 안에는 요청 `map73-i4`가 입구에서 스케줄러로 넘어갔고, 배정된 조각이 `8,192` 토큰이며 실행기에서 패딩된 행 수가 `8,256`이라는 경로까지만 확실히 닫혀 있다. 실제로 선택된 유효 백엔드·그래프 모드와 네이티브 완료 관측자는 아직 모른다.
 
-먼저 `coordinates.ingress`, `coordinates.admission_scheduler`, `coordinates.batch_runner`를 읽으며 현재 확정된 소유권 사슬을 확인한다. 그다음 `selector`와 `native_launch`의 `unknown`을 본다. 여기서 `unknown`은 지도 실패가 아니라, 소스로 확정하지 못해 다음 조사 질문으로 남겨 둔 경계다.
+읽을 때는 먼저 `coordinates.ingress`, `coordinates.admission_scheduler`, `coordinates.batch_runner` 세 칸을 따라가며 현재 소스 코드로 확정된 소유권 사슬을 확인한다. 그다음 `selector`와 `native_launch`에 적힌 `unknown`(미확인)을 본다. 여기서 `unknown`은 지도 작성 실패가 아니라, 15분 정적 추적만으로는 확정할 수 없어 다음 조사 질문으로 안전하게 가두어 둔 경계다.
 
-완성된 경로 하나만 문장으로 먼저 읽어 보자. `map73-i4` 요청은 pinned route에서 engine submit으로 전달됐고, scheduler가 waiting/running owner로서 8,192-token chunk를 계획했으며, runner는 8,256 padded rows와 page-table metadata를 소비한다. 이 경로의 마지막은 “어떤 native kernel이 돌았다”가 아니라 `model_runner`다. selector와 completion owner는 아래 `gaps`의 두 질문으로 이어진다.
+완성된 상류 경로를 한 문장으로 먼저 읽어 보자. 요청 `map73-i4`는 고정된 웹 라우트에서 엔진 제출 함수로 넘어갔고, 스케줄러가 대기·실행 큐 소유자로서 `8,192` 토큰 조각을 계획했으며, 모델 실행기는 `8,256`개의 패딩된 행과 페이지 테이블 메타데이터를 소비한다. 즉 15분 지도의 확인된 종착점은 "어떤 네이티브 커널이 돌았다"는 추측이 아니라 `model_runner`다. 그 아래의 선택기와 완료 관측자는 `gaps`의 두 질문이 이어받는다.
 
-### 73.8.1 corrected map
+### 73.8.1 바로잡은 최소 실행 지도
 
 ```yaml
 scope: {symptom: long-context TTFT, source_revision: fixed, runtime_lane: CUDA, exclusions: [legacy, CPU, tests]}
@@ -243,77 +240,71 @@ gaps:
 next_two_hour_question: long-prefill normalized key→effective backend/graph mode→queue/prefill timestamp divergence
 ```
 
-MAP73의 corrected map을 incident evidence와 대조한다. Long-context request의 ingress identity는 `map73-i4`, scheduler queue timestamp는 `q_enter`, scheduled chunk는 8,192, runner padded rows는 8,256이라고 하자. Selected backend와 graph mode는 아직 unknown이다. 로그의 backend 문자열은 requested config일 수 있어 effective field에 복사하지 않는다.
+이제 이 지도를 실제 사고 증거와 대조한다. 긴 문맥 요청의 입구 신분은 `map73-i4`, 스케줄러 대기열 진입 시각은 `q_enter`, 배정된 조각은 `8,192`, 실행기 패딩 행 수는 `8,256`이다. 시작 로그에 찍힌 백엔드 문자열은 요청된 설정값일 뿐이므로 유효 선택 칸에 복사해 넣지 않는다.
 
-TTFT 악화가 queue 전인지 후인지 판단하려면 `q_enter→scheduled`, `scheduled→runner_start`, `runner_start→first_output` timestamp producer를 source coordinate에 붙인다. 서로 다른 process clock이면 67장의 uncertainty를 유지한다. 15분 지도는 latency 숫자를 계산하지 않고 각 interval owner를 찾는다.
+`TTFT` 악화가 대기열 이전인지 이후인지 가르려면 `q_enter → 배정 완료`, `배정 완료 → 실행기 출발`, `실행기 출발 → 첫 토큰 출력` 각 시각 도장을 찍는 코드 주인을 지도에 붙인다. 서로 다른 프로세스 시계라면 67장에서 다룬 시계 불확실성을 그대로 유지한다. 15분 지도는 지연 시간 숫자를 직접 계산하는 대신 각 시간 구간의 책임 주인을 찾아 놓는다.
 
-첫 competing hypothesis는 revision에서 long prefill chunk budget이 줄었다는 것이다. 이는 scheduler output의 scheduled tokens와 iteration 수 변화를 예측한다. 둘째는 backend/graph fallback이다. 이는 effective selector event와 runner/native duration 변화를 예측한다. 셋째는 enqueue 이후 completion/return delay다. Queue와 runner local duration은 정상이고 output consumer edge가 늦을 것을 예측한다.
+맞붙는 첫 번째 경쟁 가설은 새 버전에서 긴 프리필 조각 예산이 줄었다는 가설로, 배정 토큰 수와 반복 횟수 변화를 예측한다. 두 번째는 백엔드·그래프 폴백 가설로, 유효 선택기 이벤트와 실행기·네이티브 구간 소요 시간 증가를 예측한다. 세 번째는 스트림 등록 이후 완료 확인·반환 지연 가설로, 대기열과 실행기 로컬 시간은 정상인데 출력 소비자 연결선만 늘어질 것이라 예측한다.
 
-지도만으로 어느 가설도 확정하지 않는다. 대신 두 시간 질문을 세 subquestion으로 제한한다. Scheduler output producer에서 long-prefill normalized chunk가 old/new revision에서 어떻게 달라졌는가, selector가 그 shape로 어떤 backend/graph key를 만들었는가, chosen native op completion에서 TTFT timestamp producer까지 어느 edge가 늘었는가다.
+지도 한 장만으로 어느 가설도 성급히 확정하지 않는 대신 두 시간 질문을 딱 세 개의 하위 질문으로 묶어 둔다. ① 스케줄러 출력 생성자에서 긴 프리필 조각이 구버전과 신버전 사이에 어떻게 달라졌는가? ② 선택기가 그 모양을 받아 어떤 백엔드·그래프 키를 만들었는가? ③ 선택된 네이티브 연산 완료부터 `TTFT` 시각 도장까지 어느 연결선이 길어졌는가? 완성된 지도에는 직접 호출·상태 변경(강한 기준점), 클래스·임포트(후보), 런타임 선택 로그(실행 증거), README(설계 배경)의 등급을 매겨 서로 다른 등급을 똑같은 실선으로 그리지 않는다.
 
-Completed map에는 source grade를 붙인다. Direct call와 state mutation은 strong source anchor, class/import는 candidate, runtime selected-path log는 execution evidence, README는 design context다. 서로 다른 grade를 같은 실선으로 그리지 않는다.
+### 73.8.2 지도 합격선과 시간대별 사건 해부
 
-### 73.8.2 지도 합격선
+`MAP73`을 구체적인 사건 기록으로 끝까지 닫아 보자. 배포 직후 긴 프롬프트 집단의 `TTFT p95`가 `1.8초`에서 `4.9초`로 치솟았고 짧은 프롬프트와 토큰 간 지연(`ITL`)은 거의 변하지 않았다고 하자. 운영 로그에는 기동 시점 메시지인 `attention_backend=flashinfer` 한 줄만 보인다. 이 메시지는 요청됐거나 생성된 백엔드 단서일 뿐 요청별 실제 실행 증거가 아니다. 조사자는 전체 평균을 뒤지는 대신 `map73-i4` 한 건을 골라 구버전·신버전의 동등 요청과 맞비교한다.
 
-MAP73을 실제 사건 기록으로 닫아 보자. 배포 직후 긴 prompt cohort의 p95 TTFT가 1.8초에서 4.9초로 상승했고 짧은 prompt와 inter-token latency는 거의 변하지 않았다고 가정한다. 운영 로그에는 `attention_backend=flashinfer`라는 시작 시점 메시지만 있다. 이 메시지는 requested 또는 constructed backend 증거일 뿐 request별 effective execution 증거가 아니다. 조사자는 먼저 `map73-i4` 한 incarnation을 고르고 old/new revision의 동등 request와 비교한다. 전체 fleet 평균이나 서로 다른 prompt를 섞으면 첫 divergence를 찾을 수 없다.
+**0–3분 산출물**: 공개 입력은 채팅 규약 객체이고 렌더러·토크나이저를 지나 정규화 엔진 요청이 된다. 클라이언트 요청 ID는 재시도 시 재사용될 수 있으므로 서버 환생 번호 `map73-i4/a1`을 결합 키로 삼는다. vLLM 경로라면 `AsyncLLM.add_request`가 정규화 요청을 엔진 코어와 출력 수집기에 연결하고, SGLang 경로라면 토크나이저 관리자의 소켓 송신과 스케줄러 수신이 프로세스 경계다. 실제 사건에서는 현재 배포된 단 하나의 스택만 고정하며 네 프레임워크 산책을 한 호출 그래프로 섞지 않는다.
 
-0~3분 산출물은 다음과 같다. Public input은 chat protocol object이고 renderer/tokenizer 뒤 engine request가 된다. Client request ID는 재사용될 수 있으므로 server incarnation `map73-i4/a1`을 join key로 만든다. vLLM lane에서는 `AsyncLLM.add_request`가 normalized request를 core와 output collector에 연결하고, SGLang lane이면 tokenizer manager의 send와 scheduler receive가 process boundary다. 이 사건은 한 stack만 실제 배포 lane으로 고정해야 한다. 네 stack walk를 동시에 incident call graph로 합치지 않는다. 나머지 세 walk는 같은 질문 양식을 검증하는 비교 사례다.
+이 시점의 나쁜 지도는 `POST /chat → FlashInfer`이고, 바로잡은 지도는 `규약 요청 → 렌더링·토큰화 → 정규화 엔진 신분 → 코어 입장`이며 아직 백엔드 화살표는 긋지 않는다. 첫 빈틈은 "코어 입장 수신자가 이 환생 요청을 언제 대기 상태에 넣는가?"이고 검색 범위는 정규화 요청 자료형의 소비자 참조와 대기열 상태 변경 줄이며 영향은 네트워크·토크나이저 지연과 순수 스케줄러 대기의 경계를 가르는 것이다.
 
-이 시점의 bad map은 `POST /chat → FlashInfer`다. Corrected map은 `protocol request → rendering/tokenization → normalized engine identity → core admission`이고, 아직 backend 화살표는 없다. 관측값은 arrival, normalization 완료, engine submit과 abort owner다. First gap은 “core admission receiver가 이 incarnation을 언제 waiting state에 넣는가?”다. Bounded search는 normalized request type의 consumer reference와 queue mutation이다. Impact는 network/tokenizer 지연과 scheduler wait의 경계를 정하는 것이다.
+**3–6분 산출물**: 입장과 스케줄링을 분리해 구버전(`old`)과 신버전(`new`) 원장을 나란히 적는다.
 
-3~6분에는 admission과 scheduling을 분리한다. Fixture의 old/new ledger를 다음처럼 쓴다.
-
-| 상태 좌표 | old | new | 해석 전 주의 |
+| 상태 좌표 | 구버전(old) | 신버전(new) | 해석 전 주의 사항 |
 |---|---:|---:|---|
-| normalized submit | 0 ms | 0 ms | 같은 process clock 기준 |
-| queued event | 4 ms | 5 ms | admission 차이는 미미 |
-| first scheduled | 21 ms | 24 ms | queue 증가는 3 ms뿐 |
-| scheduled chunk | 8,192 tokens | 8,192 tokens | request total과 구분 |
-| prefill iterations | 5 | 5 | scheduler budget 가설 약화 |
+| 정규화 요청 제출 | 0 ms | 0 ms | 동일 프로세스 시계 기준 |
+| 대기열 등록 이벤트 | 4 ms | 5 ms | 입장 지연 차이는 1 ms로 미미함 |
+| 첫 스케줄링 선택 | 21 ms | 24 ms | 대기열 체류 증가는 3 ms뿐임 |
+| 배정된 프리필 조각 | 8,192 tokens | 8,192 tokens | 전체 요청 길이와 엄격히 구분 |
+| 프리필 반복 횟수 | 5 | 5 | 스케줄러 예산 축소 가설 약화 |
 
-여기서 4.9초 전체를 scheduler 탓으로 돌릴 수 없다. Queue interval 증가는 몇 ms이고 chunk count도 같다. 물론 event producer가 같은 의미와 시계를 쓰는지는 확인해야 한다. Source에서 queue event가 waiting mutation 뒤 기록되는 순서, schedule timestamp의 owner와 output의 request incarnation을 확인한다. 그 조건이 맞으면 scheduler chunk-budget regression은 우선순위가 내려간다. 완전 기각은 old/new request의 prefix cache hit와 KV allocation 결과까지 동등해야 가능하다.
+이 표를 보면 `4.9초` 지연을 스케줄러 대기열 탓으로 돌릴 수 없다. 대기열 증가는 `3 ms`뿐이고 조각 크기와 반복 횟수도 똑같다. 물론 이벤트 생산자가 같은 의미와 시계를 쓰는지는 코드에서 확인해야 하며, 구버전·신버전 요청의 접두사 캐시 적중률과 KV 할당 결과까지 동등한지 확인한 뒤 스케줄러 예산 축소 가설을 완전히 기각한다.
 
-6~9분 shape ledger는 더 결정적이다. Old revision의 scheduler output은 8,192 logical tokens이고 runner prepared rows도 8,192였지만, new revision은 logical tokens가 8,192인 채 graph input bucket이 8,256이라고 하자. 총 prompt 32,769와 현재 chunk 8,192, padded rows 8,256을 별 필드로 둔다. `+64`만 보고 성능 원인을 확정하지 않는다. Padding은 graph reuse를 가능하게 해 오히려 빠를 수도 있고, 어떤 capability predicate를 넘지 못하게 만들 수도 있다.
+**6–9분 모양 변환 원장**: 여기서 결정적인 차이가 드러난다. 구버전의 스케줄러 출력은 논리 토큰 `8,192`개이고 실행기가 준비한 행 수도 `8,192`였는데, 신버전은 논리 토큰은 `8,192`로 똑같은 채 그래프 입력 버킷만 `8,256` 행으로 바뀌었다고 하자. 전체 프롬프트 `32,769`, 이번 조각 `8,192`, 패딩된 `8,256`을 별도 필드로 적되 `+64` 행만 보고 성급히 범인으로 단정하지는 않는다. 패딩은 그래프 재사용을 열어 주어 오히려 속도를 높일 수도 있고 반대로 어떤 지원 조건식 한도를 넘겨 폴백을 부를 수도 있기 때문이다. `8,192 → 8,256` 변환 코드 줄과 버킷 반올림 조건식을 강한 기준점으로 찍고, 정적 버퍼 주소 재사용 시 유효 토큰 마스크와 복사 스트림·재생 스트림 사이의 완료 이벤트 순서도 빈틈 칸에 남겨 둔다.
 
-이 divergence의 producer를 찾는다. SchedulerOutput consumer가 persistent batch state를 갱신하고 positions/page metadata를 준비한 뒤 dispatcher input을 만든다. `8,192 → 8,256` conversion line과 bucket table 또는 rounding predicate가 strong anchor다. Static buffer 주소가 같더라도 content length와 valid-token mask는 달라질 수 있다. H2D 준비 완료 event 없이 replay가 읽는다면 correctness incident가 되므로 producer stream과 graph replay stream의 ordering도 gap에 남긴다.
+**9–12분 선택기 원장**: 요청됨·자격 있음·선택됨·실제 실행됨을 네 칸으로 가른다.
 
-9~12분 selector ledger에서는 requested, eligible, selected, executed를 네 칸으로 나눈다.
-
-| 단계 | 증거 | MAP73 기록 |
+| 선택 단계 | 확보한 증거 | MAP73 기록 등급 |
 |---|---|---|
-| requested | 시작 로그 `flashinfer` | config_requested |
-| eligible | dtype/head dim/device는 지원 | capability_partial |
-| selected graph mode | old FULL, new NONE 후보 | source predicate 필요 |
-| executed op | request별 event 없음 | unknown |
+| 요청된 설정(requested) | 시작 로그 `flashinfer` | 설정 요청 확인(`config_requested`) |
+| 지원 자격(eligible) | 자료형·헤드 차원·장치는 지원 범위 안 | 부분 자격 확인(`capability_partial`) |
+| 선택된 그래프 모드 | 구버전 `FULL`, 신버전 `NONE` 폴백 후보 | 소스 조건식 대조 필요 |
+| 실제 실행된 연산자 | 요청별 실행 이벤트 로그 없음 | 미확인(`unknown`) |
 
-New padded shape가 graph key에 없어서 eager fallback했다는 가설은 plausible하지만 아직 결론이 아니다. Dispatcher의 chosen mode와 fallback reason을 source predicate로 확인하고 최소 계측 후보를 정한다. 계측은 request ID를 고 cardinality metric label로 넣지 않는다. Sampled ledger에 incarnation, normalized shape, chosen graph mode, effective backend class와 reason code를 한 사건으로 남긴다. Fleet metric에는 reason별 counter와 histogram만 둔다.
+새로 패딩된 `8,256` 모양이 갈무리된 그래프 키에 없어 즉시 실행으로 폴백했다는 가설은 매우 유력하지만 아직 결론은 아니다. 분기기의 선택 모드와 폴백 사유를 소스 조건식에서 확인하고 최소 계측안을 설계하되, 개별 요청 ID를 시계열 지표 라벨로 넣지 않고 표본 추출 원장에 `(환생 번호, 정규화 모양, 선택 그래프 모드, 유효 백엔드 클래스, 사유 코드)`를 남기며 전체 지표에는 사유별 카운터와 히스토그램만 둔다.
 
-12~15분에는 selected backend forward에서 binding까지만 확인했다고 하자. Native specialization과 completion observer는 아직 찾지 못했다. 이를 억지로 `FlashInfer prefill kernel`로 채우지 않는다. Completed MAP73은 `binding=effective backend forward의 custom op`, `native dispatcher=unknown`, `completion=dependent output consumer`, bounded search는 `custom-op registration → CUDA source launcher → stream/event observer`다. Impact는 runner 구간 증가가 eager dispatch인지 kernel duration인지 output wait인지 분리하는 것이다.
-
-Return path ledger에서 new revision의 `runner_start→model_forward_return`이 2.7초 늘고, logits processing과 first stream callback은 각각 old/new가 비슷하다고 하자. 그러면 output serialization 가설은 약해진다. 그러나 model forward return이 CUDA completion을 암묵적으로 관측하는지 source/framework semantics를 확인하지 않으면 kernel duration이라고 단정할 수 없다. Tensor consumer가 synchronization을 유발했을 수도 있다. MAP73은 이 경계를 다음 조사 질문으로 남긴다.
+**12–15분 네이티브 및 귀환 원장**: 선택된 백엔드 순전파에서 바인딩까지만 확인하고 네이티브 특화 커널과 완료 관측자는 아직 못 찾았다면 억지로 `FlashInfer 프리필 커널`이라 채워 넣지 않고 `바인딩 = 커스텀 연산`, `네이티브 분기 = 미확인`, `완료 = 의존 출력 소비자`, `검색 범위 = 커스텀 연산 등록부 → CUDA 런처 → 스트림·이벤트 관측자`로 적는다. 귀환 경로에서 신버전의 `실행기 출발 → 모델 순전파 반환`이 `2.7초` 늘고 그 뒤의 로짓 처리와 첫 스트림 콜백은 구버전과 비슷했다면 출력 직렬화 가설은 약해지지만, 순전파 반환이 암묵적 CUDA 동기화를 유발했는지는 다음 조사 질문으로 남긴다.
 
 ```mermaid
 sequenceDiagram
-  participant A as API/normalizer
-  participant Q as scheduler
-  participant R as runner
-  participant D as dispatcher
-  participant N as native/backend
-  participant O as output
-  A->>Q: map73-i4/a1, normalized request
-  Q->>R: 8192 logical tokens
-  R->>D: 8256-row prepared bucket
-  D-->>R: effective graph mode unknown
-  R->>N: confirmed binding, launcher gap
-  N-->>O: completion edge gap
-  O-->>A: sampled token/first response
+  participant A as API / 보정기
+  participant Q as 스케줄러
+  participant R as 모델 실행기
+  participant D as 그래프 분기기
+  participant N as 네이티브 / 백엔드
+  participant O as 출력 수집기
+  A->>Q: map73-i4/a1, 정규화된 요청
+  Q->>R: 8192 논리 토큰 배정
+  R->>D: 8256행 패딩 버킷 입력
+  D-->>R: 유효 그래프 모드 미확인(gap)
+  R->>N: 바인딩 확인, 런처 미확인(gap)
+  N-->>O: 완료 관측 경계 미확인(gap)
+  O-->>A: 샘플링 토큰 / 첫 응답 반환
 ```
 
-이 sequence에서 실선은 source call 또는 mutation으로 확인된 edge이고 점선은 관측이 부족한 edge다. Diagram을 보기 좋게 만들기 위해 점선을 실선으로 바꾸지 않는다. 지금 first incomplete edge는 dispatcher의 effective result다. Native kernel부터 읽으면 어떤 path가 실행됐는지도 모른 채 수천 줄을 읽게 된다.
+위 순서도에서 실선은 코드 호출과 상태 변경으로 검증된 연결이고 점선은 관측이 부족한 빈틈이다. 그림을 예쁘게 보이려고 점선을 실선으로 바꾸지 않는다. 지금 첫 미완료 경계는 분기기의 유효 선택 결과이므로, 어떤 경로가 선택됐는지도 모른 채 네이티브 커널 소스 수천 줄부터 읽는 헛수고를 피할 수 있다.
 
-두 시간 질문은 세 단계로 실행 가능하게 쪼갠다. 첫 30분에는 `8,256`을 만든 producer와 graph dispatch key consumer를 찾고 old/new diff를 비교한다. 다음 45분에는 effective backend/graph object의 forward reference에서 custom op registration까지 내려간다. 마지막 45분에는 native launcher의 logical dimensions와 stream, output consumer의 completion observation을 연결한다. 각 단계에는 중단 조건이 있다. Producer가 old/new 동일하면 padding 가설을 내리고, selected mode가 동일하면 fallback 가설을 내리며, native path와 completion interval도 같으면 이 branch를 닫고 다른 first divergence로 돌아간다.
+이어지는 두 시간 질문은 세 단계로 쪼갠다. **첫 30분**에는 `8,256`을 만든 생성자와 그래프 분기 키 소비자를 찾아 구버전·신버전 차이를 비교한다(변환 로직이 동일하면 패딩 가설 즉시 중단). **다음 45분**에는 유효 백엔드·그래프 객체 순전파에서 커스텀 연산 등록부까지 내려간다(선택 모드가 동일하면 폴백 가설 중단). **마지막 45분**에는 네이티브 런처의 논리 차원·스트림과 출력 소비자의 완료 관측을 잇는다.
 
-사건 dossier의 completed artifact는 다음처럼 빈칸의 품질까지 포함한다.
+완성되어 제출되는 사건 기록철 산출물은 빈칸의 품질까지 다음과 같이 담는다.
 
 ```yaml
 scope:
@@ -363,39 +354,25 @@ gaps:
 next_two_hour_question: 8192->8256 normalization이 effective graph/backend path와 completion interval을 어떻게 바꾸었는가
 ```
 
-이 artifact는 원인을 확정하지 않았지만 조사 실패가 아니다. 오히려 `backend=flashinfer`라는 약한 로그에서 출발해 queue 가설을 약화하고, first divergent state를 8,256-row normalization으로 좁혔으며, effective selector와 completion이라는 두 미완 edge를 정확히 남겼다. 다른 독자는 90초 안에 scheduler output consumer에서 시작해 같은 gap에 도달할 수 있다.
+이 산출물은 아직 최종 범인을 찍지 않았지만 훌륭한 합격품이다. `backend=flashinfer`라는 약한 시작 로그에서 출발해 대기열 가설을 걸러 내고, 최초 분기 상태를 `8,256` 행 보정으로 좁혔으며, 유효 선택기와 완료 관측자라는 두 미완 연결선을 정확히 남겼기 때문이다. 반대로 `API`, `스케줄러`, `GPU` 같은 뭉뚱그린 명사만 늘어놓거나 구버전 비교 없이 현재 파일만 나열하고 요청 설정을 유효 백엔드로 베껴 적으며 `cudaGraphLaunch` 심벌만 보고 그래프 실행을 단정하는 지도는 화살표가 아무리 많아도 불합격이다.
 
-반대로 합격하지 못하는 artifact는 다음 특징을 가진다. `API`, `scheduler`, `GPU`처럼 type과 owner가 없는 명사만 있다. Old/new comparison 없이 현재 revision 파일만 나열한다. Requested config를 selected backend로 복사한다. `cudaGraphLaunch`를 발견하고 그 request가 graph path를 탔다는 증거 없이 연결한다. Completion을 launch return으로 대체한다. Gap에 “더 조사”만 쓰고 search 시작점과 영향이 없다. 이런 지도는 화살표가 많아도 다음 행동을 만들지 못한다.
+동료 검토에서는 다섯 질문—① 재시도·스트리밍 신분 구분, ② 대기열 상태 변경 주인, ③ 논리·패딩·커널 차원 분리, ④ 요청·자격·선택·실행 분리, ⑤ 등록 이후 완료·반환 주인—을 점검해 하나라도 "아마도"라는 답이 나오면 점선 빈틈으로 되돌린다. 15분의 목적은 **정확한 불완전성**이다. 마지막으로 나쁜 지도와 바로잡은 지도 대조표 세 줄을 기록지 하단에 붙인다.
 
-MAP73 review에서 동료는 다섯 질문만 한다. 첫째 이 identity가 retry와 streaming update를 구분하는가. 둘째 각 queue edge에 mutation owner가 있는가. 셋째 logical, padded, kernel 차원의 단위가 분리됐는가. 넷째 requested, eligible, selected, executed가 섞이지 않았는가. 다섯째 enqueue 이후 completion과 return owner가 있는가. 하나라도 “아마”로 답하면 그 edge를 점선과 bounded gap으로 되돌린다.
-
-이 review는 무한 정밀도를 요구하지 않는다. 15분의 목적은 정확한 불완전성이다. Source anchor 200개보다 symptom에 직접 연결된 strong anchor 10개와 영향이 명시된 gap 두 개가 낫다. 이후 74장은 이 지도에서 effective selector 하나를 택해 option definition, normalization, consumer, mutation과 observation을 두 시간 동안 깊게 추적한다.
-
-여섯 좌표가 모두 정확히 채워져야 하는 것은 아니다. 각 known edge는 pinned symbol과 state mutation을 갖고, unknown은 bounded search와 영향이 있어야 한다. 다음 두 시간 질문이 option 문자열이 아니라 selector predicate와 state transition을 겨냥하면 합격이다.
-
-Bad→corrected 대조 세 개를 최종 worksheet에 붙인다.
-
-| bad map | 빠진 의미 | corrected map |
+| 나쁜 지도(bad map) | 빠져 버린 핵심 의미 | 바로잡은 지도(corrected map) |
 |---|---|---|
-| HTTP→model | identity/admission/cancel | handler→normalized request→engine submit |
-| waiting→GPU | transition/budget/batch producer | queue owner→select predicate→SchedulerOutput→runner adapter |
-| backend option→kernel | validation/effective choice/native dispatch | config→selector predicate→object→binding→launcher |
+| HTTP → 모델 | 요청 신분·입장 통제·취소 연결 | 핸들러 → 정규화 요청 → 엔진 제출 |
+| 대기열 → GPU | 상태 전이·토큰 예산·배치 생성자 | 큐 소유자 → 선택 조건식 → 스케줄러 출력 → 실행기 어댑터 |
+| 백엔드 옵션 → 커널 | 자격 검증·실제 유효 선택·네이티브 분기 | 설정 → 선택기 조건식 → 유효 객체 → 바인딩 → 런처 |
 
-합격 지도는 repository coverage가 낮아도 된다. MAP73 symptom과 관계없는 tokenizer algorithm, 모든 model architecture, CPU backend directory를 제외한 이유가 scope에 있다. 다음 질문을 좁히지 못하는 anchor는 삭제 검토 대상이다.
+합격 지도는 증상과 무관한 토크나이저 알고리즘이나 모든 모델 아키텍처, CPU 백엔드 폴더를 과감히 제외하며, 다른 동료가 90초 안에 첫 소스 기준점과 다음 빈틈 검색을 그대로 재현할 수 있는지 확인한다.
 
-관측점도 최소로 둔다. Queue state mutation의 timestamp, scheduled/padded shape, selected backend/graph/fallback reason, native launch/completion과 output timestamp가 필요하다. Request/trace ID를 metric label로 넣지 않고 sampled execution ledger로 잇는다.
+## 73.9 PID → 컨테이너 → 리비전 → 유효 백엔드 실전 고정 원장
 
-지도 review는 다른 독자가 90초 안에 첫 source anchor와 다음 gap search를 재현할 수 있는지 본다. 파일명이 바뀌어도 symbol과 type 관계로 따라갈 수 있어야 한다. Line link는 pinned revision에서 predicate를 직접 보여 줘야 한다.
+새벽 2시 10분, 쿠버네티스 클러스터의 `/v1/chat/completions` 상위 1% 지연 시간(`p99`)이 직전 배포보다 `38%` 늘어났다. 대시보드에는 서비스 이름 `llm-prod`, 파드 6개, 그리고 `"FlashInfer enabled"`라는 기동 문자열만 있다. 로컬 저장소 체크아웃은 최신 `main`이고 운영 이미지가 어느 커밋에서 만들어졌는지 모른다. 이 절의 목표는 15분 안에 원인을 맞히는 것이 아니라, 느려진 요청 한 건이 실제로 들어간 `PID`, 컨테이너와 불변 이미지 해시, 실행 `argv`·환경·설정, 유효 백엔드·그래프 모드·네이티브 경계를 하나의 증거 묶음으로 고정해 다음 조사자가 1–72장 중 정확한 장으로 곧바로 이동하게 하는 것이다.
 
-## 73.9 PID→container→revision→effective backend 완성 장부
+### 73.9.1 0–4분: 서비스에서 PID와 불변 리비전까지 고정한다
 
-새벽 02:10, Kubernetes cluster의 `/v1/chat/completions` p99가 직전 release보다 38% 늘었다. Dashboard에는 service 이름 `llm-prod`, Pod 여섯 개와 “FlashInfer enabled”라는 startup 문자열만 있다. 저장소 checkout은 최신 main이고 실제 image가 어느 commit에서 만들어졌는지 모른다. 이 절의 목표는 15분 안에 원인을 맞히는 것이 아니다. 느린 요청 한 건이 들어간 실제 PID, container와 immutable image, 실행 argv·환경·설정, effective backend·graph mode·native 경계를 하나의 artifact로 고정해 다음 조사자가 1–72장의 알맞은 장으로 바로 이동하게 하는 것이다.
-
-### 73.9.1 0~4분: service에서 PID와 immutable revision까지 고정한다
-
-먼저 증상 요청의 server-side request identity와 응답 헤더 또는 trace에서 Pod를 찾는다. 그런 연결이 없다면 동일 시간·route·model·latency의 log를 좁히되 “이 Pod일 가능성”으로 표시한다. 여섯 Pod를 임의로 하나 골라 조사한 뒤 production 전체를 대표한다고 쓰지 않는다. 선택한 대상은 namespace, Pod UID, node, container name, restart count와 started time으로 고정한다.
-
-최소 명령은 다음 순서다. 출력 전체를 책에 붙이지 않고 필요한 필드와 원본 artifact 경로를 남긴다.
+먼저 증상 요청의 서버 측 신분증과 응답 헤더 또는 추적에서 해당 파드를 찾는다. 직접 연결이 없다면 같은 시각·경로·모델·지연 시간 로그로 좁히되 `'이 파드일 가능성'`으로 표시하며, 6개 파드 중 하나를 임의로 골라 놓고 전체 운영을 대표한다고 쓰지 않는다. 대상이 정해지면 네임스페이스, 파드 UID, 노드, 컨테이너 이름, 재시작 횟수와 기동 시각을 고정한다.
 
 ```bash
 kubectl -n llm-prod get pod decode-7 -o json > pod.decode-7.json
@@ -403,18 +380,18 @@ kubectl -n llm-prod get pod decode-7 -o jsonpath='{.metadata.uid}{"\n"}{.spec.no
 kubectl -n llm-prod exec decode-7 -c server -- sh -c 'printf "pid=%s\n" 1; tr "\0" " " </proc/1/cmdline; printf "\n"; sed -n "1,40p" /proc/1/status'
 ```
 
-PID 1이 실제 engine process가 아닐 수 있다. Shell, init 또는 supervisor이면 `/proc/1/task/1/children`과 `ps -eo pid,ppid,lstart,args`로 자식 관계를 보고 실제 server PID를 선택한다. `pgrep -f vllm` 하나는 helper와 worker를 함께 잡을 수 있으므로 진실 원장으로 쓰지 않는다. 선택 결과에는 `pid`, `ppid`, process start ticks와 full argv를 둔다. Pod가 재시작되면 같은 이름이라도 process incarnation이 달라진다.
+컨테이너 안의 `PID 1`이 실제 추론 엔진 프로세스가 아닐 수 있다. 셸이나 초기화 감독 프로세스라면 `/proc/1/task/1/children`과 `ps -eo pid,ppid,lstart,args`로 자식 계보를 확인해 실제 서버 `PID`를 고른다. `pgrep -f vllm` 하나는 보조 프로세스와 워커를 한꺼번에 잡으므로 절대 원장으로 쓰지 않는다. 파드가 재시작되면 파드 이름은 같아도 프로세스 환생 번호가 달라진다.
 
-Image tag는 revision이 아니다. `imageID`의 digest를 기록하고, 가능하면 배포 pipeline이 넣은 OCI revision label 또는 image 내부 build manifest를 읽는다. 예시는 다음과 같지만 경로와 runtime은 현장에 맞춘다.
+이미지 태그는 리비전이 아니다. `imageID`의 해시 요약값을 기록하고 배포 파이프라인이 심어 둔 OCI 리비전 라벨이나 이미지 내부 빌드 명세 파일을 읽는다.
 
 ```bash
 kubectl -n llm-prod exec decode-7 -c server -- sh -c 'test -r /etc/llm-build.json && sed -n "1,120p" /etc/llm-build.json'
 crictl inspecti sha256:IMAGE_DIGEST > image.inspect.json
 ```
 
-`crictl`은 node 권한과 runtime 접근이 있을 때만 사용한다. 권한이 없다면 Pod status의 immutable `imageID`, deployment manifest, registry provenance를 artifact gap으로 남긴다. Container 안에 `.git`가 없다고 revision unknown을 binary version 문자열로 추정하지 않는다. Wheel metadata, package version, shared-object build ID와 image digest는 서로 다른 좌표다. Commit을 증명하지 못하면 `source_revision=unknown`, `bounded_by=image digest`라고 쓴다.
+`crictl`은 노드 권한과 런타임 접근이 허락될 때만 쓰며 권한이 없다면 불변 `imageID`와 배포 명세를 빈틈과 함께 남긴다. 컨테이너 안에 `.git`이 없다고 바이너리 버전 문자열로 커밋을 추정하지 않으며, 커밋을 끝내 증명하지 못하면 `source_revision=unknown`, `bounded_by=image digest`라고 정직하게 적는다.
 
-4분 checkpoint는 다음 여섯 칸이다.
+4분 시점 점검표는 다음 여섯 칸이다.
 
 ```yaml
 target:
@@ -430,9 +407,9 @@ source_revision:
   confidence: unknown
 ```
 
-### 73.9.2 4~8분: 선언 설정과 effective process state를 갈라 놓는다
+### 73.9.2 4–8분: 선언된 희망 설정과 살아 있는 프로세스 상태를 갈라 놓는다
 
-Deployment YAML은 desired state이고 `/proc/<pid>`는 실행 중인 process의 관측이다. 둘 다 보존한다. Rollout 도중 old/new ReplicaSet이 섞이면 현재 Git values 파일이나 Deployment template만 읽어서는 문제 Pod의 실제 argv를 알 수 없다.
+`Deployment` YAML은 희망 상태이고 `/proc/<pid>`는 살아 있는 프로세스의 실제 관측이므로 양쪽을 모두 보존한다. 롤아웃 도중 구버전·신버전 파드가 섞여 있으면 Git 저장소의 설정 파일만 읽어서는 문제 파드의 실제 `argv`를 알 수 없다.
 
 ```bash
 kubectl -n llm-prod get deploy llm-decode -o yaml > deploy.llm-decode.yaml
@@ -441,41 +418,37 @@ kubectl -n llm-prod exec decode-7 -c server -- sh -c 'tr "\0" "\n" </proc/ACTUAL
 kubectl -n llm-prod exec decode-7 -c server -- sh -c 'tr "\0" " " </proc/ACTUAL_PID/cmdline' > process.cmdline.txt
 ```
 
-환경에는 token과 credential이 들어갈 수 있다. 원본은 접근 통제된 incident 저장소에 두고 공유 artifact에는 allowlist key만 남기며 secret 값은 삭제한다. `CUDA_VISIBLE_DEVICES`, engine/version flags, model path, quantization, attention backend, graph mode, scheduler·cache와 distributed 설정처럼 실행 경로를 바꾸는 항목을 추린다. 값이 없는 것도 default가 적용됐다는 의미일 수 있으므로 package revision의 parser/default consumer로 이어야 한다.
+환경 변수에는 인증 토큰과 비밀키가 들어갈 수 있으므로 원본은 접근 통제된 장애 저장소에 두고 공유 산출물에는 `CUDA_VISIBLE_DEVICES`, 엔진 플래그, 모델 경로, 양자화, 어텐션 백엔드, 그래프 모드, 스케줄러·캐시·분산 설정 같은 허용 목록 키만 남기며 비밀값은 삭제한다. 값이 비어 있는 것도 기본값 적용 신호이므로 해당 버전 해석기와 이어야 한다. `ConfigMap` 역시 이름만 적지 않고 리소스 버전, 마운트 파일 체크섬, 프로세스 재적재 여부를 구분하며, 기동 시 정규화 덤프나 유효 설정 조회 경로가 있으면 비밀값을 가린 뒤 가장 강한 런타임 근거로 쓴다.
 
-ConfigMap 이름만 기록하지 않는다. Pod가 참조한 resource version, mounted file checksum과 process가 실제 읽은 normalized config를 구분한다. Mount는 바뀌었지만 process가 reload하지 않았을 수 있고, CLI가 환경과 file을 override할 수 있다. 우선순위는 해당 parser/source에서 확인한다. Effective-config endpoint나 startup normalized dump가 있으면 가장 강한 runtime 근거로 쓰되 secret을 redaction한다. 없다면 argv·env·mounted config와 source default를 결합하고 `derived`라고 표시한다.
-
-GPU도 `nvidia-smi` 한 줄로 닫지 않는다. 이 15분 지도에서는 새 하드웨어 설명을 하지 않고, 문제 PID가 어느 device를 실제 사용하는지만 고정한다.
+GPU 역시 문제 `PID`가 실제로 어느 물리 장치를 점유하는지 고정한다.
 
 ```bash
 kubectl -n llm-prod exec decode-7 -c server -- nvidia-smi --query-compute-apps=pid,gpu_uuid,process_name,used_memory --format=csv,noheader
 kubectl -n llm-prod exec decode-7 -c server -- nvidia-smi -L
 ```
 
-Container PID namespace와 host에서 보이는 PID가 다를 수 있다. GPU process table의 PID를 `/proc` PID와 바로 같다고 가정하지 말고 runtime namespace mapping 또는 container 내부 관측 여부를 적는다. Tensor-parallel worker가 여러 process면 rank별 PID, GPU UUID와 argv를 행으로 만든다. Frontend PID만 잡고 kernel owner를 찾지 못하는 실수를 막는다.
+컨테이너 `PID` 이름공간과 호스트 `PID`가 다를 수 있으므로 이름공간 대응 여부를 적고, 텐서 병렬 워커가 여러 프로세스면 랭크별 `PID`, `GPU UUID`, `argv`를 표로 만들어 앞단 웹 서버 `PID`만 잡고 정작 커널 소유자를 놓치는 실수를 막는다.
 
-8분 checkpoint는 선언과 관측을 나란히 둔다.
+8분 점검표는 선언과 실측을 나란히 대조한다.
 
-| 좌표 | 선언 | running observation | 판정 |
+| 확인 좌표 | 배포 선언(desired) | 실행 중 관측(running observation) | 판정 기준 |
 |---|---|---|---|
-| image | tag `prod` | digest `sha256:…` | digest 기준 |
-| engine option | Helm values | process argv | argv 우선 |
-| environment | Pod spec | `/proc/PID/environ` | redacted diff |
-| mounted config | ConfigMap | file checksum | reload 여부 gap |
-| CUDA device | resource limit | rank→GPU UUID | runtime mapping |
+| 컨테이너 이미지 | 태그 `prod` | 해시 요약 `sha256:…` | 해시 요약 기준 채택 |
+| 엔진 실행 옵션 | Helm 설정값 | 프로세스 `argv` | 실제 `argv` 우선 |
+| 환경 변수 | 파드 명세서 | `/proc/PID/environ` | 비밀값 가림 후 차이 대조 |
+| 마운트 설정 파일 | `ConfigMap` 이름 | 마운트 파일 체크섬 | 프로세스 재적재 여부 빈틈 확인 |
+| CUDA 물리 장치 | 리소스 제한 숫자 | 랭크 → `GPU UUID` | 런타임 실제 매핑 채택 |
 
-### 73.9.3 8~12분: effective backend와 graph·native 경계를 증명한다
+### 73.9.3 8–12분: 유효 백엔드와 그래프·네이티브 경계를 증명한다
 
-Startup log의 “FlashInfer available”은 설치 가능성을 말할 수 있지만 느린 요청이 그 backend를 선택했다는 증거는 아니다. 73.5의 selector 지도를 사용해 requested option, normalized selector inputs, effective backend object, fallback reason과 graph mode를 한 요청에 붙인다. 기존 로그에 selected-path event가 없다면 무작정 production을 재시작하지 않는다. 현재 log level에서 확인 가능한 startup normalized config, profiler annotation, trace span과 bounded source 좌표를 먼저 수집한다.
+기동 로그의 `"FlashInfer available"`은 설치 가능성만 말할 뿐 느린 요청이 그 백엔드를 탔다는 증거가 아니다. 그렇다고 로그를 더 찍겠다고 운영 파드를 무작정 재시작하지 않고 현재 로그 수준에서 확인 가능한 정규화 설정, 프로파일러 주석, 추적 스팬과 고정 소스 좌표를 먼저 모은다.
 
 ```bash
 kubectl -n llm-prod logs decode-7 -c server --since=20m > decode-7.20m.log
 rg -n 'backend|fallback|cuda.?graph|capture|replay|kernel|request_id' decode-7.20m.log
 ```
 
-검색 결과는 evidence가 아니라 후보다. `flashinfer` import error 뒤 `flash_attn` fallback이 있을 수 있고, capture 완료 log는 다른 bucket일 수 있다. 각 줄에 timestamp, PID/rank, request 또는 bucket identity가 있는지 본다. Join할 수 없는 global startup line은 process capability evidence로만 둔다.
-
-Runtime trace가 effective backend까지 드러내지 않으면 pinned revision에서 selector의 input과 반환 object를 찾는다. 73.11~73.14의 stack별 pinned walk를 사용하고 실제 image revision과 다르면 그대로 적용하지 않는다. `rg`의 최소 검색은 option 문자열, normalized field, selector symbol, fallback reason 순서다.
+검색 결과는 확정 증거가 아니라 후보다. 임포트 오류 뒤 `flash_attn` 폴백이 일어났을 수 있고 갈무리 완료 로그는 다른 버킷일 수 있으므로 시각, `PID`/랭크, 요청·버킷 신분과 결합 가능한지 본다. 런타임 추적으로 유효 백엔드가 끝내 드러나지 않으면 실제 이미지 커밋 체크아웃(`SOURCE_ROOT`)에서 옵션 문자열 → 정규화 필드 → 선택기 심벌 → 폴백 사유 순서로 최소 검색을 돌린다(최신 `main` 검색 결과는 `다른 리비전 후보`로 격리한다).
 
 ```bash
 rg -n 'attention_backend|attention-backend' SOURCE_ROOT
@@ -483,13 +456,7 @@ rg -n 'fallback|supports.*head|device_capability|graph' CANDIDATE_SELECTOR_FILES
 rg -n 'register.*op|torch\.ops|launch|run\(' EFFECTIVE_BACKEND_FILES
 ```
 
-여기서 `SOURCE_ROOT`는 실제 revision checkout이다. 최신 main을 검색해 비슷한 symbol을 찾았으면 `candidate-from-different-revision`으로 격리한다. Source coordinate는 definition만이 아니라 caller, predicate의 true/false branch와 returned effective object까지 이어야 한다. Native kernel 이름을 12분 안에 못 찾으면 wrapper/custom-op registration을 confirmed boundary로 두고 CUDA source 검색 범위를 적는다.
-
-Graph는 enabled boolean이 아니라 문제 요청의 mode와 bucket으로 쓴다. Raw batch, scheduled tokens, padded/captured size, selected FULL/PIECEWISE/NONE, capture/executable generation과 fallback reason을 기록한다. “graph hit”가 있어도 70장의 교훈대로 static address와 content generation을 자동 합치지 않는다. 다만 이 장에서는 graph lifetime을 새로 분석하지 않고, 이상 징후가 보이면 43장과 70장으로 넘긴다.
-
-Kernel evidence의 강도를 세 단계로 표시한다. Strong은 request/rank trace와 launch symbol 또는 profiler correlation으로 직접 연결됐다. Medium은 effective backend와 shape specialization까지 확인했지만 exact native symbol은 bounded gap이다. Weak는 installed library 또는 startup capability만 확인했다. Weak evidence를 strong 문장으로 바꾸지 않는 것이 15분 지도의 핵심이다.
-
-12분 checkpoint 예시는 다음과 같다.
+그래프는 단순 `켬/끔`이 아니라 문제 요청의 실제 모드(`FULL / PIECEWISE / NONE`), 원래 토큰 수와 버킷 크기, 실행 객체 세대와 폴백 사유로 적는다. 커널 증거 강도는 **강함**(요청·랭크 추적과 런처 심벌 직접 연결), **중간**(유효 백엔드와 모양 특화까지 확인, 네이티브 심벌만 빈틈), **약함**(설치 라이브러리나 기동 로그만 확인) 세 단계로 표시해 약한 증거를 강한 단정 문장으로 부풀리지 않는다.
 
 ```yaml
 effective_path:
@@ -505,9 +472,9 @@ effective_path:
   confidence: medium
 ```
 
-### 73.9.4 12~15분: 한 incident artifact와 다음 장 분기로 닫는다
+### 73.9.4 12–15분: 한 장의 사건 산출물과 다음 장 분기로 닫는다
 
-마지막 3분에는 더 검색하지 않고 확보한 사실을 결합한다. `MAP73-incident.yaml`은 원본 출력의 요약이며 원본을 대체하지 않는다. 각 값에는 evidence file, line 또는 command와 collected time이 있어야 한다.
+마지막 3분에는 추가 검색을 멈추고 확보한 사실들을 `MAP73-incident.yaml`로 묶어 원본 파일·수집 시각과 연결한다.
 
 ```yaml
 incident: MAP73-20260823-0210
@@ -533,107 +500,55 @@ request_path:
 next_question: null
 ```
 
-이 사건에서 확인된 결과가 “new revision에서 long prefill chunk가 16,384에서 8,192로 줄었고 backend와 graph bucket은 동일”이라면 다음 질문은 scheduler budget producer다. 26~32장과 68장의 queue timeline으로 이동한다. “Scheduler shape는 같지만 FlashInfer에서 reference로 fallback”이면 45·53·70장으로 간다. “Page-table content generation이 request와 다름”이면 34~39장과 70장이다. “Enqueue 뒤 completion만 늘어짐”이면 43·47·56·59·71장이다. 지도는 모든 문제를 설명하지 않고 올바른 깊은 장을 선택한다.
+확인된 최초 불일치가 '긴 프리필 조각이 `16,384`에서 `8,192`로 줄었고 백엔드와 그래프 버킷은 동일'이라면 다음 질문은 스케줄러 예산 생성자이므로 26–32장과 68장의 대기열 시간선으로 이동한다. '스케줄러 모양은 같은데 `FlashInfer`에서 기준선으로 폴백'이면 45·53·70장으로, '페이지 테이블 내용물 세대 불일치'면 34–39장과 70장으로, '등록 뒤 완료만 늘어짐'이면 43·47·56·59·71장으로 곧장 간다. 소스 리비전을 끝내 증명하지 못했다면 커널 추측 대신 이미지 빌드 계보 담당자에게 `해시 → 빌드 → 커밋` 연결을 먼저 요청한다.
 
-반대로 source revision을 끝내 증명하지 못했다면 다음 행동은 kernel 추측이 아니다. Image provenance owner에게 digest→build→commit 연결을 요청하고, 현재 artifact에는 그 blocker를 적는다. Effective backend가 unknown이면 최소 계측 후보를 selector return 직후에 제안한다. Kernel symbol만 unknown이지만 wrapper와 custom op가 확인됐다면 native registration 검색으로 범위를 제한한다.
+**실제 채워진 완주 결과**: 14분 31초 만에 `MAP73-a2`는 파드 UID `u7`, 이미지 해시 `d91`, 서버 `PID 417`, 워커 0번 랭크 `PID 502`, 동일 커밋 `r73`을 고정했고, 실측 `argv`와 추적에서 스케줄러 `8,192` 토큰 → 실행기 `8,256` 버킷 → 유효 백엔드 `FlashInfer`, 그래프 모드 `PIECEWISE`, 커스텀 연산 등록부까지 중간 확신도로 확인했다. 직전 정상 파드 `u3`(`r72`)의 산출물과 비교해 보니 백엔드와 버킷은 똑같고 오직 스케줄러 프리필 예산만 `16,384`에서 `8,192`로 달랐다! 그 덕분에 잘못된 커널 조사를 즉시 보류하고 예산 보정 생성자와 대기열 구간 조사로 직행할 수 있었다.
 
-15분 합격선은 여섯 좌표를 모두 억지로 채우는 것이 아니다. PID/container/image와 effective argv가 실제 관측으로 고정되고, request가 scheduler·batch·selector 중 어디까지 확인됐으며 어디부터 gap인지 명확하고, 다음 한 시간의 질문이 하나로 줄어야 한다. 다음 당직자는 원본 명령을 반복하지 않고 timestamp가 붙은 artifact와 immutable identifiers에서 시작할 수 있어야 한다.
+이때 **서로 다른 실행 세대의 증거를 짜깁기하는 실수**(옛 파드 `u3`의 기동 로그 + 새 파드 `u7`의 `/proc` + 미배포 `r74` 소스, 혹은 0번 랭크 로그와 3번 랭크 프로파일러 심벌의 무분별한 결합, 15분 도중 재시작된 파드의 이전 로그와 현재 `/proc` 결합)와 **명령 실패 시 운영 컨테이너에 즉석 도구를 깔거나 재시작해 변수를 추가하는 실수**를 철저히 막는다. 15분 종료 판정은 **초록불**(단일 시간축 완결 및 다음 질문 1개), **황색불**(`PID`·리비전 고정 및 범위가 좁혀진 빈틈과 최소 계측 위치 특정), **빨간불**(`PID`/리비전 미고정 또는 세대 혼합 — 그럴듯한 그림으로 포장 금지)로 나누며, 파일별 `SHA-256`·수집 명령·`UTC` 시각·가림 여부를 담은 산출물 명세서를 남겨 파드가 교체된 뒤에도 새 수집 세대와 안전하게 비교할 수 있게 한다.
 
-Tutorial 본문은 이 시간 순서와 판단 규칙까지다. Stack별 symbol·고정 source line·명령 변형은 73.11~73.14과 73.10의 reference 좌표로 분리해 사용한다. 현장 흐름 한가운데 네 stack의 모든 함수 목록을 넣으면 독자는 다시 repository 관광으로 돌아간다. 반대로 reference만 보고 사건 순서를 잃으면 최신 main의 그럴듯한 symbol을 production PID에 잘못 붙인다.
+## 73.10 근거 등급과 사건 인계 규율
 
-**채워진 사건 결과.** 14분 31초에 MAP73-a2는 Pod UID `u7`, container image digest `d91`, server PID 417과 worker rank 0 PID 502를 고정했다. OCI label과 wheel manifest가 동일 commit `r73`을 가리켰고 argv에는 long-prefill chunk 8,192와 requested FlashInfer가 있었다. Request trace는 scheduler가 8,192 tokens를 냈고 runner가 8,256 bucket으로 pad했으며 effective backend는 FlashInfer, graph mode는 PIECEWISE였음을 보였다. Native 경계는 custom op registration까지 medium confidence로 확인했고 exact generated kernel은 gap으로 남겼다.
+### 73.10.1 고정된 소스 리비전과 네 프레임워크의 번역표
 
-이 결과만으로 FlashInfer가 회귀 원인이라고 쓰지 않았다. 직전 healthy Pod UID `u3`의 artifact와 비교하니 backend와 bucket은 같고 scheduler의 prefill budget만 16,384에서 8,192로 달랐다. 다음 질문은 “r73에서 어떤 normalized config 또는 runtime pressure가 budget producer를 바꿨는가”가 되었다. 29장과 68장의 chunk·queue timeline으로 이동하고, kernel 조사는 보류했다. 15분 지도가 원인 후보 하나를 늘린 것이 아니라 잘못된 kernel 조사를 제거한 사례다.
+이 장은 vLLM `770a0d5eab903ce8c34f7fd24334cb190dabae94`, SGLang `48602b700b00aab999a28a1925c8012bec4c604a`, llama.cpp `bb4caa7540188872173c44d161602d9271386413`, 그리고 Transformers 고정 커밋 `550d7b3834670483a4df436541272c055dc364bf`를 사용한다. 각 작업 기록지의 심벌마다 40자리 커밋과 정확한 `#Lx-Ly` 줄 범위를 붙이며, SGLang의 추상 부모 실행기를 실제 그래프 재생 구현으로 과장하거나 Transformers 래퍼를 CUDA 커널로 부풀리지 않는다.
 
-**서로 다른 실행의 증거를 합치는 실패.** Startup log는 old Pod `u3`, `/proc` argv는 new Pod `u7`, source checkout은 아직 배포되지 않은 `r74`에서 가져오면 그럴듯하지만 존재하지 않은 실행 지도가 만들어진다. 모든 artifact에 collected time, namespace, Pod UID, container ID/image digest, PID start와 revision confidence를 붙인다. Rank 0 backend log와 rank 3 profiler symbol도 rank가 다르면 한 launch의 증거로 합치지 않는다.
-
-Pod가 15분 도중 재시작하면 조사를 계속 이어 붙이지 않는다. Restart 전후를 process incarnation A/B로 나누고 어느 incarnation이 증상 요청을 처리했는지 표시한다. 이전 container log는 `kubectl logs --previous`로 보존할 수 있지만 현재 `/proc`과 join하지 않는다. Image digest가 같아도 argv, mounted config와 runtime state가 달라질 수 있다.
-
-**명령 실패도 artifact다.** `kubectl exec`가 권한·distroless image·종료 중 container 때문에 실패할 수 있다. 이때 debug tool을 즉시 production container에 설치하거나 재시작하지 않는다. 허용된 ephemeral debug, node runtime metadata, startup log와 deployment provenance 중 read-only 대안을 쓰고, 무엇을 관측하지 못했는지 남긴다. 조사 편의를 위한 mutation은 성능 incident에 새로운 변수를 추가한다.
-
-**15분 종료 판정.** Green은 target incarnation과 immutable image, observed argv/config, rank→GPU, scheduler/batch/effective selector와 confirmed native boundary가 하나의 시간축에 있고 다음 질문이 하나다. Amber는 PID와 revision은 고정됐지만 effective backend 또는 kernel boundary가 bounded gap이며 필요한 최소 계측 위치가 정해진 상태다. Red는 Pod 이름·tag·설정 파일만 있고 실제 PID/revision과 request join이 없거나 서로 다른 incarnation의 증거가 섞인 상태다. Amber는 유효한 인계지만 Red를 그럴듯한 diagram으로 포장해서는 안 된다.
-
-최종 인계 문장은 다음처럼 쓴다. “요청 a2는 image d91/revision r73의 worker PID 502에서 실행됐다. Observed argv와 trace상 scheduler 8,192→bucket 8,256, FlashInfer PIECEWISE이며 custom-op까지 확인했다. Healthy r72와 first divergence는 scheduler budget이고 exact native symbol은 현재 원인 판정에 불필요한 gap이다. 다음에는 budget normalization producer와 queue interval을 비교한다.” 이 한 문장과 원본 artifact 목록을 제출하면 15분 단계가 끝난다.
-
-**Artifact manifest.** 요약 YAML 옆에는 각 파일의 SHA-256, 수집 명령, UTC timestamp, 수집 주체와 redaction 여부를 둔다. `pod.json`, `deployment.yaml`, `process.cmdline`, allowlist 환경, build manifest, rank/GPU 표, bounded log와 source-coordinate 목록이 최소 세트다. 원본이 갱신될 수 있는 dashboard나 log query라면 query와 time range도 함께 보존한다. 스크린샷만 남기면 label·분모·원본 sample을 다시 검사하기 어렵다.
-
-Artifact의 수명도 구분한다. Credential이 섞일 수 있는 원본 환경은 제한된 보관과 삭제 시점을 갖고, redacted 요약과 immutable digest는 회고에 남긴다. Model path나 customer request body는 조사에 필요하지 않으면 수집하지 않는다. Evidence가 많을수록 좋은 것이 아니라, 실행 identity를 결합하는 데 필요한 최소 정보가 재현 가능해야 한다.
-
-두 번째 조사자가 manifest에서 명령을 다시 실행할 때 Pod가 이미 교체됐다면 결과를 overwrite하지 않는다. 새 collection generation을 만들고 old/new UID·digest·PID를 비교한다. 이 규칙이 있어야 rollout 중 변화 자체가 증거로 남고, 사후 재수집한 정상 상태가 사고 당시의 effective path를 지우지 않는다.
-
-마지막 검수자는 요약 YAML의 각 strong claim에서 원본 artifact까지 한 번씩 역추적한다. 링크가 끊겼거나 revision confidence가 과장됐으면 amber로 낮춘다. 반대로 exact kernel이 unknown이어도 scheduler budget이라는 first divergence와 다음 consumer가 고정됐다면 지도를 실패로 만들지 않는다. 15분 결과의 품질은 빈칸 수가 아니라, 확인된 사실과 추정의 경계가 얼마나 정확하며 다음 실험을 얼마나 좁혔는지로 판단한다.
-
-이렇게 만든 지도는 회고용 장식이 아니다. 다음 조사자는 같은 image와 fixture를 고정하고 budget producer 하나만 바꾸는 실험을 설계할 수 있다. 바꿀 축과 고정할 축이 명시될 때 15분 수집이 실제 디버깅의 출발점이 된다.
-
-## 73.10 근거와 사건 인계
-
-### 73.10.1 source note
-
-이 장은 vLLM `6e448d0ea9bf3d88d898b65449ca6dc2aec170ac`, SGLang `71de97b264b04dcd514cf904003028aefe9775c8`, llama.cpp `bb4caa7540188872173c44d161602d9271386413`와 책에서 고정한 Transformers revision을 사용한다. 최종 출판본에서는 각 worksheet의 symbol에 40자리 commit과 exact `#Lx-Ly`를 붙인다. SGLang abstract runner를 replay 구현으로, Transformers wrapper를 CUDA kernel로 과장하지 않는다.
-
-네 walk를 함께 읽을 때 공통 명사를 공통 구현으로 착각하지 않는다. vLLM의 scheduler는 request별 computed token counter와 global token budget을 조정하는 continuous batching owner다. SGLang의 scheduler와 `ScheduleBatch`는 process handoff와 phase별 runner를 포함한 별 수명 모델을 가진다. llama.cpp의 backend scheduler는 이미 만들어진 ggml graph를 backend별로 split하고 compute하는 owner이며 HTTP admission scheduler와 같은 것이 아니다. Transformers core generation에는 service-level continuous scheduler가 없고 generation loop state가 iteration을 소유한다.
-
-이 네 차이를 지우면 비교표는 간단해지지만 debugging에는 쓸 수 없어진다.
+네 프레임워크 산책을 나란히 읽을 때는 공통 명사를 공통 구현으로 착각하지 말아야 한다. vLLM의 스케줄러는 요청별 계산 완료 토큰 카운터와 전역 토큰 예산을 조율하는 연속 배칭 책임자다. SGLang의 스케줄러와 `ScheduleBatch`는 프로세스 간 소켓 인계와 단계별 실행기를 품은 별도 수명 모델을 가진다. llama.cpp의 백엔드 스케줄러는 이미 만들어진 `ggml` 연산 그래프를 장치별로 쪼개고 계산하는 실행 주체이지 HTTP 입장 대기열 스케줄러가 아니다. Transformers 핵심 생성 경로에는 서비스 수준의 연속 배칭 스케줄러가 없으며 생성 루프 상태가 매 반복 단계를 직접 소유한다. 이 네 가지 구조 차이를 지워 버리면 비교표는 단순해져도 실전 디버깅에는 전혀 쓸 수 없게 된다.
 
 | 비교 좌표 | vLLM V1 | SGLang | llama.cpp | Transformers |
 |---|---|---|---|---|
-| ingress identity | normalized engine request | tokenizer/router `rid`와 process handoff | server task/slot에서 ubatch join | local input/model kwargs |
-| iteration owner | token-budget scheduler step | request lifetime과 `ScheduleBatch` | graph build/backend compute call | generation loop step |
-| model input mutation | persistent runner batch update | ForwardBatch와 phase graph buffers | ubatch→graph params/nodes | input slice/cache position |
-| selector 경계 | graph dispatcher와 attention selector 분리 | concrete phase runner와 backend instance | node backend assignment와 CUDA op | attention interface와 framework op |
-| async terminal | backend enqueue→output dependency | graph/backend event→output | async graph compute/launch→sync | framework op→logits consumer |
+| 입구 신분증 | 정규화된 엔진 요청 객체 | 토크나이저·라우터 `rid`와 프로세스 간 인계 | 서버 태스크·슬롯에서 마이크로배치(`ubatch`) 결합 | 로컬 함수 입력과 `model_kwargs` |
+| 반복 단계 소유자 | 토큰 예산 스케줄러 스텝 | 요청 수명 상태와 `ScheduleBatch` | 그래프 조립 및 백엔드 연산 호출 | 생성 루프(`generate`)의 스텝 |
+| 모델 입력 상태 변경 | 상주 실행기 배치 상태 갱신 | `ForwardBatch`와 단계별 그래프 버퍼 | `ubatch` → 그래프 매개변수와 노드 | 입력 슬라이스와 `cache_position` 갱신 |
+| 선택기 경계 | 그래프 분기기와 어텐션 선택기 분리 | 구체 단계 실행기와 백엔드 인스턴스 | 노드별 백엔드 배정과 CUDA 연산 분기 | 어텐션 인터페이스 조회와 프레임워크 연산 |
+| 비동기 완료 경계 | 백엔드 등록 → 출력 의존성 대기 | 그래프·백엔드 이벤트 → 출력 전달 | 비동기 그래프 연산·런치 → 동기화 | 프레임워크 연산자 → 로짓 소비자 |
 
-이 표는 어느 stack이 더 낫다는 순위가 아니다. 같은 symptom에서 첫 검색 symbol이 왜 달라지는지 알려 주는 번역표다. vLLM에서 `SchedulerOutput`을 찾는 습관으로 llama.cpp의 scheduler를 읽으면 admission queue를 찾느라 시간을 잃는다. llama.cpp의 `ggml_cgraph` 관점으로 Transformers를 읽으면 generation cache mutation과 selected attention callable을 놓친다. MAP73 worksheet는 필드 이름을 통일하되 owner의 의미를 각 stack source로 다시 정의한다.
+이 표는 어느 스택이 더 우수하다는 순위표가 아니라 똑같은 증상에서 첫 검색 심벌이 왜 달라지는지 알려 주는 번역표다. vLLM에서 `SchedulerOutput`을 찾던 버릇 그대로 llama.cpp의 스케줄러를 뒤지면 입장 대기열을 찾느라 아까운 시간을 날리고, llama.cpp의 `ggml_cgraph` 관점으로 Transformers를 읽으면 생성 캐시 위치 갱신과 선택된 어텐션 호출 함수를 놓치게 된다.
 
-근거 등급은 네 단계로 고정한다. Grade A는 pinned revision의 direct call, branch predicate 또는 state mutation이다. Grade B는 concrete type construction과 next consumer reference다. Grade C는 import, registry entry, class declaration처럼 실행 후보만 보이는 source다. Grade D는 README, architecture 문서와 startup config처럼 설계 의도 또는 requested state만 보이는 자료다. Runtime trace가 있다면 source grade와 별 축으로 `observed`를 붙인다. 실행 관측 하나가 다른 revision의 source anchor를 대신하지 않는다.
+근거 등급은 네 단계로 못 박는다. **A등급**은 고정 리비전의 직접 호출·분기 조건식·상태 변경 코드 줄이고, **B등급**은 구체 자료형 생성과 다음 소비자 참조, **C등급**은 임포트·등록부·클래스 선언 같은 실행 후보, **D등급**은 README·아키텍처 문서·기동 설정 같은 설계 의도나 요청 상태다. 런타임 추적이 있으면 정적 등급과 별도 축으로 `실측됨(observed)`을 붙인다. 줄 범위 링크 역시 수백 줄짜리 함수 전체를 통째로 걸지 않고 조건식과 상태 변경이 실제로 일어나는 의미 단위 구간만 정확히 짚는다.
 
-Line anchor의 범위도 의미 단위로 제한한다. 함수 전체 수백 줄을 링크하면 독자가 predicate를 다시 찾아야 한다. `AsyncLLM.add_request` 링크는 input identity와 normalization branch를, `Scheduler.schedule` 링크는 counter와 budget mutation을, `DecodeCudaGraphRunner` 링크는 concrete instance state를 직접 보여 준다. llama.cpp update와 launch는 서로 다른 span이다. 링크가 파일 존재만 증명하면 MAP73 strong anchor가 아니다.
+인계자는 ① 6좌표 작업 기록지, ② 확인된 연결선과 빈틈을 구분한 한 장의 순서도, ③ 구버전·신버전(또는 정상·장애) 요청의 관측 대조 원장 세 가지만 넘긴다. 인수자는 90초 재현 검사를 통해 고정 커밋과 링크 일치 여부, 첫 기준점에서 다음 소비자 참조로의 한 단계 이동, 상태 변경 문장 일치, 첫 미완료 경계의 진위 여부를 확인한다. 15분 사건 종료 조건은 "범인을 잡았다"가 아니라 ① 증상 집단·환생 번호 고정, ② 6좌표별 소유자 또는 범위 제한 빈틈 명시, ③ 최초 분기 상태 최소 1개 포착, ④ 경쟁 가설별 예측과 기각 조건 명시, ⑤ 다음 두 시간 질문의 단일 소비자 사슬 한정 다섯 가지다. 운영 서버에 즉석 계측 변경을 바로 배포하지 않으며, 버전이 바뀌면 줄 번호만 옮기지 않고 75장 절차로 의미 동등성을 다시 판정한다.
 
-인계자는 다음 artifact 세 개만 전달한다. 첫째 six-coordinate worksheet다. 둘째 known edge와 gap을 구분한 한 장의 sequence다. 셋째 old/new 또는 healthy/failing request의 observation ledger다. `rg` 명령 history, 검색 결과 수와 읽은 파일 목록은 작업 메모일 뿐 독자 artifact가 아니다. 필요한 command는 gap의 bounded search에 symbol과 목적을 포함해 한 줄만 남긴다.
+### 73.10.2 최종 회고: 여섯 명사가 아니라 화살표의 문법을 기억한다
 
-인수자는 90초 재현 검사를 수행한다. Fixed commit이 실제 link와 일치하는지 확인하고, 첫 anchor에서 다음 consumer reference를 한 단계 따라간다. 그 다음 source에 적힌 input state와 mutation이 worksheet 문장과 같은지 본다. 마지막으로 first incomplete edge가 실제로 unknown인지, 이미 앞 anchor가 답을 포함하는지 검사한다. 재현되지 않으면 지도 전체를 폐기하지 않고 해당 edge의 grade를 내리고 질문을 좁힌다.
+15분 지도는 저장소 파일을 많이 열어 본 독서 기록이 아니다. 요청 하나가 API에서 신분증을 얻고, 대기열 상태가 바뀌며, 배치 메타데이터가 만들어지고, 선택기가 유효 백엔드를 고른 뒤, 네이티브 작업이 스트림에 올라가고 출력이 돌아오는 여섯 좌표다. 좋은 지도에는 빈칸이 있지만 그 빈칸에는 범위가 제한된 검색 시작점과 영향이 적혀 있다. 독자가 기억할 핵심은 명사 여섯 개가 아니라 화살표의 문법—**입력 상태를 누가 소비하고, 어떤 상태를 바꾸며, 그 변화를 누가 관측하고, 다음 소비자가 누구인가**—이다.
 
-Incident terminal은 “원인을 찾았다”가 아니라 다음 조건으로 닫힌다. Symptom cohort와 incarnation이 고정되었다. 여섯 좌표 각각에 owner 또는 bounded gap이 있다. First divergent state가 적어도 하나 있다. 경쟁 가설마다 예상 observation과 기각 조건이 있다. 다음 두 시간 질문이 한 consumer chain에 한정된다. 이 다섯 조건이 없으면 15분이 지났어도 terminal이 아니다. 반대로 native kernel 이름이 없어도 이 조건을 만족하면 MAP73은 완료다.
+현장에서 마지막으로 따질 것은 반증의 비용이다. 인계한 두 시간 질문이 다시 저장소 전체를 뒤지게 만든다면 15분 지도가 탐색 공간을 줄이지 못한 것이다. 각 단계의 실패가 다음 검색 대상을 즉시 지워 주는 구조라야 실제 장애 대응 도구가 되며, 스케줄러·백엔드·네이티브 담당자가 같은 환생 번호와 같은 고정 커밋 위에서 각자 맡은 빈칸만 추측 없이 메울 때 병렬 조사가 중복 독해가 아닌 단단한 증거 사슬이 된다. 다음 74장에서 옵션 하나를 추적할 때도 이 지도를 거꾸로 타고 올라가 증상에 가장 가까운 최초 분기 상태에서 소비자를 찾은 뒤 설정 필드까지 역추적하게 된다.
 
-MAP73 사례의 인계 문장은 이렇게 짧게 쓸 수 있다. “긴 prompt의 queue와 scheduled chunk는 old/new가 동등하지만 runner input이 8,192 logical tokens에서 8,256-row bucket으로 처음 갈라진다. Requested backend 로그는 있으나 effective graph/backend result와 completion owner는 없다. 다음 조사는 bucket producer→dispatcher result→custom op registration→stream consumer만 추적하며, graph mode가 동등하면 fallback 가설을 중단한다.” 이 문장은 파일 목록 없이도 시작점, 증거 한계와 중단 조건을 모두 전달한다.
+## 73.11 참고: vLLM 고정 소스 산책 (pinned stack walk)
 
-운영자는 지도 작성 중 계측 변경을 바로 배포하지 않는다. 이 장의 source audit는 최소 계측 후보를 설계할 뿐 production mutation을 허가하지 않는다. 선택 결과가 관측되지 않는다면 reason code와 normalized shape를 sampled event로 남기는 proposal을 만들고, cardinality, overhead와 privacy를 검토한다. Request ID를 Prometheus label에 넣는 식으로 한 문제를 해결하면서 모니터링 시스템을 망가뜨리지 않는다.
+### 73.11.1 TTFT 증상에서 소스 사슬을 여는 역색인
 
-마지막으로 source revision이 바뀌면 line number만 기계적으로 옮기지 않는다. Symbol이 남아 있어도 input type, predicate와 mutation 순서가 달라질 수 있다. 75장의 release diff 절차가 anchor의 semantic equivalence를 다시 판정한다. 이 장의 pinned link는 현재 edition의 증거이지 영구적인 API 계약이 아니다.
+고정 심벌을 위에서 아래로 읽기 전에 `TTFT` 관측을 거꾸로 늘어놓는다. 첫 출력 토큰 전달 시각에서 출발해 출력 수집기, 실행기 완료, `GPUModelRunner.execute_model`이 받은 모양, `Scheduler.schedule`의 토큰 배분, `Scheduler.add_request`와 `AsyncLLM.add_request`의 입장으로 거슬러 올라가며, 최초로 길어진 시간 구간의 주인만 아래 소스 사슬에서 펼친다. 대기열 구간이 먼저 늘었다면 스케줄러 예산·KV 할당 분기를, 실행기 구간이 먼저 늘었다면 준비된 모양과 그래프·백엔드를, 마지막 전달만 늦었다면 커널 이름 대신 출력 처리와 스트림 쓰기를 먼저 본다.
 
-### 73.10.2 최종 회고
+### 73.11.2 입구 → 스케줄러 → 모델 실행기
 
-15분 지도는 저장소를 많이 본 기록이 아니다. 한 요청이 API에서 identity를 얻고, queue state가 바뀌며, batch metadata가 만들어지고, selector가 effective backend를 고르고, native work가 enqueue된 뒤 output이 돌아오는 여섯 좌표다.
+vLLM `v0.36.0` 커밋 `770a0d5eab903ce8c34f7fd24334cb190dabae94`에서 V1 CUDA 경로를 고정하며 `V0`·유산 경로가 검색돼도 섞지 않는다.
 
-좋은 지도는 빈칸이 있다. 다만 그 빈칸은 “나중에 본다”가 아니라 bounded search와 영향이 적혀 있다. 이 지도 덕분에 74장의 두 시간 조사는 option 정의나 README를 헤매지 않고 실제 consumer와 first divergent state를 추적할 수 있다.
+### 73.11.3 선택기 → 그래프 분기기 → 네이티브 연산
 
-독자가 기억할 핵심은 여섯 명사가 아니라 화살표의 문법이다. 입력 상태를 누가 소비하고, 어떤 상태를 바꾸며, 그 변화를 누가 관측하고, 다음 consumer가 무엇인지 쓴다. vLLM의 request normalization과 token budget, SGLang의 process handoff와 concrete graph runner, llama.cpp의 graph split과 async launch, Transformers의 cache-position mutation과 framework 위임은 이 문법으로 비교할 수 있다. 그러나 이름이 비슷하다는 이유로 같은 owner라고 부를 수는 없다.
+`vllm/v1/worker/gpu/cudagraph_utils.py`의 `77–161`(`BatchExecutionDescriptor` 및 `CudaGraphManager` 모드·열쇠 계약), `285–427`(`_init_candidates` 후보 초기화), `557–602`(`dispatch` 런타임 분기) 줄 구간에서 그래프 모드·키와 런타임 분기를 찾고 어텐션 선택기·백엔드 순전파와 이어 유효 선택을 기록한다. 분기기 임포트만으로 실제 그래프 실행을 단정하지 않는다.
 
-MAP73은 long-context TTFT의 원인을 아직 확정하지 않았다. 대신 queue regression을 약화했고 첫 divergence를 logical-to-padded shape conversion으로 옮겼으며, requested backend와 executed path를 분리했다. Effective selector와 completion이라는 두 gap에는 시작 symbol, 영향과 중단 조건이 있다. 이것이 15분이 제공해야 할 정직한 진전이다.
-
-현장에서 마지막으로 확인할 것은 반증의 비용이다. 두 시간 질문이 다시 저장소 전체를 요구한다면 15분 지도가 search space를 줄이지 못한 것이다. 이 사례는 scheduler output adapter의 bucket producer, dispatcher result consumer, selected backend custom-op registration, stream-dependent output consumer라는 네 symbol family만 허용한다. 첫 family에서 old/new conversion이 같으면 그 branch를 즉시 닫고, dispatcher result가 같으면 fallback branch를 닫는다. 각 실패가 다음 검색을 줄이는 구조여야 지도가 실제 incident 도구가 된다.
-
-빠른 지도는 정답표가 아니라 최초 분기 좌표다. 각 질문에 owner를 한 명씩 붙여 scheduler 담당자는 shape producer, backend 담당자는 effective choice와 binding, native 담당자는 launcher와 completion만 증명한다. 서로의 빈칸을 추측으로 메우지 않고 같은 incarnation과 source revision을 인계 조건으로 삼는다. 이 규칙이 병렬 조사를 중복 독해가 아니라 이어지는 증거 사슬로 만든다.
-
-다음 장에서 옵션 하나를 고를 때도 이 지도를 거꾸로 사용한다. Parser에서 아래로 무작정 내려가지 않고 symptom에 가장 가까운 first divergent state에서 consumer를 찾은 뒤 config field까지 역추적한다. 그러면 “옵션이 존재한다”가 아니라 “이 값이 이 predicate를 바꾸고, 이 object와 state를 선택하며, 이 observation을 만든다”는 설명에 도달한다.
-
-## 73.11 참고: vLLM pinned stack walk
-
-### 73.11.1 TTFT 증상에서 source chain을 여는 역색인
-
-Pinned symbol을 순서대로 읽기 전에 TTFT 관측을 거꾸로 놓는다. 첫 visible token의 delivery timestamp에서 시작해 output collector, runner completion, `GPUModelRunner.execute_model`이 받은 scheduled shape, `Scheduler.schedule`의 token 배분, `Scheduler.add_request`와 `AsyncLLM.add_request`의 admission으로 올라간다. 각 칸에는 같은 request incarnation과 앞뒤 timestamp가 있어야 한다. 최초로 길어진 interval의 producer만 아래 source chain에서 펼친다.
-
-Queue interval이 먼저 늘었다면 scheduler budget·KV allocation branch를, runner interval이 먼저 늘었다면 prepared shape·graph/effective backend를 연다. Delivery만 늦었다면 kernel 이름보다 output processing과 stream write를 먼저 본다. 이 역색인이 pinned stack walk의 검색 범위를 정하며, 아래 좌표 전체를 TTFT 원인 후보로 한꺼번에 선언하지 않게 한다.
-
-### 73.11.2 ingress→scheduler→runner
-
-vLLM v0.27.1 commit `6e448d0ea9bf3d88d898b65449ca6dc2aec170ac`에서 V1 CUDA lane을 고정한다. API request가 AsyncLLM/engine core에 제출되는 concrete request, scheduler의 waiting/running transition과 scheduler output, GPU model runner consumer를 연결한다. V0·legacy path가 검색돼도 섞지 않는다.
-
-### 73.11.3 selector→graph→native op
-
-`vllm/v1/cudagraph_dispatcher.py:15-31`, `158-227`, `235-285`에서 graph mode/key와 runtime dispatch를 찾는다. Attention selector와 backend forward/native op를 이어 effective choice를 기록한다. Dispatcher import만으로 실제 graph execution을 증명하지 않는다.
-
-### 73.11.4 vLLM worksheet
+### 73.11.4 vLLM 작업 기록지와 고정 소스 해독
 
 ```yaml
 stack: vllm-v1-cuda
@@ -645,31 +560,15 @@ native_launch: {binding: unknown, kernel: unknown, completion: unknown}
 gaps: [exact attention selector and native launch for MAP73]
 ```
 
-이제 이 빈 worksheet를 고정 소스에서 실제로 채워 보자. [`AsyncLLM.add_request`](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/v1/engine/async_llm.py#L283-L367)는 `request_id`, prompt 계열 입력, sampling 또는 pooling parameter, arrival time과 trace header를 받는다. 중요한 첫 mutation은 단순한 큐 삽입이 아니다. 이 함수는 engine이 이미 죽었는지 거르고, KV sharing fast prefill과 prompt logprob의 양립 불가능성을 검사하며, streaming input이면 별 경로로 갈라지고, 이미 만들어진 `EngineCoreRequest`가 들어왔을 때 인자의 ID와 객체 내부 ID가 다르면 객체의 ID를 진실로 삼는다.
+이제 이 빈 기록지를 고정 소스에서 실제로 채워 보자. [`AsyncLLM.add_request`](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/v1/engine/async_llm.py#L442-L543)는 `request_id`, 프롬프트 입력, 샘플링·풀링 매개변수, 도착 시각, 추적 헤더를 받는다. 첫 상태 변경은 단순한 큐 삽입이 아니다. 엔진 생존 여부를 거르고, KV 공유 빠른 프리필과 프롬프트 로그 확률의 양립 불가 조건을 검사하며, 스트리밍 입력이면 별도 경로로 갈라지고, 이미 만들어진 `EngineCoreRequest`가 들어왔을 때 바깥 인자 ID와 객체 내부 ID가 다르면 객체 내부 ID를 진실로 삼는다. 이어 렌더러가 만든 요청을 결과 스트림을 소유하는 **출력 처리기**와 연산 수명을 소유하는 **엔진 코어** 양쪽에 연결하므로, 이 둘을 `engine.add()` 한 칸으로 합치면 취소 신호가 어느 쪽에서 먼저 관측되는지 설명할 수 없다.
 
-따라서 MAP73의 ingress 칸에 `request_id: str`만 적으면 부족하다. `EngineCoreRequest.request_id`가 normalization 이후의 identity owner이며, streaming 여부가 다음 consumer를 바꾸는 branch라는 사실까지 적어야 한다.
+스케줄러의 실제 의미 역시 단계 이름표보다 카운터 차이식에서 드러난다. [`Scheduler.schedule`](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/v1/core/sched/scheduler.py#L802-L944)은 매 단계 `current_step`을 올리고 `num_tokens_with_spec - num_computed_tokens`를 따라잡도록 `token_budget`을 배분한다. 코드 주석이 명시하듯 이 스케줄러 내부에는 고정된 "프리필 단계"와 "디코드 단계" 큐가 따로 없다. 조각 프리필, 접두사 재사용, 추측 디코딩 토큰을 모두 똑같은 차이식으로 다루므로 지도에 `프리필 큐 → 디코드 큐`를 사실처럼 그려서는 안 된다. `token_budget`은 일시 정지나 프리필 조절 조건에 따라 줄어들고 실행 중인 요청을 먼저 순회하며, 다음 디코드 가능 스텝·미뤄진 프리필·인코더 예산·KV 블록 할당 조건이 선택을 건너뛰게 만들 수 있다. 긴 요청이 `8,192` 토큰으로 잘린 이유를 알려면 CLI 옵션보다 이 루프 안의 예산 차감 분기와 필수 정지 위치를 먼저 본다.
 
-이어지는 핵심은 renderer가 만든 request를 output processor와 engine core 양쪽에 연결하는 구간이다. 한쪽은 결과 stream을 소유하고 다른 쪽은 compute lifetime을 소유한다. 이 둘을 `engine.add()`라는 한 칸으로 합치면 abort가 어느 쪽에서 먼저 관측되는지 설명할 수 없다. TTFT incident에서는 ingress timestamp, core queue timestamp, output collector 생성 시점을 별 사건으로 기록해야 한다. 같은 문자열 ID가 보인다고 같은 객체 수명은 아니다. 재시도나 streaming session update가 있으면 incarnation 또는 wave가 달라질 수 있다.
+입장 상태 변경은 [`Scheduler.add_request`](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/v1/core/sched/scheduler.py#L3447-L3469)에 있다. 같은 ID가 이미 있으면 스트리밍 갱신을 붙이고, 새 요청이면 대기 큐 삽입 뒤 `requests` 사전에 넣으며 커넥터 훅과 `QUEUED` 이벤트는 그다음에 찍힌다. 따라서 `QUEUED` 이벤트 부재만으로 입장 실패를 단정할 수 없으며 컨테이너 스냅샷 하나가 아니라 상태 변경 순서와 함께 읽어야 한다.
 
-Scheduler의 실제 의미도 phase 이름보다 counter 차이에서 드러난다. [`Scheduler.schedule`](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/v1/core/sched/scheduler.py#L439-L540)는 매 step `current_step`을 증가시키고 `num_tokens_with_spec - num_computed_tokens`를 따라잡도록 token budget을 배분한다. 주석이 명시하듯 이 scheduler 내부에는 고정된 “prefill phase”와 “decode phase”가 없다. Chunked prefill, prefix reuse와 speculative token을 같은 차이식으로 표현한다. 그러므로 지도에 `prefill queue → decode queue`를 사실처럼 그려서는 안 된다.
+모델 실행기 소비자는 [`GPUModelRunner.execute_model`](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/v1/worker/gpu/model_runner.py#L1918-L2020)이다. `SchedulerOutput`을 받아 KV 전송 선점을 먼저 처리한 뒤 `total_num_scheduled_tokens`를 읽고 `synchronize_input_prep()` 문맥 안에서 [`add_requests`와 `update_requests`](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/v1/worker/gpu/model_runner.py#L1363-L1459)로 상주 `InputBatch` 상태를 갱신한다. 즉 `SchedulerOutput`은 GPU 텐서가 아니라 장치 실행 계획의 입력이며, 할 일이 0토큰인 분기조차 분산 외부 런처에서는 보조 조율을 수행할 수 있다. 그다음 [`CudaGraphManager.dispatch`](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/v1/worker/gpu/cudagraph_utils.py#L285-L602)가 실행 모드와 크기 조건으로 그래프 분기 결정을 내리되 이는 어텐션 백엔드 선택과 별개 칸으로 둔다.
 
-이 장의 long prefill은 `num_computed_tokens`, `num_tokens_with_spec`, `num_scheduled_tokens[request_id]`의 변화로 표시한다.
-
-이 선택은 상태를 실제로 바꾼다. `token_budget`은 최대 scheduled token에서 시작하고 pause나 prefill throttling 조건에 따라 줄며, running request를 먼저 순회한다. `next_decode_eligible_step`, deferred prefill, encoder budget과 KV allocation 조건이 selection을 건너뛰게 할 수 있다. `scheduled_timestamp`는 이 결정의 관측 후보지만, 이 값이 외부 metric의 TTFT 기준과 같은 시계라는 보장은 별도 확인 대상이다. Long request가 8,192 tokens로 잘린 이유를 알려면 CLI의 chunk option보다 이 loop에서 budget이 차감되는 branch와 mandatory stop position을 먼저 본다.
-
-Admission mutation은 [`Scheduler.add_request`](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/v1/core/sched/scheduler.py#L2213-L2235)에 있다. 같은 ID가 이미 있으면 streaming update를 기존 queue에 붙이거나 session을 갱신하고, 새 request이면 `_enqueue_waiting_request` 뒤 `requests` 사전에 넣는다. Connector hook과 `QUEUED` event는 그 다음이다. 이 순서 때문에 `QUEUED` event가 없다는 사실만으로 admission 실패를 단정할 수 없다. 반대로 사전에는 있는데 waiting queue에 없으면 streaming update 또는 이미 transition된 request인지 갈라야 한다.
-
-관측은 container snapshot 하나가 아니라 mutation 순서와 함께 읽어야 한다.
-
-Runner 소비자는 [`GPUModelRunner.execute_model`](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/v1/worker/gpu_model_runner.py#L4165-L4234)이다. 함수는 `SchedulerOutput`을 받고 speculative ngram 경로에서 일부 dict를 복제하며, KV transfer preemption을 먼저 처리한 다음 `total_num_scheduled_tokens`를 읽는다. `synchronize_input_prep()` 문맥 안에서 `_update_states`가 persistent batch state를 바꾼다. 즉 `SchedulerOutput`은 GPU tensor가 아니라 device execution plan의 입력이다.
-
-Zero-work branch조차 distributed external launcher에서는 dummy coordination을 수행할 수 있으므로 “tokens=0이면 GPU path 없음”이라는 지도도 안전하지 않다.
-
-그 다음에야 graph 선택을 붙인다. [`CudagraphDispatcher`](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/v1/cudagraph_dispatcher.py#L158-L285)가 execution mode와 size 조건으로 dispatch 결정을 내리지만, 이 결정은 attention backend 선택과 동일하지 않다. Graph mode가 piecewise 또는 full인지, batch descriptor가 어느 key로 정규화되는지와 selected attention implementation을 별 칸으로 둔다. 실제 native kernel은 effective attention backend의 forward와 custom operation registration을 더 따라가야 한다.
-
-15분 terminal에서는 dispatcher까지 strong, backend object는 candidate, native launcher는 bounded gap이어도 합격이다.
-
-완성된 vLLM 행은 다음처럼 읽힌다.
+완성된 vLLM 기록지는 다음과 같이 읽힌다.
 
 ```yaml
 stack: vllm-v1-cuda
@@ -680,53 +579,37 @@ ingress:
   branch: streaming_input_or_regular
 scheduler:
   consumer: Scheduler.add_request / Scheduler.schedule
-  mutation: waiting admission; current_step와 num_scheduled_tokens 갱신
+  mutation: waiting admission; current_step과 num_scheduled_tokens 갱신
   observation: QUEUED event + scheduled_timestamp + SchedulerOutput
 batch_runner:
   consumer: GPUModelRunner.execute_model
-  mutation: _update_states가 persistent input batch를 갱신
+  mutation: add_requests/update_requests가 persistent InputBatch를 갱신
   shape: total_num_scheduled_tokens -> prepared device inputs
 selector:
-  consumer: CudagraphDispatcher dispatch
-  mutation: execution mode/key 선택
+  consumer: CudaGraphManager.dispatch
+  mutation: BatchExecutionDescriptor mode/key 선택
   effective_attention: bounded_gap
 native_launch:
   confirmed_boundary: selected backend forward/custom-op까지 추가 추적
   completion: dependent stream/event observer를 추가 추적
-symptom_link: long-prefill queue interval와 runner interval을 분리
+symptom_link: long-prefill queue interval과 runner interval을 분리
 ```
 
-이 artifact가 주는 첫 반증은 명확하다. Revision 전후 `num_scheduled_tokens`와 chunk iteration 수가 같고 `_update_states` 뒤 prepared shape도 같으면 scheduler budget 가설은 약해진다. Graph dispatch mode만 다르면 graph eligibility 가설이 강해진다. 둘 다 같다면 effective attention custom op와 completion-to-output edge로 내려간다. 이 순서가 “backend 로그가 보였으니 kernel 문제”라는 성급한 결론을 막는다.
+이 산출물이 주는 첫 반증은 명쾌하다. 버전 전후 `num_scheduled_tokens`와 조각 반복 횟수가 같고 `add_requests`/`update_requests` 뒤 준비된 모양도 같으면 스케줄러 예산 가설은 약해진다. 그래프 분기 모드만 다르면 그래프 자격 가설이 강해지고, 둘 다 같으면 유효 어텐션 커스텀 연산과 완료→출력 연결선으로 내려간다. API 서버가 별도 프로세스이고 IPC 클라이언트를 거친다면 직접 호출 실선으로 그리지 않으며, vLLM의 60초 반증 3종(`AsyncLLM` 인자 소비자 확인, `SchedulerOutput` 실행기 어댑터 확인, 백엔드 객체 생성 분기 확인)으로 가짜 화살표를 걸러 낸다.
 
-이 worksheet는 symbol/file-line을 pinned source에서 채워야 완료다. Unknown을 framework가 알아서 한다고 지우지 않는다.
+**왜 15분 지도가 깊은 원인 분석보다 먼저 필요한가?** 요청이 느리다는 증상만으로 스케줄러·커널·네트워크를 동시에 프로파일링하면 서로 다른 요청 세대의 관측이 뒤섞이고 무거운 추적 비용만 남는다. `라우트 → 요청 객체 → 대기열 → 배치 → 실행기 → 분기기 → 커널`의 소유자를 먼저 고정해야 어느 경계의 시계를 잴지 정할 수 있으며, 릴리스마다 래퍼 함수 이름이 바뀌어도 소유권 전이는 남기 때문이다. 첫 커널 이름만 찾고 멈추면 안 되는 까닭도 그 런치를 빚어낸 배치 모양과 스케줄러 결정을 잃어버리면 왜 그 특화 커널이 선택됐는지 설명할 수 없기 때문이다.
 
-vLLM drill에서 `AsyncLLM.add_request` 같은 이름을 발견했다고 바로 확정하지 않는다. Pinned source의 method signature, constructed request type과 engine-core handoff reference를 확인한다. API server가 별 process이고 IPC client를 거친다면 화살표를 direct call로 그리지 않는다. Cancellation이 engine core까지 같은 incarnation을 전달하는지도 본다.
+## 73.12 참고: SGLang 고정 소스 산책
 
-Scheduler 좌표에서는 waiting/running container 선언보다 add, schedule과 finish/abort mutation을 잇는다. `SchedulerOutput`이 selected request IDs, scheduled token counts와 cache-related metadata 가운데 무엇을 담는지 읽고 GPU runner의 consumer call을 찾는다. MAP73 long prefill timestamp가 admission 전인지 schedule output 생성 뒤인지 source producer를 표시한다.
+### 73.12.1 토크나이저·라우터 → 스케줄러 프로세스 인계
 
-Runner 좌표는 scheduler output을 device input으로 바꾸는 함수가 핵심이다. Positions, token IDs, slot/page mapping, attention metadata와 graph static buffer population을 표시한다. Scheduler가 8,192 tokens를 선택했지만 runner가 8,256 bucket으로 pad하면 selector와 kernel에는 어느 값이 들어가는지 두 화살표로 그린다.
+SGLang `v1.0.1` 커밋 `48602b700b00aab999a28a1925c8012bec4c604a`에서는 안정 서버·토크나이저 관리자 요청이 스케줄러 프로세스로 넘어가는 직렬화 객체와 신분(`rid`)을 찾는다. 실험적 라우터와 안정 경로를 합치지 않으며 분리 서빙 모드면 초기 연결·전송·반입 책임자를 별도 경로로 표시한다.
 
-Graph dispatcher의 pinned spans는 raw shape와 selected mode/key 사이를 보여 준다. 그러나 attention backend selector와 native op는 별 owner다. `FULL` graph가 선택됐다고 어떤 backend가 capture됐는지 자동으로 알 수 없다. Effective backend object와 forward method reference를 찾는다.
+### 73.12.2 배치 → 그래프·백엔드 실행기
 
-Completed worksheet의 `native_launch=unknown`은 실패가 아니라 다음 질문이다. 두 시간 검색은 selected backend forward의 custom op call, op registration, CUDA/native implementation과 stream completion observer로 제한된다. V0/legacy 검색 결과를 제외 목록에 남겨 다시 섞이지 않게 한다.
+`python/sglang/srt/model_executor/runner/base_cuda_graph_runner.py:136-219`은 가장 작은 버킷을 찾는 추상 부모 규약일 뿐 실제 재생 구현이 아니므로 프리필·디코드 구체 하위 클래스와 백엔드 호출 지점까지 내려간다.
 
-vLLM의 60초 falsifier는 세 가지다. `AsyncLLM` 이름만 보고 engine core direct call이라 그렸다면 argument consumer reference를 찾는다. `SchedulerOutput`이 tensor라고 썼다면 type definition과 runner adapter를 찾는다. Backend config 이름을 effective choice로 썼다면 selected object creation branch를 찾는다.
-
-**왜 15분 지도는 깊은 원인 분석보다 먼저 필요한가.** request가 느리다는 증상만으로 scheduler, kernel과 network를 동시에 profile하면 서로 다른 request generation의 관측이 섞이고 비용이 큰 trace만 남는다. route→request object→queue→batch→runner→dispatch→kernel의 owner를 먼저 고정해야 어느 경계의 시간을 재는지 알 수 있다. 왜 source 검색도 함수 이름보다 request ID와 state mutation을 따라야 하는지는 wrapper 이름이 release마다 바뀌어도 소유권 전이는 남기 때문이다.
-
-왜 첫 kernel 이름만 찾고 멈추면 안 되는지도 같은 이유다. launch를 만든 batch shape와 scheduler 결정을 잃으면 왜 그 specialization이 선택됐는지, 다른 요청에서 재현되는지 설명할 수 없다.
-
-## 73.12 참고: SGLang pinned stack walk
-
-### 73.12.1 tokenizer/router→scheduler
-
-SGLang v0.5.18 commit `71de97b264b04dcd514cf904003028aefe9775c8`에서 stable server/tokenizer manager request가 scheduler process로 전달되는 object와 identity를 찾는다. Experimental router와 stable path를 합치지 않는다. P/D이면 bootstrap·transfer/import owner를 별 lane으로 표시한다.
-
-### 73.12.2 batch→graph/backend
-
-Scheduler request/batch에서 model runner, attention backend와 Triton/CUDA/JIT path를 잇는다. `python/sglang/srt/model_executor/runner/base_cuda_graph_runner.py:105-160`은 abstract bucket/capture owner contract일 뿐 실제 replay 구현이 아니다. Decode/prefill subclass와 backend call site를 더 찾는다.
-
-### 73.12.3 SGLang worksheet
+### 73.12.3 SGLang 작업 기록지와 고정 소스 해독
 
 ```yaml
 stack: sglang-cuda
@@ -738,23 +621,13 @@ native_launch: {kind: triton_or_cuda_or_jit, completion: unknown}
 gaps: [stable ingress symbol, effective backend predicate, native symbol]
 ```
 
-SGLang에서는 먼저 process handoff를 실제 상태 변화로 취급한다. [`GenerateReqInput`](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/managers/io_struct.py#L160-L280)은 public 입력을 운반하는 구조이고, [`TokenizerManager`](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/managers/tokenizer_manager.py#L386-L470)는 tokenization과 downstream 송신의 owner다.
+SGLang에서는 프로세스 간 인계 자체를 핵심 상태 전이로 다룬다. [`GenerateReqInput`](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/managers/io_struct.py#L232-L385)은 공개 입력을 나르는 구조체이고, [`TokenizerManager`](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/managers/tokenizer_manager.py#L772-L877)는 토큰화와 하류 소켓 송신의 주인이다. `rid`가 발급·보존되는 줄, 토큰 ID 배열이 담기는 객체, 스케줄러 소켓 수신자를 세 칸으로 나누며 `ZMQ` 송신 성공을 스케줄러 입장 완료와 동일시하지 않는다.
 
-여기서 `rid`가 만들어지거나 보존되는 지점, tokenized IDs가 어느 request object에 들어가는지, scheduler socket의 receiver가 무엇인지 세 칸으로 나눈다. ZMQ send는 Python direct call이 아니다. Send 성공은 scheduler admission도 아니며, cancellation이 송신 측과 수신 측 중 어디에서 제거되는지도 별 edge다.
+스케줄러가 관리하는 요청 전체 수명([`Req`, `req.py:315-515`](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/managers/req.py#L315-L515))은 [`ScheduleBatch`](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/managers/schedule_batch.py#L516-L619)의 1회 반복 배치와 다르다. 요청은 대기열에서 한 번 입장하지만 조각 프리필이 끝나지 않으면 같은 `rid`가 여러 `ScheduleBatch`에 거듭 등장하며 디코드 단계로 넘어갈 때 메타데이터 모양이 바뀌므로 `rid`와 `batch_id`를 별도 열에 둔다.
 
-Scheduler가 받는 request lifetime은 [`ScheduleBatch`](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/managers/schedule_batch.py#L2002-L2090)의 iteration batch와 다르다. Request는 waiting에서 한 번 admission되지만 여러 `ScheduleBatch`에 포함될 수 있다. Prefill chunk가 끝나지 않으면 같은 `rid`가 다음 iteration에 다시 나타나고 decode role과 metadata shape가 달라진다. 따라서 MAP73에는 `rid`와 `batch_id/iteration`을 별 column으로 둔다. 한 batch snapshot에서 request가 사라졌다고 finished라고 부르지 않는다.
+그래프 실행기는 추상 부모에서 멈추지 않고 구체 소유자까지 내려간다. [`DecodeCudaGraphRunner`](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/model_executor/runner/decode_cuda_graph_runner.py#L259-L357)는 정적 입력 버퍼, 갈무리 배치 목록, 어텐션 백엔드, 교체 가능한 그래프 백엔드를 소유하며 `disable_cuda_graph_padding`, 텐서 병렬 수집, 데이터 병렬 어텐션, 2배치 겹침, 추측 알고리즘을 인스턴스 상태로 읽어 재생 자격과 버퍼 규약을 바꾼다. 특히 이 리비전의 `dsa_dual_graph` 이중 그래프 설명은 하드웨어 경로 혼합의 위험을 선명하게 보여 준다. 구체 실행기는 `HIP` 장비에서 검증된 밀집·희소 이중 그래프만 조건부로 켜고 `CUDA`에서는 기존 단일 동작을 유지하므로, 이름 검색으로 `dsa_dual_graph=True` 분기만 찾아 CUDA 지도에 갖다 붙이면 거짓 지도가 된다. "기능이 코드에 존재한다"와 "현재 실행 경로에서 선택된다"는 전혀 다른 증거다.
 
-Graph runner는 abstract base가 아니라 concrete owner까지 내려간다. [`DecodeCudaGraphRunner`](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/model_executor/runner/decode_cuda_graph_runner.py#L200-L290)는 static input buffers, capture batch-size 목록, attention backend와 pluggable graph backend를 소유한다고 문서화한다. 초기화는 `disable_cuda_graph_padding`, TP gather 필요성, DP attention, two-batch overlap과 speculative algorithm을 instance state로 읽는다.
-
-이 값들은 장식적인 옵션 목록이 아니라 replay eligibility와 buffer contract를 바꾸는 consumer다. Base class의 `capture`라는 이름만 지도에 쓰면 이 instance mutation이 통째로 사라진다.
-
-특히 이 revision의 DSA dual graph 설명은 hardware lane을 잘못 합치는 위험을 잘 보여 준다. Concrete runner는 HIP에서 검증된 dense/sparse dual graph만 조건부로 켜고 CUDA에서는 원래 동작을 유지한다. 이름 검색으로 `dsa_dual_graph=True` branch만 발견해 CUDA 지도에 붙이면 거짓이다. MAP73 scope의 CUDA predicate가 false임을 기록하고, CUDA decode는 single behavior를 따른다는 exclusion을 남겨야 한다. “기능이 코드에 있다”와 “현재 lane에서 선택된다”는 전혀 다른 증거다.
-
-Prefill 쪽은 [`PrefillCudaGraphRunner`](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/model_executor/runner/prefill_cuda_graph_runner.py#L245-L340)를 따로 표시한다. Long-context TTFT 사건에서 decode runner만 깊게 읽으면 조사 축을 잘못 잡는다. Prefill runner의 accepted token/batch shapes, padding 정책과 backend metadata preparation을 읽고 `ForwardBatch`가 static buffers에 어떤 content를 쓰는지 찾는다.
-
-같은 `BaseCudaGraphRunner`를 상속해도 phase별 shape contract와 replay preparation이 같다고 가정하지 않는다.
-
-Attention backend instance는 model runner가 소유하고 concrete graph runner에 전달한다. 따라서 selector artifact에는 server argument 원문이 아니라 model/device/dtype 조건을 반영한 instance와 그 instance가 준비한 metadata를 쓴다. `triton`, `flashinfer`, `fa3` 같은 문자열이 로그에 있어도 forward가 실제 호출한 backend method 또는 generated/JIT module을 확인하기 전에는 `requested` 또는 `constructed` grade다. Native boundary는 그 method 안의 custom op나 Triton launch까지 내려간다.
+긴 문맥 `TTFT` 사건의 주 무대인 프리필 쪽은 [`PrefillCudaGraphRunner`](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/model_executor/runner/prefill_cuda_graph_runner.py#L480-L620)를 따로 표시해 허용 모양·패딩 정책·정적 버퍼 내용물 기록 주인을 확인하며, 어텐션 백엔드 인스턴스 역시 로그 문자열(`triton`, `flashinfer`, `fa3`)만 보고 확정하지 않고 순전파가 실제로 부른 메서드와 Triton·커스텀 CUDA·JIT 런치까지 잇는다.
 
 ```yaml
 stack: sglang-cuda
@@ -780,31 +653,19 @@ native_launch:
 symptom_link: tokenizer-to-receive, waiting-to-batch, batch-to-first-output 분할
 ```
 
-MAP73 incident에서 SGLang terminal은 다음과 같다. 동일 `rid`의 tokenizer send와 scheduler receive 간격이 늘었다면 attention backend보다 IPC/admission을 먼저 본다. Receive는 정상인데 long prefill의 batch shape 또는 padding bucket만 바뀌었다면 prefill graph eligibility를 본다. 그것도 같고 effective backend instance가 다르면 selector predicate로 내려간다. Instance와 forward까지 같다면 native specialization과 completion observer가 다음 두 시간의 질문이다. 이렇게 first incomplete edge를 한 곳으로 제한하면 router, scheduler, runner를 동시에 뒤집는 비생산적 조사를 피한다.
+동일 `rid`의 토크나이저 송신과 스케줄러 수신 간격이 먼저 늘었다면 백엔드보다 프로세스 간 통신·입장을 먼저 보고, 수신은 정상인데 배치 모양·패딩 버킷만 바뀌었다면 프리필 그래프 자격을, 백엔드 인스턴스가 다르면 선택기 조건식을, 순전파까지 같다면 네이티브 특화와 완료 관측자를 다음 두 시간 질문으로 남긴다. SGLang의 90초 반증은 추상 부모 실행기 메서드의 참조를 열어 구체 하위 클래스 오버라이드와 호출 지점을 확인하는 것이다.
 
-SGLang drill은 process 경계를 먼저 표시한다. Tokenizer manager가 request를 scheduler process로 보내면 serialization된 object와 receive handler가 identity를 이어받는다. Router, tokenizer, scheduler를 같은 Python call stack처럼 그리면 queue wait와 cancellation owner를 잃는다.
+## 73.13 참고: llama.cpp 고정 소스 산책
 
-Scheduler batch는 request lifetime과 iteration을 구분한다. Prefill과 decode가 다른 batch type이나 role을 쓰는지, chunked prefill이 deferred state로 돌아가는지 mutation을 찾는다. P/D mode라면 transfer/import가 model runner 앞뒤 어느 단계에 들어가는지 별 lane으로 그린다.
+### 73.13.1 연산 그래프 조립 → 백엔드 스케줄링
 
-`BaseCudaGraphRunner` pinned span은 smallest fitting bucket과 abstract capture contract를 보여 준다. Abstract `capture_prepare/capture/capture_one_shape`를 실제 replay symbol로 쓰면 나쁜 지도다. Corrected map은 effective `DecodeCudaGraphRunner` 또는 `PrefillCudaGraphRunner` subclass, buffer population method와 backend replay call이다.
+llama.cpp 커밋 `bb4caa7540188872173c44d161602d9271386413`에서는 웹 서버 래퍼보다 `ggml` 그래프 조립, 백엔드 스케줄러 분할·계산, CUDA 연산자 분기를 중심에 두며 그래프 노드와 CUDA 커널이 일대일이라는 가정을 금지한다.
 
-Attention backend도 registry 목록이 아니라 scheduler/model-runner가 만든 metadata와 device/model predicate로 선택된 instance를 찾는다. Triton, CUDA extension과 JIT/generated path를 별 결과로 둔다. Wrapper class 이름이 동일해도 underlying module이 다를 수 있다.
+### 73.13.2 그래프 실행 객체 갱신 → 스트림 런치
 
-P/D bootstrap과 stable server path는 experimental router 코드와 자동 합치지 않는다. Runtime manifest가 어떤 router/process를 시작했는지 evidence가 없으면 MAP73 scope 밖 branch로 표시한다. Architecture 문서의 P/D 화살표는 current execution proof가 아니다.
+`ggml/src/ggml-cuda/ggml-cuda.cu:2610-2652` 구간의 그래프 실행 객체 갱신과 재생성 경계를 표시하되 갱신 호출은 런치가 아니고 런치 등록도 완료가 아님을 명시한다.
 
-SGLang의 90초 falsifier는 abstract runner method의 references를 열어 concrete override와 call site를 찾는 것이다. 찾지 못하면 replay 좌표를 unknown으로 유지한다. 이 절제가 다음 두 시간에 잘못된 base class를 깊이 읽는 일을 막는다.
-
-## 73.13 참고: llama.cpp pinned stack walk
-
-### 73.13.1 graph construction→backend scheduling
-
-llama.cpp commit `bb4caa7540188872173c44d161602d9271386413`에서는 HTTP wrapper보다 ggml graph construction, backend scheduler split/compute와 CUDA op dispatch를 중심에 둔다. Graph node와 CUDA kernel이 1:1이라는 가정을 금지한다.
-
-### 73.13.2 graph update→launch
-
-`ggml/src/ggml-cuda/ggml-cuda.cu:2610-2652`의 graph executable update와 reinstantiate 경계를 표시한다. Update call은 launch가 아니고 launch enqueue도 completion이 아니다. Tensor address/content generation과 error observation을 이어야 한다.
-
-### 73.13.3 llama.cpp worksheet
+### 73.13.3 llama.cpp 작업 기록지와 고정 소스 해독
 
 ```yaml
 stack: llama.cpp-cuda
@@ -816,23 +677,11 @@ native_launch: {graph_update: ggml-cuda.cu:2610-2652, completion: unknown}
 gaps: [task identity to graph node, exact op launcher, output return]
 ```
 
-llama.cpp의 completed map은 “HTTP에서 CUDA까지 하나의 request 객체가 흐른다”는 기대를 먼저 버린다. Server layer의 task와 slot은 user-facing lifetime을 소유하지만, decode context로 들어간 뒤 핵심 단위는 `llama_ubatch`, `ggml_cgraph`와 backend split이다. 이 경계에서 identity 표현이 달라진다. MAP73은 task/slot에서 ubatch로 변환되는 줄을 join anchor로 남기고, 그 아래 모든 graph node에 HTTP request ID가 붙어 있을 것이라고 요구하지 않는다. 대신 ubatch의 sequence IDs, token range와 output indices로 해당 work를 귀속한다.
+llama.cpp의 완성 지도는 "HTTP에서 CUDA까지 하나의 요청 객체가 그대로 흐른다"는 기대를 버리는 데서 출발한다. 서버 계층의 태스크와 슬롯은 사용자 대면 수명을 소유하지만 디코드 컨텍스트로 들어간 뒤 핵심 단위는 `llama_ubatch`, `ggml_cgraph`, 백엔드 분할로 바뀌므로 태스크·슬롯에서 `ubatch`로 바뀌는 줄을 결합 기준점으로 찍고 시퀀스 ID·토큰 범위·출력 인덱스로 작업을 귀속한다.
 
-고정 소스의 [`llama_context` graph reserve 경로](https://github.com/ggml-org/llama.cpp/blob/bb4caa7540188872173c44d161602d9271386413/src/llama-context.cpp#L2420-L2448)는 이 변환을 읽는 좋은 시작점이다. `ubatch_reserve`와 output 준비 뒤 `graph_params`를 만들고 `model.build_graph`를 호출한다. 그 결과인 `ggml_cgraph`는 아직 실행 결과가 아니다. `split_only`이면 scheduler가 graph를 split하거나 reserve size를 계산하고, 그렇지 않으면 compute buffer를 reserve한다. 따라서 `build_graph` 반환 시각을 GPU start로 쓰면 allocation 및 split 시간을 kernel 시간에 잘못 포함하거나 반대로 누락한다.
+고정 소스의 [`llama_context` 그래프 예약 경로](https://github.com/ggml-org/llama.cpp/blob/bb4caa7540188872173c44d161602d9271386413/src/llama-context.cpp#L2420-L2448)에서는 `ubatch_reserve`와 출력 준비 뒤 `graph_params`(아키텍처·초매개변수뿐 아니라 `ubatch`, 그래프 종류, 백엔드 스케줄러, LoRA, 메모리 컨텍스트, 샘플러, 출력 개수 포함)를 만들어 `model.build_graph`를 호출한다. 반환된 `ggml_cgraph`는 아직 실행 결과가 아니므로 `build_graph` 반환 시각을 GPU 시작 시각으로 쓰면 버퍼 예약·분할 시간을 커널 시간에 잘못 섞게 된다.
 
-`graph_params`에는 architecture와 hyperparameters뿐 아니라 ubatch, graph type, backend scheduler, LoRA, memory context, sampler와 output count가 들어간다. 이 목록은 repository trivia가 아니다. Node construction이 어느 runtime state를 소비하는지 보여 주는 provenance다. Long-context regression에서 같은 prompt length여도 ubatch 분할, memory context 또는 output count가 다르면 graph topology가 달라질 수 있다. Graph hash나 node count만 비교하기 전에 이 input state를 비교해야 한다.
-
-실행 handoff는 [`llama_context::graph_compute`](https://github.com/ggml-org/llama.cpp/blob/bb4caa7540188872173c44d161602d9271386413/src/llama-context.cpp#L2475-L2502)다. 함수는 batch 여부에 따라 CPU thread count를 정하고 등록된 backend의 thread setter를 갱신한 뒤 `ggml_backend_sched_graph_compute_async`를 호출한다. 이름 그대로 비동기 compute다. Return status는 enqueue/dispatch 단계의 성공 여부이지 GPU completion의 증명이 아니다. 이 구분이 MAP73 completion coordinate를 `unknown`으로 남겨야 하는 직접 근거다.
-
-Backend scheduler 내부에서는 [`ggml_backend_sched_split_graph`](https://github.com/ggml-org/llama.cpp/blob/bb4caa7540188872173c44d161602d9271386413/ggml/src/ggml-backend.cpp#L1055-L1135)가 tensor backend assignment와 copy boundaries를 구성하고, [`ggml_backend_sched_graph_compute_async`](https://github.com/ggml-org/llama.cpp/blob/bb4caa7540188872173c44d161602d9271386413/ggml/src/ggml-backend.cpp#L1961-L2015)가 split별 backend compute로 넘긴다. 이 때문에 graph node와 CUDA launch는 1:1이 아니다.
-
-Copy node가 삽입되고 여러 backend split이 생기며 각 backend가 자체 graph compute callback을 소유한다. CUDA node를 찾으려면 node operation뿐 아니라 assigned backend와 split을 확인해야 한다.
-
-CUDA backend의 optional graph path는 두 사건으로 나눈다. [`cudaGraphExecUpdate`](https://github.com/ggml-org/llama.cpp/blob/bb4caa7540188872173c44d161602d9271386413/ggml/src/ggml-cuda/ggml-cuda.cu#L2610-L2652)는 기존 executable을 새 graph topology/parameters로 갱신할 수 있는지 판단한다. Update 실패 후 reinstantiate할 수 있으므로 이 span은 launcher가 아니다.
-
-실제 [`cudaGraphLaunch`](https://github.com/ggml-org/llama.cpp/blob/bb4caa7540188872173c44d161602d9271386413/ggml/src/ggml-cuda/ggml-cuda.cu#L4190-L4225)는 chosen instance를 CUDA stream에 enqueue한다. 둘 사이를 한 화살표로 합치면 cold-shape update 비용과 device execution 시간을 분리할 수 없다.
-
-Long-context TTFT 가설을 이 코드에 연결하면 네 관측이 필요하다. 첫째 task/slot이 만든 ubatch의 token과 sequence layout이다. 둘째 built graph의 backend split과 copy count다. 셋째 CUDA graph update result 및 reinstantiate 여부다. 넷째 launch stream에서 output consumer가 completion을 관측하는 edge다. 이 중 첫 세 항이 같고 마지막 edge만 늦다면 graph construction 가설을 기각할 수 있다. Update failure가 늘었지만 first output은 같다면 실패 자체가 symptom의 충분 원인이 아니다.
+실행 인계는 [`llama_context::graph_compute`](https://github.com/ggml-org/llama.cpp/blob/bb4caa7540188872173c44d161602d9271386413/src/llama-context.cpp#L2475-L2502)가 담당해 스레드 수를 맞춘 뒤 비동기 함수인 `ggml_backend_sched_graph_compute_async`를 부른다(반환 상태는 등록 성공 여부이지 GPU 완료 증명이 아니다). 백엔드 스케줄러 안에서는 [`ggml_backend_sched_split_graph`](https://github.com/ggml-org/llama.cpp/blob/bb4caa7540188872173c44d161602d9271386413/ggml/src/ggml-backend.cpp#L1055-L1135)가 텐서 장치 배정과 복사 경계 노드를 구성하고 [`ggml_backend_sched_graph_compute_async`](https://github.com/ggml-org/llama.cpp/blob/bb4caa7540188872173c44d161602d9271386413/ggml/src/ggml-backend.cpp#L1961-L2015)가 분할 조각별 계산으로 넘기므로 복사 노드 삽입과 분할 묶음 때문에 노드와 CUDA 런치는 일대일이 아니다. 선택적 CUDA 그래프 경로 또한 기존 실행 객체 갱신 가능 여부를 따지는 [`cudaGraphExecUpdate`](https://github.com/ggml-org/llama.cpp/blob/bb4caa7540188872173c44d161602d9271386413/ggml/src/ggml-cuda/ggml-cuda.cu#L2610-L2652)와 실제로 스트림에 올리는 [`cudaGraphLaunch`](https://github.com/ggml-org/llama.cpp/blob/bb4caa7540188872173c44d161602d9271386413/ggml/src/ggml-cuda/ggml-cuda.cu#L4190-L4225) 두 사건으로 갈라야 새 모양 갱신·재생성 비용과 순수 장치 실행 시간을 분리할 수 있으며, 주소 재사용이 곧 텐서 내용물 재사용을 뜻하지도 않으므로 매 반복 내용물을 채우는 주인을 함께 확인한다.
 
 ```yaml
 stack: llama.cpp-cuda
@@ -854,31 +703,17 @@ return_path:
 symptom_link: ubatch/split/update/launch-to-output 네 interval
 ```
 
-이 지도에서 `cudaGraphExecUpdate`가 보이지 않는 eager CUDA op도 정상 후보다. Optional graph path를 모든 request의 필수 경로로 그리지 않는다. 반대로 graph executable을 재사용한다고 input content도 재사용된다고 말하지 않는다. 주소와 topology는 같아도 ubatch와 tensor content가 매 iteration 바뀐다. Content population owner를 놓치면 stale-input 오답과 graph recapture 지연을 모두 잘못 진단한다.
+## 73.14 참고: Transformers 고정 소스 산책
 
-llama.cpp에서는 HTTP handler부터 모든 server code를 따라가지 않고 MAP73 request가 어느 task/slot identity로 decode context에 들어가는지만 찾는다. 그 뒤 ggml graph builder가 tensor nodes를 만들고 backend scheduler가 device별 split과 copy를 정하는 경계를 표시한다.
+### 73.14.1 생성 루프 → 모델 순전파
 
-Tensor node 하나가 CUDA kernel 하나라는 map은 틀릴 수 있다. Backend scheduler가 graph를 split하거나 여러 node를 한 실행에 묶고 copy node를 추가할 수 있다. CUDA op dispatch가 node operation과 tensor types/device를 읽어 launcher를 고르는 concrete switch를 찾는다.
+Transformers 고정 리비전(`550d7b3834670483a4df436541272c055dc364bf`)에서는 생성 API, 입력 준비와 캐시 갱신, 모델 순전파, 어텐션 구현 선택기를 잇되 Transformers가 CUDA 커널까지 직접 소유한다고 쓰지 않고 PyTorch 연산자·컴파일러·외부 백엔드 위임 경계를 명시한다.
 
-Pinned `ggml-cuda.cu:2610-2652`는 graph executable update 결과와 reinstantiate 경계를 보여 준다. 이 span을 전체 request launch로 그리지 않는다. Update 이전의 graph construction owner와 이후 launch/completion observer를 연결해야 좌표가 완성된다.
+### 73.14.2 선택기 → 프레임워크 연산자
 
-Cold request TTFT라면 update failure/reinstantiate 비용과 first input population을 두 competing hypothesis로 둔다. Update counter만 증가해도 실제 launch가 eager인지 new executable인지 확인한다. Address reuse는 content generation 증거가 아니다.
+거대한 `generate` 메서드 이름에서 멈추지 않고 생성 루프가 준비된 입력과 `cache_position`을 순전파에 넘기는 심벌과, 모델별 어텐션 객체가 `SDPA`·`FlashAttention`·즉시 실행 함수를 부르는 경계를 표시한다.
 
-Bad map 세 번째는 `ggml graph → CUDA graph → kernel`이다. Corrected map은 `decode task/slot → ggml graph nodes → backend scheduler split/copies → CUDA op dispatch → optional graph update/reinstantiate → launch/completion`이다. 90초 falsifier는 graph builder output의 backend scheduler consumer reference를 찾는 것이다.
-
-llama.cpp worksheet의 gap은 exact op launcher와 return path다. 두 시간 질문은 “long-context graph에 어떤 op nodes와 copy split이 생기고 update/reinstantiate가 어느 조건에서 선택되는가?”로 제한한다.
-
-## 73.14 참고: Transformers pinned stack walk
-
-### 73.14.1 generation→model forward
-
-Transformers pinned revision에서 generation API, model input preparation/cache update, model forward와 attention implementation selector를 잇는다. Transformers가 CUDA kernel을 항상 소유한다고 쓰지 않는다. PyTorch operator/compiler/backend boundary를 명시한다.
-
-### 73.14.2 selector→framework op
-
-`generate`라는 큰 method 안에서 멈추지 않고 generation loop가 prepared inputs와 cache position을 model forward에 넘기는 symbol을 찾는다. Attention implementation config가 model-specific attention object를 선택하고 그 forward가 SDPA/FlashAttention/framework op를 호출하는 경계를 표시한다.
-
-### 73.14.3 Transformers worksheet
+### 73.14.3 Transformers 작업 기록지와 고정 소스 해독
 
 ```yaml
 stack: transformers-pytorch-cuda
@@ -890,25 +725,9 @@ native_launch: {owner: pytorch_or_external_backend, symbol: unknown}
 gaps: [model-specific selector, PyTorch dispatch, actual CUDA kernel]
 ```
 
-Transformers의 completed map은 서비스 scheduler 좌표를 억지로 만들지 않는 데서 시작한다. [`GenerationMixin.generate`](https://github.com/huggingface/transformers/blob/550d7b3834670483a4df436541272c055dc364bf/src/transformers/generation/utils.py#L2261-L2400)는 generation configuration과 model kwargs를 준비하고 generation mode에 맞는 loop로 보낸다. 이 library-local 실행에는 vLLM의 waiting/running continuous batch queue가 없다. 여러 HTTP request를 합치는 owner가 있다면 그것은 이 경로 바깥 service 또는 manager다.
+Transformers의 완성 지도는 없는 서빙 스케줄러 좌표를 억지로 꾸며 내지 않는 데서 시작한다. [`GenerationMixin.generate`](https://github.com/huggingface/transformers/blob/550d7b3834670483a4df436541272c055dc364bf/src/transformers/generation/utils.py#L2261-L2400)는 생성 설정과 `model_kwargs`를 준비해 생성 모드 루프로 넘긴다. 이 라이브러리 내부 실행에는 vLLM 같은 대기·실행 연속 배칭 큐가 없으며 여러 HTTP 요청을 묶는 주체가 있다면 이 경로 바깥의 서빙 매니저다. 생성 루프 안에서 추적할 핵심 상태는 토큰 시퀀스와 `model_kwargs`로, [`GenerationMixin._sample`](https://github.com/huggingface/transformers/blob/550d7b3834670483a4df436541272c055dc364bf/src/transformers/generation/utils.py#L2783-L2915)이 미완료 시퀀스 마스크를 유지하며 매 단계 [`prepare_inputs_for_generation`](https://github.com/huggingface/transformers/blob/550d7b3834670483a4df436541272c055dc364bf/src/transformers/generation/utils.py#L519-L610)으로 아직 처리하지 않은 입력 슬라이스·`cache_position`·마스크 모양을 구성해 순전파를 호출하고 뽑힌 토큰을 이어 붙인다(따라서 긴 프롬프트의 첫 순전파와 단일 토큰 디코드 순전파의 입력 상태를 별도 값으로 기록한다).
 
-따라서 동일 worksheet의 scheduler 칸에는 `not owned in scoped core path`라고 써야 정확하다.
-
-Generation loop에서 추적할 state는 request queue가 아니라 token sequence와 `model_kwargs`다.
-
-[`GenerationMixin._sample`](https://github.com/huggingface/transformers/blob/550d7b3834670483a4df436541272c055dc364bf/src/transformers/generation/utils.py#L2783-L2915)는 unfinished sequence mask를 유지하고, 매 step [`prepare_inputs_for_generation`](https://github.com/huggingface/transformers/blob/550d7b3834670483a4df436541272c055dc364bf/src/transformers/generation/utils.py#L519-L610)으로 current inputs를 구성해 model forward를 호출한다.
-
-Forward output에서 logits를 뽑고 processor와 sampling/argmax를 거친 token을 input IDs에 붙이며 cache 관련 kwargs를 다음 step으로 갱신한다. 이것이 이 stack의 iteration transition이다.
-
-`prepare_inputs_for_generation`은 단순 wrapper가 아니다. Cache가 있으면 아직 처리하지 않은 input slice를 선택하고, `cache_position`과 position IDs를 맞추며, input embeddings가 첫 step에만 쓰이는 조건을 다룬다. Long prompt의 first forward와 single-token decode forward는 같은 `generate` 아래에서도 input state가 다르다. MAP73은 `prompt total length`, `current input slice`, `cache_position`, mask shape를 별 값으로 기록한다. 그래야 attention selector가 실제로 본 phase/shape를 설명할 수 있다.
-
-Attention implementation은 configuration field에서 끝나지 않는다. [`PreTrainedConfig._attn_implementation`](https://github.com/huggingface/transformers/blob/550d7b3834670483a4df436541272c055dc364bf/src/transformers/configuration_utils.py#L416-L437)는 composite configuration에 구현 선택을 전파할 수 있지만, 이 setter는 CUDA work를 고르지 않는다.
-
-Model-specific attention forward가 [`ALL_ATTENTION_FUNCTIONS.get_interface`](https://github.com/huggingface/transformers/blob/550d7b3834670483a4df436541272c055dc364bf/src/transformers/modeling_utils.py#L5090-L5135) 또는 해당 interface를 소비해 eager, SDPA, FlashAttention 등의 callable을 얻는 지점이 effective consumer다. Composite model이면 text tower와 다른 subconfiguration이 서로 다른 implementation을 가질 수 있다.
-
-Selected callable이 PyTorch의 scaled dot product attention을 호출하면 ownership은 ATen/PyTorch dispatcher로 넘어간다. Transformers source만 읽어서 CUDA kernel 이름을 확정할 수 없다. Flash Attention integration이나 external hub kernel이면 extension registration과 그 고정 revision을 별도로 확보해야 한다. 이 경계는 지도의 실패가 아니라 정확한 소유권 표시다. “Transformers가 FlashAttention kernel을 실행한다”보다 “model attention forward가 selected callable을 호출하고 callable이 framework/custom op에 위임한다”가 재현 가능한 문장이다.
-
-Return path도 generation loop 안에서 닫힌다. Model forward의 last-token logits는 logits processor를 거쳐 확률 변환 또는 argmax에 들어가고, selected token이 input sequence와 streamer에 전달된다. TTFT를 측정하는 service가 streamer callback 시각을 쓴다면 CUDA completion과 TTFT 사이에는 logits processing, sampling, device-to-host dependency와 callback scheduling이 있다. Model forward duration만으로 TTFT를 전부 설명할 수 없다.
+어텐션 구현 선택 역시 [`PreTrainedConfig._attn_implementation`](https://github.com/huggingface/transformers/blob/550d7b3834670483a4df436541272c055dc364bf/src/transformers/configuration_utils.py#L416-L437) 세터에서 끝나지 않는다(복합 멀티모달 모델이면 텍스트 타워와 다른 하위 설정이 서로 다른 구현을 가질 수도 있다). 실제 모델 층의 어텐션 순전파가 [`ALL_ATTENTION_FUNCTIONS.get_interface`](https://github.com/huggingface/transformers/blob/550d7b3834670483a4df436541272c055dc364bf/src/transformers/modeling_utils.py#L5090-L5135)를 조회해 호출 가능한 어텐션 함수를 얻는 지점이 진짜 소비자이며, 선택된 함수가 PyTorch `scaled_dot_product_attention`을 부르는 순간 소유권은 `ATen` 분기기로 넘어간다("Transformers가 커널을 실행한다" 대신 "모델 어텐션 순전파가 선택된 함수를 호출하고 프레임워크·커스텀 연산자에 위임한다"라고 적어야 정확하다). 귀환 경로 또한 마지막 토큰 로짓이 처리기와 샘플링을 거쳐 스트리머 콜백으로 전달되기까지의 장치→호스트 의존성과 콜백 스케줄링 간격을 순전파 시간과 분리해 적는다.
 
 ```yaml
 stack: transformers-pytorch-cuda
@@ -933,16 +752,4 @@ return_path:
 symptom_link: input preparation, forward, sampling, callback interval 분리
 ```
 
-Transformers MAP73의 first incomplete edge는 model-specific attention forward에서 framework/custom op로 넘어가는 지점이다. Pinned model을 하나 고르지 않은 상태에서 모든 architecture의 selector를 합쳐 쓰면 오히려 틀린다. 이 장은 interface 경계를 strong anchor로 남기고, 74장에 “MAP73 fixture model의 subconfig가 어떤 callable을 얻으며 그 callable이 어느 PyTorch/custom op를 호출하는가?”를 넘긴다. 이 질문은 `attn_implementation` 옵션이 어디 정의됐는지 묻는 것보다 훨씬 작고 검증 가능하다.
-
-Transformers drill은 서빙 scheduler가 core library에 항상 존재한다고 가정하지 않는다. `GenerationMixin.generate`는 classic generation loop를 소유할 수 있지만 continuous batching은 별 manager/service layer가 소유할 수 있다. MAP73 scope가 어느 경로인지 먼저 고정한다.
-
-Generation path에서는 input normalization, `prepare_inputs_for_generation`, cache position/update와 model forward를 잇는다. Loop가 매 step 어떤 model kwargs를 mutate하고 output/cache를 다음 step에 넘기는지 본다. API method 이름에서 model forward로 직선을 긋지 않는다.
-
-Attention implementation config는 selector input일 뿐이다. Model-specific class construction과 attention forward가 SDPA, FlashAttention 또는 eager implementation 가운데 무엇을 호출하는지 pinned revision에서 찾는다. Registry에 지원 이름이 있어도 model/device/dtype predicate가 다른 path를 고를 수 있다.
-
-PyTorch operator를 찾은 지점에서 Transformers 소유 경계가 끝날 수 있다. 그 아래 ATen dispatcher, compiler와 external extension이 native/CUDA kernel을 고른다. “Transformers kernel”이라고 부르지 않고 framework/backend gap으로 남긴다.
-
-Completed worksheet의 scheduler field가 `classic_generation_loop`라면 waiting/running continuous queue를 억지로 채우지 않는다. 대신 per-step loop state와 cache mutation을 기록한다. Artifact schema는 stack 차이를 숨기기 위한 동일 양식이 아니라 비교 가능한 owner 좌표다.
-
-90초 falsifier는 `attention_implementation` field definition이 아니라 model class에서 그 field를 소비해 concrete attention class/function을 선택하는 reference를 찾는 것이다. 다음 두 시간에는 chosen PyTorch/custom op의 dispatch로 내려간다.
+이로써 Transformers `MAP73`의 첫 미완료 경계는 모델 어텐션 순전파에서 프레임워크·커스텀 연산자로 넘어가는 위임 지점으로 깔끔하게 좁혀지며, 90초 반증으로 설정 필드 선언이 아닌 모델 클래스 내부의 실제 어텐션 함수 조회 참조를 확인한 뒤 74장의 두 시간 추적 질문으로 넘긴다.

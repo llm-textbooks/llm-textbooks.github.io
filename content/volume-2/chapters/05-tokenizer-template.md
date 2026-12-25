@@ -1,10 +1,15 @@
 # 5장. 토크나이저와 채팅 템플릿
 
-4장의 원문 byte와 이 장의 token offset이 맞물려야 삭제·오염을 역추적할 수 있다. 6장은 template가 늘린 실제 sequence 길이를 packing budget으로 받고, 21장은 같은 계약을 image·audio·video placeholder와 processor feature까지 확장한다. 이 연결을 이해하는 가장 짧은 방법은 토크나이저를 ‘문자열을 정수로 바꾸는 함수’가 아니라 **좌표계를 연속해서 바꾸는 상태 기계**로 보는 것이다.
+> **이 장의 킥** — 토크나이저와 채팅 템플릿은 단순한 문자열 전처리기가 아니라 **모델이 풀어야 할 시험지를 찍어 내는 목적함수 컴파일러**다. 공백 한 칸, `BOS` 중복 삽입, 특수 토큰 추가 후 임베딩 행 크기 불일치 하나만으로도 에러 메시지 없이 학습과 서빙이 전혀 다른 함수를 계산한다.
+>
+> - **왜 읽는가:** 학습 때는 점수가 좋았는데 서빙 API에 올리자마자 헛소리를 하거나 멈추지 않는 고질적인 ‘학습-서빙 불일치(train/serve skew)’와 다국어·도구 호출 토큰 폭증 문제를 원천 차단해 준다.
+> - **읽기 가이드:** **꼭 읽을 때** — 채팅 템플릿·답변 전용 마스크를 손보거나 특수 토큰 추가(`resize_token_embeddings`), 학습-서빙 토큰 일치 검증을 할 때 반드시 정독한다. · **건너뛰어도 될 때** — 고정된 기본 토크나이저로 사전학습 배치 구성만 다루고 있다면 5.0절 추적표만 확인하고 6장으로 넘어가도 된다.
 
-원문 UTF-8 bytes는 decoder와 Unicode normalization을 지나 normalized text가 되고, pre-tokenizer가 merge 가능한 구간을 정한다. BPE·Unigram·WordPiece 같은 subword model은 그 구간을 pieces와 vocabulary IDs로 바꾸며, post-processor가 BOS·EOS 같은 special IDs를 삽입한다. chat template는 이 파이프라인 앞에서 message AST를 rendered bytes로 직렬화하고, collator는 뒤에서 IDs를 labels와 loss mask로 바꾼다.
+4장에서 정제한 원문 바이트와 이 장의 토큰 위치표(offset)가 톱니바퀴처럼 맞물려야 나중에 특정 구절의 삭제나 시험지 오염을 원문까지 거슬러 추적할 수 있다. 이어지는 6장은 채팅 템플릿이 앞뒤로 덧붙인 실제 시퀀스 길이를 도시락 칸 채우기(packing) 예산으로 넘겨받고, 21장은 똑같은 원리를 이미지·오디오·비디오 자리표시자(placeholder)까지 확장한다. 이 모든 연결을 한눈에 꿰뚫는 가장 쉬운 비유는 토크나이저를 ‘단어를 번호로 바꾸는 낱말 사전’이 아니라, 지도의 눈금을 여러 단계에 걸쳐 다시 그리는 **연속 좌표 변환기**로 바라보는 것이다.
 
-따라서 앞 단계의 공백 하나가 달라지면 분절과 ID 길이가 달라지고, 같은 `max_length`에서도 잘리는 assistant span이 달라진다. 그 결과 valid-target 분모와 loss가 움직이고, 서빙에서는 prefill 길이·KV cache 크기·stop 위치가 바뀐다. checkpoint의 embedding row 의미와 실제 ID가 어긋나면 더 위험하다. shape가 맞아도 다른 행을 조회하므로 학습과 생성이 조용히 다른 함수를 계산할 수 있다.
+원문 UTF-8 바이트열은 디코더와 유니코드 정규화를 거치며 표준 문자열이 되고, 사전 분절기(pre-tokenizer)가 합쳐도 되는 경계선을 먼저 그어 놓는다. 그 안에서 BPE·Unigram·WordPiece 같은 서브워드 모델이 글자 조각(piece)과 단어장 번호(vocabulary ID)를 매기면, 후처리기가 문장 시작(`BOS`)과 끝(`EOS`) 같은 특수 번호표를 끼워 넣는다. 채팅 템플릿은 이 파이프라인 맨 앞에서 역할별 대화 구조(message AST)를 제어 기호가 박힌 바이트열로 펼쳐 놓고, 콜레이터(collator)는 맨 뒤에서 그 번호표를 정답표(labels)와 채점 마스크(loss mask)로 바꾼다.
+
+그러니 맨 앞단에서 공백 한 칸만 달라져도 뒤따르는 토큰 개수와 번호가 줄줄이 밀리고, 똑같은 최대 길이(`max_length`) 창문에서도 답변 끝부분이 잘려 나가는 위치가 달라진다. 결국 손실을 나누는 유효 토큰 분모가 흔들리고, 실제 서비스(서빙)에서는 첫 읽기(prefill) 길이와 KV 캐시 메모리, 답변을 멈추는 정지(stop) 위치까지 바뀐다. 더 무서운 사고는 체크포인트에 저장된 임베딩 사물함 번호와 토크나이저가 매긴 번호가 어긋날 때 벌어진다. 텐서 모양이 딱 맞아 에러 메시지 하나 안 뜨는데도 모델이 엉뚱한 서랍의 벡터를 꺼내 읽으면서 조용히 망가진 함수를 계산하기 때문이다.
 
 이 장의 디버깅 원칙도 이 순서를 따른다. 출력 문장이 이상하다는 마지막 증상에서 거꾸로 추측하지 않는다. 동일한 message fixture를 training과 serving에 넣고 `rendered bytes → normalized spans → pre-token chunks → pieces → IDs → special mask → labels/positions → first logits → generated IDs와 stop reason`을 왼쪽부터 비교한다. 처음 달라진 경계가 관찰값이며, 그 경계를 소유한 설정·함수·artifact가 원인 후보가 된다. 한 입력과 한 옵션만 바꾼 최소 재현에서 그 경계가 함께 복구되어야 원인으로 판정한다. 뒤 단계의 우연한 출력 일치는 앞 단계 호환성의 증거가 아니다.
 
@@ -54,9 +59,9 @@ $$L={\sum_t m_t\,\ell(z_t,y_t)\over\sum_t m_t},\qquad m_t=\mathbf1[y_t\ne-100].$
 
 ### 압축 사전과 모델 좌표를 함께 설계한다
 
-BPE는 빈번한 symbol pair를 병합해 사전을 만든 뒤 우선순위에 따라 greedy하게 분절한다. Unigram은 후보 piece 확률로 이루어진 lattice에서 전체 negative log-likelihood가 작은 경로를 찾고, 손실이 적은 piece를 제거하며 사전을 줄인다. 같은 vocabulary 크기라도 경계와 sequence length가 다르다. byte fallback은 OOV를 막지만 비정상 문자에서 token 수가 크게 늘 수 있다.
+서브워드 토크나이저의 양대 산맥인 BPE와 Unigram은 사전을 만드는 발상부터 다르다. **BPE(Byte Pair Encoding)**는 레고 블록 조립과 비슷하다. 가장 작은 글자(또는 바이트) 조각에서 출발해 코퍼스에서 가장 자주 나란히 등장하는 이웃 쌍 두 개를 찾아 한 덩어리로 합치는 일을 수만 번 반복해 사전을 만들고, 새 문장이 들어오면 그 합치기 우선순위표대로 앞뒤를 부지런히 붙여 나간다. 반면 **Unigram**은 내비게이션 경로 탐색과 닮았다. 처음에 넉넉한 후보 조각 사전을 깔아 두고 문장을 쪼갤 수 있는 여러 갈래 길(격자, lattice) 가운데 전체 확률 점수 손실(음의 로그우도)이 가장 작은 최적 경로를 찾으면서, 빼도 전체 점수에 별 타격이 없는 조각을 솎아 내어 목표 크기까지 사전을 줄인다. 따라서 단어장 크기 `V`가 똑같아도 두 방식이 문장을 자르는 경계선과 토큰 길이는 달라진다. 사전에 없는 낯선 문자를 원시 바이트 조각으로 풀어 쓰는 바이트 폴백(byte fallback)은 ‘모르는 글자(`UNK`)’ 오류를 없애 주지만, 한국어 음절(3바이트)이나 복합 이모지처럼 사전 밖 문자가 쏟아지면 토큰 개수가 갑자기 서너 배로 불어나 문맥 창문을 빠르게 소모한다.
 
-선택 기준은 평균 token 길이 하나가 아니다. domain별 fertility, byte fallback 비율, vocabulary tail 빈도, normalization 손실, downstream sequence budget을 함께 본다.
+그래서 좋은 토크나이저를 고르는 기준은 단순히 ‘평균 토큰 길이가 짧은가’ 하나가 아니다. 코드·수학·한국어 같은 도메인별 분절 효율(fertility), 바이트 폴백 발동 비율, 단어장 끝자락의 희귀 토큰 빈도, 유니코드 정규화로 사라지는 원문 정보, 그리고 모델이 감당할 시퀀스 길이 예산을 한 식탁 위에 놓고 저울질해야 한다.
 
 ### offset으로 원문과 token을 왕복한다
 
@@ -70,7 +75,7 @@ special token은 단순 ID 예약이 아니다. BOS/EOS 삽입 정책, padding s
 
 **role serialization과 assistant mask**
 
-Jinja template는 system/user/assistant/tool 구조를 control token이 포함된 문자열로 직렬화한다. assistant span을 character range로 표시한 뒤 token offset으로 투영한다. truncation이 span 중간을 자르면 mask도 함께 잘려야 한다. `-100` label mask는 attention mask와 다르다. user token을 볼 수는 있지만 그 token 자체를 예측한 loss는 제외할 수 있다.
+채팅 템플릿(Jinja template)은 단순한 문자열 꾸미기 도구가 아니라, `system`·`user`·`assistant`·`tool`로 나뉜 대화 대본을 특수 역할 표지판이 박힌 한 줄짜리 문자열로 펼쳐 놓는 **채점 구간 설계도**다. 먼저 펼쳐진 문자열 위에서 모델이 실제로 대답해야 할 `assistant` 구간에 형광펜(문자 범위, character range)을 칠한 뒤, 앞서 저장해 둔 오프셋 지도를 따라 이를 토큰 번호 위치로 옮겨 심는다. 만약 문장이 길어 뒷부분이 잘리면(truncation) 형광펜이 칠해진 채점 마스크도 정확히 같은 자리에서 함께 잘려야 한다. 여기서 라벨 마스크(`-100`)와 어텐션 마스크를 다시 한 번 분명히 구분하자. 모델은 사용자의 질문(`user` 토큰)을 눈으로 읽어야(어텐션 허용) 맥락에 맞는 답을 내놓을 수 있지만, 사용자의 질문 말투 자체를 따라 외우게 하고 싶지는 않으므로 질문 구간의 정답표만 `-100`으로 가려 손실 계산에서 빼 버리는 것이다.
 
 **token 추가를 가중치 변경으로 읽는다**
 

@@ -1,27 +1,20 @@
 # 30장. 선점과 공정성: 누구를 먼저 계산하고 누구의 과거를 지울 것인가
 
-동시에 네 요청이 들어온다. I는 40-token prompt 뒤 20 token을 원하는 interactive 요청이다. D는
-이미 12,000 token을 생성 중인 긴 decode다. P는 16,000-token 긴 prefill이고, H는 높은 priority를
-가진 200-token prompt다. GPU는 한 step에 512 query token, active request 네 개와 제한된 KV만
-수용한다. 누구를 먼저 실행해야 하는가.
+> **이 장의 킥** — 우선순위 스케줄링은 '급한 요청을 맨 앞으로 부르는 정렬' 한 줄이 아니라, 누구에게 다음 차례를 줄지(선택), 메모리가 모자랄 때 누구의 과거 계산을 지우거나 옮길지(희생), 밀려난 요청이 언제 다시 살아 돌아올지(굶주림 회복)를 묶은 세 겹의 거래다.
+>
+> - **왜 읽는가:** 긴급 등급 우선순위를 켰더니 재계산 폭풍(preemption storm)이 불어 GPU 사용률만 치솟고 실제 완료율(goodput)은 바닥을 치거나, 일반 등급 요청이 영원히 대기열에 갇히는 역설을 막아 준다.
+> - **읽기 가이드:** **꼭 읽을 때** — 멀티테넌트 등급(SLO) 설계, 선점 비용(재계산 대 스왑 대 캐시 축출)의 손익분기 계산, 우선순위 역전 원인 분리가 필요할 때 · **건너뛰어도 될 때** — 단일 등급 환경에서 CPU와 GPU 실행을 겹치는 비동기 파이프라인 원리만 먼저 보고 싶다면 31장으로 넘어가도 된다.
 
-FIFO라면 arrival order가 직관적이지만 P가 앞에 있을 때 I/H가 기다릴 수 있다. decode 우선은 D의
-ITL을 보호하지만 prefill이 계속 오면 P 또는 새 요청이 굶을 수 있다. priority는 H를 앞세우지만
-낮은 priority D의 12,000-token KV를 지우면 recompute debt가 크다. prefix locality를 우선하면
-throughput은 좋아질 수 있지만 cache miss 요청이 굶을 수 있다.
+한 번에 네 팀만 앉을 수 있고 한 차례에 512칸의 작업만 처리할 수 있는 바쁜 작업실에 네 손님이 한꺼번에 몰렸다고 상상해 보자. `I`는 40토큰짜리 짧은 질문 뒤에 20토큰의 빠른 대답을 기다리는 대화형(interactive) 요청이다. `D`는 이미 12,000토큰째 긴 글을 이어 쓰고 있는 장기 생성(decode) 요청이다. `P`는 16,000토큰짜리 두꺼운 문서를 읽어야 하는 긴 프리필 요청이고, `H`는 가장 높은 긴급 등급(priority)을 달고 방금 도착한 200토큰짜리 프롬프트다. 게다가 작업실의 메모리 선반(KV 캐시)은 네 손님의 메모장을 모두 올려놓기에 턱없이 부족하다. 과연 누구에게 먼저 차례를 내주고, 자리가 모자라면 누구의 메모장을 치워야 할까?
 
-이 장에서는 먼저 **누가 다음 차례를 얻는지**를 결정하는 선택 키를 읽는다. 그다음 메모리가 모자랄 때
-**누구의 계산을 되돌릴지** victim 비용을 센다. 마지막에는 밀려난 요청이 다시 서비스를 얻는 경로가
-있는지 확인한다. 이 세 질문이 각각 선택, 희생, 굶주림 회복이다. 셋 중 하나라도 빠지면 “우선순위를
-켰다”는 설명은 정책의 절반만 말한다.
+도착 순서대로 줄을 세우는 선착순(FIFO)은 직관적이지만, 두꺼운 문서를 든 `P`가 앞을 막으면 짧은 `I`와 긴급한 `H`가 한없이 기다려야 한다. 이미 글을 쓰던 디코드를 우선하면 `D`의 글자 간격(ITL)은 매끄럽게 유지되지만 새 프리필이 계속 밀려오면 `P`나 신규 요청이 굶주린다(starvation). 반대로 긴급 등급만 보고 `H`를 무조건 앞세우다가 등급이 낮은 `D`의 12,000토큰짜리 메모장(KV)을 통째로 지워 버리면, 나중에 `D`가 돌아왔을 때 12,000토큰을 처음부터 다시 계산해야 하는 막대한 '재계산 빚(recompute debt)'이 생긴다. 그렇다고 기존 캐시와 앞부분이 많이 겹치는 요청(prefix locality)만 편애하면 전체 처리량은 올라가도 새로운 질문을 던진 요청이 뒷전으로 밀려난다.
 
-“가장 좋은 scheduler” 하나를 고르지는 않는다. non-preemptible quantum, victim 비용,
-starvation 조건과 goodput 목적을 같은 요청 장면에서 계산한다. 29장의 chunk 크기 자체와 31장의 async
-pipeline은 반복하지 않고, 이미 정해진 service quantum을 누구에게 주며 memory pressure에서 누구를
-되돌리고 언제 다시 불러오는지에 집중한다.
+그래서 이 장은 스케줄링 정책을 세 개의 연속된 질문으로 쪼개어 읽는다. 첫째, **누가 다음 차례를 얻는가**(선택 키와 입장 자격). 둘째, 메모리가 모자랄 때 **누구의 과거 계산을 되돌릴 것인가**(희생자 선택과 선점 비용). 셋째, 뒤로 밀려난 요청이 영영 잊히지 않고 **언젠가 다시 서비스를 받는 탈출구가 있는가**(굶주림 회복). 이 세 축이 각각 **선택, 희생, 굶주림 회복**이다. 셋 중 하나라도 빠진 채 "우선순위 옵션을 켰더니 빨라졌다"고 말하는 설명은 정책의 절반만 본 반쪽짜리다.
 
-고정 소스는 vLLM v0.27.1 commit `6e448d0ea9bf3d88d898b65449ca6dc2aec170ac`, SGLang
-v0.5.18 commit `71de97b264b04dcd514cf904003028aefe9775c8`, Transformers v5.15.1 commit
+이 장은 모든 상황에 완벽한 '최고의 스케줄러' 하나를 뽑지 않는다. 대신 도중에 끊을 수 없는 최소 실행 단위(non-preemptible quantum), 희생자(victim) 복구 비용, 굶주림 발생 조건, 그리고 마감 시간을 지킨 유효 처리량(goodput)을 똑같은 네 손님 장면 위에서 직접 손으로 계산한다. 29장의 조각 크기 자체나 31장의 비동기 파이프라인은 반복하지 않고, 정해진 실행 단위를 누구에게 배정하며 메모리가 부족할 때 누구를 되감고 언제 다시 불러오는지에 집중한다.
+
+고정 소스는 vLLM v0.36.0 commit `770a0d5eab903ce8c34f7fd24334cb190dabae94`, SGLang
+v1.0.1 commit `48602b700b00aab999a28a1925c8012bec4c604a`, Transformers v5.15.1 commit
 `550d7b3834670483a4df436541272c055dc364bf`, llama.cpp v0.2.0 계열 commit
 `bb4caa7540188872173c44d161602d9271386413`다. runtime 수치를 만들지 않고 source semantics와
 관측·반증 설계를 분리한다.
@@ -62,20 +55,20 @@ I는 실행되지만 P가 계속 skip될 수 있다. strict FIFO, work-conservin
 
 ### preemption 비용의 세 형태
 
-recompute는 victim의 유효 KV를 버리고 prompt/출력을 다시 forward한다. prefix `S` token, token당
-compute time 평균 `c`라면 단순 debt는 `S×c`지만 chunk shape, prefix hit와 queue delay가 추가된다.
-amplification은 `A=실제 계산 token/고유 필요 token`이다. 반복 선점이면 A가 1보다 커진다.
+자리가 부족해 누군가를 잠시 비키게 하는 선점(preemption)은 메모장을 어떻게 처리하느냐에 따라 비용의 성격이 전혀 다른 세 갈래로 나뉜다.
 
-swap/offload는 KV byte를 CPU/remote tier로 옮긴다.
+첫째, **재계산(recompute)**은 희생자의 유효한 KV 메모장을 과감히 버려 당장 책상 자리를 비우고, 나중에 차례가 돌아오면 프롬프트와 기존 출력을 처음부터 다시 계산(forward)하는 방식이다. 이미 계산해 둔 길이가 `S` 토큰이고 토큰당 평균 계산 시간이 `c`라면 기본 재계산 빚은 `S×c`이지만, 여기에 조각 모양, 프리픽스 캐시 재적중 여부, 다시 줄 서서 기다리는 시간까지 더해진다. 이때 증폭 배수(amplification)는 `A = 실제 계산한 총 토큰 / 정답에 꼭 필요했던 고유 토큰`으로 정의한다. 같은 요청이 반복해서 밀려나면 `A`가 1보다 훌쩍 커지며 GPU가 헛바퀴를 돈다.
+
+둘째, **스왑·오프로드(swap/offload)**는 메모장을 버리는 대신 옆 창고인 CPU 메모리나 원격 저장소로 잠시 옮겨 두었다가 다시 들고 오는 방식이다.
 
 ```text
 Bytes_KV ≈ 2 × layers × kv_heads_local × head_dim × tokens × bytes(dtype)
 T_roundtrip ≈ 2×Bytes_KV/BW_effective + setup + synchronization
 ```
 
-retraction은 running batch에서 victim을 빼고 allocator state를 풀며 미래 reserve 추정을 바꿀 수 있다.
-구현에 따라 prefix 일부를 cache에 남기거나 즉시 release한다. 세 용어를 “preemption” 하나로 등치하지
-않고 어떤 state와 byte가 보존되는지 확인한다.
+재계산에 쓸 GPU 연산은 아끼지만, 왕복 이사 트럭 통로인 PCIe 대역폭과 동기화 지연, 그리고 호스트 메모리 공간을 대신 소비한다.
+
+셋째, **철회(retraction)**는 실행 중인 배치 대열에서 희생자를 빼고 할당자 상태를 풀어 주면서 앞으로 남겨 둘 여유 공간 추정치까지 함께 조정하는 방식이다. 구현에 따라 앞부분 일부가 트리 캐시에 남아 재사용될 수도 있고 즉시 해제될 수도 있다. 따라서 이 세 가지를 "선점 지원"이라는 한마디로 뭉뚱그리지 말고, 어떤 상태와 바이트가 살아남고 무엇이 사라지는지 코드로 직접 확인해야 한다.
 
 ### 네 요청 timeline의 최종 손계산
 
@@ -102,7 +95,7 @@ completion과 D의 ITL deadline, prefix cache hit 가능성이 다르므로 작�
 step 1에는 새 arrival이 없다고 하자. H/I가 step 0에 admit됐다면 각각 prefill progress와 KV owner를 얻고,
 victim은 waiting/resume 상태다. H가 200 prompt를 끝내 첫 token을 만들었는지, I가 40을 끝냈는지에 따라
 다음 Q와 active sequence budget이 달라진다. step 0의 선택 비용을 step 0 throughput만으로 평가하지 않고
-step 1~completion의 debt와 freed service를 누적한다.
+step 1에서 completion까지의 debt와 freed service를 누적한다.
 
 step 2에는 high-priority H2가 새로 도착하도록 변형한다. strict policy가 같은 victim을 다시 고르면 storm
 fixture가 되고, aging/quota가 victim에게 service를 주면 starvation escape fixture가 된다. H2를 제거하면
@@ -134,14 +127,10 @@ duplicate commit은 correctness failure다. fairness 정책이 결과 의미를 
 
 ## 30.2 vLLM의 priority queue와 preemption을 transaction으로 읽는다
 
-vLLM의 priority는 실행 중인 GPU kernel을 즉시 끊는 인터럽트가 아니다. scheduler가 다음 step을 만들 때
-waiting 후보의 순서를 정하고, allocation failure에서 어느 running request를 희생할지 결정하는 정책
-입력이다. 이미 제출된 kernel과 collective는 non-preemptible quantum을 끝낸다. H가 30ms에
-도착했어도 current step이 6ms 남았다면 첫 scheduling 기회는 그 뒤다. priority latency의 하한은 queue
-정렬만이 아니라 step quantum과 output reconciliation으로 정해진다.
+vLLM의 우선순위(priority)는 지금 당장 돌아가고 있는 GPU 커널을 한가운데서 멈춰 세우는 하드웨어 인터럽트가 아니다. 이미 출발한 열차는 다음 역까지 멈출 수 없듯, 이미 제출된 커널과 집합 통신(collective)은 끊을 수 없는 최소 실행 단위(non-preemptible quantum)를 끝까지 마친다. 우선순위가 개입하는 시점은 스케줄러가 **다음 출발 계획을 짤 때** 대기열 후보의 순서를 정하고, 메모리가 부족할 때 현재 실행 중인 요청 가운데 누구를 희생시킬지 고르는 순간이다. 따라서 긴급 요청 `H`가 30ms에 도착했더라도 현재 실행 단계가 아직 6ms 남아 있다면 첫 스케줄링 기회는 6ms 뒤에야 열린다. 우선순위 응답 지연의 바닥(하한)은 대기열 정렬 속도만이 아니라 한 단계의 실행 시간과 결과 정산 시간으로 결정된다.
 
-고정 좌표는 vLLM v0.27.1의 [`Scheduler.schedule`](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/v1/core/sched/scheduler.py#L280-L705)과
-[`_preempt_request`](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/v1/core/sched/scheduler.py#L1274-L1310)다.
+고정 좌표는 vLLM v0.36.0의 [`Scheduler.schedule`](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/v1/core/sched/scheduler.py#L632-L1163)과
+[`_preempt_request`](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/v1/core/sched/scheduler.py#L2048-L2084)다.
 
 첫 링크에서는 running loop, waiting admission, token budget 차감, allocation failure와 provisional refund를
 한 transaction으로 읽는다. 둘째 링크에서는 victim의 computed frontier, block ownership과 queue 위치가
@@ -235,8 +224,9 @@ policy가 만든 순서로 prefill admission을 시도하고, decode batch가 �
 running request 일부를 retract한다. 두 경로 모두 결과적으로 어떤 request를 늦추지만 하나는 선택 순서,
 다른 하나는 allocator pressure에 대한 복구다.
 
-고정 좌표는 [`SchedulePolicy.calc_priority`](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/managers/schedule_policy.py#L92-L180),
-[`ScheduleBatch.retract_decode`](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/managers/schedule_batch.py#L2816-L2895)다.
+고정 좌표는 `schedule_policies/rankers/`의 정렬기를 조율하는 [`SchedulePlanner.calc_priority`](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/managers/schedule_policies/planner.py#L197-L267),
+입장 선점 경로인 [`PrefillAdder.preempt_to_schedule`](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/managers/scheduler_components/prefill_admission.py#L1659-L1707),
+그리고 디코드 메모리 회수인 [`retract_decode`](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/managers/schedule_batch.py#L372-L425)다.
 
 정책 계산은 priority와 prefix 조건을 포함한 waiting order를 만들고, retraction은 batch victim, request/token
 pool release와 이후 reserve 추정을 바꾼다. pinned source가 보여 주지 않는 aging 또는 tenant quota를 있다고
@@ -436,10 +426,7 @@ PrefillFirst 이름만으로 요구사항을 충족했다고 승인하지 않는
 
 ## 30.5 llama.cpp의 LCP·LRU는 queue priority가 아니라 slot placement다
 
-llama.cpp server는 task가 실행할 slot을 고를 때 explicit slot, prompt와 cached context의 longest common
-prefix, idle slot의 recency를 사용할 수 있다. 이는 waiting request의 numeric priority나 running request
-preemption이 아니다. 먼저 task queue에서 어떤 task가 slot selection에 도달했는지, 그다음 available
-slot 가운데 어느 것을 배치했는지 두 단계를 나눈다.
+식당에서 대기 명단 순서대로 손님을 부르는 일(대기열 우선순위)과, 막 불린 손님을 방금 비슷한 메뉴를 먹던 테이블에 앉혀 상차림 시간을 아끼는 일(좌석 배치)은 전혀 다른 단계다. `llama.cpp` 서버가 슬롯을 고를 때 사용하는 명시적 슬롯 지정, 프롬프트와 기존 캐시의 최장 공통 접두사(LCP, longest common prefix), 유휴 슬롯의 최근 사용 시각(LRU)은 바로 후자인 **좌석 배치(slot placement)** 규칙이다. 대기 중인 요청에 숫자 등급을 매기거나 한창 실행 중인 요청을 쫓아내는 선점 기능이 아니다. 따라서 코드를 읽을 때도 먼저 작업 대기열(task queue)에서 어떤 작업이 슬롯 선택 단계까지 올라왔는지 확인하고, 그다음 비어 있는 슬롯 가운데 어느 자리를 배정받았는지 두 단계를 분리해 보아야 한다.
 
 고정 좌표는 llama.cpp commit `bb4caa7540188872173c44d161602d9271386413`의
 [`server_context::launch_slot_with_task`](https://github.com/ggml-org/llama.cpp/blob/bb4caa7540188872173c44d161602d9271386413/tools/server/server-context.cpp#L914-L1035)와
@@ -937,7 +924,7 @@ scheduler 설명은 빠른 요청만 보고 사라진 work와 굶은 요청을 �
 
 정책 이름을 따로 설명하면 독자는 결과를 비교하기 어렵다. 같은 arrival trace에 세 정책을 적용해 어느 요청이 언제 실행되고 어떤 work가 사라지는지 계산하자. GPU token budget은 iteration당 8, KV capacity는 24 token-equivalent라고 단순화한다. prefill token 하나는 budget 1, decode token 하나도 budget 1이지만 이미 resident한 KV를 계속 점유한다.
 
-tenant Gold의 H는 시각 0에 도착한다. prompt 8, output 4, priority 0이다. tenant Bronze의 L은 시각 0에 도착하고 prompt 12, output 8, priority 10이다. 숫자가 작을수록 높은 우선순위라고 명시한다. 시각 1에는 Gold의 I가 prompt 4, output 2, priority 0으로 들어온다. 시각 2부터 5까지 Silver의 S0~S3가 매 시각 하나씩 prompt 4, output 2, priority 5로 들어온다.
+tenant Gold의 H는 시각 0에 도착한다. prompt 8, output 4, priority 0이다. tenant Bronze의 L은 시각 0에 도착하고 prompt 12, output 8, priority 10이다. 숫자가 작을수록 높은 우선순위라고 명시한다. 시각 1에는 Gold의 I가 prompt 4, output 2, priority 0으로 들어온다. 시각 2부터 5까지 Silver의 S0–S3가 매 시각 하나씩 prompt 4, output 2, priority 5로 들어온다.
 
 iteration 0에서 H prompt 8을 prefill하면 budget을 모두 쓰고 KV 8을 점유한다. L은 waiting이다. iteration 1 시작에 I가 도착한다. H decode 1과 I prompt 4를 처리하면 budget 5, KV는 H 9+I 4=13이다. 남은 budget 3으로 L prompt 일부를 chunk할 수 있는지는 scheduler의 chunk/preemption contract에 달렸다. 비교를 단순하게 하려고 이 fixture에서는 prompt가 4-token chunk로만 admission된다고 한다. 3은 쓰지 못한다.
 
@@ -1077,21 +1064,21 @@ lifecycle terminal은 cancel/finish와 victim release가 겹쳐도 budget/refcou
 
 **고정 소스에서 arrival trace를 실제 branch에 대입한다**
 
-vLLM의 priority request queue 고정 소스는 작은 priority 값이 먼저이고 동률이면 이른 arrival이 먼저라고 명시한다. queue의 prepend 의미도 priority 모드에서는 `(priority,arrival_time)` ordering으로 다시 해석된다. 따라서 preempted request를 “앞에 넣었다”는 호출만 보고 즉시 재실행된다고 생각하면 안 된다. effective key가 다른 waiting request와 다시 비교된다. [vLLM priority queue 계약](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/v1/core/sched/request_queue.py#L133-L195)
+vLLM의 priority request queue 고정 소스는 작은 priority 값이 먼저이고 동률이면 이른 arrival이 먼저라고 명시한다. queue의 prepend 의미도 priority 모드에서는 `(priority,arrival_time)` ordering으로 다시 해석된다. 따라서 preempted request를 “앞에 넣었다”는 호출만 보고 즉시 재실행된다고 생각하면 안 된다. effective key가 다른 waiting request와 다시 비교된다. [vLLM priority queue 계약](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/v1/core/sched/request_queue.py#L132-L198)
 
-scheduler는 priority policy에서 running 중 가장 낮은 우선순위 victim을 `(priority,arrival_time)` max로 찾고, 이미 이번 step에 scheduled된 victim이면 token budget과 new block, speculative/encoder budget을 환불한다. 그 뒤 `_preempt_request`로 상태를 옮긴다. preemption은 running list 하나에서 빼는 일이 아니라 provisional transaction을 되감는 일이다. [vLLM priority victim과 budget 환불](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/v1/core/sched/scheduler.py#L571-L624)
+scheduler는 priority policy에서 running 중 가장 낮은 우선순위 victim을 `(priority,arrival_time)` max로 찾고, 이미 이번 step에 scheduled된 victim이면 token budget과 new block, speculative/encoder budget을 환불한다. 그 뒤 `_preempt_request`로 상태를 옮긴다. preemption은 running list 하나에서 빼는 일이 아니라 provisional transaction을 되감는 일이다. [vLLM priority victim과 budget 환불](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/v1/core/sched/scheduler.py#L1032-L1073)
 
-`_preempt_request` source walk에서는 running 상태 assertion, KV/cache 관련 release, computed progress reset, preemption count와 stale output drop identity를 본다. exact field는 revision에 고정한다. arrival trace의 L이 victim이 됐을 때 `computed_tokens=10 → resume recompute frontier`가 어디서 바뀌고 waiting queue key가 어떻게 재생성되는지 적는다. [vLLM preemption state transition](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/v1/core/sched/scheduler.py#L1274-L1320)
+`_preempt_request` source walk에서는 running 상태 assertion, KV/cache 관련 release, computed progress reset, preemption count와 stale output drop identity를 본다. exact field는 revision에 고정한다. arrival trace의 L이 victim이 됐을 때 `computed_tokens=10 → resume recompute frontier`가 어디서 바뀌고 waiting queue key가 어떻게 재생성되는지 적는다. [vLLM preemption state transition](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/v1/core/sched/scheduler.py#L2048-L2099)
 
 SGLang의 schedule policy는 low priority value first 옵션에서 `priority_sign`을 만들고 priority와 received timestamp를 함께 정렬한다. preemption threshold 경로는 running request와 새 request의 priority difference를 계산해 threshold를 넘는지 본다.
 
-같은 숫자 0/10을 vLLM과 그대로 비교하기 전에 sign 옵션과 threshold를 effective config에서 고정한다. 근거는 [SGLang priority·FCFS sorting](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/managers/schedule_policy.py#L224-L280)과 [SGLang priority preemption threshold](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/managers/schedule_policy.py#L1432-L1475)에서 확인한다.
+같은 숫자 0/10을 vLLM과 그대로 비교하기 전에 sign 옵션과 threshold를 effective config에서 고정한다. 근거는 [SGLang priority·FCFS sorting](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/managers/schedule_policies/planner.py#L178-L230)과 [SGLang priority preemption threshold](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/managers/scheduler_components/prefill_admission.py#L1659-L1707)에서 확인한다.
 
 이 source path를 arrival trace에 대입할 때 표의 각 선택에 file/function을 붙인다. key는 queue/sort, eligible은 token/cache budget, victim은 priority max 또는 retraction selector, release는 preempt/retract, resume는 waiting/retracted queue다. source line이 존재하는 것과 actual option branch가 선택됐다는 사실은 effective config와 runtime trace로 구분한다.
 
 **열두 iteration을 정책별로 replay한다**
 
-iteration 0~3은 앞서 계산한 H/I/S/L trace를 그대로 쓴다. iteration 4에 I가 release되고 free KV 6이 생긴다. strict priority는 S1과 H decode를 진행하고 L은 기다린다. iteration 5에 S2가 들어오며 S0 decode/finish와 S2 prefill이 경쟁한다. finish 예정 cache를 launch 전 capacity로 세지 않는 규칙을 적용한다.
+iteration 0–3은 앞서 계산한 H/I/S/L trace를 그대로 쓴다. iteration 4에 I가 release되고 free KV 6이 생긴다. strict priority는 S1과 H decode를 진행하고 L은 기다린다. iteration 5에 S2가 들어오며 S0 decode/finish와 S2 prefill이 경쟁한다. finish 예정 cache를 launch 전 capacity로 세지 않는 규칙을 적용한다.
 
 각 iteration snapshot에 `free_before`, `release_after`, `token_budget`, `selected`, `skipped`, `victim`, `free_after_commit`을 둔다. “iteration 끝에 충분했으니 시작에도 eligible”이라는 역산을 금지한다. H high priority가 skip된 사건에서도 allocation check 시점의 free를 본다.
 

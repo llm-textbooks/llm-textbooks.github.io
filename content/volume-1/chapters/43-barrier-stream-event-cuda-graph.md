@@ -1,14 +1,19 @@
 # 43장. 함수가 돌아온 뒤에도 끝나지 않은 일
 
-KV cache를 다른 buffer로 복사하는 Python 함수가 정상적으로 반환했다. 바로 다음 줄에서 attention을 호출했다. 대부분의 요청은 맞았지만 부하가 높을 때만 첫 token이 달라졌다. 조사자는 “copy 함수가 먼저 호출됐으니 attention은 새 KV를 읽었을 것”이라고 생각했다. 이 문장은 host 프로그램의 호출 순서는 설명하지만 GPU가 작업을 완료한 순서는 증명하지 않는다.
+> **이 장의 킥** — 파이썬 함수가 반환됐다는 사실은 GPU가 일을 끝냈다는 뜻이 아니라 '주문서를 접수 창구에 넣었다'는 뜻일 뿐이며, CUDA Graph는 커널들을 하나로 합치는 마법이 아니라 '연속된 주문서를 매크로처럼 한 번 녹화해 두고 제출 비용만 확 줄여 반복 재생하는 장치'다.
+>
+> - **왜 읽는가:** 평소에는 멀쩡하다가 트래픽이 몰릴 때만 복사 중이던 KV를 어텐션이 앞질러 읽어 첫 토큰이 틀어지거나, 크기 8로 녹화한 CUDA Graph에 요청 5개만 태웠을 때 남은 3칸의 옛 손님 흔적이 되살아나는 조용한 사고를 막아 준다.
+> - **읽기 가이드:** **꼭 읽을 때** — 스트림 간 이벤트 울타리(`record`/`wait`), 블록 내부 배리어(`__syncthreads`), CUDA Graph 캡처·리플레이의 고정 주소 버퍼와 패딩 불변식을 정리할 때 · **건너뛰어도 될 때** — 실행 순서와 그래프 재생은 익숙하고 당장 `no kernel image is available` 같은 CUDA 12.x/13.x 바이너리 호환성 오류를 풀어야 한다면 44장으로 바로 가도 좋다.
 
-두 작업이 같은 CUDA stream에 enqueue됐다면 stream 순서가 copy 뒤 attention이라는 의존성을 만든다. copy stream과 compute stream이 다르면 host가 copy를 먼저 enqueue했다는 사실만으로 두 device 작업 사이의 선후관계는 생기지 않는다. producer stream이 copy 뒤 event를 record하고 consumer stream이 그 event를 wait해야 “attention은 copy가 도달한 뒤 시작한다”는 edge가 생긴다. buffer를 누가 언제까지 살려 두는가도 별 계약이다.
+KV 캐시를 다른 버퍼로 복사하는 파이썬 함수가 아무 오류 없이 정상 반환됐다. 바로 다음 줄에서 어텐션 함수를 호출했다. 평소에는 정답이 잘 나왔는데 유독 부하가 높은 시간대에만 첫 출력 토큰이 엉뚱하게 바뀌기 시작했다. 담당자는 "복사 함수를 분명히 윗줄에서 먼저 호출했으니 어텐션은 당연히 새 KV를 읽었을 것"이라고 생각했다. 이 생각은 **호스트(CPU) 프로그램이 주문서를 접수한 순서**는 설명하지만, **GPU가 실제 작업을 마친 순서**는 조금도 증명하지 못한다.
 
-두 번째 사건은 CUDA Graph replay에서 시작한다. batch capacity 8로 capture한 graph에 active requests 5개를 넣었다. rows 0–4의 metadata는 새 값으로 갱신했지만 rows 5–7에는 이전 replay의 sequence lengths와 KV locations가 남았다. graph launch 자체는 성공했다. captured node의 주소도 변하지 않았다. 그러나 kernel이 active length를 8로 읽거나 padding predicate가 빠지면 이전 요청의 state를 소비할 수 있다. 주소 안정성은 값의 최신성을 보장하지 않는다.
+만약 복사와 어텐션이 똑같은 한 줄의 컨베이어 벨트(동일한 CUDA stream)에 차례로 올라갔다면 스트림 순서 규칙이 '복사 완료 뒤 어텐션 시작'이라는 선후 관계를 보장해 준다. 하지만 복사 전용 벨트(`copy stream`)와 연산 전용 벨트(`compute stream`)가 서로 다른 줄이라면, CPU가 복사 주문서를 먼저 집어 넣었다는 사실만으로는 두 벨트 사이에 아무런 브레이크도 걸리지 않는다. 생산자 스트림이 복사 직후 완료 신호등(event)을 켜도록 기록(`record`)하고, 소비자 스트림이 그 신호등이 켜질 때까지 기다리도록(`wait`) 연결해야 비로소 "어텐션은 복사가 끝난 뒤에 출발한다"는 인과 화살표가 생긴다. 게다가 복사가 진행되는 동안 원본·목적지 버퍼를 누가 살려 둘지(lifetime)도 별도의 소유권 계약이다.
+
+두 번째 단골 사고는 미리 녹화해 둔 실행 틀인 **CUDA Graph 리플레이**에서 터진다. 최대 8개 요청을 담는 그릇(`batch capacity = 8`)으로 그래프를 녹화(capture)해 두고, 이번 단계에는 실제 활성 요청 5개만 태웠다고 하자. 앞의 `0–4`번 줄 메타데이터는 새 요청 값으로 깨끗이 고쳐 적었지만, 뒤의 `5–7`번 빈 줄에는 직전 실행 때 썼던 시퀀스 길이와 KV 위치 번호가 그대로 남아 있었다. 그래프 실행 자체는 매끄럽게 성공한다. 녹화된 노드의 메모리 주소도 그대로다. 그러나 커널이 활성 개수를 8로 잘못 읽거나 빈 줄을 가리는 조건문(padding predicate)이 빠져 있으면 이미 끝난 옛 요청의 상태를 유령처럼 다시 읽고 쓸 수 있다. **메모리 주소가 고정되어 있다는 사실이 그 안에 담긴 값까지 최신이라는 뜻은 아니다.**
 
 이 장은 비동기를 “동시에 실행한다”는 분위기 좋은 말로 설명하지 않는다. producer, produced range, consumer, required scope, ordering primitive와 lifetime owner를 한 줄로 연결한다. stream은 순서가 있는 device work queue로 이해하되 CPU thread나 전용 GPU 실행 자원이라고 동일시하지 않는다. event는 host timestamp가 아니라 stream 사이에 happens-before edge를 세우는 device-side ordering point로 읽는다. graph는 kernel fusion이 아니라 이미 구성한 node와 dependency를 낮은 제출 비용으로 replay하는 실행 객체로 읽는다.
 
-공식 계약은 NVIDIA CUDA C++ Programming Guide 12.9.1과 CUDA Programming Guide 13.3.0의 고정 archive를 사용한다. 구현은 vLLM v0.27.1 commit `6e448d0ea9bf3d88d898b65449ca6dc2aec170ac`, SGLang v0.5.18 commit `71de97b264b04dcd514cf904003028aefe9775c8`, llama.cpp v0.2.0 commit `bb4caa7540188872173c44d161602d9271386413`에서 읽는다. 실제 CUDA 작업이나 model을 실행하지 않으며 성능 수치를 만들지 않는다.
+공식 계약은 NVIDIA CUDA C++ Programming Guide 12.9.1과 CUDA Programming Guide 13.3.0의 고정 archive를 사용한다. 구현은 vLLM v0.36.0 commit `770a0d5eab903ce8c34f7fd24334cb190dabae94`, SGLang v1.0.1 commit `48602b700b00aab999a28a1925c8012bec4c604a`, llama.cpp v0.2.0 commit `bb4caa7540188872173c44d161602d9271386413`에서 읽는다. 실제 CUDA 작업이나 model을 실행하지 않으며 성능 수치를 만들지 않는다.
 
 ## 43.1 host return·enqueue·completion·visibility·lifetime을 나눈다
 
@@ -194,7 +199,7 @@ compile과 graph도 구분한다. compile은 Python/model graph를 lower하고 k
 
 ### 43.5.1 capture size option은 정렬된 inventory가 된다
 
-vLLM v0.27.1의 `CompilationConfig.post_init_cudagraph_sizes`는 `compile_sizes` 안의 특별 값 `cudagraph_capture_sizes`를 실제 capture size 목록으로 확장하고 capture sizes를 정렬하며 마지막 값이 maximum capture size와 맞는지 검사한다. 사용자 입력 문자열이 그대로 replay predicate에 들어가는 것이 아니라 정규화된 구성 state가 된다.
+vLLM v0.36.0의 `CompilationConfig.post_init_cudagraph_sizes`는 `compile_sizes` 안의 특별 값 `cudagraph_capture_sizes`를 실제 capture size 목록으로 확장하고 capture sizes를 정렬하며 마지막 값이 maximum capture size와 맞는지 검사한다. 사용자 입력 문자열이 그대로 replay predicate에 들어가는 것이 아니라 정규화된 구성 state가 된다.
 
 첫 option 연쇄를 닫아 보자. `cudagraph_capture_sizes` 입력은 compilation config의 list field가 된다. post-init은 이를 정렬하고 maximum invariant를 검사한다. GPU runner의 graph manager는 이 목록으로 capture descriptors와 candidate buckets를 만든다. runtime token/request shape와 mode가 candidate key에 맞으면 graph path가 선택되고 맞지 않으면 다른 descriptor 또는 eager path로 간다. 관측에는 effective sorted sizes, selected batch descriptor, runtime mode와 capture/replay 여부가 나타나야 한다.
 
@@ -762,13 +767,13 @@ wrong token이 graph replay에서만 생긴다면 CUDA 문서를 처음부터 �
 
 - [NVIDIA CUDA C++ Programming Guide 12.9.1 — asynchronous execution, streams, events, CUDA Graphs](https://docs.nvidia.com/cuda/archive/12.9.1/cuda-c-programming-guide/index.html)
 - [NVIDIA CUDA Programming Guide 13.3.0 — asynchronous execution and CUDA Graphs](https://docs.nvidia.com/cuda/archive/13.3.0/cuda-programming-guide/02-basics/asynchronous-execution.html)
-- [vLLM v0.27.1 — `CompilationConfig.post_init_cudagraph_sizes`](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/config/compilation.py#L1106-L1132)
-- [vLLM v0.27.1 — `CUDAGraphWrapper.__call__` capture/replay dispatch](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/compilation/cuda_graph.py#L145-L330)
-- [vLLM v0.27.1 — graph candidate construction and capture](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/v1/worker/gpu/cudagraph_utils.py#L179-L329)
-- [SGLang v0.5.18 — `get_batch_sizes_to_capture`](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/model_executor/runner/base_cuda_graph_runner.py#L65-L102)
-- [SGLang v0.5.18 — decode `can_run_graph`](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/model_executor/runner/decode_cuda_graph_runner.py#L648-L735)
-- [SGLang v0.5.18 — decode graph capture lifecycle](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/model_executor/runner/decode_cuda_graph_runner.py#L997-L1155)
-- [SGLang v0.5.18 — scheduler stream and WAR barrier](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/managers/scheduler.py#L1685-L1720)
+- [vLLM v0.36.0 — `CompilationConfig.post_init_cudagraph_sizes`](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/config/compilation.py#L1287-L1311)
+- [vLLM v0.36.0 — `CUDAGraphWrapper.__call__` capture/replay dispatch](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/compilation/cuda_graph.py#L144-L340)
+- [vLLM v0.36.0 — graph candidate construction and capture](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/v1/worker/gpu/cudagraph_utils.py#L361-L512)
+- [SGLang v1.0.1 — `get_batch_sizes_to_capture`](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/model_executor/runner/base_cuda_graph_runner.py#L76-L133)
+- [SGLang v1.0.1 — decode `can_run_graph`](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/model_executor/runner/decode_cuda_graph_runner.py#L922-L1028)
+- [SGLang v1.0.1 — decode graph capture lifecycle](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/model_executor/runner/decode_cuda_graph_runner.py#L1305-L1457)
+- [SGLang v1.0.1 — scheduler stream and WAR barrier](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/managers/scheduler.py#L2405-L2440)
 - [llama.cpp v0.2.0 — graph update and instantiate](https://github.com/ggml-org/llama.cpp/blob/bb4caa7540188872173c44d161602d9271386413/ggml/src/ggml-cuda/ggml-cuda.cu#L2618-L2648)
 - [llama.cpp v0.2.0 — multi-stream event fork/join](https://github.com/ggml-org/llama.cpp/blob/bb4caa7540188872173c44d161602d9271386413/ggml/src/ggml-cuda/ggml-cuda.cu#L4023-L4120)
 - [llama.cpp v0.2.0 — stream capture, instantiate and graph launch](https://github.com/ggml-org/llama.cpp/blob/bb4caa7540188872173c44d161602d9271386413/ggml/src/ggml-cuda/ggml-cuda.cu#L4188-L4220)

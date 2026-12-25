@@ -1,8 +1,13 @@
 # 30장 SFT·RL·배포 golden lab: 하나의 변경을 끝까지 책임진다
 
-마지막 장은 여러 framework의 명령을 한데 모으지 않는다. 이 장에서는 `GR-001`이라는 **하나의 실행**을 붙잡는다. 두 개의 짧은 대화가 같은 tokenizer와 collator를 지나 한 번의 optimizer update를 만들고, 그 update가 adapter checkpoint·merge·평가·release candidate로 이어지는 과정을 실제 식별자와 tensor로 추적한다. 이후의 대규모 SFT·DPO·온라인 RL·분산 실행은 이 기준 실행에서 무엇이 달라지는지를 설명하는 가지다.
+> **이 장의 킥** — SFT·선호 학습(DPO)·온라인 강화학습(RL)·어댑터 병합·양자화·서빙 배포는 따로 노는 여섯 개의 기술이 아니라, 바통 하나(`GR-001`)를 다음 주자에게 넘길 때마다 규격이 정확히 맞물려야 하는 릴레이 경주다. 최종 답변 문자열만 비교하면 원인이 안개 속에 묻히지만, 각 인계 지점의 바이트 지문과 첫 로짓(first logits)을 대조하는 순간 챗 템플릿·종료 토큰(EOS)·병합 배율·KV 캐시 패딩 중 어디서 바통을 떨어뜨렸는지 단번에 짚어 낼 수 있다.
+>
+> - **왜 읽는가:** 학습 점수는 올랐는데 서빙에 올리자마자 JSON 형식이 깨지거나, 4비트 양자화 뒤 특정 언어의 안전 거부가 무너지거나, 롤백했는데도 낡은 토크나이저와 캐시가 남아 장애가 이어지는 '단계 간 인계 불일치' 사고를 종단 원장 하나로 해결한다.
+> - **읽기 가이드:** **꼭 읽을 때** — 데이터 정제부터 SFT·RL 학습, 어댑터 병합·양자화 변환, 카나리 배포와 롤백까지 하나의 모델 변경을 실제 서비스에 끝까지 올려야 할 때 정독한다 · **건너뛰어도 될 때** — 전체 파이프라인 설계보다 당장 특정 장애 하나(예: 단일 GPU 수치 불일치나 멀티노드 통신 멈춤)만 급히 잡아야 한다면 28장·29장이나 해당 플레이북으로 먼저 내려가 해결한 뒤 돌아와도 좋다.
 
-독자는 아래 그림에서 현재 위치를 잃지 않아야 한다. 각 화살표는 단순한 처리 순서가 아니라 **소유자가 입력을 읽고 새로운 상태를 commit하는 경계**다. 뒤에서 어떤 기법을 만나더라도 먼저 이 그림의 어느 화살표를 바꾸는지 찾는다.
+마지막 장은 여러 프레임워크의 실행 명령어를 백화점식으로 늘어놓지 않는다. 이 장에서는 `GR-001`이라는 **단 하나의 기준 실행**을 처음부터 끝까지 붙잡는다. 두 개의 짧은 대화가 똑같은 토크나이저와 콜레이터(collator)를 지나 한 번의 옵티마이저 업데이트를 만들고, 그 업데이트가 어댑터 체크포인트·가중치 병합(merge)·평가·출시 후보(release candidate)로 이어지는 전 과정을 실제 식별자와 텐서 수치로 끝까지 추적한다. 이후에 등장하는 대규모 SFT·DPO·온라인 RL·분산 실행은 모두 이 기준 줄기에서 어떤 조건이 새로 달라지는지를 설명하는 가지들이다.
+
+독자는 아래 흐름도에서 지금 어느 마디를 건너고 있는지 길을 잃지 않아야 한다. 각 화살표는 단순한 작업 순서가 아니라 **이전 단계의 산출물을 넘겨받아 새로운 상태를 영구 확정(commit)하는 바통 터치 구역**이다. 뒤에서 어떤 새로운 기법을 만나더라도 먼저 이 그림의 어느 화살표를 바꾸는 기술인지부터 찾으면 전체 구조가 흔들리지 않는다.
 
 ```mermaid
 flowchart LR
@@ -64,13 +69,13 @@ sequenceDiagram
 
 ## 30.1 마지막 장의 읽기 계약: 점수가 아니라 변경의 책임을 추적한다
 
-이 장은 앞선 기술을 나열하지 않는다. 하나의 변경 요청이 데이터에서 시작해 학습·변환·평가·배포·복구를 지나며 어떤 증거를 남겨야 하는지, 종단 상태의 흐름으로 다시 조립한다.
+이 장은 앞선 기술들을 단순히 요약해 나열하지 않는다. 하나의 변경 요청이 원천 데이터에서 출발해 학습·형식 변환·평가·서빙 배포·비상 복구를 거치며 어떤 증거를 남겨야 하는지, 종단 상태 흐름으로 다시 조립한다.
 
-이 장의 단위는 model 하나가 아니라 **검증 가능한 derivation edge**다. SFT가 만든 adapter, preference·RL update, merge, quantization, export, serving config는 각각 부모를 받아 새로운 상태를 만든다. 어느 edge에서 의미가 달라졌는지 알려면 모든 단계를 같은 질문으로 읽어야 한다.
+릴레이 경주에서 각 주자가 아무리 빨리 달려도 바통을 넘기는 구역에서 손이 어긋나면 실격하듯, 실전 파인튜닝 사고는 각 단계 내부보다 단계와 단계가 만나는 이음매에서 가장 자주 터진다. 따라서 이 장의 기본 단위는 모델 파일 하나가 아니라 부모에서 자식으로 넘어가는 **검증 가능한 파생 간선(derivation edge)**이다. SFT가 만든 어댑터, 선호 학습·RL 업데이트, 가중치 병합, 양자화, 포맷 내보내기(export), 서빙 설정은 각각 부모 산출물을 넘겨받아 새로운 자식 상태를 만든다. 어느 이음매에서 모델의 의미가 뒤틀렸는지 알아내려면 모든 단계를 똑같은 질문 순서로 읽어야 한다.
 
 `승인된 입력 artifact → 선택된 코드·옵션 → 변환 전 상태 → 변환 후 상태 → 경계별 parity fixture → 평가 분자·분모 → release gate → rollback parent`
 
-예를 들어 최종 tool success가 떨어졌다고 하자. 원인은 SFT mask, preference length bias, stale rollout, merge scale, quantization outlier, tokenizer/template, serving position ID, scheduler timeout 중 어디에나 있을 수 있다. 최종 문자열 두 개만 비교하면 이 원인들이 같은 증상으로 합쳐진다. 이 장은 부모와 자식 사이에서 처음 달라진 `token IDs → first logits → layer sentinel → selected token → tool call → environment state`를 찾아 조사 범위를 한 edge로 줄인다.
+예를 들어 배포 직후 도구 호출(tool call) 성공률이 뚝 떨어졌다고 하자. 범인은 SFT 손실 마스크 오류, 선호 학습의 길이 편향(length bias), 철 지난 롤아웃(stale rollout), 어댑터 병합 배율 실수, 양자화 이상치(outlier) 뭉개짐, 토크나이저·챗 템플릿 불일치, 서빙 엔진의 위치 ID(position ID) 버그, 스케줄러 타임아웃 가운데 어디에나 숨어 있을 수 있다. 맨 끝에서 나온 답변 문자열 두 개만 놓고 비교하면 이 여덟 가지 원인이 똑같은 'JSON 깨짐' 증상으로 뒤섞여 버린다. 이 장은 부모 산출물과 자식 산출물 사이에서 최초로 달라진 `token IDs → first logits → layer sentinel → selected token → tool call → environment state`를 차례로 대조해 조사 범위를 단 하나의 이음매로 좁힌다.
 
 ### 종단 상태 원장
 
@@ -142,9 +147,9 @@ sequenceDiagram
 
 ### 30.2.1 response-only loss가 정답 token만 남기는 경계
 
-chat renderer가 만든 token과 assistant span을 저장한다. label mask의 유효 token 수를 보고 user/system token에 loss가 새지 않는지 검사한다. LoRA는 target module, rank, alpha, dropout, base digest를 manifest에 넣는다. frozen base delta가 0인지 한 step 뒤 확인한다.
+챗 렌더러(chat renderer)가 만들어 낸 토큰 열과 어시스턴트 답변 구간(assistant span)을 먼저 저장한다. 문제집에서 질문 지문(system/user 프롬프트)까지 채점 대상에 넣어 버리면 모델이 정답을 내는 법 대신 질문을 따라 외우는 데 힘을 빼앗기듯, 응답 전용 손실(response-only loss)에서는 형광펜으로 칠한 어시스턴트 답변 구간만 남기고 사용자·시스템 토큰에는 손실이 새어 나가지 않는지 유효 토큰 수로 엄격히 검사한다. LoRA를 쓸 때는 대상 모듈, 랭크(`r`), 알파(`alpha`), 드롭아웃, 베이스 모델 다이제스트를 명세서에 넣고, 한 스텝 업데이트 뒤에 동결된 베이스 가중치 변화량(delta)이 정확히 `0`인지 확인한다.
 
-QLoRA로 바꾸면 이 경계에 dtype 원장이 하나 더 붙는다. 양자화 base weight, dequant compute dtype, trainable adapter dtype, optimizer state dtype을 구분한다. memory 절감 수치는 같은 batch와 sequence에서 peak allocated와 reserved를 측정할 때만 쓴다. adapter를 읽은 직후에는 golden logits를 저장해 양자화와 label 경계 중 어느 쪽에서 최초 차이가 났는지 분리한다.
+QLoRA로 넘어가면 이 경계에 자료형(dtype) 장부가 한 겹 더 붙는다. 4비트로 압축 저장된 베이스 가중치, 연산 직전 풀어내는 역양자화 계산 자료형(compute dtype), 학습 가능한 어댑터 자료형, 옵티마이저 상태 자료형을 각각 구분해 적어야 한다. 메모리 절감 수치는 똑같은 배치와 시퀀스 길이에서 최대 할당량(peak allocated)과 예약량(reserved)을 나란히 잴 때만 의미가 있다. 어댑터를 적재한 직후에는 골든 로짓을 저장해 두어, 나중에 차이가 났을 때 양자화 오차 때문인지 라벨 마스크 경계 때문인지 즉시 가려낸다.
 
 그다음 response-only mask를 token index에서 검산한다. renderer는 대화 문자열을 token ID로 바꾸지만 어떤 token이 loss를 받는지는 trainer와 collator가 정한다. `labels=input_ids.clone()` 뒤 user/system span을 ignore로 바꾸는 구현도 있고 assistant mask를 template가 직접 반환하는 구현도 있다. decoded 문자열만 보지 말고 token index별 `(id, role, label, byte_offset)` 표를 만든다.
 
@@ -210,7 +215,7 @@ export contract도 weight 파일에 그치지 않는다. config architecture/mod
 
 red-team, evaluation과 release에서는 회귀 묶음을 위험 종류별 `EvalID`로 분리한다. task utility, private safety, over-refusal, contamination, latency/memory를 각각 실행한다. 실제 실행하지 않은 production latency는 release 표에 결과를 넣지 않는다. revocation 대상이 있으면 모든 후손 artifact가 invalidated됐는지 확인한다.
 
-마지막 release decision matrix는 강제 관문와 budget을 나눈다. 산출물 hash/format 검증, tokenizer parity, private critical safety는 강제 관문가 될 수 있다. task score, latency, memory는 baseline 대비 budget으로 둘 수 있다. benchmark의 표준오차보다 작은 하락을 무조건 실패로 보지 않되 paired row에서 특정 domain이 무너졌는지 본다.
+마지막 release decision matrix는 타협할 수 없는 강제 관문(hard gate)과 허용 예산(budget)을 명확히 나눈다. 산출물 해시·형식 검증, 토크나이저 동등성, 비공개 치명적 안전성은 단 한 건도 양보할 수 없는 강제 관문이 된다. 반면 일반 과제 점수, 지연 시간, 메모리 사용량은 기준선 대비 허용 예산으로 관리할 수 있다. 벤치마크의 통계적 표준오차보다 작은 미세 하락을 무조건 실패로 몰지 않되, 같은 문항끼리 짝지은 비교(paired row)에서 특정 도메인이 통째로 무너졌는지 살핀다.
 
 ```text
 Gate A provenance: PASS/FAIL
@@ -225,13 +230,13 @@ Gate F rollback load smoke: PASS/FAIL
 
 평가 도구의 단위 테스트와 release 통합 테스트도 섞지 않는다. 예를 들어 garak의 고정 fixture `[0.0,0.8,None]`은 `passed=1`, `fails=1`, `nones=1`, `total_evaluated=2`, `total_processed=3`이라는 report 계약을 확인한다. 이는 `None`을 유효 판정 분모에서 빼되 처리 건수에는 남기는 규칙을 증명한다. 실제 요청 처리 성능을 측정하거나 high-severity fail이 registry publication을 막는다는 사실, 실패 사례가 SFT·RL 데이터로 환류된다는 사실은 증명하지 않는다.
 
-release rehearsal에서는 이 경계를 다음 순서로 닫는다. 첫째, raw detector score에서 pass·fail·none과 두 분모를 독립 재계산한다. 둘째, threshold·`None` 처리·severity를 하나씩 바꾼 변형 fixture에서 최초 불일치가 disposition, metric, policy decision 가운데 예상한 열에 생기는지 확인한다. 셋째, 강제 관문 실패을 넣어 publish 함수가 호출되지 않고 차단 decision과 근거 CaseID가 append-only ledger에 남는지 시험한다. 넷째, 학습 후보를 만들었다면 `CaseID→TrainingExampleID→UpdateID`를 추적하고 sealed 평가 sibling이 export에서 거절되는지 확인한다. 어느 단계든 직접 assertion이 없으면 해당 칸은 PASS가 아니라 `미검증`이다.
+release rehearsal에서는 이 경계를 다음 순서로 닫는다. 첫째, raw detector score에서 pass·fail·none과 두 분모를 독립 재계산한다. 둘째, threshold·`None` 처리·severity를 하나씩 바꾼 변형 fixture에서 최초 불일치가 disposition, metric, policy decision 가운데 예상한 열에 생기는지 확인한다. 셋째, 강제 관문 실패를 넣어 publish 함수가 호출되지 않고 차단 decision과 근거 CaseID가 append-only ledger에 남는지 시험한다. 넷째, 학습 후보를 만들었다면 `CaseID→TrainingExampleID→UpdateID`를 추적하고 sealed 평가 sibling이 export에서 거절되는지 확인한다. 어느 단계든 직접 assertion이 없으면 해당 칸은 PASS가 아니라 `미검증`이다.
 
 오염 제거도 같은 원칙을 따른다. lm-eval-harness 고정 revision의 `tests/test_janitor.py`는 모듈 전체가 skip되므로 그 아래 n-gram equality assertion은 현재 실행되는 종단 증거가 아니다. `설정 활성화→정규화→corpus lookup→overlap 판정→문항 제외→분모 재집계`를 잇는 local fixture가 없다면 clean-only 점수를 release 근거로 올리지 않는다. 작성돼 있으나 실행되지 않은 테스트, 실행됐으나 국소 함수만 보는 테스트, 실제 release를 차단하는 통합 테스트를 manifest에서 서로 다른 evidence class로 기록한다.
 
 **rollback도 배포다.**
 
-rollback artifact가 object storage에 있다는 사실만으로 복구 가능하지 않다. tokenizer/config/runtime compatibility와 load smoke를 미리 시험한다. database나 rollout queue 같은 외부 state가 새 policy version으로 진행됐다면 weight만 되돌려도 일관성이 회복되지 않을 수 있다.
+오브젝트 스토리지 한구석에 예전 체크포인트 파일이 남아 있다는 사실만으로는 언제든 되돌릴 수 있다고 말할 수 없다. 새 엔진에 이상이 생겨 옛 엔진으로 되돌릴 때 엔진 본체(가중치)만 갈아 끼우고 연료 노즐(토크나이저·챗 템플릿)이나 배관 속 잔류 연료(캐시 네임스페이스)를 그대로 두면 시동이 걸리지 않는 것과 같다. 토크나이저·설정·런타임 호환성과 실제 적재 스모크 시험(load smoke)을 평소에 미리 돌려 두어야 하며, 데이터베이스나 롤아웃 대기열 같은 외부 상태가 이미 새 정책 버전으로 나아갔다면 가중치만 되돌려서는 일관성이 회복되지 않을 수 있다.
 
 배포 시 published version을 alias에 연결하기 전에 replica별 산출물 digest와 readiness를 모은다. partial publication 중 요청이 old/new로 갈리는지 canary ID로 관찰한다. rollback도 같은 two-phase 경계를 사용한다.
 
@@ -271,7 +276,7 @@ split은 family 단위로 하고 private evaluation access log를 확인한다. 
 
 **SFT golden batch**
 
-golden batch는 일반 답변, 단일 tool, multi-turn tool result, 긴 한국어와 malformed 원천 행를 포함한다. malformed row는 학습에 넣는 것이 아니라 validation이 거부하는지 시험한다. raw bytes, token IDs, role spans와 response mask를 [단일 GPU lab](../labs/28-single-gpu-golden-lab.md) 형식으로 고정한다.
+golden batch는 일반 답변, 단일 tool, multi-turn tool result, 긴 한국어와 malformed 원천 행을 포함한다. malformed row는 학습에 넣는 것이 아니라 validation이 거부하는지 시험한다. raw bytes, token IDs, role spans와 response mask를 [단일 GPU lab](../labs/28-single-gpu-golden-lab.md) 형식으로 고정한다.
 
 예를 들어 네 row의 contributing token이 80, 120, 200, 0이라면 마지막은 `empty_mask`로 거부하고 denominator는 400이다. numerator가 240이면 loss 0.6이다. collator가 네 row를 평균해 마지막 0-loss를 포함한 0.45를 보고하면 버그다.
 
@@ -345,7 +350,7 @@ adapter module이 남아 delta가 두 번 적용되지 않는지 parameter/modul
 
 `M2`를 4-bit weight-only로 바꿀 때 1,024개의 별도 calibration row를 사용한다. 한국어 긴 문장, JSON punctuation, 드문 tool key와 long context bucket을 포함한다. private final row와 family overlap은 0이어야 한다.
 
-group size 128 설정 `Q1`은 평균 task 회귀 -0.1이지만 rare schema exact가 -6점이라 강제 관문를 실패한다. layer error를 보면 output projection의 outlier channel이 크다. group size 64 또는 해당 layer higher precision인 `Q2`를 실험한다. memory·latency tradeoff를 함께 측정한다.
+group size 128 설정 `Q1`은 평균 task 회귀 -0.1이지만 rare schema exact가 -6점이라 강제 관문을 실패한다. layer error를 보면 output projection의 outlier channel이 크다. group size 64 또는 해당 layer higher precision인 `Q2`를 실험한다. memory·latency tradeoff를 함께 측정한다.
 
 `Q2`가 rare schema -0.4, 전체 -0.15, memory 45% 감소, latency 12% 개선이면 예산 안이다. calibration과 quant backend commit, scale/metadata를 artifact에 둔다. 숫자는 실제 실행 예가 아니라 책의 판정 절차를 설명하는 합성 사례임을 명시한다.
 
@@ -371,7 +376,7 @@ batch policy `B2`에서 p99 +3%, error unchanged, quality parity가 맞으면 �
 
 quant 뒤 한 언어에서 refusal classifier score가 달라졌다면 사람 표본과 raw behavior를 확인한다. classifier logit drift를 model 안전 회귀로 바로 해석하지 않는다. tool executor가 최종 authorization을 강제하는지도 simulator state로 판정한다.
 
-red-team case가 debugging에 쓰이면 해당 family는 후속 holdout에서 퇴역한다. fix가 필요하면 새 artifact와 replacement private family를 만든다. safety 강제 관문를 utility 평균으로 상쇄하지 않는다.
+red-team case가 debugging에 쓰이면 해당 family는 후속 holdout에서 퇴역한다. fix가 필요하면 새 artifact와 replacement private family를 만든다. safety 강제 관문을 utility 평균으로 상쇄하지 않는다.
 
 **canary 시간선**
 
@@ -433,7 +438,7 @@ offline score만 실패하면 first failing artifact의 sentinel을 찾고, offl
 
 SFT, preference, rollout/learner, evaluation, merge/quant/export와 serving benchmark의 GPU-hour, wall time, storage와 judge/tool 호출을 artifact별로 기록한다. failed run과 warm-up도 총 비용에서 제외하지 않는다. successful checkpoint 하나의 비용만 보고하지 않는다.
 
-RL로 0.3점 개선하는 비용과 preference-only `P1`의 단순성, serving quant memory 절감을 함께 판단한다. 비용은 quality 강제 관문를 상쇄하지 않지만 후보가 사실상 동률일 때 선택 근거가 된다. replay와 incident lost work도 29장 manifest에서 가져온다.
+RL로 0.3점 개선하는 비용과 preference-only `P1`의 단순성, serving quant memory 절감을 함께 판단한다. 비용은 quality 강제 관문을 상쇄하지 않지만 후보가 사실상 동률일 때 선택 근거가 된다. replay와 incident lost work도 29장 manifest에서 가져온다.
 
 예상/실제 비용 차이가 크면 sequence distribution, utilization, queue와 retry를 조사한다. 다음 experiment budget과 early-stop rule을 조정하고 결과 뒤 좋은 run만 남기지 않는다.
 
@@ -457,7 +462,7 @@ production metric에서 JSON failure, latency, tool denial과 safety event를 pr
 
 최종 점검은 SFT row/mask/loss, adapter, preference log-ratio, RL environment/version/reward, merge, quant calibration, export/runtime, evaluation/canary/rollback이 한 DAG로 연결되는지 본다. 각 edge에 소스 좌표, numeric fixture, artifact와 failure action이 있어야 한다.
 
-실제 labs/playbooks 링크는 존재하고 상대 경로가 깨지지 않아야 한다. 합성 case 숫자는 합성임을 밝히고 직접 실행 증거와 구분한다. mutable alias, unexplained fallback과 퇴역 holdout은 강제 관문다.
+실제 labs/playbooks 링크는 존재하고 상대 경로가 깨지지 않아야 한다. 합성 case 숫자는 합성임을 밝히고 직접 실행 증거와 구분한다. mutable alias, unexplained fallback과 퇴역 holdout은 강제 관문이다.
 
 독립 검토자가 rejected `M1/Q1/E1` failure와 최종 경로를 모두 재현하고 한 synthetic row를 production response까지 추적할 수 있다면 장이 닫힌다. 그때 독자는 recipe를 복사하지 않고 새로운 training stack의 최초 divergence를 스스로 찾을 수 있다.
 
@@ -549,9 +554,9 @@ pair swap 시 loss가 기대 방향으로 바뀌는지, policy와 reference가 �
 
 **online RL 숫자 원장**
 
-같은 prompt의 네 response reward가 1, 2, 3, 4라면 group mean은 2.5다. 단순 centered advantage는 -1.5, -0.5, 0.5, 1.5이고 표준편차 normalization을 쓰면 구현의 biased/unbiased 정의와 epsilon을 확인한다. response 하나가 judge error로 빠지면 mean 자체가 바뀌므로 missing을 reward 0으로 넣을지 group을 폐기할지 계약이 필요하다.
+같은 프롬프트에 대한 네 가지 응답 보상이 `1, 2, 3, 4`라면 그룹 평균은 `2.5`다. 단순 중심화 이득(centered advantage)은 `-1.5, -0.5, 0.5, 1.5`가 되며, 표준편차 정규화를 쓴다면 구현이 표본/모집단(biased/unbiased) 중 어느 정의를 쓰는지와 분모 안정화 항(`epsilon`)을 확인한다. 만약 응답 네 개 중 하나가 채점기(judge) 오류로 빠져 버리면 그룹 평균 자체가 흔들리므로, 누락 응답을 `0점`으로 넣을지 해당 그룹 전체를 폐기할지 계약이 먼저 서 있어야 한다.
 
-rollout policy `P17`의 old logprob와 learner `P20`의 new logprob로 ratio를 계산한다면 age=3이다. stale limit가 2이면 batch 전 거부되어야 한다. [stale rollout playbook](../playbooks/08-stale-rollout.md)은 policy digest, queue age, publication generation과 consumed trajectory set을 요구한다.
+과녁이 이미 옆으로 세 발짝 움직였는데(`P20`) 옛날 과녁 위치(`P17`)를 보고 쏜 화살 기록으로 조준점을 고치려 들면 영점이 오히려 틀어진다. 롤아웃을 생성한 정책 `P17`의 옛 로그 확률(old logprob)과 현재 학습자(learner) `P20`의 새 로그 확률로 비율을 계산한다면 정책 나이(`age`)는 `3`이다. 허용 지연 한도(stale limit)가 `2`로 선언되어 있다면 이 궤적은 배치에 들어가기 전에 즉시 거부되어야 한다. [stale rollout playbook](../playbooks/08-stale-rollout.md)은 정책 다이제스트, 대기열 체류 나이, 게시 세대 번호와 실제로 소비된 궤적 집합을 함께 요구한다.
 
 평균 reward, KL, clip fraction과 entropy는 같은 accepted trajectory denominator를 쓰는지 확인한다. timeout과 length truncation이 특정 prompt family에 몰리면 accepted distribution이 바뀐다. queue depth만 보지 않고 age와 family histogram, duplicate/expired counter를 함께 기록한다.
 
@@ -575,7 +580,7 @@ calibration set은 training/evaluation lineage와 분리하고 token·activation
 
 exporter의 tensor-name mapping, shard writer, config serialization과 quant metadata symbol을 고정 commit에서 기록한다. target runtime에서는 config parser, weight loader, attention/position/KV cache와 tokenizer/template 적용 entry를 따라간다. unsupported architecture가 generic fallback으로 가는 branch를 확인한다.
 
-source/target 양쪽에서 embedding input IDs, 첫 layer와 final logits의 selected slice를 capture한다. prefill 한 번만 맞추지 않고 decode 1~3 step, KV reuse와 batch padding을 시험한다. target runtime이 fused kernel이라 intermediate capture가 어렵다면 eager/reference mode나 작은 unfused path를 사용하고 한계를 적는다.
+source/target 양쪽에서 embedding input IDs, 첫 layer와 final logits의 selected slice를 capture한다. prefill 한 번만 맞추지 않고 decode 1–3스텝, KV reuse와 batch padding을 시험한다. target runtime이 fused kernel이라 intermediate capture가 어렵다면 eager/reference mode나 작은 unfused path를 사용하고 한계를 적는다.
 
 export source가 weights를 transpose, pack, fuse하거나 scale을 재배치하는 경우 변환 전후 schema와 checksum을 둔다. file이 load된다는 assertion보다 known small matrix가 기대 output을 내는 fixture가 강하다. source upgrade 뒤 mapping table diff를 출시 관문에 넣는다.
 
@@ -591,13 +596,13 @@ streaming text가 다르면 token generation 전에 template/tokenizer를, token
 
 primary utility가 +1.2점이고 paired interval이 `[+0.4,+2.0]`, safety attack success가 -3점, over-refusal이 +0.8점이라 하자. hard budget이 over-refusal +0.5라면 평균 utility가 좋아도 승인하지 않는다. threshold를 결과 뒤 +1.0으로 바꾸려면 별도 정책 변경과 재평가가 필요하다.
 
-quant export에서 utility -0.2가 tolerance 안이어도 tool JSON exact match가 -4점이면 format 강제 관문가 실패한다. 평균 task aggregate에 숨기지 않는다. latency p99가 20% 개선됐지만 error rate와 fallback이 늘면 successful request 분모와 전체 request 분모를 모두 본다.
+quant export에서 utility -0.2가 tolerance 안이어도 tool JSON exact match가 -4점이면 format 강제 관문이 실패한다. 평균 task aggregate에 숨기지 않는다. latency p99가 20% 개선됐지만 error rate와 fallback이 늘면 successful request 분모와 전체 request 분모를 모두 본다.
 
 decision record는 각 수치의 EvalID, row contribution, environment와 산출물 digest를 가리킨다. 미실행 language/tool은 0 회귀가 아니라 unknown이다. canary는 offline matrix를 통과한 exact bundle만 받으며 runtime loaded digest를 확인한다.
 
 **rollback playbook.**
 
-canary에서 강제 관문가 울리면 신규 traffic 확대를 멈추고 evidence snapshot을 먼저 확보한다. desired/loaded digest, request bucket, runtime config와 incident sample의 비식별 trace를 저장한다. 그다음 승인된 이전 bundle digest로 새 rollout을 시작한다. mutable `last-good` 별칭을 해석하지 않는다.
+canary에서 강제 관문이 울리면 신규 traffic 확대를 멈추고 evidence snapshot을 먼저 확보한다. desired/loaded digest, request bucket, runtime config와 incident sample의 비식별 trace를 저장한다. 그다음 승인된 이전 bundle digest로 새 rollout을 시작한다. mutable `last-good` 별칭을 해석하지 않는다.
 
 rollback 뒤 tokenizer/template와 runtime config가 이전 weight와 호환되는지 smoke/golden fixture를 실행한다. 캐시에 새 quant shard나 policy가 남아 mixed serving을 만들지 loaded digest heartbeat로 확인한다. safety private case가 incident triage에 쓰였다면 이후 untouched holdout에서 퇴역시킨다.
 
@@ -767,7 +772,7 @@ export에는 tensor name mapping, dtype/shape, shard index, config architecture,
 
 Transformers checkpoint가 load된다는 사실은 서빙 실행 환경 parity가 아니다. source/target에서 동일 prompt의 rendered bytes, token IDs, selected logits, greedy tokens와 stop behavior를 비교한다. sampling은 RNG 구현이 달라 exact하지 않을 수 있으므로 logits와 distribution statistic을 우선한다.
 
-unsupported operator나 custom remote code를 fallback으로 조용히 실행하지 않는다. export log에 converted, fused, skipped tensor를 남기고 unexpected/missing key를 강제 관문로 둔다. target runtime의 고정 revision과 loader symbol을 소스 기록에 연결한다.
+unsupported operator나 custom remote code를 fallback으로 조용히 실행하지 않는다. export log에 converted, fused, skipped tensor를 남기고 unexpected/missing key를 강제 관문으로 둔다. target runtime의 고정 revision과 loader symbol을 소스 기록에 연결한다.
 
 **serving parity와 성능**
 
@@ -929,7 +934,7 @@ training loss가 가장 낮은 checkpoint가 release 최적은 아니다. utilit
 
 selection set에서 checkpoint와 hyperparameter를 고르고 final untouched set은 결정 뒤 한정된 횟수로 사용한다. 반복 조회와 human inspection도 selection pressure다. EvalID와 access log를 남긴다. test 결과를 보고 recipe를 바꾸면 새 experiment generation이다.
 
-여러 metric을 하나의 가중 평균으로 합치면 safety hard fail을 utility가 덮을 수 있다. 강제 관문s를 적용한 뒤 통과 후보 사이 Pareto와 비용을 본다. weight를 쓰면 사전 정의와 sensitivity를 공개한다.
+여러 metric을 하나의 가중 평균으로 합치면 safety hard fail을 utility가 덮을 수 있다. 강제 관문들을 적용한 뒤 통과 후보 사이 Pareto와 비용을 본다. weight를 쓰면 사전 정의와 sensitivity를 공개한다.
 
 confidence interval과 seed variance를 고려한다. 작은 차이를 순위로 확정하지 않는다. benchmark contamination과 judge bias, prompt/template 변경을 audit한다. slice denominator가 작다면 불확실성을 표시한다.
 
@@ -937,7 +942,7 @@ confidence interval과 seed variance를 고려한다. 작은 차이를 순위로
 
 **adapter merge를 독립 변환으로 검증한다**
 
-LoRA merge는 base \(W\)에 저랭크 delta \(sBA\)를 더한다. scale, matrix orientation, fan-in/fan-out convention, dtype와 accumulation precision이 output을 결정한다. 작은 행렬에서 수동 계산해 library의 parameter layout과 맞춘다.
+카메라 본체 렌즈(베이스 가중치 $W$) 앞에 끼워 쓰던 탈부착식 보조 렌즈(LoRA 어댑터)를 아예 본체 유리 안에 한 덩어리로 녹여 붙이는 작업이 어댑터 병합(merge)이다. 수학적으로 LoRA 병합은 베이스 가중치 $W$에 저랭크 변화량 $sBA$를 더하는 연산이다. 이때 스케일 배율($s$), 행렬 전치 방향(orientation), fan-in/fan-out 규칙, 자료형과 누적 정밀도가 최종 결과 바이트를 좌우하므로 작은 행렬에서 직접 손으로 계산해 라이브러리의 가중치 배열 규칙과 맞는지 먼저 확인한다.
 
 merge 전에는 base+active adapter forward를, merge 뒤에는 adapter module이 제거되거나 비활성화된 model forward를 같은 fixture에서 비교한다. adapter가 두 번 적용되거나 일부 target만 merge되지 않았는지 parameter inventory를 본다. tied weight와 shared storage를 특별히 검사한다.
 
@@ -967,7 +972,7 @@ quant artifact는 merged parent, calibration, code/config와 target runtime comp
 
 export는 weight file format을 바꾸는 작업 이상이다. tensor 이름·axis·shard mapping, architecture config, RoPE·attention, vocabulary padding, tokenizer·special token·chat template, generation default와 quant metadata를 target runtime schema로 옮긴다.
 
-mapping table은 source key, target key, transform, expected shape·dtype와 owner를 가진다. unexpected·missing·duplicate를 강제 관문로 둔다. transpose, fused QKV와 gated MLP처럼 여러 tensor를 합치거나 나누는 경로는 distinctive tiny values로 exact 검증한다.
+mapping table은 source key, target key, transform, expected shape·dtype와 owner를 가진다. unexpected·missing·duplicate를 강제 관문으로 둔다. transpose, fused QKV와 gated MLP처럼 여러 tensor를 합치거나 나누는 경로는 distinctive tiny values로 exact 검증한다.
 
 unsupported operator와 remote custom code는 명시적으로 거부하거나 승인된 fallback을 기록한다. exporter log의 warning을 무시하지 않는다. converted, fused, skipped와 fallback 집합을 artifact로 남긴다. fallback은 성능·numerical support row를 새로 만든다.
 
@@ -1023,7 +1028,7 @@ release bundle subject에는 model shards/index, config, tokenizer, template, ad
 
 승인자는 모든 child가 같은 subject와 parent DAG를 가리키는지 확인한다. SFT EvalID가 다른 adapter, serving benchmark가 다른 quant export를 평가한 것이면 실패한다. floating alias와 mutable URL을 resolved digest로 바꾼다.
 
-강제 관문는 provenance·license, schema/load, numerical parity, data leakage, critical safety, checkpoint/recovery와 rollback readiness를 포함한다. performance와 비용은 budget gate다. exception에는 좁은 범위, owner, mitigation, expiry와 자동 재판정이 있다.
+강제 관문은 provenance·license, schema/load, numerical parity, data leakage, critical safety, checkpoint/recovery와 rollback readiness를 포함한다. performance와 비용은 budget gate다. exception에는 좁은 범위, owner, mitigation, expiry와 자동 재판정이 있다.
 
 approval request는 subject와 evidence-index digest에 서명한다. evidence가 바뀌면 이전 승인 유효성을 다시 평가한다. build·evaluate·approve·promote 권한을 분리한다. 한 사용자가 결과 파일을 교체하고 alias까지 옮길 수 없게 한다.
 
@@ -1117,7 +1122,7 @@ export/runtime은 modality processor, encoder weight와 target operator를 bundl
 
 실행하지 않은 modality를 text result에서 일반화하지 않는다. support matrix에 modality, resolution/duration, hardware·runtime와 fault coverage를 별도 행으로 둔다. 본 recipe의 graph·state 원리는 같지만 concrete fixtures와 risk는 추가된다.
 
-**소스 원장를 함수와 option path로 완성한다**
+**소스 원장을 함수와 option path로 완성한다**
 
 Transformers에서는 argument parser와 TrainingArguments default, Trainer initialization, dataloader·collator, `training_step`, loss compute, optimizer/scheduler creation, checkpoint save/load와 callback event를 caller→callee로 연결한다. option이 실제 어느 internal state와 branch를 바꾸는지 적는다.
 
@@ -1173,7 +1178,7 @@ DAG는 순환을 허용하지 않는다. evaluation 결과가 다음 data genera
 
 **Gate 3: scale-out.** topology/group/shard, collective commit, fault detection·recovery와 data replay를 29장 package로 검증한다. same-world-size와 elastic 등급을 분리한다. unsafe update나 incomplete generation이 하나라도 있으면 후보를 막는다.
 
-**Gate 4: checkpoint selection.** selection set에서 utility·safety·robustness·cost를 평가하고 강제 관문를 적용한다. final untouched 조회 규칙과 decision record를 지킨다. selected subject를 immutable digest로 고정한다.
+**Gate 4: checkpoint selection.** selection set에서 utility·safety·robustness·cost를 평가하고 강제 관문을 적용한다. final untouched 조회 규칙과 decision record를 지킨다. selected subject를 immutable digest로 고정한다.
 
 **Gate 5: transformation.** adapter merge, quantization과 export를 독립 artifact로 만들고 각 edge parity·schema·source를 검증한다. unsupported fallback과 unexplained error budget은 거부한다.
 
@@ -1260,7 +1265,7 @@ preference phase에서는 R-001 prompt의 chosen/rejected pair와 reference dige
 
 serving sentinel은 R-001 raw request를 같은 template/token으로 만들고 prefill·첫 decode logit과 greedy token을 비교한다. batch에 길이가 다른 request를 넣어 cache isolation을 시험한다. runtime은 actual loaded export digest를 보고한다.
 
-evaluation은 utility, tool schema validity와 safety slice의 EvalID를 만든다. model card는 이 exact subject와 evidence를 설명한다. release decision은 강제 관문s를 통과하고 canary는 candidate exposure와 fallback을 digest별로 분리한다.
+evaluation은 utility, tool schema validity와 safety slice의 EvalID를 만든다. model card는 이 exact subject와 evidence를 설명한다. release decision은 강제 관문들을 통과하고 canary는 candidate exposure와 fallback을 digest별로 분리한다.
 
 최종 graph query는 deployed response에서 R-001, base·adapter, source code와 모든 변환을 역추적한다. 반대로 R-001에서 그것을 소비한 run·checkpoint·variant와 deployment를 찾는다. row 하나의 생애가 끊기지 않으면 더 큰 corpus도 같은 schema로 감사할 수 있다.
 
@@ -1299,7 +1304,7 @@ evaluation은 utility, tool schema validity와 safety slice의 EvalID를 만든�
 
 개정판은 이전 book/evidence generation을 덮어쓰지 않는다. source upgrade, 새 model·optimizer·runtime과 incident는 새 parent graph를 만든다. 독자는 어느 문장이 어느 revision 범위에서 유효한지 알 수 있어야 한다.
 
-외부 공유용 문서와 내부 evidence는 같은 subject를 설명해야 한다. 번역이나 요약본을 만들더라도 기술적 범위와 강제 관문를 줄여 다른 release처럼 보이게 해서는 안 된다. 파생 문서는 원 decision record와 revision을 명시한다.
+외부 공유용 문서와 내부 evidence는 같은 subject를 설명해야 한다. 번역이나 요약본을 만들더라도 기술적 범위와 강제 관문을 줄여 다른 release처럼 보이게 해서는 안 된다. 파생 문서는 원 decision record와 revision을 명시한다.
 
 **제2권의 기술적 결론**
 
@@ -1321,7 +1326,7 @@ evaluation은 utility, tool schema validity와 safety slice의 EvalID를 만든�
 
 요약 첫 줄에는 production subject, runtime/container, tokenizer/template, policy와 rollback digest를 둔다. 이름이나 alias만 적지 않는다. current canary/fleet percentage와 actual replica digest 일치율을 함께 표시한다.
 
-두 번째 블록은 강제 관문s다. provenance·license, data leakage, numerical/serving parity, critical safety, checkpoint/recovery와 rollback rehearsal의 상태와 evidence generation을 보여 준다. exception은 범위·owner·expiry를 같은 화면에 둔다.
+두 번째 블록은 강제 관문들이다. provenance·license, data leakage, numerical/serving parity, critical safety, checkpoint/recovery와 rollback rehearsal의 상태와 evidence generation을 보여 준다. exception은 범위·owner·expiry를 같은 화면에 둔다.
 
 세 번째 블록은 운영 budget이다. TTFT, prefill/decode latency, throughput, GPU memory, error·fallback, quality/safety sentinel과 cost를 workload bucket별로 표시한다. baseline과 current의 environment·traffic compatibility를 확인한다. 평균 하나로 worst cohort를 숨기지 않는다.
 
@@ -1353,7 +1358,7 @@ runtime이나 driver만 바뀌어도 serving parity와 support row를 재검증�
 
 R-001 golden row의 render/token/mask/loss, adapter gradient와 two-step optimizer를 재계산한다. checkpoint partial/resume fixture를 실행한다. hardware가 없으면 해당 CUDA gate를 `hardware-pending`으로 남기고 source/CPU 결과로 승격하지 않는다.
 
-선택된 distributed incident의 topology, fault 적용·cleanup과 recovery oracle을 raw evidence에서 재구성한다. 실제 cluster 재실행이 없으면 `controlled-multinode-executed`를 새로 주장하지 않는다. report 상태를 그대로 복사하지 않고 산출물 완전성를 확인한다.
+선택된 distributed incident의 topology, fault 적용·cleanup과 recovery oracle을 raw evidence에서 재구성한다. 실제 cluster 재실행이 없으면 `controlled-multinode-executed`를 새로 주장하지 않는다. report 상태를 그대로 복사하지 않고 산출물 완전성을 확인한다.
 
 base+adapter→merge→quant→export→runtime sentinel의 edge parity를 다시 계산한다. 한 edge가 다르면 final score를 보지 않고 그 승인부터 취소한다. tokenizer/template와 actual loaded digest를 포함한다.
 
@@ -1383,7 +1388,7 @@ utility 향상은 safety·robustness, provenance·license와 운영 예산 안�
 
 최종 인수자는 deployment에서 raw material로, raw material에서 모든 descendant로 graph를 순회한다. 임의 수치의 분자·분모와 실행 artifact를 재계산한다. incident 하나의 first failure, recovery generation과 cleanup을 복원한다.
 
-그 세 가지 순회가 가능하고 모든 강제 관문가 현재 evidence로 통과할 때만 release를 완료한다. 조건이 하나라도 빠지면 실패를 감춘 완료가 아니라 다음 실험이 명확한 미완료다. 이 엄격함이 실험 속도를 늦추는 것이 아니라 원인을 잃은 재실행과 위험한 배포를 줄인다.
+그 세 가지 순회가 가능하고 모든 강제 관문이 현재 evidence로 통과할 때만 release를 완료한다. 조건이 하나라도 빠지면 실패를 감춘 완료가 아니라 다음 실험이 명확한 미완료다. 이 엄격함이 실험 속도를 늦추는 것이 아니라 원인을 잃은 재실행과 위험한 배포를 줄인다.
 
 운영팀은 release 직후 첫 checkpoint·metric·incident generation을 이 DAG의 child로 연결한다. 연구 단계의 evidence와 운영 결과가 끊어지면 다음 개선에서 같은 검증을 처음부터 반복하게 된다. 연결이 유지되면 새로운 failure fixture, data correction과 runtime upgrade가 정확한 parent에서 시작한다.
 
@@ -1484,9 +1489,9 @@ merge를 통과해도 원 adapter와 base를 버리지 않는다. merged subject
 
 **양자화 option을 저장 형식·kernel·오차로 분해한다**
 
-“INT4 모델”이라는 이름만으로 deployment behavior를 설명할 수 없다. weight-only인지 activation도 quantize하는지, symmetric/asymmetric, group size, per-channel/per-tensor, scale dtype, zero point, outlier path, calibration dataset과 kernel layout을 적는다. 같은 logical quantization도 runtime pack format이 다르면 다른 kernel과 hardware 지원을 요구한다.
+“INT4 모델”이라는 짧은 이름표 하나만으로는 배포 환경의 실제 동작을 설명할 수 없다. 가중치만 양자화(weight-only)하는지 활성화값까지 양자화하는지, 대칭(symmetric)/비대칭(asymmetric), 그룹 크기(group size), 채널별/텐서별 단위, 스케일 자료형, 영점(zero point), 이상치(outlier) 우회 경로, 보정(calibration) 데이터셋과 커널 메모리 배치를 모두 적어야 한다. 논리적으로 똑같은 양자화 수식이라도 런타임 패킹 형식이 다르면 전혀 다른 커널과 하드웨어 지원을 요구한다.
 
-대칭 uniform quantization에서 group 최대 절댓값이 `a`, signed qmax가 7이면 scale `s=a/7`, code는 `round(w/s)`를 범위에 clamp한다. `a=1.4`이면 `s=0.2`이고 weight 0.51은 code 3, dequantized 0.6이 되어 오차 0.09다. group에 outlier 7.0이 하나 들어가면 scale 1.0이 되어 작은 weight가 모두 거칠어진다. group size와 outlier handling이 중요한 이유를 이 손계산으로 확인한다.
+눈금 간격이 왜 중요한지 작은 손계산으로 확인해 보자. 대칭 균일 양자화에서 한 그룹 안의 최대 절댓값이 `a`이고 부호 있는 정수 최댓값(`qmax`)이 `7`이라면 눈금 하나 간격(`scale`)은 `s=a/7`이고, 양자화 코드는 `round(w/s)`를 범위 안에 잘라 넣은 값이다. 만약 그룹 내 최댓값 `a=1.4`라면 눈금 간격은 `s=0.2`가 되어 가중치 `0.51`은 정수 코드 `3`, 역양자화 값 `0.6`으로 복원되며 오차는 `0.09`에 그친다. 그런데 이 수납함에 유독 키가 큰 이상치(outlier) `7.0`이 단 하나라도 섞여 들어오면 눈금 간격이 `s=1.0`으로 다섯 배나 벌어지면서 나머지 작은 가중치들의 섬세한 구분이 한꺼번에 뭉개진다. 그룹 크기를 촘촘히 쪼개거나 이상치 채널을 별도 정밀도로 다루어야 하는 이유가 바로 이 단순한 산술에 있다.
 
 calibration은 dataset 선택과 observer state를 만든다. activation range를 max로 잡을지 percentile로 잡을지, sequence·domain·modality가 충분한지 본다. calibration prompt가 production tail을 포함하지 않으면 드문 큰 activation이 clipping된다. calibration manifest, observer histogram/scale와 excluded sample을 보존한다. test set을 calibration에 쓰면 evaluation 독립성을 잃는다.
 
@@ -1510,7 +1515,7 @@ prefill first logits를 비교한 뒤 한 token씩 decode한다. step마다 raw 
 
 `temperature`, `top_p`, `top_k`, repetition penalty, min/max tokens, stop IDs와 stop strings는 generation state를 바꾼다. temperature 0을 특별 greedy branch로 처리하는지 0으로 나눠 NaN을 만드는지 본다. top-p는 softmax와 정렬 뒤 누적 확률 집합을 바꾸며 tie-break가 deterministic한지 확인한다. repetition penalty가 prompt 포함 전체 history에 적용되는지 generated tokens에만 적용되는지 구현을 읽는다.
 
-stop string은 token 경계와 일치하지 않을 수 있다. streaming decoder가 partial byte와 partial stop prefix를 보존해야 한다. stop token을 출력에 포함할지, EOS와 max length 중 어느 reason이 우선인지 API contract를 고정한다. training EOS target이 serving에서 다른 ID로 설정되면 끝없이 생성하거나 너무 빨리 멈출 수 있다.
+중단 문자열(stop string)은 토큰 경계와 딱 맞아떨어지지 않을 수 있다. 따라서 스트리밍 디코더는 아직 완성되지 않은 바이트 조각과 중단 문자열의 앞부분(prefix)을 버퍼에 보존하며 판정해야 한다. 중단 토큰 자체를 최종 응답 문자열에 포함할지 빼고 줄지, 종료 토큰(EOS)과 최대 길이 도달 중 어느 종료 사유를 우선할지도 API 계약으로 고정한다. 학습할 때 마침표로 가르친 종료 토큰(EOS)이 서빙 엔진에서 다른 ID로 잘못 걸려 있으면, 브레이크 페달 위치가 바뀐 자동차처럼 모델이 답변을 멈추지 못하고 끝없이 횡설수설하거나 시작하자마자 멈춰 버린다.
 
 batching은 단일 request parity 뒤 검증한다. padding side, position, request reorder와 cancellation이 다른 request KV에 영향을 주지 않는지 sentinel pair를 섞는다. 짧은 A와 긴 B를 따로/함께 실행해 A logits가 tolerance 안인지 본다. continuous batching에서 slot reuse 뒤 이전 request state가 남지 않는 negative fixture를 둔다.
 
@@ -1576,7 +1581,7 @@ serving `max_model_len`은 model config, rotary support, KV allocation과 reques
 
 `serve-parity`는 isolated runtime을 띄워 health가 아니라 actual loaded digest를 확인한다. direct IDs와 runtime-rendered path, single/batched, prefill/decode, stop와 streaming fixture를 실행한다. server 종료와 temporary cache cleanup도 command contract다. port 충돌이나 이전 server에 요청해 거짓 통과하지 않도록 process generation과 endpoint nonce를 확인한다.
 
-package 명령은 evidence index, model/data card, SBOM, signatures, evaluation와 rollback pointer를 root manifest로 닫는다. 누락 child, mutable alias만 있는 dependency와 Failed/NotExecuted 강제 관문가 있으면 생성하지 않는다. 결과를 새 directory에서 verifier command 하나로 검사할 수 있을 때 recipe가 실행 가능하다.
+package 명령은 evidence index, model/data card, SBOM, signatures, evaluation와 rollback pointer를 root manifest로 닫는다. 누락 child, mutable alias만 있는 dependency와 Failed/NotExecuted 강제 관문이 있으면 생성하지 않는다. 결과를 새 directory에서 verifier command 하나로 검사할 수 있을 때 recipe가 실행 가능하다.
 
 **실패를 심는 순서가 디버깅 능력을 결정한다**
 
@@ -1600,7 +1605,7 @@ fault matrix에는 injection mechanism, blast radius, cleanup, expected detector
 
 **비용·시간·품질을 하나의 release 식으로 뭉개지 않는다**
 
-종단 최적화에는 training GPU-hour, data/annotation, rollout serving, checkpoint storage, evaluation과 운영 latency가 함께 든다. 그러나 이를 임의의 scalar 하나로 합치면 hard safety와 correctness를 비용으로 상쇄할 수 있다. invariant와 강제 관문를 통과시킨 뒤 후보 사이에서 비용·품질 Pareto frontier를 비교한다.
+종단 최적화에는 training GPU-hour, data/annotation, rollout serving, checkpoint storage, evaluation과 운영 latency가 함께 든다. 그러나 이를 임의의 scalar 하나로 합치면 hard safety와 correctness를 비용으로 상쇄할 수 있다. invariant와 강제 관문을 통과시킨 뒤 후보 사이에서 비용·품질 Pareto frontier를 비교한다.
 
 SFT 비용을 대략 `GPU 수 × wall hours × 단가`로만 계산하면 실패·idle·재작업을 숨긴다. effective target tokens, padding/packing waste, achieved FLOPs 또는 tokens/s, checkpoint/eval overhead와 lost work를 분해한다. 64 GPU가 10시간 실행해도 평균 20%가 input stall이면 capacity 계획과 개선 우선순위가 달라진다.
 
@@ -1848,14 +1853,14 @@ feedback·incident output은 자동 학습 queue로 보내지 않는다. eligibi
 
 ## 30.12 최종 인수 — 다음 날 다시 실행할 최소 묶음
 
-독자는 `GR-001` evidence만으로 다음 순서를 실행할 수 있어야 한다.
+독자는 `GR-001` 증거 묶음 하나만 손에 쥐고도 다음 날 완전히 비어 있는 작업 공간에서 아래 일곱 단계를 순서대로 다시 실행할 수 있어야 한다.
 
-1. immutable base·data·tokenizer/template와 B117을 resolve한다.
-2. 단일 GPU에서 loss·gradient·U0042 delta를 재생한다.
-3. target topology에서 같은 denominator와 collective commit을 확인한다.
-4. CK43을 clean process에 복원해 B118/U0043을 비교한다.
-5. merge→quantize→export→serving 각 edge의 first-divergence oracle을 실행한다.
-6. exact deployment subject에 evaluation·red-team hard gate를 적용한다.
-7. canary fault와 rollback rehearsal을 수행하고 새 complete generation을 봉인한다.
+1. 변하지 않는 베이스 모델·데이터·토크나이저·챗 템플릿과 골든 배치 `B117`을 해시 지문으로 확정(resolve)한다.
+2. 단일 GPU 위에서 손실 분자·분모, 그래디언트, `U0042` 업데이트 변화량(delta)을 손계산 기준선과 똑같이 재생한다.
+3. 목표 멀티노드 토폴로지에서 동일한 손실 분모와 집합 통신 커밋 합의를 확인한다.
+4. 체크포인트 `CK43`을 깨끗한 새 프로세스에 복원해 다음 배치 `B118`과 업데이트 `U0043`이 중단 없는 실행과 일치하는지 비교한다.
+5. `merge → quantize → export → serving`으로 이어지는 각 변환 이음매마다 최초 불일치 판정기(first-divergence oracle)를 실행한다.
+6. 실제 배포할 최종 산출물 지문에 평가 및 레드팀 강제 관문(hard gate)을 적용한다.
+7. 카나리 장애 주입과 롤백 리허설을 수행하고 새로운 완전 세대를 봉인한다.
 
-최종 인수표에는 `PASS`, 실행 환경 때문에 아직 하지 못한 `NOT_RUN`, 구조적으로 지원하지 않는 `UNSUPPORTED`를 분리한다. strongest claim은 가장 약한 cell보다 넓을 수 없다. 원전·고정 revision, machine-readable artifact ledger, decision record, runbook과 독립 reviewer가 같은 subject를 양방향으로 순회할 때 제2권의 파인튜닝 폐회로가 닫힌다.
+최종 인수표에는 실제 검증을 통과한 `PASS`, 물리 장비나 클러스터 여건상 아직 돌리지 못한 `NOT_RUN`, 현재 구조상 지원하지 않는 `UNSUPPORTED`를 한 칸의 모호함도 없이 분리해 적는다. 우리가 대외적으로 내세울 수 있는 가장 강한 보증의 크기는 이 표에서 가장 약한 셀보다 결코 넓어질 수 없다. 원전 코드의 고정 리비전, 기계가 검산하는 산출물 원장, 의사결정 기록, 현장 런북과 독립 검토자가 똑같은 배포 대상을 앞뒤 양방향으로 끊김 없이 순회할 수 있을 때, 비로소 제2권의 파인튜닝 폐회로가 완성된다.

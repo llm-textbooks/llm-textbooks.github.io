@@ -1,368 +1,231 @@
 # 63장. Mooncake에서 byte 이동과 객체 저장을 구분하는 법
 
+> **이 장의 킥** — 거대한 도서관에서 **"어느 책이 몇 번 서가에 있고 언제까지 빌릴 수 있는지 적어 둔 도서 색인 카드함(메타데이터 저장소, Mooncake Store)"**과 **"무거운 책 상자를 층간으로 실어 나르는 화물 승강기(바이트 전송 엔진, Transfer Engine)"**는 완전히 다른 두 시스템이다. 화물 승강기가 상자 네 개를 복도에 내려놓았다고 해서 도서 색인 등록이 끝난 것이 아니고, 색인 카드가 검색됐다고 해서 내 책상에 바이트가 도착했거나 대여 기한(`lease`) 만료 경합에서 안전하다는 뜻도 아니다.
+>
+> - **왜 읽는가:** 조회 로그에는 분명 `query hit`(적중)가 찍혔는데 디코드로 KV가 오지 않거나, 하위 전송 콜백이 저장소 검수보다 먼저 색인을 공개해 깨진 데이터를 읽게 만들고, 뒤늦은 이전 전송 알림이 재시도 객체를 덮어쓰거나 CUDA 12·13 패키지 로더 오류를 네트워크 장애로 오진하며 고생하는 현장의 혼선을 단칼에 정리해 준다.
+> - **읽기 가이드:** **꼭 읽을 때** — Mooncake처럼 원격 직접 메모리 전송(RDMA) 엔진과 분산 객체 저장소가 결합된 캐시 인프라를 운영·통합하면서 세대 경합, 기한부 대여권(`lease`), 부분 조각 실패, 재시작 고아 자원 회수를 명확한 소유자별로 나누어 설계·디버깅하고 싶을 때 정독한다 · **건너뛰어도 될 때** — Mooncake 내부의 저장소 대 전송 엔진 경계를 이미 파악했고 여러 캐시·전송 커넥터 제품을 한 표에 놓고 비교하는 최종 의사결정이 급하다면 곧바로 64장으로 넘어가도 좋다.
+
 ## 63.1 STALE-63: transfer 완료와 object publish가 갈린 도입 사건
 
-Decode 쪽 로그에는 `query hit`가 찍혔다. 그런데 KV는 오지 않는다. 잠시 뒤 network dashboard에는 같은 크기의
-RDMA traffic이 보이고, 운영자는 “Mooncake가 느리다”고 결론 낸다. 이 문장에는 서로 다른 두 시스템이 한
-이름으로 뭉쳐 있다. Transfer Engine은 등록된 memory range 사이에서 byte를 옮긴다. Mooncake Store는 key,
-replica, slice와 lease를 관리한다. Store가 key를 안다는 사실은 destination buffer에 byte가 도착했다는 뜻이
-아니고, Transfer Engine batch가 끝났다는 사실은 Store object가 publish됐다는 뜻이 아니다.
+디코드 서버 로그에는 반갑게도 `query hit`(조회 적중)가 찍혔다. 그런데 정작 기다리던 KV 캐시 데이터는 오지 않는다. 잠시 뒤 네트워크 대시보드를 보니 똑같은 크기의 원격 직접 메모리 전송(RDMA) 트래픽이 한 번 더 지나가고, 이를 본 운영자는 "Mooncake가 느리다"라고 한 줄 결론을 내려 버린다.
 
-이 장은 두 장부를 끝까지 분리한다. 앞 장에서 만든 제품 독립적인 key→descriptor→completion 질문을
-Mooncake v0.3.12.post1 commit `6041a609a8c3af35e778f70db344f145c2914980`에 대입한다. 설치법이나
-benchmark 숫자를 나열하지 않는다. Segment metadata, memory registration, batch와 slice, Store query와
-replica lease, put/get와 cleanup이 어느 함수에서 상태를 바꾸는지 읽는다. 서버·RDMA·CUDA는 실행하지 않았고,
-성능과 장애 빈도는 정적 소스가 증명하는 범위를 넘겨 쓰지 않는다.
+하지만 이 짧은 문장 안에는 역할이 완전히 다른 두 시스템이 'Mooncake'라는 이름 하나 아래 엉켜 있다. 도서관으로 비유해 보자. **전송 엔진(Transfer Engine)**은 미리 등록된 두 메모리 구간 사이에서 무거운 책 상자(바이트)를 실어 나르는 **화물 승강기**다. 반면 **문케이크 저장소(Mooncake Store)**는 어떤 열쇠(key)의 복제본(replica)이 어느 조각(slice)으로 나뉘어 어디에 놓여 있고 언제까지 유효한지(기한부 대여권, lease)를 관리하는 **도서 색인 카드함**이다. 색인 카드함이 책 이름을 알고 있다는 사실이 곧 내 열람실 책상(목적지 버퍼)에 책이 도착했다는 뜻이 아니며, 거꾸로 화물 승강기 운행 한 묶음(batch)이 끝났다는 사실이 곧 도서 색인 카드함에 정식 공개(publish) 등록이 끝났다는 뜻도 아니다.
 
-**STALE-63 도입 사건: transfer 4/4 완료가 object generation 18 publish로 잘못 승격됐다.**
+이 장은 바로 이 두 권의 장부를 마지막 줄까지 엄격하게 분리해 읽는다. 앞선 61장과 62장에서 세운 제품 독립적인 `열쇠 → 메모리 출입증(descriptor) → 완료 확정` 질문을 Mooncake `v0.3.12.post1`(고정 커밋 `6041a609a8c3af35e778f70db344f145c2914980`) 소스 코드에 그대로 대입해 확인한다. 설치 명령어 나열이나 벤치마크 속도 자랑은 다루지 않는다. 대신 세그먼트 메타데이터, 메모리 등록, 묶음(batch)과 조각(slice), 저장소 조회와 복제본 대여권, 저장(`put`)·읽기(`get`)와 뒷정리가 정확히 어느 함수에서 상태를 바꾸는지 추적한다. 실제 서버·RDMA 장비·CUDA 런타임은 실행하지 않았으므로, 정적 소스 코드와 바이너리가 증명하는 범위를 넘어서는 성능 수치나 장애 빈도는 추측해 적지 않는다.
 
-fixture object key는 `kv/R63/layer0-3`, Store generation18, slices 네 개다. caller source buffer B18은 4×16MiB 총64MiB이고 Transfer Engine batch T18이 remote replica memory ranges로 네 slices를 보낸다. Store metadata object O18은 key, length, slice layout, replica lease와 publish state를 소유한다.
+**STALE-63 도입 사건: 하위 전송 `4/4` 완료가 객체 18세대 공개로 잘못 승격된 사고**
 
-owner를 세 개로 나눈다. Transfer owner는 registered source/destination ranges와 batch/slice completion를 가진다. Store owner는 key/object generation, replicas/lease, put/get result를 가진다. serving owner는 decode request가 어느 complete object generation을 읽을 수 있는지 결정한다. 한 owner의 success bool을 다른 owner commit으로 복사하지 않는다.
+사건을 재현할 기준 객체 열쇠는 `kv/R63/layer0-3`이고 저장소 세대 번호는 `18`, 하위 조각(slice)은 네 개다. 호출자가 건넨 출발지 버퍼 `B18`의 크기는 `4 × 16 MiB = 64 MiB`이며, 전송 엔진 묶음 작업 `T18`이 원격 복제본 메모리 구간들로 네 조각을 실어 나른다. 저장소 메타데이터 객체 `O18`은 열쇠, 전체 길이, 조각 배치 구조, 복제본 대여권, 그리고 외부 공개 상태를 소유한다.
 
-`t0=0ms`에 caller가 Store batch put를 시작하고 RealClient가 keys/lengths/buffers cardinality를 검증한다. `t1=2ms`에 O18 metadata는 PREPARING이며 replica lease L18이 잡힌다. `t2=4ms`에 Transfer Engine T18 네 slice descriptors가 submit된다. submit는 completion가 아니다.
+먼저 책임 소유자(owner)를 세 칸으로 또렷이 나눈다. 전송 소유자(Transfer owner)는 장비에 등록된 출발지·목적지 메모리 구간과 묶음·조각 단위의 바이트 전송 완료 상태를 가진다. 저장소 소유자(Store owner)는 열쇠와 객체 세대 번호, 복제본 목록과 대여권, 저장·읽기 결과와 조회 공개 여부를 가진다. 서빙 소유자(Serving owner)는 디코드 요청이 어느 완성된 객체 세대를 실제로 읽어도 안전한지 최종 판정한다. 어느 한 소유자의 성공 스위치(`true`)를 다른 소유자의 최종 확정(`commit`)으로 곧장 베껴 쓰지 않는다.
 
-`t3=8ms` slice0/1, `t4=10ms` slice2, `t5=12ms` slice3가 terminal success다. 이때 physical transfer coverage 4/4는 닫혔다. 그러나 Store side validation/result/metadata publish가 끝났다는 뜻은 아니다. object O18은 여전히 PREPARING일 수 있다.
+`t0 = 0 ms`에 호출자가 저장소 일괄 저장(batch put)을 시작하고 내부 클라이언트(`RealClient`)가 열쇠 배열·길이 배열·버퍼 배열의 개수가 서로 딱 맞는지(기수 일치, cardinality) 검증한다. `t1 = 2 ms`에 객체 `O18`의 메타데이터가 준비 중(`PREPARING`) 상태로 열리고 복제본 대여권 `L18`이 잡힌다. `t2 = 4 ms`에 전송 엔진 묶음 `T18`로 네 개의 조각 출입증이 제출(`submit`)된다. 제출은 작업 접수일 뿐 전송 완료가 아니다.
 
-버그 난 adapter는 T18 completion callback에서 query-visible map에 key→generation18을 먼저 썼다. `t6=13ms` decode get이 query hit O18을 받고 destination buffer를 할당했다. `t7=14ms` Store put validation가 slice2 checksum/length metadata mismatch를 발견해 O18을 abort했다. 이미 decode가 stale/invalid O18을 읽기 시작했다.
+`t3 = 8 ms`에 조각 0과 1이, `t4 = 10 ms`에 조각 2가, `t5 = 12 ms`에 조각 3이 차례로 전송 성공 종결에 도달한다. 이 시점에 물리적 바이트 운송 범위 `4/4`는 모두 닫혔다. 그러나 저장소 쪽의 본문 검수·결과 집계·메타데이터 정식 공개까지 끝났다는 뜻은 아니다. 객체 `O18`은 여전히 `PREPARING` 상태에 머물러 있어야 한다.
 
-retry R19는 같은 key와 buffers를 다시 사용했지만 generation identity를 key string만으로 표현했다. late T18 notify가 `t8=16ms`에 도착해 R19 PREPARING entry를 complete로 바꿨다. transfer가 성공했다는 사실은 true였지만 wrong transaction generation의 Store publish를 발생시켰다.
+그런데 버그가 있던 통합 어댑터는 `T18` 전송 완료 콜백 함수 안에서 성급하게 외부 조회 지도(query-visible map)에 `key → 세대 18`을 먼저 써넣어 버렸다. `t6 = 13 ms`에 기다리던 디코드 읽기 요청이 조회 적중으로 `O18`을 받아 들고 목적지 버퍼를 할당했다. `t7 = 14 ms`에 뒤따라 돌던 저장소 저장 검수기가 세 번째 조각(조각 2)에서 체크섬·길이 메타데이터 불일치를 발견해 `O18`을 폐기(`abort`) 처분했다. 하지만 디코드는 이미 오염된 미완성 `O18`을 읽기 시작한 뒤였다.
 
-first divergence는 RDMA write나 registration가 아니다. Transfer callback consumer가 `(key,generation,put_tx)`를 확인하지 않고 Store visible map을 mutate한 순간이다. Transfer batch terminal과 Store object commit 사이 owner handoff predicate가 없었다.
+실패를 감지한 재시도 `R19`는 똑같은 열쇠와 버퍼를 다시 사용했지만 세대 신원을 열쇠 문자열 하나만으로 허술하게 표현했다. 바로 그때 아까 끝난 옛 전송 `T18`의 뒤늦은 알림이 `t8 = 16 ms`에 도착하더니 한창 준비 중이던 `R19`의 `PREPARING` 항목을 완료 상태로 둔갑시켜 버렸다. 바이트 전송이 끝났다는 사실 자체는 참이었지만, 엉뚱한 새 트랜잭션 세대의 저장소 공개 버튼을 대신 눌러 버린 것이다.
 
-Mooncake source walk는 public Store/C facade에서 RealClient batch put/get로 들어가는 cardinality validation, object/slice preparation, Transfer Engine submit/batch tracking, per-key result, metadata/replica publish, query/get consumer를 함수 순서로 잇는다. 일반 RDMA verbs 설명은 58장에 맡긴다.
+이 연쇄 사고의 최초 분기점(first divergence)은 밑바탕 RDMA 하드웨어 쓰기나 메모리 등록 고장이 아니다. 전송 완료 콜백 소비자가 `(열쇠, 객체 세대 번호, 저장 트랜잭션 ID)` 세 가지를 확인하지도 않은 채 저장소 공개 지도를 직접 고쳐 쓴 순간이다. 전송 묶음 종료와 저장소 객체 확정 사이에 소유권 인계 문지기(handoff predicate)가 없었던 탓이다.
 
-Transfer Engine source에서는 segment registration/metadata cache/backend selection와 batch/slice status를 본다. segment는 remote address capability이고 Store object key/generation이 아니다. descriptor freshness와 Store replica lease를 같은 cache로 보지 않는다.
+이 장의 Mooncake 소스 코드 산책은 공개 저장소 C/C++ 외관 함수(facade)에서 내부 `RealClient`의 일괄 저장·읽기로 들어가 배열 개수 검증, 객체·조각 사전 준비, 전송 엔진 제출 및 묶음 추적, 열쇠별 결과 집계, 메타데이터·복제본 공개, 조회·읽기 소비자를 실제 함수 호출 순서대로 잇는다. 일반적인 하위 RDMA 동작 설명은 58장에 맡긴다.
 
-Store source에서는 key query가 반환하는 replica/lease, batch put result cardinality, get destination path, notify/cleanup를 본다. query hit는 object location 후보이며 serving-ready completion와 별도일 수 있다. current code가 실제 제공하는 result/state만 claim한다.
+전송 엔진 소스 코드에서는 세그먼트 등록, 메타데이터 캐시, 백엔드 선택과 묶음·조각 상태를 본다. 세그먼트(segment)는 원격 메모리 주소에 접근할 수 있는 통로 권한일 뿐 저장소 객체의 열쇠나 세대 번호가 아니다. 따라서 전송 출입증의 신선도와 저장소 복제본 대여권을 똑같은 캐시 하나로 보지 않는다.
 
-fixed handoff는 T18 coverage success 뒤 Store validation가 O18 transaction identity를 확인하고 atomic publish한다. query-visible generation는 publish consumer만 바꾼다. T18 callback는 transfer evidence를 전달할 뿐 visible map를 직접 mutate하지 않는다.
+저장소 소스 코드에서는 열쇠 조회가 돌려주는 복제본과 대여 기한, 일괄 저장 결과의 열쇠별 대응, 읽기 목적지 경로, 알림과 뒷정리를 살핀다. 조회 적중은 객체가 놓여 있을 후보 위치를 알려 줄 뿐이며 서빙 준비 완료 확정과는 별개일 수 있다. 현재 코드가 실제로 제공하는 결과와 상태까지만 사실로 적는다.
 
-retry R19는 new put transaction/object generation를 가진다. late T18 callbacks는 O18 aborted/closed record만 terminalize하고 O19를 바꾸지 못한다. same key string과 reused pointer가 generation identity를 대신하지 않는다.
+올바르게 수리한 인계 절차에서는 `T18`의 덮임 성공 직후 저장소 검수기가 `O18` 트랜잭션 신원을 직접 확인하고 원자적으로 공개(`publish`)한다. 외부 조회 지도의 세대 번호는 오직 저장소 공개 소비자만 바꾼다. `T18` 콜백은 바이트 운송 완료 증거만 건넬 뿐 조회 지도를 직접 고쳐 쓰지 않는다.
 
-반증 A는 slice4/4 성공 뒤 Store validation를 gate로 막는다. query가 generation18 hit를 반환하면 실패다. gate를 열고 publish commit 뒤에만 hit가 보여야 한다. transfer bytes/completion metrics는 gate 전에도 true일 수 있다.
+재시도 `R19`는 완전히 새로운 저장 트랜잭션 ID와 새 객체 세대 번호(`O19`)를 가진다. 뒤늦게 도착한 옛 `T18` 콜백들은 이미 폐기·종료된 `O18` 기록만 마무리할 뿐 새 객체 `O19`를 바꾸지 못한다. 똑같은 열쇠 문자열이나 재사용된 메모리 포인터 주소가 세대 신원을 대신하지 못한다.
 
-반증 B는 O18 abort 뒤 R19를 시작하고 late T18 notify를 전달한다. O19 state/replica map는 변하지 않아야 한다. stale callback counter는 증가할 수 있다. T19 current completion+validation만 O19를 publish한다.
+반증 실험 A는 네 조각(`4/4`) 전송 성공 직후 저장소 검수 단계 앞을 잠금 문(gate)으로 막아 세운다. 이 상태에서 외부 조회가 18세대 적중을 돌려주면 실패다. 잠금 문을 열고 공개 확정이 끝난 뒤에만 적중이 보여야 한다. 물론 하위 전송 바이트와 전송 완료 지표는 잠금 문이 열리기 전에도 참일 수 있다.
 
-반증 C는 slices3/4 success, one timeout/unknown으로 둔다. partial coverage object를 visible로 만들지 않는다. retry가 missing slice만 전송할 수 있는지는 current Store contract에 따르되 final publish는 current generation complete coverage/validation를 요구한다.
+반증 실험 B는 `O18`을 강제 폐기한 직후 `R19`를 시작하고 뒤늦은 옛 `T18` 알림을 흘려 넣는다. 이때 새 `O19`의 상태와 복제본 지도는 미동도 하지 않아야 하며 '낡은 콜백 무시 계수기'만 1 증가할 수 있다. 오직 현행 `T19` 완료와 검수 통과만이 `O19`를 공개한다.
 
-rollback는 query-visible O18을 revoke하고 affected decode consumers를 fail/retry policy로 격리한다. physical remote bytes가 남아도 Store object로 광고하지 않는다. replica lease/transfer ranges는 in-flight/late completions를 drain한 뒤 current owner 규칙으로 cleanup한다.
+반증 실험 C는 네 조각 중 세 조각(`3/4`)만 성공하고 한 조각은 시간 초과·결과 미상으로 둔다. 반쪽짜리 덮임 객체를 조회 가능 상태로 만들지 않는다. 재시도가 빠진 조각 하나만 보낼 수 있는지는 현행 저장소 계약에 따르되 최종 공개는 반드시 현행 세대의 완전 덮임과 검수 통과를 요구한다.
 
-known-good fix 배포 전 stale visible objects를 generation/transaction ledger로 audit한다. key-only entries를 그대로 신뢰하지 않고 metadata/coverage/replica consistency를 재검증하거나 namespace epoch를 바꾼다. retry storm 중 old callbacks를 차단한다.
+사고 발생 시 긴급 되돌리기(rollback)는 외부 조회에 잘못 노출된 `O18`을 즉시 철회(revoke)하고, 이미 그 데이터를 읽어 간 디코드 소비자들을 실패·재시도 정책으로 격리한다. 원격 메모리에 물리 바이트가 남아 있더라도 저장소 객체로 광고하지 않는다. 복제본 대여권과 전송 메모리 구간은 진행 중이거나 뒤늦게 날아오는 완료 신호를 모두 비워 낸(drain) 뒤 현행 소유자 규칙에 따라 정리한다.
 
-90분 soak는 put/get, four-slice partials, validation delay/failure, timeout unknown, retry same key, late notify, restart를 섞는다. transfer success, Store publish, query hit, serving visibility timestamps를 모두 따로 본다. stale generation hit와 partial publish가0이어야 한다.
+검증된 수정판을 배포하기 전에는 의심스러운 공개 객체들을 세대·트랜잭션 원장과 대조해 전수 감사한다. 열쇠 이름으로만 등록된 항목을 그대로 믿지 않고 메타데이터·덮임·복제본 일관성을 재검수하거나 이름공간 세대(epoch)를 새로 올리며, 재시도 폭풍 도중 날아오는 옛 콜백들을 차단한다.
 
-terminal 문장은 “Mooncake transfer가 실패했다”가 아니다. “T18 four slices는 성공했지만 callback가 O18 Store validation 전 query map을 publish했고 late T18 notify가 retry O19를 commit했다. generation-bound Store publish owner와 stale callback isolation로 두 경계를 닫았다.” 이렇게 쓴다.
+90분 장기 부하 시험(soak test)에서는 저장과 읽기, 4조각 부분 실패, 검수 지연과 실패, 시간 초과 결과 미상, 동일 열쇠 재시도, 뒤늦은 알림, 프로세스 재시작을 한데 섞어 돌린다. 전송 성공, 저장소 공개, 조회 적중, 서빙 가시성 네 가지 타임스탬프를 모두 따로 찍어 대조하며, 낡은 세대 오적중과 미완성 부분 공개가 모두 정확히 `0건`이어야 합격이다.
 
-함수 원장 첫 행은 Store public put/batch-put facade다. caller가 keys, source buffers, lengths를 넘기고 API return/result를 받는다. 이 행은 request intent와 caller-buffer lease를 만든다. facade return가 object query-visible을 뜻하는지 current contract를 source로 확인하고 이름에서 추측하지 않는다.
+이 사고를 닫는 최종 선언문은 "Mooncake 전송이 실패했다"가 아니다. "`T18` 네 조각 바이트 전송은 성공했으나 콜백이 `O18` 저장소 검수 전에 조회 지도를 성급히 공개했고, 뒤늦은 `T18` 알림이 재시도 `O19`까지 잘못 확정시켰다. 세대 구속 저장소 공개 소유자 분리와 낡은 콜백 격리로 두 경계를 닫았다." 이렇게 적는다.
 
-둘째 행은 C/API binding에서 RealClient로 넘어가는 cardinality 검증이다. keys K개, buffers K개, lengths K개 또는 해당 API의 exact arrays가 일치하는지 본다. mismatch를 partial operation으로 진행하지 않는다. per-key result array length가 input key cardinality와 맞는지 확인한다.
+이제 함수 역할 원장을 첫째 줄부터 열째 줄까지 차례로 세워 보자. 첫째 줄은 저장소의 공개 저장·일괄 저장 외관 함수(public put/batch-put facade)다. 호출자가 열쇠 배열, 출발지 버퍼 배열, 길이 배열을 넘기고 API 반환값을 받는다. 이 줄에서 요청 의도와 호출자 버퍼 대여권이 열린다. 외관 함수의 반환이 곧 객체의 외부 조회 공개 완료를 뜻하는지는 함수 이름에서 추측하지 않고 현행 소스 코드 계약으로 직접 확인한다.
 
-fixture는 keys `[K0,K1]`, each64MiB, each four16MiB slices다. batch-level success bool 하나보다 K0/K1 per-key states를 본다. K0 complete/O18 publish, K1 slice timeout/O19 abort가 동시에 가능하다. batch aggregate가 두 keys를 모두 visible로 만들지 않는다.
+둘째 줄은 C/C++ API 바인딩에서 내부 `RealClient`로 넘어가는 배열 개수(기수, cardinality) 검증이다. 열쇠 `K`개, 버퍼 `K`개, 길이 `K`개 배열의 길이가 정확히 일치하는지 본다. 개수가 어긋난 입력을 어설픈 부분 실행으로 넘기지 않고 즉시 거절하며, 열쇠별 결과 배열의 길이 역시 입력 열쇠 개수 `K`와 맞는지 확인한다.
 
-셋째 행은 Store object preparation다. key, object/put transaction generation, total length, slice layout, replica candidates/lease, initial PREPARING state를 기록한다. source buffer pointer/segment descriptor와 key identity를 분리한다. same buffer range가 다른 key generation에 재사용될 수 있다.
+연습용 기준 모형으로 열쇠 두 개 `[K0, K1]`(각 `64 MiB`, 각 `16 MiB`짜리 네 조각)를 넣어 보자. 묶음 전체 성공 스위치 하나보다 `K0`과 `K1`의 열쇠별 개별 상태를 보아야 한다. `K0`은 전송 완료 후 `O18`로 정상 공개되고 `K1`은 조각 시간 초과로 `O19`가 폐기되는 일이 한 묶음 안에서 동시에 일어날 수 있다. 묶음 집계 결과가 두 열쇠를 싸잡아 모두 공개 상태로 만들어서는 절대 안 된다.
 
-넷째 행은 Transfer Engine segment/metadata resolution다. local registered segment generation와 remote segment descriptors/backend path를 얻는다. metadata cache hit가 Store object query hit가 아니다. descriptor freshness/revocation owner는 Transfer layer이고 object publish owner는 Store다.
+셋째 줄은 저장소 객체 사전 준비(Store object preparation)다. 열쇠, 객체·저장 트랜잭션 세대 번호, 전체 길이, 조각 배치 구조, 복제본 후보와 대여권, 초기 `PREPARING` 상태를 장부에 기록한다. 똑같은 버퍼 메모리 구간이 나중에 다른 열쇠 세대에 재사용될 수 있으므로 출발지 버퍼 포인터·세그먼트 출입증과 열쇠 신원을 분리해 적는다.
 
-다섯째 행은 slice descriptor 생성다. K0 total64MiB를 offsets `[0,16,32,48]MiB`, lengths16MiB로 만든다. coverage union가 `[0,64)`이고 overlap/gap가 없는지 본다. slice count/cardinality telemetry가 object metadata와 맞아야 한다.
+넷째 줄은 전송 엔진의 세그먼트·메타데이터 해석(resolution)이다. 로컬에 등록된 세그먼트 세대 번호와 원격 세그먼트 출입증 및 통신 백엔드 경로를 얻는다. 여기서 전송 메타데이터 캐시가 적중했다는 사실은 저장소 객체 조회가 적중했다는 뜻이 아니다. 출입증 신선도와 철회의 주인은 전송 계층이고 객체 공개의 주인은 저장소 계층이다.
 
-여섯째 행은 Transfer submit다. batch ID T18, backend path, source/destination addresses, operations를 queue한다. submit return/allocated task는 completion가 아니다. per-slice status와 batch terminal consumer를 찾는다. 일반 RDMA queue/key 설명은 58장으로 넘긴다.
+다섯째 줄은 조각 출입증 생성(slice descriptor creation)이다. `K0` 전체 크기 `64 MiB`를 시작 위치 `[0, 16, 32, 48] MiB`, 각 길이 `16 MiB` 네 조각으로 쪼갠다. 네 조각의 합집합이 빈 구멍이나 겹침 없이 정확히 `[0, 64) MiB`를 덮는지 확인하며, 조각 개수 지표가 객체 메타데이터와 일치해야 한다.
 
-일곱째 행은 Transfer completion aggregation다. four slice terminal results를 coverage와 generation tuple에 묶는다. success4/4라도 Store validation/publish input evidence일 뿐이다. unknown/timeout가 있으면 callback arrival later 가능성을 보존한다.
+여섯째 줄은 전송 제출(Transfer submit)이다. 묶음 ID `T18`, 통신 백엔드 경로, 출발·목적 메모리 주소와 연산 목록을 대기열에 올린다. 제출 함수가 반환됐거나 작업 그릇이 할당됐다는 사실은 전송 완료가 아니다. 조각별 진행 상태와 묶음 종결 소비자를 끝까지 찾아 읽으며, 일반적인 하위 RDMA 큐와 키 동작은 58장으로 넘긴다.
 
-여덟째 행은 Store validation/commit다. current put transaction가 still PREPARING인지, per-key coverage/results, replica lease/current metadata, optional integrity/length conditions를 확인하고 object state를 query-visible로 atomic transition한다. 실제 source가 제공하는 validations만 주장한다.
+일곱째 줄은 전송 완료 집계(Transfer completion aggregation)다. 네 조각의 종결 결과를 덮임 범위와 세대 번호 묶음으로 모은다. 네 조각(`4/4`) 모두 성공했더라도 그것은 저장소 검수와 공개 단계에 넘길 입력 증거일 뿐이며, 시간 초과나 결과 미상이 섞여 있다면 나중에 뒤늦은 콜백이 도착할 가능성을 그대로 열어 두고 추적한다.
 
-아홉째 행은 query/get consumer다. query result가 key와 replica candidates/lease를 반환하고 get이 destination buffer/path를 준비한다. query hit, transfer completion, destination write completion, serving visibility가 어디서 갈리는지 existing chapter ledger로 확인한다. 61장 protocol을 다시 정의하지 않는다.
+여덟째 줄은 저장소 검수 및 최종 확정(Store validation/commit)이다. 현행 저장 트랜잭션이 여전히 `PREPARING` 상태인지, 열쇠별 덮임 범위와 결과, 복제본 대여권과 현행 메타데이터, 선택적 길이·무결성 조건을 모두 확인한 뒤 객체 상태를 외부 조회 가능(`query-visible`)으로 원자적 전환한다. 단, 현재 소스 코드가 실제로 제공하는 검수 항목만 있는 그대로 주장한다.
 
-열째 행은 cleanup/revoke다. put abort, get timeout, object delete/lease expiry, segment unregister/restart에서 which owner가 metadata, replica bytes, registered ranges를 정리하는지 본다. Store cleanup가 Transfer in-flight descriptor를 즉시 무효화한다고 가정하지 않는다.
+아홉째 줄은 조회 및 읽기 소비자(query/get consumer)다. 조회 결과가 열쇠에 대한 복제본 후보 목록과 대여 기한을 돌려주고, 읽기가 목적지 버퍼와 전송 경로를 준비한다. 조회 적중, 바이트 전송 완료, 목적지 쓰기 완료, 서빙 가시성이 정확히 어느 지점에서 갈라지는지 장부로 대조하며 61장의 일반 프로토콜 정의를 다시 반복하지는 않는다.
 
-STALE-63 source drill은 commit hash에서 actual public/RealClient functions와 transfer calls, result handling, query/get functions를 pin한다. comments/example보다 executable branch를 우선한다. source에 없는 atomicity를 이상 설계로 써 넣지 않고 observed gap로 표시한다.
+열째 줄은 뒷정리 및 권한 철회(cleanup/revoke)다. 저장 폐기, 읽기 시간 초과, 객체 삭제와 대여 기한 만료, 세그먼트 등록 해제와 프로세스 재시작 상황에서 어느 소유자가 메타데이터, 복제본 바이트, 등록 메모리 구간을 각각 치우는지 본다. 저장소 쪽 뒷정리가 현재 선로를 날아가고 있는 전송 엔진 출입증을 공중에서 그 즉시 무효화해 준다고 가정하지 않는다.
 
-Transfer Engine와 Store가 separate repos/components/clients일 수 있으므로 source versions를 함께 pin한다. header/client ABI와 server/store behavior가 compatible한지 release manifest에 둔다. one component upgrade가 callback/result semantics를 바꾸면 integration fixture를 재실행한다.
+STALE-63 소스 코드 정밀 점검에서는 고정 커밋 해시 위에서 실제 공개 외관 함수·`RealClient` 내부 함수·전송 호출·결과 처리·조회/읽기 함수를 줄 번호로 못 박는다. 주석의 희망 사항이나 간단한 예제 파일보다 실제 실행되는 코드 분기문을 우선하며, 현재 소스에 구현되지 않은 원자성을 이상적인 설계인 양 꾸며 넣지 않고 관찰된 보장 공백(observed gap)으로 정직하게 표시한다.
 
-metadata owner도 둘로 나뉜다. Transfer metadata cache는 remote segment/address/transport capability freshness를 돕고 Store metadata는 object key/replica/lease/visibility를 표현한다. cache invalidate 하나가 다른 metadata를 자동 revoke한다고 쓰지 않는다.
+전송 엔진과 저장소가 별도의 저장소·구성 요소·클라이언트 패키지로 빌드될 수 있으므로 양쪽 소스 판본을 함께 고정한다. 헤더·클라이언트 바이너리 규격(ABI)과 서버·저장소 동작이 서로 호환되는지 배포 명세서에 적어 두며, 어느 한 구성 요소의 업그레이드가 콜백이나 결과 반환 의미를 바꾸면 통합 시험 모형을 처음부터 다시 돌려 확인한다.
 
-replica lease L18은 query와 transfer 사이 candidate freshness를 제한할 수 있지만 object validation/publish와 exact relation는 current code contract로 확인한다. lease가 valid해도 O18 PREPARING일 수 있고, object published 뒤 replica가 degraded될 수도 있다. one timestamp로 합치지 않는다.
+메타데이터 소유자가 둘이라는 점도 명확히 가른다. 전송 엔진의 메타데이터 캐시는 원격 세그먼트·주소·통신 능력의 신선도를 돕고, 저장소 메타데이터는 객체 열쇠·복제본·대여권·조회 가시성을 표현한다. 한쪽 캐시 무효화 명령 하나가 다른 쪽 메타데이터까지 자동으로 철회해 준다고 적지 않는다.
 
-retry consistency table은 original put P18, retry P19, key K0, source buffer generations B18/B19, Transfer batches T18/T19, Store objects O18/O19, leases L18/L19를 columns로 둔다. same key 이외 identities가 모두 independent다.
+복제본 대여권 `L18`은 조회와 전송 사이의 후보 신선도를 제한해 줄 수 있지만, 객체 검수·공개와의 정확한 맞물림은 현행 코드 계약으로 확인한다. 대여 기한이 유효하더라도 객체 `O18`은 아직 `PREPARING` 중일 수 있고, 반대로 객체가 정식 공개된 뒤에도 복제본 서버가 중간에 비정상 상태에 빠질 수 있으므로 하나의 타임스탬프로 합치지 않는다.
 
-P18 timeout outcome unknown이면 immediately same object generation를 overwrite하지 않는다. current API가 idempotency/generation token를 지원하는지 확인한다. 지원하지 않으면 namespace/versioned key 또는 higher-level epoch로 stale result를 격리한다. 이상적인 token을 project feature로 허위 주장하지 않는다.
+재시도 일관성 대조표는 원래 저장 시도 `P18`, 재시도 `P19`, 열쇠 `K0`, 출발지 버퍼 세대 `B18 / B19`, 전송 묶음 `T18 / T19`, 저장소 객체 `O18 / O19`, 대여권 `L18 / L19`를 열로 나란히 세운다. 열쇠 문자열 `K0` 하나만 빼면 나머지 모든 신원 번호가 서로 독립이다.
 
-late T18 slice/completion는 P18 ledger만 닫는다. callback consumer가 key lookup로 current O19을 찾지 않고 captured/current transaction identity를 비교해야 한다. key-only map API라면 adapter가 epoch namespace와 closed attempts를 관리한다.
+만약 `P18`이 시간 초과되어 결과가 미상(`unknown`)이라면 그 즉시 똑같은 객체 세대 위에 덮어쓰지 않는다. 현행 API가 멱등성·세대 토큰을 직접 지원하는지 먼저 확인하고, 지원하지 않는다면 이름공간·버전 접미사 열쇠나 상위 계층 세대(epoch)를 도입해 낡은 결과를 격리한다. 프로젝트에 없는 이상적인 토큰 기능을 있는 것처럼 허위로 주장하지 않는다.
 
-source buffer B18 lease도 timeout return와 동시에 풀리지 않을 수 있다. Transfer operation terminal/unknown resolution 뒤 reuse/unregister한다. store retry가 B19 same pointer를 할당해도 generation를 구분한다. 58장의 registration mechanics 대신 owner relation만 기록한다.
+뒤늦게 도착한 옛 `T18` 조각 완료 콜백은 오직 닫힌 `P18` 원장만 마무리한다. 콜백 소비자가 열쇠 문자열 조회로 현재 진행 중인 `O19`를 찾아가 건드리지 않고, 캡처해 둔 당시 트랜잭션 신원과 현행 트랜잭션 신원을 먼저 대조해야 한다. 하위 지도가 열쇠 문자열만 받는 API라면 상위 통합 어댑터가 세대 이름공간과 종료된 시도 목록을 직접 관리해 막아 준다.
 
-destination remote ranges도 stale T18 write가 T19 object bytes를 덮지 않도록 allocation/lease generation가 필요하다. Transfer descriptor currentness와 Store object identity가 맞물리는 integration boundary다. physical address equality를 object equality로 쓰지 않는다.
+출발지 버퍼 `B18`의 대여권 역시 호출자에게 시간 초과가 반환된 그 순간에 곧바로 풀리지 않을 수 있다. 하위 전송 작업의 완전 종결이나 미상 해소가 확인된 뒤에야 버퍼를 재사용하거나 등록 해제한다. 설령 저장 재시도가 우연히 똑같은 메모리 주소 포인터에 `B19`를 할당받았더라도 세대 번호는 엄격히 구분해 기록한다(하드웨어 등록 메커니즘 자체는 58장에 맡기고 여기서는 소유자 관계만 기록한다).
 
-partial object bytes가 remote replica에 남아도 query-visible metadata가 없으면 serving object가 아니다. cleanup/GC가 나중에 bytes를 회수할 수 있다. leaked capacity와 consistency를 분리해 관측한다. orphan bytes count는 performance/resource issue이고 stale publish는 correctness issue다.
+원격 목적지 메모리 구간 역시 뒤늦은 옛 `T18` 쓰기가 새 `T19` 객체 바이트를 덮어쓰지 못하도록 할당·대여 세대 번호로 분리해야 한다. 전송 출입증의 현행 유효성과 저장소 객체 신원이 맞물리는 핵심 통합 국경선이며, 물리 메모리 주소 숫자가 같다는 사실을 두 객체가 같다는 증거로 절대 쓰지 않는다.
 
-restart fixture는 Store metadata service/repository restart, client retry, Transfer engine still running/late callback를 교차한다. durable/ephemeral state의 actual source contract를 확인한다. client in-memory closed attempts가 restart로 사라지면 epoch namespace 또는 reconciliation가 필요할 수 있다.
+실패로 인해 덜 채워진 부분 객체 바이트가 원격 복제본 메모리에 잠시 남아 있더라도 외부 조회 메타데이터만 비공개로 잠겨 있다면 디코드가 읽을 수 있는 서빙 객체가 아니다. 남은 물리 바이트는 백그라운드 정리기(GC)가 나중에 회수할 수 있으므로 '미회수 용량 누수(성능·자원 문제)'와 '오염 데이터 조기 공개(정합성 문제)'를 분리해 관측한다.
 
-Transfer engine restart와 Store object PREPARING도 반대 경우다. in-flight batches outcome unknown, Store should not publish based solely on old submit. recovery가 query/reconcile/abort 중 어느 path인지 source와 deployment policy로 기록한다.
+재시작 시험 모형은 ① 저장소 메타데이터 서비스가 재시작되고 클라이언트가 재시도를 넣는 동안 살아 있던 전송 엔진에서 뒤늦은 옛 콜백이 날아오는 교차 상황을 연출한다. 영구 보존 상태와 휘발성 메모리 상태의 실제 소스 계약을 확인하며, 클라이언트 메모리 속의 종료 시도 장부가 재시작으로 날아간다면 세대 이름공간 분리나 재조정(reconciliation) 절차가 필요하다.
 
-per-key batch result fixture는 K0 success, K1 failure, K2 timeout를 만든다. caller가 result array를 key order와 correctly join하는지 본다. sorted/async completion order를 input order로 착각하지 않는다. result key identity가 있으면 그 contract를 사용한다.
+반대로 ② 전송 엔진만 재시작되고 저장소에는 `P18`이 `PREPARING` 상태로 남아 있는 경우도 시험한다. 진행 중이던 전송 묶음들의 결과는 미상이 되므로 저장소가 옛 제출 기록만 믿고 `PUBLISHED`로 넘어가서는 절대 안 된다. 목적지 본문에 대한 신뢰할 수 있는 검수와 완전한 명세서로 복구할지 깔끔히 폐기할지를 소스와 배포 정책으로 못 박는다.
 
-lengths/slices mismatch fixture는 K0 declared64MiB but coverage48MiB를 만든다. Transfer completed3 slices success라도 Store visible 금지다. fourth zero-length/missing slice handling를 current validation로 확인한다. bytes metric만 보고 complete라 하지 않는다.
+열쇠별 일괄 결과 시험 모형은 한 묶음 안에서 `K0` 성공, `K1` 실패, `K2` 시간 초과를 동시에 만든다. 호출자가 돌아온 결과 배열을 원래 입력 열쇠 순서와 정확히 짝지어 조인하는지 확인하며, 비동기 완료 도착 순서나 정렬된 순서를 입력 순서로 착각하지 않는다. 결과 구조체에 열쇠 신원이 함께 담겨 돌아온다면 그 계약을 직접 검증에 활용한다.
 
-overlap fixture는 slices `[0,32)`, `[16,48)`, `[48,64)`처럼 total transferred80MiB지만 union64MiB와 overlap16MiB다. bytes>=length 검사는 통과한다. interval coverage/expected slice map가 필요하다. current Store adapter가 무엇을 검증하는지 source로 pin한다.
+길이·조각 불일치 시험 모형은 `K0`의 선언 길이는 `64 MiB`인데 실제 조각 덮임은 `48 MiB`뿐인 상황을 만든다. 전송된 세 조각이 모두 `100%` 성공 종결됐더라도 저장소 조회 공개는 엄격히 금지되어야 하며, 네 번째 빈 조각(길이 0 또는 누락)을 현행 검수기가 어떻게 걸러 내는지 확인한다. 전송 바이트 지표만 보고 완료라 부르지 않는다.
 
-checksum/semantic integrity가 project contract에 없다면 length/coverage만으로 content correctness 전체를 보장한다고 쓰지 않는다. serving layer deterministic sentinel/reference를 추가할 수 있다. project Store guarantee와 application validation를 분리한다.
+조각 겹침(overlap) 시험 모형은 조각 구간을 `[0, 32) MiB`, `[16, 48) MiB`, `[48, 64) MiB`처럼 잡아 총 전송 바이트는 `80 MiB`지만 실제 합집합 덮임은 `64 MiB`이고 중간에 `16 MiB` 겹침이 있는 상황을 만든다. 허술한 `전송된 총 바이트 ≥ 선언 길이(80 >= 64)` 검사식은 이런 불량 배치를 그냥 통과시켜 버리므로 구간 덮임 지도 대조가 필수며, 현행 저장소 어댑터가 어디까지 검사하는지 소스로 고정한다.
 
-query cache가 있다면 stale O18 entry invalidation/update ordering를 본다. Store publish source와 client query cache generation가 일치해야 한다. invalidate message loss/유효시간 만료 동작이 있다면 retry stale exposure window를 measurement에 포함한다.
+만약 프로젝트의 기본 저장소 계약 안에 본문 체크섬이나 모델 의미 무결성 검사가 포함되어 있지 않다면, 길이와 구간 덮임 검사만으로 데이터 내용 정합성 전체가 보장된다고 과장해 적지 않는다. 필요한 경우 상위 서빙 계층에서 결정론적 표식이나 체크섬 검증을 덧붙이며 '저장소 자체 보장 범위'와 '상위 애플리케이션 추가 검수'를 명확히 가른다.
 
-get path는 selected replica가 current object generation를 제공하는지 destination/result metadata로 검증한다. query hit만 보고 old replica bytes를 serving-ready로 publish하지 않는다. actual Store API result fields로 가능한 checks를 사용한다.
+클라이언트 쪽 조회 캐시(query cache)가 켜져 있다면 철회된 옛 `O18` 항목이 언제 무효화·갱신되는지 순서를 본다. 저장소의 원본 공개 세대와 클라이언트 조회 캐시 세대가 일치해야 하며, 무효화 알림 유실이나 유효 시간(TTL) 만료 대기 동작이 있다면 재시도 도중 옛 세대가 노출될 수 있는 시간 창을 실측 범위에 포함한다.
 
-disk staging path와 direct memory path가 다른 completion semantics/latency를 가질 수 있다. 이 장의 owner table에 destination path를 넣되 storage internals는 반복하지 않는다. path-specific terminal을 serving visibility와 연결한다.
+읽기(`get`) 경로는 선택된 복제본이 현행 객체 세대를 제공하는지 목적지·결과 메타데이터로 확인한다. 조회 적중만 믿고 낡은 복제본 바이트를 서빙 준비 완료로 곧장 올리지 않으며 실제 저장소 API 결과 필드로 확인 가능한 검사를 빠짐없이 적용한다.
 
-notify callback는 application commit가 아닐 수 있다. which layer/event it represents를 source에서 확인한다. Transfer notify, Store put result, get completion, serving publish callbacks를 event name 하나로 합치지 않는다.
+디스크 임시 버퍼 경유 경로와 메모리 직접 경로는 완료 의미와 지연 시간이 다를 수 있으므로 이 장의 소유자 표에 목적지 경로 종류를 명시해 경로별 종결 시점을 서빙 가시성과 잇는다. 마찬가지로 하위 알림(`notify`) 콜백 역시 상위 애플리케이션 확정이 아닐 수 있으므로 전송 알림, 저장소 저장 결과, 읽기 완료, 서빙 공개 콜백을 하나의 이벤트 이름으로 합치지 않는다.
 
-observability에는 `transfer_submitted`, `slices_terminal`, `store_validation`, `object_published`, `query_hit`, `get_complete`, `serving_visible` timestamps를 둔다. key hash/object generation/put transaction로 join한다. key raw value cardinality/secrets를 bounded hash/trace로 관리한다.
+관측 추적 기록에는 `transfer_submitted`, `slices_terminal`, `store_validation`, `object_published`, `query_hit`, `get_complete`, `serving_visible` 일곱 개의 타임스탬프를 찍고 열쇠 해시·객체 세대·저장 트랜잭션 ID로 조인한다. 원시 열쇠 문자열의 고기수 폭발과 민감 정보 노출을 막기 위해 제한된 해시와 표본 추적으로 관리한다.
 
-metrics는 transfer bytes/success, Store per-key results, PREPARING age, aborted/orphan objects, stale callback, query generation mismatch, serving stale hit를 분리한다. transfer success율 상승이 Store consistency success를 대신하지 않는다.
+실시간 지표는 전송 바이트·성공률, 저장소 열쇠별 결과, `PREPARING` 체류 나이, 폐기·고아 객체 수, 낡은 콜백 도착 수, 조회 세대 불일치 수, 서빙 낡은 적중 차단 수를 각각 분리한다. 하위 전송 성공률이 99.99%로 치솟았다는 사실이 저장소 세대 일관성 성공을 결코 대신해 주지 못한다.
 
-TAIL age는 PREPARING objects와 unknown batches를 찾는다. 오래됐다고 blindly publish/delete하지 않고 owner outcome를 reconcile/abort한다. timeout threshold는 recovery trigger이지 truth 판정이 아니다.
+오래 머문 꼬리 경과 시간(`TAIL age`) 지표로 멈춰 있는 `PREPARING` 객체와 결과 미상 묶음을 색출한다. 오래됐다는 이유만으로 무작정 공개하거나 무작정 삭제하지 않고 각 소유자의 실제 결과를 대조해 재조정하거나 안전 폐기한다. 시간 초과 임계치는 복구 절차를 깨우는 방아쇠일 뿐 진실 판정기가 아니다.
 
-STALE-63 fault1은 validation delay, fault2 late completion, fault3 Store restart, fault4 query cache stale, fault5 batch mixed per-key, fault6 descriptor revoke를 한 축씩 주입한다. 각 owner expected state table를 비교한다.
+STALE-63 여섯 가지 단일 축 장애 주입은 ① 검수 지연, ② 뒤늦은 옛 완료 도착, ③ 저장소 재시작, ④ 조회 캐시 잔류, ⑤ 일괄 요청 내 성공·실패 혼재, ⑥ 출입증 철회 경합을 한 번에 한 축씩 차례로 주입해 각 소유자의 기대 상태표와 맞대어 본다.
 
-rollback ladder1은 affected key namespace의 new query visibility를 차단한다. ladder2 suspect generations/replicas를 revoke/quarantine한다. ladder3 in-flight Transfer batches와 callbacks를 drain/isolate한다. ladder4 new epoch clients/store namespace로 clean retry한다.
+사고 시 4단계 되돌리기 사다리(rollback ladder)는 ① 영향받은 열쇠 이름공간의 신규 조회 가시성 차단 → ② 의심 세대·복제본 철회 및 격리 → ③ 진행 중인 전송 묶음과 뒤늦은 콜백 비움·격리 → ④ 새 세대(epoch) 클라이언트·저장소 이름공간에서 깨끗한 재시도 순으로 밟아 올라간다. 되돌리기 도중 이미 전송된 원격 복제본 바이트를 재활용할지 여부는 무결성·재조정 계약이 100% 명확할 때만 허용하며 조금이라도 불확실하면 과감히 폐기하고 새로 쓴다.
 
-rollback 중 transfer bytes가 성공한 replicas를 reuse할지 current integrity/reconciliation contract가 명확할 때만 결정한다. 모르면 abort/rewrite한다. performance를 위해 unknown bytes를 committed object로 승격하지 않는다.
+90분 장기 부하 시험(soak test)은 동일 열쇠 초고속 연속 재시도, 혼합 열쇠, 4조각 및 다수 조각, 메모리·디스크 혼합 목적지, 클라이언트·저장소·전송 엔진 교차 재시작, 지연 콜백을 한데 섞어 돌리며 객체 세대 단조 증가, 공개 객체의 완전 덮임, 낡은 적중 `0건`, 모든 소유자 뒷정리 수렴을 확인한다. 최종 소스 대조표에는 외관 함수부터 뒷정리 함수까지 고정 줄 번호와 커밋 해시를 박제하고, 종결 의사결정 기록에는 `"재시도 성공"` 한 줄 대신 `P18/O18 폐기, 지연 T18 격리, P19/O19 현행 검수·공개, 영향 소비자 정리, 고아 자원 회수 완료`를 빠짐없이 적는다.
 
-90분 soak는 same-key rapid retries, mixed keys, four/many slices, memory/disk destination, client/store/engine restart, late callbacks를 섞는다. object generation monotonicity, visible complete coverage, stale hits0, owner cleanup convergence를 본다.
+이 소유자 분리 훈련이 몸에 배면 전송 엔진이 바이트를 잘 옮겼다는 사실과 저장소가 일관된 열쇠 객체를 제공한다는 사실을 한눈에 함께 보면서도 절대 둘을 혼동하지 않게 된다. 진정한 성공은 두 소유자의 인계와 서빙 소비자 가시성이 정확히 같은 세대 번호 위에서 닫힐 때만 성립한다.
 
-terminal source table은 facade, RealClient validation, object preparation, Transfer submit/status, Store result/publish, query/get, cleanup functions를 rows로 둔다. actual pinned lines와 fixture events를 join한다. component마다 source commit를 명시한다.
+여기서 실제 코드 디버깅을 위한 **여섯 개 중단점(breakpoint) 조사 순서**를 한 번 더 못 박아 두자.
+- 첫째 중단점은 외관 함수 반환 시점이 아니라 입력 배열 개수(기수) 검사를 막 통과한 직후다. 열쇠·버퍼·길이·결과 배열의 인덱스가 어느 함수에서 묶이는지 적는다.
+- 둘째 중단점은 객체 사전 준비가 `P18`과 `O18`을 빚어낸 지점이다.
+- 셋째 중단점은 전송 엔진 호출에 `T18`과 네 개의 하위 연산이 넘어간 지점이다.
+- 넷째 중단점은 각 하위 연산의 종결 신호를 모으는 지점이다.
+- 다섯째 중단점은 저장소가 열쇠별 결과와 조회 가시성을 최종 결정하는 지점이다.
+- 여섯째 중단점은 조회·읽기 결과가 최상위 서빙 목적지 버퍼와 연결되는 지점이다.
+이 여섯 지점을 단순한 공통 추적 ID 문자열 하나로만 느슨하게 잇지 말고 각자의 트랜잭션 ID와 세대 번호를 함께 찍어 연결한다.
 
-terminal decision record는 P18/O18 aborted, late T18 isolated, P19/O19 current validation/publish, affected consumers outcome, orphan cleanup를 적는다. “retry succeeded” 한 줄로 previous attempt ownership를 지우지 않는다.
+함수 추적표의 모든 가로줄에는 **`입력 소유자 / 입력 수명 / 반환값 의미 / 비동기 잔여 작업 / 다음 상태를 바꿀 권한 / 실패 뒤 정리 주체`** 여섯 열을 채운다. 예컨대 전송 제출 함수의 반환값이 '대기열 수락'이라면 비동기 잔여 작업은 아직 달리고 있는 네 조각이고, 저장소 가시성을 바꿀 권한은 '없음'이다. 반대로 저장소 확정 함수는 완전한 열쇠별 증거를 입력받아 외부 조회 세대를 바꿀 권한은 있지만 전송 엔진에 등록된 메모리 구간을 직접 해제할 권한은 없다. 이 여섯 열짜리 권한표 하나가 콜백 한 줄에 숨어 있던 월권 부작용을 대낮처럼 드러내 준다.
 
-이 owner drill이 있으면 Transfer Engine가 bytes를 잘 옮겼다는 사실과 Store가 일관된 key object를 제공한다는 사실을 함께 보되 혼동하지 않는다. success는 두 owner handoff와 serving consumer visibility가 같은 generation에서 닫힐 때만 성립한다.
+`K0, K1, K2` 세 열쇠가 섞인 혼합 일괄 요청을 숫자로 직접 검산해 보자. `K0`은 기대 구간 `[0, 64 MiB)` 네 조각이 모두 성공하고 검수도 통과했다. `K1`은 앞의 세 조각만 성공하고 마지막 조각은 시간 초과 뒤 결과 미상이다. `K2`는 네 조각 바이트 전송은 모두 성공했지만 선언된 길이가 실제 명세서와 어긋났다. 전체 조각 개수로만 뭉뚱그려 보면 12조각 가운데 11조각 성공(`91.7%`)과 1조각 미상처럼 보일 수 있다. 그러나 올바른 객체 판정은 **`K0`만 `PUBLISHED`(공개), `K1`은 `PREPARING` 유지 또는 폐기 판정 대기, `K2`는 `ABORTED`(폐기)**여야 한다. 하위 조각 성공 비율 91.7%를 상위 객체 성공률로 환산해서는 절대 안 된다.
 
-여기서 함수 추적을 실제 조사 순서로 한 번 더 고정한다. 첫 breakpoint는 facade return가 아니라 입력 cardinality를
-검사한 직후다. `keys`, `values` 또는 buffer vectors, lengths와 results의 index가 어느 함수에서 결합되는지 적는다.
-둘째 breakpoint는 object preparation이 P18과 O18을 만든 지점이다. 셋째는 Transfer Engine 호출에 T18과 네 operation이
-전달된 지점, 넷째는 각 operation terminal을 모으는 지점, 다섯째는 Store per-key result와 visibility를 결정하는
-지점이다. 마지막은 query/get 결과가 serving destination과 연결되는 지점이다. 이 여섯 지점을 같은 trace ID만으로
-잇지 말고 각자의 transaction과 generation을 함께 기록한다.
+이 혼합 묶음의 열쇠별 결과 배열 매핑도 별도로 검증한다. 입력 배열 순서가 `[K0, K1, K2]`였는데 비동기 완료 도착 순서는 `[K2, K0, K1]`일 수 있다. 만약 콜백이 도착하는 순서대로 결과 배열의 0번 칸부터 채워 넣으면 `K2`의 길이 불일치 실패가 `K0`에 뒤집어씌워지고 `K0`의 성공이 미완성 `K1`을 공개해 버리는 대형 참사가 난다. API가 배열 인덱스 기반이면 캡처해 둔 원래 입력 순번을 쓰고, 열쇠 기반이면 `(열쇠, 저장 트랜잭션 ID)` 묶음을 함께 써야 동일 열쇠 재시도 `P19`가 들어온 뒤 옛 `P18` 결과가 새 칸을 오염시키지 않는다.
 
-함수 추적표의 각 행에는 `입력 소유자`, `입력 수명`, `반환값 의미`, `비동기 잔여 작업`, `다음 상태를 바꿀 권한`,
-`실패 뒤 정리 주체` 여섯 열을 둔다. 예컨대 Transfer submit 함수의 반환값이 acceptance라면 비동기 잔여 작업은 네
-slice이고, 다음 Store visibility를 바꿀 권한은 없다. Store commit 함수는 complete per-key evidence를 입력받고
-query-visible generation을 바꿀 수 있지만 registered range를 해제할 권한은 없다. 이 권한표가 callback 한 줄의
-잘못된 side effect를 눈에 띄게 만든다.
+세 주체의 상태 기계 전이도 서로 다르다. 저장 시도 `P18`은 `NEW → PREPARING → TRANSFERRING → VALIDATING → PUBLISHED`로 가거나 중간 어느 단계에서든 `ABORTING → ABORTED`로 빠지며, 시간 초과는 곧바로 `ABORTED`가 아니라 관측자가 종결 여부를 모르는 `OUTCOME_UNKNOWN` 상태다. 이 미상 상태에서 재시도 `P19`를 허용하려면 `P18`의 뒤늦은 이벤트가 `P19`에 절대 영향을 주지 않는 격리 조건과 목적지 메모리 구간 분리가 먼저 선행되어야 하며, 그것이 불가능하면 재시도를 잠시 늦추고 `P18`부터 매듭지어야 한다.
 
-K0, K1, K2 mixed batch를 수치로 검산해 보자. K0는 예상 `[0,64MiB)` 네 구간이 모두 성공하고 validation도 통과한다.
-K1은 앞의 세 구간만 성공하고 마지막 구간은 timeout 뒤 unknown이다. K2는 네 구간이 성공했지만 declared length가
-실제 manifest와 다르다. aggregate에서는 열한 slice success와 한 slice unknown처럼 보일 수 있다. 그러나 결과는
-K0만 PUBLISHED, K1은 PREPARING 또는 ABORT 판정 대기, K2는 ABORTED여야 한다. 성공 slice 비율 91.7%를 object
-성공률로 변환해서는 안 된다.
+전송 묶음 `T18`은 저장소와 별개로 `ALLOCATED → SUBMITTED → PARTIAL → TERMINAL_SUCCESS / TERMINAL_FAILED`, 또는 호출자 마감 시한 뒤에도 계속 달리고 있는 `UNKNOWN_TO_CALLER` 상태를 가진다. 호출자가 시간 초과 예외를 받았다고 해서 전송 엔진 내부의 하드웨어 작업까지 취소됐다고 가정하지 않으며, 설령 취소 API가 있더라도 취소 요청 전달과 모든 원격 쓰기의 실제 정지를 동일시하지 않고 핸들 비움과 목적지 차단 울타리(fencing)로 재사용 조건을 닫는다.
 
-이 fixture의 per-key 결과 배열도 별도 검증한다. 입력 순서가 `[K0,K1,K2]`인데 completion 순서는 `[K2,K0,K1]`일
-수 있다. callback 순서로 result slot을 채우면 K2의 length failure가 K0에 붙고 K0 성공이 K1을 publish할 수 있다.
-API가 index 기반이면 captured input index를, key 기반이면 key와 put transaction을 함께 사용한다. key만 사용하면
-동일 key retry P19가 도착한 뒤 P18 result가 새 slot을 오염시킨다.
+저장소 객체 `O18`은 `ABSENT → PREPARING → VISIBLE` 또는 `PREPARING → REVOKED / ABORTED`로 움직인다(실제 코드의 열거형 이름이 조금 다르면 코드의 원래 이름을 그대로 적고 이 모형과 1대1로 대응시킨다). 핵심 불변 조건은 `VISIBLE` 상태의 `O18`을 탄생시킨 저장소 결정이 오직 `P18`과 `T18`의 현행 증거만을 소비했다는 점이며, 하위 `T18` 콜백이 직접 `O18`의 상태를 건드리면 권한 국경선이 무너진다.
 
-P18 상태 전이는 `NEW→PREPARING→TRANSFERRING→VALIDATING→PUBLISHED` 또는 어느 중간 단계에서
-`ABORTING→ABORTED`로 간다. Timeout은 곧 ABORTED가 아니라 관측자가 terminal을 모르는 `OUTCOME_UNKNOWN`일 수
-있다. 이 상태에서 P19를 허용한다면 P18의 late events가 P19에 영향을 주지 않는 isolation 조건과 destination
-range 분리가 먼저 필요하다. 그렇지 않으면 retry를 지연시키고 P18을 reconcile한다.
+재시도 표에서 `P19 / T19 / O19`는 모두 새 신원 번호를 받는다. `O18`이 이미 `ABORTED`된 뒤 `T18`의 뒤늦은 성공이 날아오면 `T18` 원장의 종료 증거만 기록해 남길 뿐 `O19` 상태 기계에는 절대 입력하지 않는다. `P19`가 똑같은 원본 바이트를 다시 보내더라도 `B19` 버퍼 대여권과 원격 목적지 세대는 새로 잡으며, 만약 중복 전송을 피하는 중복 제거(deduplication)를 넣고 싶다면 데이터 요약값과 검수된 구간을 명시적으로 검증해 잇는 전용 경로를 두어야지 단순 포인터 주소 일치나 열쇠 문자열 일치를 중복 제거 증거로 삼지 않는다.
 
-T18은 Store 상태와 다른 전이를 가진다. `ALLOCATED→SUBMITTED→PARTIAL→TERMINAL_SUCCESS`,
-`TERMINAL_FAILED`, 또는 caller deadline 뒤에도 진행 중인 `UNKNOWN_TO_CALLER`다. Caller가 timeout을 받았다고
-Transfer Engine 내부 operation이 취소됐다고 가정하지 않는다. 취소 API가 있더라도 cancellation request와 모든
-remote write의 정지를 동일시하지 않는다. Status/handle drain과 destination fencing이 reuse 조건을 닫아야 한다.
+그렇다고 뒤늦게 도착한 옛 콜백을 아무 기록도 없이 조용히 버리면 관측성에 구멍이 난다. `(구성 요소 실행 세대, 묶음 ID, 하위 연산, 저장 트랜잭션, 객체 세대)` 묶음으로 닫힌 시도 장부를 조회해 `유효한 옛 지연 도착(late_valid_old)`, `중복 종료(duplicate_terminal)`, `미확인 묶음(unknown_batch)`, `세대 불일치(generation_mismatch)` 네 가지로 깔끔히 분류해 둔다. 이미 닫힌 `O18`을 되살리지는 않지만 `T18`의 비움 완료와 고아 메모리 구간 회수 허가 판정에는 아주 요긴한 증거로 쓰인다.
 
-O18은 `ABSENT→PREPARING→VISIBLE` 또는 `PREPARING→REVOKED/ABORTED`로 본다. 실제 구현의 enum 이름이 다르면
-source 이름을 그대로 쓰고 이 모델과 대응시킨다. 중요한 불변식은 VISIBLE O18을 만든 Store decision이 P18과 T18의
-current evidence를 소비했다는 점이다. T18 terminal callback 자체가 O18 상태 전이를 수행하면 권한 경계가 무너진다.
+`t9` 시각에 저장소 프로세스가 재시작되는 교차 상황도 넣어 보자. 영구 저장소가 `O18 PREPARING` 기록을 살려 두는지 아니면 재시작과 함께 지워 버리는지는 배포 설정과 소스 경로로 확인한다. 어느 쪽이든 살아남은 전송 클라이언트의 `T18` 콜백이 새로 켜진 저장소 실행 세대에 열쇠 문자열 하나만 들고 찾아가 공개 버튼을 눌러서는 안 되며, 영구 보존된 트랜잭션 토큰을 대조하거나 이름공간 세대(epoch) 불일치로 옛 콜백을 거절해야 한다.
 
-재시도 표에서 P19/T19/O19는 모두 새 identity다. O18이 ABORTED인데 T18의 늦은 success가 오면 T18 ledger의
-terminal evidence는 보존하되 O19 state machine에는 입력하지 않는다. P19가 같은 bytes를 재사용해도 B19 lease와
-destination generation을 새로 잡는다. Deduplication을 하고 싶다면 payload digest와 검증된 interval을 명시적으로
-재사용하는 별도 경로가 필요하다. Pointer equality나 key equality는 deduplication proof가 아니다.
+거꾸로 전송 엔진만 재시작되면 저장소에는 `P18 PREPARING`이 덩그러니 남을 수 있다. 새로 켜진 전송 엔진은 옛 묶음 핸들을 알지 못하므로 옛 제출 성공 로그만 보고 `PUBLISHED`로 넘어가서는 안 되며, 목적지 본문에 대한 완전한 검수 명세서로 재조정(reconcile)하거나 `P18`을 깔끔히 폐기한 뒤 새 목적지 세대에 `P19`를 새로 쓴다. 재시작은 성공도 실패도 아닌 '이전 증거로의 접근 가능성을 바꾸는 사건'이다.
 
-늦은 callback을 무조건 버리는 것도 관측성을 해친다. `(component incarnation, batch, operation, put transaction,
-object generation)`으로 closed-attempt table을 조회하고 `late_valid_old`, `duplicate_terminal`, `unknown_batch`,
-`generation_mismatch`로 분류한다. O18을 바꾸지는 않지만 T18 drain 완료와 orphan range 회수 판단에는 사용한다.
-따라서 isolation은 event 손실이 아니라 side effect 권한 제한이다.
+조회 캐시 장애에서는 `t6`의 `O18` 적중이 정확히 어디서 만들어졌는지 세 갈래로 분리한다. ① 저장소 원본 지도가 너무 일찍 공개됐는지, ② 원본은 제때 철회됐는데 클라이언트 로컬 캐시가 남은 옛 대여 시간 동안 낡은 값을 돌려주었는지, ③ 읽기 소비자가 세대 번호 대조를 빼먹었는지에 따라 고쳐야 할 코드가 전혀 다르므로 추적 기록에 `query_source=remote|cache`, 관측 세대, 잔여 대여 시간, 원본 강제 갱신 결과를 함께 남긴다.
 
-Store process가 t9에 재시작되는 경우를 넣자. Durable metadata가 O18 PREPARING을 보존하는지, 아니면 재시작 뒤
-사라지는지는 실제 배포 설정과 source path로 확인한다. 어느 경우든 Transfer client의 T18 callback은 새 Store
-incarnation의 same key lookup만으로 publish해서는 안 된다. Persisted transaction token을 대조하거나 namespace
-epoch가 달라 old callback을 거절해야 한다. 둘 다 없다면 integration adapter가 안전한 재조정 계층을 제공해야 한다.
-
-반대로 Transfer Engine만 재시작되면 Store에 P18 PREPARING이 남을 수 있다. 새 engine은 old batch handle을 모를
-수 있으므로 submit 성공 log만으로 PUBLISHED로 진행하지 않는다. Destination content를 신뢰할 수 있는 검증과
-complete manifest가 있으면 reconcile하고, 없으면 P18을 abort한 뒤 새 destination generation에 P19를 쓴다.
-재시작은 성공이나 실패가 아니라 이전 evidence의 접근 가능성을 바꾸는 사건이다.
-
-Query cache 장애에서는 t6의 O18 hit가 어디에서 만들어졌는지 분리한다. Store authoritative map이 너무 일찍
-VISIBLE이 됐는지, 올바르게 revoke했지만 client cache가 old lease 동안 반환했는지, get consumer가 generation을
-검사하지 않았는지 세 원인은 조치가 다르다. Trace에는 `query_source=remote|cache`, observed generation, lease
-remaining, authoritative refresh result를 넣는다. Cache hit만 기록하면 최초 divergence가 가려진다.
-
-Lease가 40ms 남았고 transfer 예상 p99가 60ms라면 replica 후보가 지금 보인다는 이유만으로 시작하지 않는다.
-갱신하거나 더 긴 후보를 선택하거나 deadline을 줄이는 정책이 필요하다. 다만 lease가 transfer의 물리 write를
-자동 취소한다고 주장하지 않는다. Lease는 metadata freshness 계약이고 registered range와 in-flight operation의
-수명은 Transfer owner가 닫는다. 두 수명 중 짧은 쪽을 operation safety budget에 반영한다.
-
-Memory destination과 disk staging destination도 동일한 `get complete`로 뭉개지 않는다. Memory direct path에서는
-remote write terminal과 destination visibility ordering을 확인한다. Disk path에서는 read/staging copy와 최종
-destination copy가 추가될 수 있다. Query replica type, selected path, path-specific terminal, bytes returned와
-serving validation을 함께 기록해야 같은 이름의 get latency를 비교할 수 있다.
-
-부분 전송 회수 정책에는 안전성과 용량을 따로 둔다. K1의 48MiB가 remote replica에 남아도 metadata가 invisible이면
-decode correctness는 지킬 수 있다. 그러나 반복되면 orphan capacity가 차서 정상 put를 밀어낸다. `orphan_bytes`,
-`oldest_orphan_age`, `reclaim_blocked_by_batches`, `reclaim_success`를 본다. Correctness gate를 낮추지 않고 cleanup
-backlog를 별도 SLO로 운영한다.
-
-부하가 높을 때 PREPARING age p99만 보면 큰 object와 작은 object가 섞인다. Age를 object bytes, slice count,
-destination type과 stage별로 나눈다. `time_to_first_slice`, `last_minus_first_terminal`, `validation_delay`,
-`publish_delay`를 분리하면 network straggler인지 Store commit queue인지 보인다. 전체 put latency 하나로는 어느
-owner를 확장해야 하는지 결정할 수 없다.
-
-오류 예산도 owner별이다. Transfer는 operation failure와 retried physical bytes, Store는 per-key abort와 stale
-query result, serving은 validation rejection과 unsafe visibility 차단을 가진다. Serving rejection 증가가 Store
-오류처럼 보일 수 있지만 실제로는 이전에 숨었던 corrupt/incomplete candidate를 안전하게 발견한 것일 수 있다.
-분모와 탐지 지점을 적어 지표 개선이 검증 생략에서 오지 않았는지 확인한다.
-
-배포 전 반증 실험은 여섯 단계로 실행한다. 첫째 validation을 200ms 지연하고 그 사이 query가 miss인지 확인한다.
-둘째 마지막 slice를 unknown으로 두어 visibility를 막는다. 셋째 P18 abort 직후 같은 key P19를 시작하고 T18 late
-callback을 주입한다. 넷째 Store를 재시작하고 old callback을 보낸다. 다섯째 query cache에 O18을 남기고 authoritative
-revoke를 수행한다. 여섯째 각 단계 뒤 ranges와 objects가 bounded time 안에 회수되는지 본다.
-
-각 실험의 판정은 모호한 `PASS` 대신 상태 tuple로 남긴다. 예를 들어 세 번째 실험의 기대값은
-`T18=TERMINAL_SUCCESS, P18=ABORTED, O18=INVISIBLE, T19=TERMINAL_SUCCESS, P19=PUBLISHED,
-O19=VISIBLE, stale_callback_effect=0`이다. Query는 O19만 반환하고 affected O18 consumer는 fail 또는 정책에 따른
-clean retry로 끝나야 한다. Cleanup 후 O18 ranges가 free이고 T18 handle이 terminal인지도 포함한다.
-
-네 번째 재시작 실험의 기대값은 새 incarnation이 old P18을 current로 오인하지 않는 것이다. Durable record를
-복구했다면 명시적으로 reconcile/abort하고, 복구하지 않았다면 old epoch callback을 reject한다. `process alive`,
-`health endpoint OK`는 이 조건을 증명하지 않는다. Restart 직후 same-key traffic을 넣어 namespace collision도
-확인한다.
-
-여섯 번째 cleanup 실험은 순서를 검사한다. 새 reader 차단 또는 object revoke가 먼저이고, in-flight/unknown
-operations drain이나 quarantine가 그다음이며, segment unregister와 allocator reuse가 마지막이다. Reclaim 속도를
-높이려고 range를 먼저 재사용하면 late T18 write가 O19 payload를 손상시킬 수 있다. Cleanup latency는 이 순서를
-지킨 상태에서 최적화한다.
-
-운영 중 STALE-63 경보가 울리면 첫 5분에는 새 publish를 제한하고 trace tuple을 보존한다. 다음 10분에는 query
-source, visible generation, P/T/O states와 destination generation을 모은다. 그 뒤 affected namespace 범위를
-계산해 revoke/quarantine한다. 원인을 찾기 전에 daemon을 반복 재시작하면 in-memory attempt ledger가 사라지고
-late callback 재현이 어려워진다.
-
-복구 후에는 false recovery를 막는다. Error rate가 내려갔다는 이유로 종료하지 않고 old generation query hit 0,
-partial visible 0, closed-attempt side effect 0, orphan age convergence, current retry success를 함께 본다. 적어도
-lease 최대치와 late callback 상한을 덮는 관측 창을 둔다. 상한을 모르면 90분 soak 결과와 실제 tail을 근거로
-보수적인 창을 정한다.
-
-소스 검토 결과는 세 등급으로 기록한다. 함수와 branch에서 직접 확인한 것은 source-confirmed, header/comment만
-보인 것은 interface-indicated, fault injection으로 확인한 것은 runtime-observed다. 이상적인 generation-bound
-commit이 현재 source에 없으면 required invariant 또는 gap으로 쓴다. 책의 설명을 깔끔하게 만들려고 구현하지
-않은 보장을 제품 기능으로 승격하지 않는다.
-
-라인 번호는 revision과 함께 남긴다. Upstream 변경으로 줄이 이동해도 function symbol, file path, commit hash와
-짧은 semantic note가 있으면 다시 찾을 수 있다. Public facade, RealClient internal, Transfer submit/status,
-query/get, cleanup의 각 anchor는 실제 실행 branch를 가리킨다. Example은 call shape를 설명하는 보조 자료이고
-failure/atomicity 보장의 최종 근거로 쓰지 않는다.
-
-버전 호환성 표에는 Store client, Store service, Transfer Engine, CUDA/runtime와 connector adapter revision을 각각
-쓴다. Protocol/ABI가 맞아 process가 시작됐다는 사실과 callback/result semantic이 통합 설계와 맞는지는 별도다.
-Canary는 mixed-result와 late-callback fixture를 포함한다. 단순 put/get happy path만 통과한 조합을 production-safe로
-표시하지 않는다.
-
-최종 retry 일관성 불변식은 다음처럼 읽는다. 어떤 event E가 Store object O를 바꾸려면 E가 참조하는 put
-transaction, object generation, component incarnation과 key가 O의 current tuple과 모두 같아야 한다. Transfer
-coverage가 complete하고 Store validation가 통과해야 하며 O가 PREPARING이어야 한다. 하나라도 다르면 E는 audit와
-cleanup evidence가 될 수 있지만 publish 권한은 없다.
-
-이 불변식을 P18에 대입하면 T18 late success는 P18/O18 기록을 닫을 뿐이다. 이미 O18이 ABORTED라 publish predicate가
-거짓이다. P19/O19에는 transaction과 generation이 다르므로 더 명백히 거짓이다. T19의 complete coverage와 P19
-validation만 O19를 VISIBLE로 바꾼다. 이 판정은 callback 도착 순서, 동일 key, 동일 pointer와 무관하다.
-
-독자는 이 장을 덮기 전에 한 장짜리 증거 묶음을 만들 수 있어야 한다. 위쪽에는 세 owner와 P/T/O 상태 전이,
-가운데에는 함수 여섯 지점과 source anchors, 아래에는 mixed batch 결과와 fault injection tuple을 둔다. 옆에는
-query lease, registered range와 cleanup 순서를 적는다. 이 묶음만으로 “네 조각이 다 갔으니 object도 준비됐다”는
-추론이 어느 경계에서 틀렸는지 제3자가 재검산할 수 있어야 한다.
-
-STALE-63의 최종 terminal은 구체적이다. T18의 네 slice는 실제로 terminal success였고 그 evidence는 폐기하지
-않는다. 그러나 P18 validation 실패로 O18은 ABORTED이며 query-visible이 아니다. 늦은 T18 event는 closed P18의
-drain과 회수만 돕고 P19/O19를 변경하지 않는다. T19 complete, P19 validation와 current Store commit 뒤 O19만
-VISIBLE이 된다. Query/get과 serving validation가 O19 generation을 확인하고 affected O18 consumers가 정리되며,
-old ranges가 drain 뒤 회수됐을 때 이 incident가 끝난다.
-
-마지막으로 이 판정을 실제 당직 인계 형식으로 압축해 본다. 사건 식별자는 STALE-63이고 영향 key namespace,
-최초 노출 시각, 마지막 의심 query 시각, Store와 Transfer incarnation을 첫 줄에 쓴다. 둘째 줄에는 P18/O18의
-abort 근거와 T18의 terminal 근거를 나란히 둔다. 셋째 줄에는 P19/T19/O19가 새 identity였다는 증거와 O19 publish
-시각을 둔다. 넷째 줄에는 affected consumers 수, 재시도 결과, old replica/range 회수 상태를 둔다. 이 네 줄이
-없으면 서비스가 다시 정상처럼 보여도 incident를 닫지 않는다.
-
-당직자는 우선 `query hit` 시각과 `object published` 시각을 비교한다. Hit가 publish보다 빠르면 clock alignment
-오류인지 cache/visibility 오류인지 나눈다. 각 process clock offset을 trace collector 기준으로 보정하고도 순서가
-뒤집히면 authoritative map mutation과 cache insertion branch를 찾는다. Timestamp 정밀도가 낮으면 동일 bucket을
-순서 증거로 쓰지 않고 sequence number 또는 transaction log position을 추가한다.
-
-그다음 네 slice의 terminal도 단일 timestamp로 합치지 않는다. Operation별 submit, first progress, terminal status,
-callback dispatch와 callback consume 시각을 둔다. 마지막 operation terminal은 12ms였지만 callback consume가
-16ms일 수 있다. Store validation가 14ms에 abort했다면 16ms callback은 늦었다는 사실이 명확하다. 단순히 log
-출력 순서만 보면 thread buffering 때문에 반대로 보일 수 있으므로 batch/operation sequence를 함께 사용한다.
-
-소스 buffer lease의 증거는 allocator allocation ID, address range, registration generation, last referencing batch를
-묶는다. `0x...` 주소 하나로는 B18과 B19를 구분할 수 없다. Destination도 replica allocation ID와 generation을
-붙인다. 동일 주소 재사용이 정상인 allocator에서도 old T18이 last reference라면 그 terminal/drain보다 앞선
-reuse는 불변식 위반이다. 이 표가 network corruption처럼 보이는 allocator lifetime 오류를 분리한다.
-
-Store 결과에는 batch aggregate와 per-key를 모두 보존한다. Aggregate failure여도 K0가 이미 올바르게 published됐을
-수 있고, aggregate success처럼 보이는 wrapper가 K1의 개별 failure를 숨길 수도 있다. Caller가 어느 결과를 소비해
-retry set을 구성했는지 trace한다. 실패한 K1만 재시도해야 하는데 전체 batch를 같은 key로 다시 넣었다면 duplicate
-traffic과 old callback surface가 커진다. Correctness를 닫은 뒤 retry granularity를 최적화한다.
-
-성능 실험에서는 generation guard 비용도 측정한다. Callback마다 tuple lookup과 closed-attempt 검사가 추가되면
-CPU cost와 contention이 생길 수 있다. 그러나 guard를 생략한 baseline은 비교 가능한 correct implementation이
-아니다. 안전한 두 설계 사이에서 sharded ledger, immutable captured token, batched completion validation을 비교한다.
-Throughput만 아니라 publish latency, stale rejection cost와 cleanup convergence를 함께 측정한다.
-
-Cardinality가 커질수록 모든 slice event를 장기 보존하기 어렵다. Hot window에는 operation-level record를 두고,
-terminal 뒤에는 expected/actual interval digest, failure set과 timing summary로 압축한다. Incident가 열린 attempt와
-outcome unknown batch는 압축하거나 삭제하지 않는다. Sampling도 success path에만 적용하고 stale mismatch,
-partial coverage, restart crossing은 항상 남긴다. 관측 비용 절감이 최초 divergence를 지우지 않게 한다.
-
-보안과 개인정보 경계도 있다. Raw key가 tenant나 prompt identity를 포함하면 log에 그대로 남기지 않는다. Stable
-bounded hash와 별도 접근 통제된 lookup을 쓰고, buffer content는 기본 수집하지 않는다. Integrity 검증은 digest와
-length/layout evidence로 수행한다. Payload dump가 꼭 필요하면 최소 재현 fixture로 제한한다. 디버깅 가능성과
-민감 데이터 노출을 같은 선택지로 만들 필요는 없다.
-
-멀티테넌트 환경에서는 key hash뿐 아니라 tenant namespace가 authorization과 cache isolation에 참여한다. P18의
-late callback가 같은 textual key를 쓰는 다른 tenant O19에 닿아서는 안 된다. Tuple predicate에 namespace/tenant와
-deployment epoch를 포함하고, metrics label에는 raw tenant를 무제한 넣지 않는다. Tenant별 상세 조사는 trace나
-bounded top-k view로 이동한다.
-
-최종 승인 회의에서는 세 질문만 통과시키면 된다. 첫째 어떤 정확한 function branch가 T18 evidence를 만들고 어느
-branch가 O18 visibility를 바꿨는가. 둘째 late T18이 P19/O19를 변경할 수 없다는 반증 실험이 restart와 cache까지
-포함해 통과했는가. 셋째 rollback 뒤 affected consumers와 orphan resources가 bounded time 안에 terminal이 됐는가.
-한 질문이라도 source anchor나 runtime artifact가 없으면 수정은 완료가 아니라 유력한 가설이다.
-
-이렇게 닫으면 STALE-63은 특정 제품을 비난하는 일화가 아니라 재사용 가능한 조사법이 된다. Byte transport,
-object visibility와 serving consumption은 서로 필요한 이웃이지만 동일한 commit이 아니다. 각 함수의 반환값과
-side effect 권한, 각 identity의 수명, 재시도와 재시작을 가로지르는 stale event를 차례로 검산하면 “전송 4/4”와
-“읽어도 되는 generation” 사이의 숨은 경계가 드러난다.
-
-따라서 정상 경로의 마지막 assertion도 세 개다. Current T19가 요구 구간을 모두 끝냈는가, current P19가 Store
-검증을 통과해 O19만 publish했는가, serving consumer가 O19 generation과 destination layout을 확인했는가. 세
-assertion은 같은 trace에서 인접하지만 각각 독립적으로 실패할 수 있다. 성공 log는 어느 assertion을 통과했는지
-이름으로 드러내고, 아직 통과하지 않은 다음 단계를 대신 약속하지 않는다.
-
-Cleanup assertion도 대칭이다. O18이 더 이상 query되지 않고, T18의 늦은 작업이 격리 또는 terminal이며, B18과
-remote allocation이 last reference 이후에만 회수됐는지 확인한다. 이 종결 조건이 충족되면 stale correctness와
-resource leak을 함께 닫되 두 현상의 지표와 owner는 끝까지 분리한다. 그때 비로소 P19 성공이 P18의 흔적을 가린
-것이 아니라, 두 attempt가 각자의 정확한 결말에 도달했다고 말할 수 있다.
+남은 대여 기한이 `40 ms`뿐인데 예상 전송 상위 99% 소요 시간이 `60 ms`라면 지금 당장 복제본 후보가 보인다는 이유만으로 전송을 출발시키지 않고 대여권을 먼저 갱신하거나 더 넉넉한 후보를 고른다. 다만 대여 기한 만료가 이미 출발한 하드웨어의 물리적 메모리 쓰기를 공중에서 자동 취소해 주지는 않음을 명심하고, 메타데이터 신선도 기한과 전송 핸들 수명 중 더 짧은 쪽을 안전 예산의 기준으로 삼는다.
+
+메모리 직접 목적지와 디스크 임시 버퍼 경유 목적지도 똑같은 `get complete` 하나로 뭉개지 않고 복제본 종류·선택 경로·경로별 종결 시각·반환 바이트·서빙 검수 결과를 한 줄로 남긴다. 부분 전송 실패로 원격 복제본에 남은 `K1`의 `48 MiB` 고아 바이트 역시 메타데이터 비공개로 디코드 정합성부터 지킨 뒤 `orphan_bytes`, `oldest_orphan_age`, `reclaim_blocked_by_batches`, `reclaim_success` 지표로 용량 회수 목표(SLO)를 별도 운영한다.
+
+높은 부하에서는 `PREPARING` 체류 시간 p99를 전체 평균 하나로만 보지 않고 객체 바이트 크기·조각 수·목적지 종류·단계별(`첫 조각 완료까지`, `마지막 조각 - 첫 조각 편차`, `검수 대기`, `공개 대기`)로 쪼개어 네트워크 낙오자 조각 문제인지 저장소 확정 대기열 병목인지 가려낸다. 오류 예산 역시 전송 소유자(작업 실패·재시도 물리 바이트), 저장소 소유자(열쇠별 폐기·낡은 조회 응답), 서빙 소유자(검수 거절·위험 가시성 차단)로 나누며, 서빙 검수 거절 건수가 늘어난 것이 오히려 이전에 놓치던 불완전 후보를 안전하게 잡아낸 긍정적 방어 효과일 수 있으므로 분모와 탐지 지점을 함께 적는다.
+
+배포 전 반증 실험은 여섯 단계로 차례차례 실행한다. 첫째, 저장소 검수를 일부러 `200 ms` 지연시키고 그 기다리는 사이에 외부 조회를 날려 미적중(`miss`)이 나오는지 확인한다. 둘째, 네 조각 가운데 마지막 조각 하나를 결과 미상 상태로 남겨 두어 조회 가시성이 단단히 막히는지 본다. 셋째, `P18`을 강제 폐기한 직후 똑같은 열쇠로 재시도 `P19`를 출발시키고 옛 `T18`의 뒤늦은 콜백을 밀어 넣는다. 넷째, 저장소 프로세스를 재시작한 뒤 옛 콜백을 보내 거절되는지 본다. 다섯째, 클라이언트 조회 캐시에 `O18`을 남겨 둔 채 저장소 원본에서 철회를 실행한다. 여섯째, 각 단계가 끝난 뒤 메모리 구간과 객체들이 정해진 유한 시간 안에 남김없이 회수되는지 확인한다.
+
+각 실험의 채점표에는 두루뭉술한 합격(`PASS`) 한 단어 대신 구체적인 상태 묶음을 적는다. 예를 들어 세 번째 지연 콜백 실험의 기대 결과는 `T18=TERMINAL_SUCCESS, P18=ABORTED, O18=INVISIBLE, T19=TERMINAL_SUCCESS, P19=PUBLISHED, O19=VISIBLE, stale_callback_effect=0`이다. 외부 조회는 오직 `O19`만 돌려주어야 하고, 이미 `O18`에 영향을 받은 소비자가 있었다면 명시적 실패 또는 정책에 따른 깨끗한 재시도로 끝나야 한다. 뒷정리가 끝난 뒤 옛 `O18`의 메모리 구간이 빈 공간으로 돌아왔는지와 `T18` 핸들이 완전히 종결됐는지까지 채점 항목에 넣는다.
+
+네 번째 재시작 실험의 합격 기준은 새로 켜진 실행 세대가 옛 `P18`을 현재 진행 중인 작업으로 착각하지 않는 것이다. 만약 비휘발성 영구 기록에서 `P18`을 복구해 올렸다면 명시적으로 재조정(reconcile)하거나 폐기해야 하고, 영구 복구를 쓰지 않는 설정이라면 이전 세대(epoch)에서 날아온 옛 콜백을 즉시 거절해야 한다. 단순히 `프로세스 생존 중(process alive)`이라거나 `상태 확인 엔드포인트 정상(health endpoint OK)`이라는 표시만으로는 이 조건이 절대 증명되지 않는다. 재시작 직후 똑같은 열쇠로 실제 트래픽을 밀어 넣어 이름공간 충돌이 없는지까지 확인한다.
+
+여섯 번째 뒷정리 실험은 반드시 **정리 순서**를 검사한다. 가장 먼저 새로운 독자의 진입을 막거나 객체를 철회하고, 그다음에 진행 중이거나 결과 미상인 하위 작업들을 비워 내거나(drain) 격리하며, 세그먼트 등록 해제와 메모리 할당기 재사용은 맨 마지막에 온다. 회수 속도를 조금 앞당겨 보겠다고 메모리 구간부터 먼저 할당기에 돌려주면 뒤늦게 날아온 옛 `T18` 하드웨어 쓰기가 새 `O19`의 본문을 조용히 망가뜨릴 수 있다. 뒷정리 지연 시간 단축은 반드시 이 안전 순서를 지킨 위에서만 튜닝한다.
+
+실제 운영 중에 STALE-63 경보가 울리면 **처음 5분** 동안은 신규 객체 공개를 제한하고 현장 추적 기록 묶음을 고스란히 보존한다. **다음 10분** 동안 조회 출처(`remote` 대 `cache`), 공개된 세대 번호, `P / T / O` 세 상태값과 목적지 세대 번호를 한자리에 모은다. 그 뒤 영향을 받은 이름공간 범위를 산출해 철회하고 격리한다. 조심할 점은 원인을 채 찾기도 전에 당황해서 데몬 프로세스를 연달아 재시작하지 않는 것이다. 성급히 재시작하면 메모리 속에 있던 시도 원장이 날아가 버려 뒤늦은 콜백 경합을 재현하고 증명할 단서가 사라진다.
+
+복구 조치를 마친 뒤에도 '가짜 회복(false recovery)'에 속지 않도록 경계를 늦추지 않는다. 전체 오류율 그래프가 평소 수준으로 내려갔다는 이유만으로 상황 종료를 선언하지 않고, ① 구세대 조회 적중 `0건`, ② 미완성 부분 공개 `0건`, ③ 닫힌 시도의 부작용 `0건`, ④ 고아 자원 경과 나이의 안정 수렴, ⑤ 현행 재시도의 정상 성공을 다 함께 확인한다. 관측 시간 창은 최소한 최대 대여 기한과 지연 콜백 도착 상한선을 넉넉히 덮어야 하며, 만약 지연 상한선을 정확히 모른다면 90분 장기 부하 시험 결과와 실제 꼬리 분포를 근거로 보수적인 관찰 시간을 잡는다.
+
+소스 코드 검토 결과는 확신 수준에 따라 세 등급으로 나누어 적는다. 실제 실행 함수와 분기문에서 직접 눈으로 확인한 사실은 `소스 확정(source-confirmed)`, 헤더 선언이나 주석에만 비친 의도는 `인터페이스 암시(interface-indicated)`, 실제 장애 주입 시험을 돌려 확인한 동작은 `런타임 관측(runtime-observed)`이다. 만약 우리가 바라는 이상적인 세대 구속 원자적 확정이 현재 오픈소스 코드 안에 없다면 억지로 있는 척 포장하지 않고 '필수 불변 요구사항' 또는 '보장 공백(gap)'으로 정직하게 적는다.
+
+소스 코드의 줄 번호는 반드시 고정 커밋 판본과 한 쌍으로 남긴다. 나중에 상위 저장소 코드가 업데이트되어 줄 번호가 밀리더라도 함수 심볼 이름, 파일 경로, 커밋 해시, 그리고 짧은 의미 메모가 함께 적혀 있으면 누구나 정확한 위치를 다시 찾아낼 수 있다. 공개 외관 함수, `RealClient` 내부 함수, 전송 제출·상태 확인, 조회·읽기, 뒷정리의 각 기준점은 모두 실제 실행 분기를 가리키며, 예제 코드는 호출 모양을 참고하는 보조 자료일 뿐 실패·원자성 보장의 최종 근거로 삼지 않는다.
+
+버전 호환성 대조표에는 ① 저장소 클라이언트, ② 저장소 마스터·서비스, ③ 전송 엔진, ④ CUDA 런타임, ⑤ 서빙 커넥터 어댑터 다섯 구성 요소의 판본을 각각 적는다. 통신 규격(ABI)이 맞아 프로세스가 에러 없이 켜졌다는 사실과 콜백·결과 의미가 통합 설계와 아귀가 맞는지는 전혀 별개의 문제다. 따라서 배포 전 카나리아 시험에는 반드시 성공·실패 혼합 일괄 요청과 지연 콜백 시험 모형을 넣어야 하며, 순탄한 기본 저장·읽기만 통과한 조합을 운영 안전(`production-safe`)으로 승인하지 않는다.
+
+지금까지 세운 **최종 재시도 일관성 불변식**을 한 문단으로 또렷이 읽어 보자. 어떤 이벤트 `E`가 저장소 객체 `O`의 상태를 바꾸려면, `E`가 가리키는 저장 트랜잭션 ID, 객체 세대 번호, 구성 요소 실행 세대 번호, 그리고 열쇠가 현재 `O`가 가진 식별 묶음과 **모두** 일치해야 한다. 동시에 하위 전송 덮임 범위가 빈틈없이 완전하고 저장소 검수를 통과해야 하며 현재 `O`의 상태가 `PREPARING`이어야 한다. 이 조건 가운데 단 하나라도 어긋나면 이벤트 `E`는 사후 감사와 자원 뒷정리용 증거로는 쓰일 수 있어도 객체를 외부에 공개(`publish`)할 권한은 절대 갖지 못한다.
+
+이 불변식을 앞선 `P18` 사고에 그대로 대입해 보면 모든 퍼즐이 풀린다. 뒤늦게 날아온 `T18` 완료 신호는 이미 닫힌 `P18 / O18` 기록을 마무리할 뿐, 이미 `O18`이 `ABORTED` 상태이므로 공개 조건식이 거짓이 되어 아무 일도 일으키지 못한다. 새로 진행 중인 `P19 / O19`에 대해서는 트랜잭션 ID와 세대 번호부터 다르므로 더더욱 명백히 거짓이다. 오직 현행 `T19`의 완전 덮임과 `P19` 검수 통과만이 `O19`를 `VISIBLE`로 바꿀 수 있으며, 이 판정은 콜백 도착 순서나 열쇠 문자열 일치, 메모리 포인터 재사용 여부에 전혀 흔들리지 않는다.
+
+독자는 이 절을 넘기기 전에 한 장짜리 핵심 증거 요약표를 직접 그려 볼 수 있어야 한다. 종이 위쪽에는 세 소유자와 `P / T / O` 각각의 상태 전이를 그리고, 가운데에는 여섯 함수 중단점과 고정 소스 좌표를 적으며, 아래쪽에는 혼합 일괄 요청 결과와 장애 주입 채점 묶음을 적고, 옆 여백에는 조회 대여권·등록 구간·뒷정리 순서를 적어 넣는다. 이 한 장만 있으면 "네 조각이 다 날아갔으니 객체도 당연히 읽을 준비가 끝났다"는 흔한 착각이 어느 국경선에서 깨지는지 제3자도 즉시 재검산할 수 있다.
+
+STALE-63 도입 사건의 올바른 최종 결말은 아주 구체적이다. `T18`의 네 조각이 물리적으로 전송 성공 종결됐다는 사실 자체는 진실이므로 그 기록을 지우지 않는다. 하지만 `P18` 저장소 검수 실패로 `O18`은 `ABORTED`되었고 외부 조회에는 절대 보이지 않는다. 뒤늦은 `T18` 이벤트는 닫힌 `P18`의 비움과 회수만 도울 뿐 `P19 / O19`를 건드리지 못한다. 이어서 `T19` 완전 덮임과 `P19` 검수 및 현행 저장소 확정을 거친 뒤 오직 깨끗한 `O19`만 `VISIBLE`로 열리고, 조회·읽기와 서빙 검수가 `O19` 세대를 확인하며, 오염됐던 `O18` 소비자들이 정리되고 옛 메모리 구간이 비움 뒤 회수됐을 때 비로소 이 사건이 완전히 끝난다.
+
+이 결말을 현장 당직 인수인계서 네 줄로 압축해 보자.
+- **첫째 줄(사건 범위)**: 사건 식별자 `STALE-63`, 영향받은 열쇠 이름공간, 최초 노출 시각, 마지막 의심 조회 시각, 저장소와 전송 엔진의 실행 세대 번호
+- **둘째 줄(1차 시도 결말)**: `P18 / O18`의 폐기 근거와 `T18`의 물리 전송 종결 근거를 나란히 병기
+- **셋째 줄(재시도 결말)**: `P19 / T19 / O19`가 완전히 독립된 새 신원이었다는 증거와 `O19` 정식 공개 시각
+- **넷째 줄(소비자 및 자원 정리)**: 영향을 받은 디코드 소비자 수, 재시도 처리 결과, 옛 복제본 및 등록 메모리 구간 회수 완료 상태
+이 네 줄이 빈칸 없이 채워지기 전에는 서비스 그래프가 평온해 보여도 장애 티켓을 닫지 않는다.
+
+인수인계를 받은 당직자는 가장 먼저 `조회 적중(query hit)` 시각과 `객체 공개(object published)` 시각부터 맞대어 본다. 만약 적중 시각이 공개 시각보다 오히려 빠르게 찍혀 있다면 두 서버 간 시계 정렬 오차인지 실제 캐시·조기 공개 버그인지 가른다. 수집기 기준으로 각 프로세스의 시계 오차를 보정한 뒤에도 여전히 순서가 뒤집혀 있다면 원본 지도 변경 분기와 캐시 삽입 분기를 수색하며, 타임스탬프 눈금이 거칠어 같은 밀리초 칸에 겹친다면 벽시계 대신 일련번호(sequence number)나 트랜잭션 로그 순번을 추가해 선후를 가린다.
+
+그다음으로 네 조각의 종결 시각 역시 숫자 하나로 뭉뚱그리지 않고 하위 연산마다 ① 제출, ② 첫 진행, ③ 하드웨어 종결 상태, ④ 콜백 발송(dispatch), ⑤ 콜백 소비(consume) 다섯 시점으로 쪼개어 본다. 마지막 조각의 하드웨어 종결은 `12 ms`에 끝났더라도 스레드 대기열에 밀려 콜백이 실제로 소비된 시각은 `16 ms`일 수 있다. 저장소 검수기가 `14 ms`에 이미 폐기를 선언했다면 `16 ms`에 실행된 콜백이 '뒤늦은 옛 콜백'이었다는 인과 관계가 손바닥 보듯 명확해진다. 단순 텍스트 로그 줄 순서만 보면 스레드 버퍼링 때문에 출력 순서가 뒤집혀 보일 수 있으므로 반드시 묶음·연산 일련번호를 함께 대조한다.
+
+출발지 버퍼 대여권의 안전 증거는 할당기 할당 ID, 주소 구간, 등록 세대 번호, 마지막으로 참조한 전송 묶음 번호 네 가지를 한 묶음으로 묶는다. `0x7f...` 같은 16진수 메모리 주소 하나만으로는 옛 버퍼 `B18`과 새 버퍼 `B19`를 절대 구별할 수 없으며 목적지 역시 복제본 할당 ID와 세대 번호를 함께 붙여야 한다. 같은 주소를 즉시 재활용하는 정상 할당기 위에서도 옛 `T18`이 마지막 참조자였다면 그 종결·비움보다 앞선 재사용은 명백한 불변식 위반이며, 이 대조표가 마치 네트워크 비트 깨짐처럼 위장하고 있던 할당기 수명 버그를 정확히 발라낸다.
+
+저장소 일괄 호출 결과는 묶음 전체 요약값과 열쇠별 개별 결과를 둘 다 보존한다. 묶음 전체는 실패로 찍혔어도 `K0` 하나는 이미 정상 공개됐을 수 있고, 반대로 겉보기 요약이 성공처럼 보이는 허술한 포장 함수가 `K1`의 개별 실패를 가리고 있을 수도 있다. 호출자가 어느 결과를 읽고 재시도 대상을 골랐는지 추적해 실패한 `K1`만 다시 보내야지, 이미 성공한 열쇠들까지 통째로 같은 이름으로 다시 밀어 넣으면 중복 트래픽과 지연 콜백 충돌 표면만 괜히 넓어지게 된다.
+
+성능 실험에서는 우리가 추가한 세대 문지기의 비용도 정직하게 측정한다. 콜백이 불릴 때마다 식별 묶음을 조회하고 닫힌 시도 장부를 대조하면 약간의 CPU 연산과 잠금 경합이 늘어날 수 있다. 하지만 **세대 문지기를 아예 빼 버린 불안전한 코드는 비교 대상 기준선(baseline) 자격 자체가 없다.** 정합성을 지키는 안전한 두 설계(예: 단일 잠금 원장 대 샤딩된 원장·불변 캡처 토큰·일괄 완료 검수) 사이에서 처리량뿐만 아니라 공개 지연 시간, 낡은 콜백 거절 비용, 뒷정리 수렴 속도를 나란히 비교해야 올바른 엔지니어링이다.
+
+트래픽 규모가 커질수록 수천만 개의 하위 조각 이벤트를 영구 보관하기는 어렵다. 따라서 최근 실시간 구간(hot window)에는 연산 단위 상세 기록을 유지하고, 정상 종결이 끝난 뒤에는 기대 대 실제 구간 요약값, 실패 집합, 시간 요약 통계로 압축해 보관한다. 단, **장애가 열려 있는 시도와 결과 미상(`outcome unknown`) 묶음은 절대 압축하거나 삭제하지 않으며**, 표본 추출(sampling) 역시 순탄한 정상 성공 경로에만 적용하고 세대 불일치·부분 덮임·재시작 교차 사건은 100% 전수 기록해 관측 비용 절감이 최초 분기점 단서를 지워 버리지 않게 한다.
+
+보안과 개인정보 보호 경계도 놓치지 않는다. 원시 열쇠 문자열 안에 고객 식별자나 프롬프트 문구 일부가 들어 있다면 일반 로그에 그대로 남기지 않고 안정적인 제한 해시와 접근 통제된 별도 조회 테이블을 쓴다. 버퍼 안의 실제 KV 데이터 본문도 기본 수집 대상에서 제외하고 무결성 확인은 요약값과 길이·배치 증거로 수행하며, 꼭 본문 덤프가 필요할 때는 고객 데이터가 없는 최소 재현 모형으로만 한정한다.
+
+여러 고객이 함께 쓰는 멀티테넌트 환경에서는 열쇠 해시뿐만 아니라 **고객 이름공간(tenant namespace)**이 권한 인가와 캐시 격리 조건식에 직접 들어가야 한다. 고객 A의 `P18`에서 날아온 뒤늦은 콜백이 우연히 같은 텍스트 열쇠 이름을 쓴 고객 B의 `O19`에 닿는 일은 절대 없어야 한다. 식별 묶음 조건식에 고객 이름공간과 배포 세대를 필수 포함하되, 시계열 지표 라벨에는 고객 ID를 무제한으로 넣지 않고 상위 추적 기록이나 제한된 상위 N개(top-k) 보기로 분리한다.
+
+이 모든 준비가 끝나면 최종 배포 승인 회의는 단 세 가지 핵심 질문만 통과시키면 된다.
+1. 소스 코드의 정확히 어느 함수 분기가 `T18` 전송 증거를 만들고 어느 분기가 `O18` 조회 가시성을 바꾸었는가?
+2. 뒤늦은 `T18` 알림이 프로세스 재시작과 조회 캐시 경합까지 거치더라도 `P19 / O19`를 절대 바꿀 수 없다는 반증 실험을 통과했는가?
+3. 긴급 되돌리기 실행 후 영향을 받은 소비자들과 고아 자원들이 정해진 유한 시간 안에 모두 종결 상태에 도달했는가?
+세 질문 중 하나라도 고정 소스 좌표나 실행 산출물 증거가 비어 있다면 그 패치는 '수리 완료'가 아니라 아직 '유력한 가설'일 뿐이다.
+
+이렇게 매듭지으면 STALE-63은 특정 오픈소스 제품을 탓하는 일회성 에피소드가 아니라 어떤 분산 캐시에도 재사용할 수 있는 보편 조사법이 된다. 바이트 운송, 객체 가시화, 서빙 소비는 서로 꼭 필요한 이웃이지만 결코 동일한 하나의 확정이 아니다. 그래서 정상 경로의 최종 합격 단언문도 세 개(현행 `T19` 전 구간 종결 / 현행 `P19` 저장소 검수 통과 및 `O19` 단독 공개 / 서빙 소비자의 `O19` 세대 및 목적지 배치 확인)이고, 대칭을 이루는 뒷정리 단언문도 세 개(`O18` 조회 완전 차단 / `T18` 지연 작업 격리·종결 / `B18` 및 원격 할당의 최종 참조 이후 회수)다. 그때 비로소 `P19`의 성공이 `P18`의 실패 흔적을 덮어 가린 것이 아니라, 두 시도 모두가 각자의 정확한 결말에 도달했다고 당당히 선언할 수 있다.
 
 ## 63.2 STALE-63의 store·transfer·object generation을 시간축으로 가른다
 
-기준 요청 M63은 8,192-token prompt의 1 GiB logical KV를 네 개의 256 MiB object part로 다룬다. 이 숫자는
-61장의 fixture와 같아 protocol 비교가 가능하다. Store key generation은 `K63`, destination memory
-registration은 `R63`, Transfer Engine batch는 `B63`, Store put attempt는 `P63`이다. 서로 이름을 바꿔 쓸 수
-없는 네 identity다.
+기준 요청 `M63`은 길이 8,192토큰 프롬프트가 만든 `1 GiB` 논리 KV 기억을 네 개의 `256 MiB` 객체 파트로 나누어 다룬다. 이 숫자는 앞선 61장의 기준 모형(`R61`)과 똑같아 두 장의 프로토콜을 곧바로 나란히 비교할 수 있다. 저장소 열쇠 세대 번호는 `K63`, 목적지 메모리 장비 등록 번호는 `R63`, 전송 엔진 묶음 번호는 `B63`, 저장소 저장 시도 번호는 `P63`이다. 서로 이름을 바꿔 쓸 수 없는 네 개의 독립된 신원이다.
 
-**두 개의 성공을 한 timeline에 놓는다.**
+**세 갈래 차선(lane)의 성공을 하나의 시간축 위에 나란히 올려놓자.**
 
 ```text
 Store lane:
@@ -377,45 +240,27 @@ request identity → destination buffer ownership → payload validation
 → block-table install → decode consume → request cleanup
 ```
 
-세 lane은 교차하지만 합쳐지지 않는다. Store get은 Transfer Engine을 사용해 byte를 옮길 수 있지만 Store key가
-transport batch ID가 되는 것은 아니다. Serving engine은 Store 또는 transfer가 성공했다고 말한 뒤에도 model,
-layout, token interval과 generation을 검증하고 KV를 block table에 연결해야 한다.
+세 차선은 중간중간 서로 마주치며 신호를 주고받지만 결코 하나로 합쳐지지 않는다. 저장소 읽기가 밑바탕에서 전송 엔진을 불러 바이트를 옮길 수는 있지만 그렇다고 저장소 열쇠 `K63`이 전송 묶음 번호 `B63`이 되는 것은 아니다. 서빙 엔진 역시 저장소나 전송 엔진이 성공했다고 알려 온 뒤에도 모델 판본, 메모리 배치, 토큰 구간과 세대 번호를 직접 검수한 뒤에야 KV 기억을 블록 테이블에 연결해야 한다.
 
 ### 첫 조사는 owner를 세 칸으로 나눈다
 
-`query hit, transfer 없음`이면 Store query 결과의 replica descriptor와 lease가 유효한지, client가 어느
-replica를 선택했는지 먼저 본다. `transfer 완료, Store miss`이면 전송이 Store publish보다 먼저 끝났거나
-다른 key namespace로 put했을 수 있다. `둘 다 성공, decode wait`이면 serving engine의 validation·commit과
-consumer stream ordering이 owner다.
+장애가 나면 가장 먼저 증상을 세 칸으로 나눈다. `조회 적중(query hit)은 떴는데 바이트 전송이 없음`이라면 저장소 조회가 돌려준 복제본 출입증과 대여권이 아직 유효한지, 클라이언트가 어느 복제본을 골랐는지부터 본다. `바이트 전송은 완료됐는데 저장소 조회 미적중(Store miss)`이라면 전송이 저장소 공개보다 먼저 끝났을 뿐이거나 서로 다른 열쇠 이름공간에 저장했을 가능성을 본다. `둘 다 성공했는데 디코드가 대기`하고 있다면 서빙 엔진의 본문 검수·블록 테이블 확정과 소비자 스트림 순서가 책임 소유자다.
 
-이 분기 없이 RDMA bandwidth부터 보면 metadata miss를 network 문제로, block-table commit 누락을 Store
-문제로 돌리기 쉽다. 관측에는 `store_query`, `replica_selected`, `registration_ready`, `batch_submit`,
-`slice_terminal`, `store_publish`, `application_commit` timestamp를 같은 request trace에 넣는다.
+이 첫 갈림길 분류 없이 다짜고짜 RDMA 대역폭 그래프부터 열어 보면 색인 미적중을 네트워크 문제로, 블록 테이블 확정 누락을 저장소 문제로 엉뚱하게 돌리기 쉽다. 따라서 관측 시스템은 단일 요청 추적 기록 안에 `store_query`, `replica_selected`, `registration_ready`, `batch_submit`, `slice_terminal`, `store_publish`, `application_commit` 타임스탬프를 모두 나란히 찍어야 한다.
 
 ## 63.3 Transfer Engine의 segment는 Store object가 아니다
 
-Transfer Engine은 peer가 가진 memory를 segment descriptor로 발견한다. Segment에는 peer와 device, buffer
-address/length와 transport가 사용할 정보가 들어간다. Store object는 content key와 replica/slice placement,
-lease를 가진다. 한 segment 안에 여러 Store object가 놓일 수 있고, 한 object가 여러 buffer slice로 나뉠 수
-있다.
+화물 승강기 격인 전송 엔진은 상대 프로세스가 가진 메모리를 **세그먼트 출입증(segment descriptor)** 단위로 발견한다. 세그먼트 정보에는 상대 노드와 장치 종류, 버퍼 시작 주소와 길이, 하위 통신 장비가 사용할 접근 정보가 들어간다. 반면 도서 색인 카드함 격인 저장소 객체(Store object)는 내용물 열쇠와 복제본·조각 배치 위치, 대여 기한을 가진다. 커다란 세그먼트 하나 안에 여러 저장소 객체가 나란히 놓일 수도 있고, 큰 저장소 객체 하나가 여러 버퍼 조각으로 나뉘어 담길 수도 있다.
 
 ### metadata cache와 descriptor freshness를 분리한다
 
-고정 소스의 [`TransferMetadata::getSegmentDesc`](https://github.com/kvcache-ai/Mooncake/blob/6041a609a8c3af35e778f70db344f145c2914980/mooncake-transfer-engine/src/transfer_metadata.cpp#L979-L1038)는 local cache,
-handshake 또는 metadata storage를 거쳐 peer segment를 얻는다. 이 함수가 descriptor를 반환했다는 사실은 그
-안의 모든 buffer가 현재 request 동안 계속 등록돼 있다는 lease가 아니다. Cache age, segment generation,
-buffer range와 peer incarnation을 함께 보존해야 한다.
+고정 판본 소스의 [`TransferMetadata::getSegmentDesc`](https://github.com/kvcache-ai/Mooncake/blob/6041a609a8c3af35e778f70db344f145c2914980/mooncake-transfer-engine/src/transfer_metadata.cpp#L979-L1038) 함수는 로컬 캐시, 사전 합의(handshake), 혹은 외부 메타데이터 저장소를 거쳐 상대 세그먼트 출입증을 얻어 온다. 이 함수가 출입증을 잘 돌려주었다는 사실은 "그 세그먼트 안의 모든 버퍼가 현재 내 요청이 끝날 때까지 계속 장비에 등록된 채 유지된다"는 대여 보증서(lease)가 아니다. 캐시 경과 나이, 세그먼트 세대 번호, 버퍼 구간, 상대 프로세스의 실행 세대 번호를 반드시 함께 보존해 확인해야 한다.
 
-Descriptor lookup latency가 튀었을 때도 network data path와 바로 묶지 않는다. Handshake daemon, metadata
-storage 접근, cache refresh 또는 peer publication 지연이 control path의 후보이고, 실제 RDMA/TCP copy는 아직
-시작되지 않았을 수 있다. `descriptor_source={cache,handshake,storage}`와 refresh result를 bounded label로
-남기고 segment name 전체를 metric label로 넣지 않는다.
+출입증 조회 지연 시간이 튀어 올랐을 때도 곧장 데이터 네트워크 선로 문제와 묶지 않는다. 사전 합의 데몬 응답, 외부 메타데이터 저장소 접근, 캐시 갱신, 상대 노드의 발행 지연이 모두 제어 경로(control path)의 병목 후보이며, 정작 바이트를 실어 나르는 RDMA나 TCP 복사는 아직 출발조차 못 했을 수 있다. 출입증 획득 출처(`descriptor_source={cache, handshake, storage}`)와 갱신 결과만 제한된 라벨로 지표에 남기고 고기수 값인 세그먼트 이름 전체를 지표 라벨로 넣지 않는다.
 
-**Local buffer publication도 별도 상태다.**
+**로컬 버퍼를 외부에 알리는 발행(publication) 역시 독립된 상태다.**
 
-[`addLocalMemoryBuffer`와 remove](https://github.com/kvcache-ai/Mooncake/blob/6041a609a8c3af35e778f70db344f145c2914980/mooncake-transfer-engine/src/transfer_metadata.cpp#L1260-L1297)는
-local segment metadata가 buffer descriptor를 추가하고 제거하는 지점이다. Allocation, transport registration,
-metadata publication은 세 사건이다.
+[`addLocalMemoryBuffer`와 remove](https://github.com/kvcache-ai/Mooncake/blob/6041a609a8c3af35e778f70db344f145c2914980/mooncake-transfer-engine/src/transfer_metadata.cpp#L1260-L1297) 코드는 로컬 세그먼트 메타데이터에 버퍼 출입증을 추가하고 제거하는 지점이다. 즉 메모리 할당(allocation), 통신 장비 등록(transport registration), 메타데이터 발행(metadata publication)은 서로 다른 세 개의 사건이다.
 
 ```mermaid
 stateDiagram-v2
@@ -429,80 +274,47 @@ stateDiagram-v2
     Deregistered --> Reusable
 ```
 
-실제 구현의 함수가 이 모든 상태를 원자적으로 제공한다는 그림이 아니다. 운영자가 확인해야 할 happens-before
-목록이다. Metadata에서 range를 먼저 지워 새 transfer를 막고, 기존 handle을 drain한 뒤 deregister와 allocator
-reuse로 가는 순서가 필요하다. 어느 단계가 구현 바깥 owner인지 명시한다.
+이 그림은 현재 구현 함수 하나가 여덟 상태를 원자적으로 다 묶어 준다는 뜻이 아니라 운영자가 확인해야 할 선후 순서(happens-before) 점검표다. 먼저 메타데이터에서 구간을 지워(`Revoked`) 새로운 전송 진입을 막고, 이미 출발한 기존 핸들을 모두 비워 낸 뒤(`InFlight → Registered`), 장비 등록 해제(`Deregistered`)와 메모리 할당기 재사용(`Reusable`)으로 넘어가는 순서가 지켜져야 하며, 어느 단계가 구현체 바깥 상위 소유자의 몫인지 명시한다.
 
 ## 63.4 registration은 address를 원격 접근 capability로 바꾼다
 
-메모리를 할당했다고 Transfer Engine이 그 range를 쓸 수 있는 것은 아니다. Registration은 backend가 address와
-length, memory location을 해석하고 필요한 handle을 만들며, 선택적으로 peer가 접근할 수 있는 descriptor를
-발행하는 수명 사건이다.
+메모리를 할당받았다고 전송 엔진이 그 구간을 곧바로 쓸 수 있는 것은 아니다. **등록(registration)**은 하위 백엔드가 메모리 주소와 길이, 장치 위치를 해석해 하드웨어 핸들을 만들고, 선택적으로 원격 상대가 접근할 수 있는 출입증을 발행하는 수명주기 사건이다.
 
 ### public facade와 실제 backend 선택을 나눈다
 
-[`TransferEngine::registerLocalMemory`](https://github.com/kvcache-ai/Mooncake/blob/6041a609a8c3af35e778f70db344f145c2914980/mooncake-transfer-engine/src/transfer_engine.cpp#L543-L592)는
-address, length와 location을 구현에 넘긴다. 반환 성공이 Store replica 생성이나 payload durability를 뜻하지
-않는다. 이 함수의 cleanup 짝인 unregister가 어느 시점에 호출되는지까지 읽어야 lifetime claim이 닫힌다.
+외관 함수인 [`TransferEngine::registerLocalMemory`](https://github.com/kvcache-ai/Mooncake/blob/6041a609a8c3af35e778f70db344f145c2914980/mooncake-transfer-engine/src/transfer_engine.cpp#L543-L592)는 주소, 길이, 위치 문자열을 하위 구현체로 넘긴다. 이 호출이 성공을 반환했다는 사실이 곧 저장소 복제본 생성이나 데이터 영구 보존을 뜻하지는 않으며, 정리 짝꿍인 등록 해제(`unregister`)가 어느 시점에 호출되는지까지 끝까지 읽어야 수명 주장이 닫힌다.
 
-같은 process가 CUDA 12 wheel을 썼는지 CUDA 13 wheel을 썼는지도 registration 성공을 자동 보장하지 않는다.
-고정 artifact에서 `mooncake-transfer-engine`은 `libcudart.so.12`, 별도 distribution인
-`mooncake-transfer-engine-cuda13`은 `libcudart.so.13`을 필요로 했다. 이는 loader contract의 정적 증거다.
-GPU Direct 활성화, NIC peer memory 지원, 선택 transport와 성능은 package 이름으로 추론할 수 없다.
+같은 프로세스가 CUDA 12용 패키지(wheel)를 깔았는지 CUDA 13용 패키지를 깔았는지만으로 메모리 등록 성공이 자동 보장되지도 않는다. 고정 바이너리 산출물에서 `mooncake-transfer-engine`은 `libcudart.so.12`를, 별도 배포판인 `mooncake-transfer-engine-cuda13`은 `libcudart.so.13`을 요구했다. 이는 동적 로더 계약의 정적 증거일 뿐이며 GPU Direct 활성화 여부, 네트워크 카드의 GPU 메모리 직접 접근 지원, 실제 선택된 전송 경로와 성능은 패키지 이름만으로 추론할 수 없다.
 
 ### 등록 세대가 stale descriptor를 막는다
 
-M63이 사용한 R63 range를 unregister한 뒤 allocator가 같은 virtual address를 R64에 줄 수 있다. Old peer가
-address와 length만 cache했다면 새 request buffer에 늦은 write를 보낸다. Segment/buffer identity에 process
-incarnation과 registration generation을 붙이고, batch submit 직전에 local registry와 대조해야 한다.
+요청 `M63`이 쓰던 `R63` 구간을 등록 해제한 직후 할당기가 똑같은 가상 주소를 새 구간 `R64`에 내줄 수 있다. 원격 상대가 옛 주소와 길이만 캐시해 두었다면 새 요청 버퍼 위로 뒤늦은 쓰기를 쏘아 보낸다. 따라서 세그먼트·버퍼 신원에 프로세스 실행 세대와 등록 세대 번호를 함께 붙이고 묶음 제출 직전에 로컬 등록 장부와 대조해야 한다.
 
-관측해야 할 값은 registered bytes, region 수, register/deregister latency, generation mismatch, in-flight
-reference가 남아 revoke가 지연된 시간이다. Raw address와 transport key는 secret/capability일 수 있으므로
-trace에는 salted digest와 bounded memory kind만 둔다.
+상시 관측할 값은 등록된 총 바이트, 구간 개수, 등록·해제 지연 시간, 세대 불일치 횟수, 진행 중인 참조 때문에 철회가 지연된 시간이다. 원시 메모리 주소와 전송 접근 열쇠는 민감한 권한 정보이므로 추적 기록에는 소금 친 요약값(salted digest)과 제한된 메모리 종류만 남긴다.
 
-Registration ledger의 한 행은 `R63`, process/segment incarnation, address digest, offset/length, memory kind/device,
-requested transports, successful handles, publication generation, first/last referencing batch와 terminal을 가진다.
-단순 registered bytes gauge는 어떤 request가 range를 잡고 있는지 알려주지 못한다. Oldest registration age와
-owner 없는 ranges를 별도로 찾는다.
+등록 원장 한 줄에는 `R63`, 프로세스·세그먼트 실행 세대, 주소 요약값, 시작 위치와 길이, 메모리 종류와 장치, 요청한 전송 백엔드, 성공한 핸들 목록, 발행 세대, 이 구간을 참조한 첫 묶음과 마지막 묶음, 종결 시각을 적는다. 전체 `registered_bytes` 계기판 하나만으로는 어느 요청이 구간을 붙잡고 있는지 알 수 없으므로 가장 오래된 등록 나이와 주인 없는 구간을 별도로 찾아낸다.
 
-Batch registration이 여러 ranges를 받는 경우 all-or-nothing인지 partial result인지 확인한다. Public 함수가 error를
-돌려도 앞 ranges가 backend에 남을 가능성을 source의 rollback path까지 읽지 않고 배제하지 않는다. 실패 주입은
-첫 range, middle backend와 metadata publication 단계로 나눠 registered bytes와 buffer list가 baseline으로
-돌아오는지 본다.
+일괄 등록이 여러 구간을 한꺼번에 받을 때는 전부 성공 아니면 전부 취소인지, 부분 등록이 남을 수 있는지 소스 코드의 실패 되돌리기 경로까지 읽어야 한다. 외관 함수가 에러 하나를 돌려주었다고 앞 구간들까지 모든 백엔드에서 깨끗이 지워졌다고 가정하지 않고, 첫 구간·중간 백엔드·메타데이터 발행 단계마다 실패를 주입해 등록 바이트와 버퍼 목록이 기준선으로 돌아오는지 확인한다.
 
-Memory allocator와 registration cache를 혼동하지 않는다. Allocator가 buffer를 live로 보존해도 descriptor가 revoke돼
-remote access가 막힐 수 있고, metadata가 남았지만 transport handle이 사라져 접근 불가능할 수 있다. 정상 ready는
-allocation, backend registration과 current publication 세 evidence의 교집합이다.
+메모리 할당기와 등록 캐시도 혼동하지 않는다. 할당기가 버퍼를 살아 있게 쥐고 있어도 출입증이 철회되면 원격 접근이 막히고, 메타데이터에 이름표가 남았어도 하위 전송 핸들이 사라지면 접근할 수 없다. 온전한 준비 완료는 **할당 + 백엔드 등록 + 현행 메타데이터 발행** 세 증거의 교집합이다.
 
-Topology 변경도 generation 문제다. NIC/path가 바뀌거나 peer가 restart하면 address가 같아도 old transport metadata를
-새 B63에 쓰지 않는다. Descriptor refresh counter와 selected path generation을 남긴다. 실제 path selection algorithm과
-NIC 성능은 이 절의 정적 evidence로 단정하지 않는다.
+네트워크 카드나 경로가 바뀌거나 상대 노드가 재시작되는 토폴로지 변화 역시 세대 전환 문제다. 주소가 같아도 옛 전송 메타데이터를 새 묶음 `B63`에 쓰지 않으며 출입증 갱신 횟수와 선택된 경로 세대를 남긴다(구체적 경로 선택 알고리즘과 장비 성능은 정적 증거만으로 단정하지 않는다).
 
-Registration pool pressure를 줄이려고 ranges를 오래 cache하면 register latency는 줄 수 있지만 stale capability와
-pinned bytes가 늘어난다. 매 request register하면 setup cost와 handle churn이 늘 수 있다. 어느 쪽이 좋은지는
-reuse distance, registered bytes, generation invalidation과 register latency를 같은 cohort에서 측정한다.
+등록 풀 압박을 덜려고 구간을 오래 캐시해 두면 등록 지연 시간은 줄지만 낡은 권한 창과 고정 바이트가 늘어나고, 매 요청마다 새로 등록하면 초기 비용과 핸들 교체 부하가 늘어난다. 어느 쪽이 유리한지는 재사용 거리, 등록 바이트, 세대 무효화 빈도, 등록 지연 시간을 같은 요청 집단에서 실측해 정한다.
 
 ## 63.5 batch와 slice는 object 경계를 그대로 따르지 않는다
 
-1 GiB KV object를 Store에서 네 part로 나눴다고 Transfer Engine도 네 operation을 만든다고 가정할 수 없다.
-Transport는 backend와 maximum transfer size, source/destination segment에 따라 더 작은 slice/task로 분해할 수
-있다. 반대로 여러 작은 entry를 한 batch handle 아래 묶을 수도 있다.
+`1 GiB` KV 객체를 저장소에서 네 파트로 나누었다고 전송 엔진도 똑같이 네 개의 연산만 만든다고 가정할 수 없다. 전송 계층은 백엔드와 최대 전송 크기 한도, 출발·목적 세그먼트 경계에 맞춰 더 작은 조각(slice / task)으로 쪼갤 수도 있고 여러 작은 항목을 한 묶음 핸들 아래 모을 수도 있다.
 
 ### allocate, submit과 terminal을 서로 다른 사건으로 기록한다
 
-[`allocateBatchID`와 `submitTransfer`](https://github.com/kvcache-ai/Mooncake/blob/6041a609a8c3af35e778f70db344f145c2914980/mooncake-transfer-engine/src/transfer_engine.cpp#L596-L637)는
-batch state를 만들고 transfer entry를 제출한다. Submit 반환은 queue acceptance 또는 초기 validation의
-성공일 수 있으며 remote visibility의 증거가 아니다.
+[`allocateBatchID`와 `submitTransfer`](https://github.com/kvcache-ai/Mooncake/blob/6041a609a8c3af35e778f70db344f145c2914980/mooncake-transfer-engine/src/transfer_engine.cpp#L596-L637)는 묶음 상태를 할당하고 전송 항목을 제출한다. 제출 반환은 대기열 수락이나 초기 검증 통과를 뜻할 뿐 원격 가시성의 증거가 아니다.
 
-[`MultiTransport::submitTransfer`](https://github.com/kvcache-ai/Mooncake/blob/6041a609a8c3af35e778f70db344f145c2914980/mooncake-transfer-engine/src/multi_transport.cpp#L115-L154)는
-entry를 실제 transport task로 보낸다. 조사 원장에는 object key/part, Transfer Engine batch ID, entry index,
-transport, slice range와 operation terminal state를 별 열로 둔다. 그래야 “Store object 하나가 실패했다”는
-상위 증상을 어느 transport slice의 첫 실패로 좁힐 수 있다.
+이어지는 [`MultiTransport::submitTransfer`](https://github.com/kvcache-ai/Mooncake/blob/6041a609a8c3af35e778f70db344f145c2914980/mooncake-transfer-engine/src/multi_transport.cpp#L115-L154)가 각 항목을 실제 하위 전송 작업으로 보낸다. 조사 원장에는 객체 열쇠와 파트, 전송 엔진 묶음 ID, 항목 순번, 전송 백엔드, 조각 구간, 작업 종결 상태를 각각 별도 열로 둔다. 그래야 "저장소 객체 하나가 실패했다"는 상위 증상을 어느 하위 전송 조각의 첫 실패로 정확히 좁힐 수 있다.
 
 ### slice 산술로 telemetry 누락을 찾는다
 
-M63의 logical 1 GiB가 네 Store parts이고 transport가 각 256 MiB part를 64 MiB slice 네 개로 나눈다면 expected
-slice는 16개다. Retry가 slice 두 개를 한 번 더 보냈다면 physical bytes의 하한은 1.125 GiB다.
+`M63`의 논리 `1 GiB`가 네 개의 저장소 파트(`256 MiB`)이고 전송 계층이 각 파트를 `64 MiB` 조각 네 개씩으로 나눈다면 기대 전송 조각 수는 총 `16개`다. 재시도가 그중 두 조각을 한 번씩 더 보냈다면 실제 선로를 흐른 물리 바이트의 최소 하한선은 `1.125 GiB`다.
 
 ```text
 logical bytes  = 16 × 64 MiB = 1,024 MiB
@@ -510,13 +322,9 @@ retry bytes    =  2 × 64 MiB =   128 MiB
 physical lower = 1,152 MiB = 1.125 GiB
 ```
 
-Dashboard가 1.0 GiB만 보고하면 retry가 다른 counter에 있거나 failed attempt byte가 누락됐을 수 있다.
-1.2 GiB라면 나머지를 metadata라고 뭉개지 않고 alignment, protocol header, duplicated range와 다른 traffic을
-분리한다. Object cardinality와 slice cardinality를 같게 세는 metric은 이 검산을 할 수 없다.
+대시보드가 `1.0 GiB`만 보고한다면 재시도 바이트가 다른 계수기로 빠졌거나 실패 시도의 바이트가 누락된 것이다. 반대로 `1.2 GiB`가 찍혔다면 남는 차액을 덮어놓고 메타데이터 탓으로 뭉개지 말고 정렬 패딩, 프로토콜 헤더, 중복 구간, 다른 트래픽 혼입으로 분해한다. 객체 개수와 조각 개수를 구분하지 못하는 지표는 이 검산을 할 수 없다.
 
-Slice interval ledger는 cardinality보다 강하다. Expected destination `[0,1GiB)`를 각 successful terminal interval로
-덮고 union에 hole이 없는지, overlap은 어떤 attempt/generation인지 확인한다. Slice 16개가 모두 success여도
-offset 하나가 중복되고 다른 offset이 비면 object는 incomplete다. Count와 interval coverage를 함께 검사한다.
+조각 구간 원장(slice interval ledger)은 단순 개수 세기보다 훨씬 강력하다. 목적지 기대 구간 `[0, 1 GiB)`를 성공 종결된 각 구간들로 덮어 합집합에 빈 구멍이 없는지, 겹친 구간은 어느 시도·세대가 쓴 것인지 확인한다. 조각 16개가 모두 성공이라 찍혀도 한 위치가 중복 전송되고 다른 위치가 비어 있으면 미완성 객체이므로 개수와 구간 덮임을 반드시 함께 검사한다.
 
 ```text
 coverage = union(success intervals for required generation)
@@ -525,69 +333,35 @@ complete iff coverage == expected object intervals
           and no required interval remains unknown
 ```
 
-이 식은 Store가 자동 수행한다고 주장하는 code quotation이 아니라 serving validation artifact다. Transport가
-per-entry status와 range를 제공하면 application이 bundle completeness를 계산할 수 있다. Range telemetry가 없다면
-count만으로 완전성을 증명할 수 없다는 gap을 남긴다.
+이 식은 저장소가 내부에서 무조건 자동 수행한다는 코드 인용이 아니라 서빙 검수 산출물 규격이다. 하위 전송 계층이 항목별 상태와 구간을 제공하면 상위 애플리케이션이 묶음 완전성을 계산할 수 있고, 구간 지표가 없다면 개수만으로는 완전성을 증명할 수 없다는 보장 공백을 기록한다.
 
-Multipath submit은 같은 entry를 여러 path에 stripe/복제할 수 있는 가능성을 별도로 관측하게 한다. Fixed source의
-[`MultiTransport::mp_submitTransfer`](https://github.com/kvcache-ai/Mooncake/blob/6041a609a8c3af35e778f70db344f145c2914980/mooncake-transfer-engine/src/multi_transport.cpp#L157-L198)을
-근거로 path/task cardinality가 object count와 다를 수 있음을 확인한다. 실제 routing policy, redundancy와 retry
-semantics는 runtime topology/config와 더 좁은 source walk가 필요하다.
+다중 경로 제출(multipath submit)은 항목 하나를 여러 선로에 나누어 싣거나 복제할 가능성을 열어 둔다. 고정 소스의 [`MultiTransport::mp_submitTransfer`](https://github.com/kvcache-ai/Mooncake/blob/6041a609a8c3af35e778f70db344f145c2914980/mooncake-transfer-engine/src/multi_transport.cpp#L157-L198)를 근거로 경로·작업 개수가 상위 객체 개수와 달라질 수 있음을 확인하되 구체적 라우팅과 중복 정책은 실행 설정과 함께 본다.
 
-Throughput은 completed logical bytes/time, wire cost는 physical bytes/time으로 분리한다. Failed/duplicate bytes를
-분자에서 빼면 user value는 보이지만 network saturation 원인을 잃는다. 반대로 physical throughput만 높으면
-retry storm을 성능 향상으로 오해한다. `useful_byte_ratio = committed logical bytes / physical attempted bytes`를
-sanity metric으로 두되 compression이 있으면 정의를 조정한다.
+처리량 지표 역시 사용자에게 확정된 `논리 바이트 / 시간`과 선로를 흐른 `물리 바이트 / 시간`으로 나누어 본다. 실패·중복 바이트를 빼면 실질 사용자 가치가 보이지만 선로 포화 원인을 놓치고, 물리 처리량만 보면 재시도 폭풍을 성능 향상으로 오해하게 된다. `유효 바이트 비율(확정 논리 바이트 / 시도 물리 바이트)`을 건전성 지표로 두되 압축이 켜져 있으면 정의를 보정한다.
 
-Per-slice latency를 batch p99와 함께 본다. Batch terminal이 느린 원인은 한 straggler slice일 수 있다. Slice
-latency distribution, first/last terminal spread, transport/path와 size를 기록한다. 작은 control task와 64 MiB data
-slice를 같은 histogram에 섞지 않는다.
-
-Retry budget은 attempts뿐 아니라 bytes와 destination exposure를 제한한다. 같은 failing range를 무한히 보내면
-queue와 bandwidth를 채운다. Max retry bytes, deadline, old attempt drain/fence와 Store publish guard를 둔다. Budget
-소진은 safe reject/quarantine로 끝내고 incomplete object를 visible하게 만들어 성공률을 맞추지 않는다.
+조각별 지연 시간 분포도 묶음 상위 99%(batch p99)와 나란히 본다. 묶음 전체가 늦어진 원인이 단 하나의 낙오자 조각(straggler slice) 때문일 수 있으므로 첫 조각과 마지막 조각 종료 시각 편차, 전송 경로, 크기를 함께 남기고 작은 제어 작업과 `64 MiB` 본문 조각을 한 분포표에 섞지 않는다. 재시도 예산 역시 시도 횟수뿐 아니라 총 바이트와 목적지 노출을 함께 제한해 예산을 다 쓰면 미완성 객체를 억지로 공개하는 대신 안전 거절·격리로 닫는다.
 
 ## 63.6 Store의 key, query와 replica lease
 
-Transfer Engine의 segment descriptor가 “어느 process의 어느 range에 접근할 수 있는가”를 답한다면 Store query는
-“K63이라는 object가 어느 replica들로 존재한다고 metadata가 말하는가”를 답한다. 둘 다 descriptor를 돌려주지만
-namespace와 수명이 다르다. Segment cache hit를 Store key hit로 세거나 Store lease expiry를 memory registration
-expiry로 해석하면 cleanup owner가 사라진다.
+전송 엔진의 세그먼트 출입증이 "어느 프로세스의 어느 메모리 구간에 접근할 수 있는가"를 답한다면 저장소 조회(`Store query`)는 "`K63`이라는 객체가 어느 복제본들로 존재한다고 색인 메타데이터가 말하는가"를 답한다. 둘 다 기술자(descriptor)를 돌려주지만 이름공간과 수명이 완전히 다르다. 세그먼트 캐시 적중을 저장소 열쇠 적중으로 세거나 저장소 대여 만료를 하드웨어 메모리 등록 만료로 해석하면 뒷정리 주인이 사라진다.
 
 ### key가 object를 묶는 방식
 
-Store key는 serving request ID도 Transfer Engine batch ID도 아니다. 같은 object를 다시 찾기 위한 content/application
-namespace다. M63에서 `K63`은 네 256 MiB part를 어떤 key 배열로 표현했는지까지 manifest에 남긴다. 하나의
-1 GiB key인지 part별 네 key인지에 따라 BatchQuery 결과 cardinality와 부분 실패 의미가 달라진다. 이 장에서는
-네 part key `K63/0..3`을 사용하고, transport slice 16개와 의도적으로 다른 단위를 유지한다.
+저장소 열쇠는 서빙 요청 ID도 전송 엔진 묶음 ID도 아닌 내용물·애플리케이션 이름공간이다. `M63`에서 `K63`이 네 개의 `256 MiB` 파트를 어떤 열쇠 배열로 표현했는지 명세서에 남긴다. `1 GiB` 통짜 열쇠 하나인지 파트별 네 열쇠인지에 따라 일괄 조회(`BatchQuery`) 결과 개수와 부분 실패 의미가 달라지므로, 이 장에서는 네 개의 파트 열쇠 `K63/0..3`을 쓰고 전송 조각 16개와 의도적으로 다른 단위를 유지한다.
 
-Key 문자열만 같아도 payload 의미가 같다는 보장은 serving layer가 닫아야 한다. Model/layout/token interval과
-generation digest를 key 또는 인접 manifest에서 검증한다. Store는 주어진 key의 replica를 관리하지만 그 byte가
-현재 decode가 기대한 KV tensor인지 모델 수준에서 판정하지 않는다. 따라서 query success는 metadata의 존재
-증거이고 application compatibility는 serving commit 전의 별도 검사다.
+열쇠 문자열이 같더라도 데이터 알맹이의 의미까지 현재 모델과 같다는 보장은 서빙 계층이 직접 닫아야 한다. 모델·배치·토큰 구간과 세대 요약값을 열쇠나 인접 명세서에서 대조한다. 저장소는 맡겨진 열쇠의 복제본을 관리할 뿐 그 바이트가 지금 디코드가 기대하는 KV 텐서인지 모델 수준에서 판정하지 않으므로 조회 성공은 메타데이터 존재 증거이고 호환성 검사는 서빙 확정 전의 별도 관문이다.
 
-**QueryResult는 replica 후보와 시간 제한을 준다.**
+**조회 응답(`QueryResult`)은 복제본 후보와 유효 시간 제한을 함께 건넨다.**
 
-[`GetReplicaListResponse`](https://github.com/kvcache-ai/Mooncake/blob/6041a609a8c3af35e778f70db344f145c2914980/mooncake-store/include/rpc_types.h#L30-L55)는 replica descriptor 배열과
-`lease_ttl_ms`를 가진다. 이 모양만으로 lease 갱신 algorithm이나 강한 일관성을 과장하지 않는다. 확실한 것은
-client가 “replica 목록”과 “그 결과를 얼마나 오래 믿을지에 쓰이는 시간 정보”를 함께 받는다는 사실이다.
+[`GetReplicaListResponse`](https://github.com/kvcache-ai/Mooncake/blob/6041a609a8c3af35e778f70db344f145c2914980/mooncake-store/include/rpc_types.h#L30-L55) 구조체는 복제본 기술자 배열과 대여 유효 시간인 `lease_ttl_ms`를 가진다. 이 구조 모양만으로 복잡한 대여 갱신 알고리즘이나 강한 일관성을 과장하지 않고, 클라이언트가 '복제본 후보 목록'과 '그 조회 결과를 얼마나 오래 믿을지에 쓰는 시간 정보'를 함께 받는다는 사실만 명확히 짚는다.
 
-Query cache를 사용할 때는 `query_observed_at`, `lease_timeout`, client clock과 refresh 결과를 기록한다. Expiry가
-남았다는 사실은 replica process가 살아 있고 모든 slice가 읽힌다는 proof가 아니다. 반대로 lease가 지났다고
-payload가 물리적으로 즉시 사라지는 것도 아니다. Expiry는 cached metadata를 재사용하지 말고 다시 query할
-경계다.
+클라이언트 조회 캐시를 쓸 때는 조회 관측 시각, 대여 만료 시각, 로컬 시계와 갱신 결과를 기록한다. 만료 시간이 남았다는 사실이 원격 복제본 프로세스 생존과 전 조각 읽기 성공을 절대 보증하지 않으며, 반대로 기한이 지났다고 원격 바이트가 그 즉시 물리적으로 증발하는 것도 아니다. 만료 시각은 캐시해 둔 옛 메타데이터를 그만 쓰고 저장소에 다시 물어보라는 재조회 경계선이다.
 
 ### replica 선택은 query와 transfer 사이의 정책이다
 
-[`batch_get_into_internal`](https://github.com/kvcache-ai/Mooncake/blob/6041a609a8c3af35e778f70db344f145c2914980/mooncake-store/src/real_client.cpp#L4574-L4677)은 BatchQuery 뒤 replica list가
-비었는지 검사하고 local MEMORY, 다른 MEMORY, LOCAL_DISK, DISK 순으로 usable replica를 고른다. 이 순서는
-“가장 빠른 replica가 늘 선택된다”는 성능 보장이 아니라 이 함수의 preference다. Queue, topology와 실제 device
-path는 실행 관측이 필요하다.
+[`batch_get_into_internal`](https://github.com/kvcache-ai/Mooncake/blob/6041a609a8c3af35e778f70db344f145c2914980/mooncake-store/src/real_client.cpp#L4574-L4677) 코드는 일괄 조회 뒤 복제본 목록이 비었는지 검사하고 로컬 `MEMORY` → 다른 노드 `MEMORY` → `LOCAL_DISK` → `DISK` 순서로 쓸 만한 복제본을 고른다. 이 순서는 언제나 최고 속도를 보장하는 마법이 아니라 이 함수가 채택한 고정 선호 순서이며 실제 대기열 혼잡과 장치 경로 속도는 실행 관측이 필요하다.
 
-선택된 replica를 filtered QueryResult로 만들 이유도 중요하다. 이후 BatchGet이 원래 목록에서 다른 type을 다시
-고르면 destination allocation과 transfer path의 전제가 달라질 수 있다. Query는 후보를 제공하고 selection은
-한 후보를 현재 operation에 bind한다. Trace에는 query replica count/type, selected replica digest와 selection
-reason을 남긴다.
+선택된 복제본 하나만 담은 걸러진 조회 결과(`filtered QueryResult`)를 만드는 이유도 핵심적이다. 뒤따르는 `BatchGet`이 원래 목록에서 다른 종류의 복제본을 다시 골라 버리면 목적지 할당과 전송 경로의 전제가 어긋나기 때문이다. 조회는 후보군을 내놓고 선택은 한 후보를 현재 연산에 결속시킨다. 추적 기록에는 후보 복제본 수·종류, 선택된 복제본 요약값, 선택 사유를 남긴다.
 
 ```mermaid
 flowchart LR
@@ -606,68 +380,37 @@ flowchart LR
 
 ### query metric은 bounded dimension으로 만든다
 
-`query_total{outcome=found|not_found|not_ready|error}`, `replicas_per_query`, lease age/remaining, selection type과
-refresh latency를 둔다. Key, endpoint와 raw descriptor를 Prometheus label로 넣지 않는다. Trace/log에 salted
-digest를 두고 metric exemplar로 연결한다. Query hit 뒤 get failure를 같은 hit counter에서 빼 버리면 metadata
-품질과 data path 신뢰성을 동시에 잃는다.
+조회 지표에는 `query_total{outcome=found|not_found|not_ready|error}`, 조회당 복제본 수, 대여 경과·잔여 시간, 선택 종류, 갱신 지연 시간처럼 제한된 차원만 두고 원시 열쇠·엔드포인트·출입증은 프로메테우스 라벨에 넣지 않는다. 추적 로그에 소금 친 요약값을 두고 대표 표본 링크로 잇는다. 조회 적중 뒤 읽기 실패가 났다고 앞의 조회 적중 수에서 빼 버리면 색인 품질과 전송 신뢰성을 둘 다 잃게 된다.
 
-Query cache를 감사하는 worksheet에는 `key_digest`, client incarnation, query attempt, observed replicas,
-lease issued/received/expiry 시각, selected replica, refresh reason과 subsequent get ID를 둔다. Clock이 서로 다른
-process에서 왔다면 absolute expiry 비교에 clock uncertainty를 붙인다. Lease 유효시간 5초라는 숫자만 기록하고 query에서
-submit까지 4.9초가 흘렀다는 사실을 잃으면 hit ratio는 높아도 실제 transfer window는 거의 남지 않는다.
+조회 캐시 감사 시트에는 열쇠 요약값, 클라이언트 실행 세대, 조회 시도, 관측된 복제본, 대여 발급·수신·만료 시각, 선택 복제본, 갱신 사유와 뒤따른 읽기 ID를 적고 서로 다른 프로세스 시계 비교에는 시계 오차 범위를 붙인다. 대여 유효 시간이 5초였어도 조회부터 전송 제출까지 대기열에서 4.9초가 흘렀다면 적중률 숫자는 높아도 실제 전송 가능 시간 창은 0.1초밖에 남지 않는다.
 
-Lease의 유용 시간을 `remaining_at_submit = expiry - submit_time - clock_uncertainty`로 계산한다. 이것은 source가
-보장하는 공식이 아니라 운영 sanity check다. Expected transfer p99와 validation budget보다 remaining이 작으면
-cached result를 쓰는 대신 refresh하는 policy를 검토한다. 단, refresh가 항상 빠르거나 최신 replica를 보장한다고
-추정하지 않는다. Refresh latency와 결과 generation을 실제로 측정한다.
+따라서 `제출 시점 잔여 대여 시간 = 만료 시각 - 제출 시각 - 시계 불확실성`을 운영 건전성 공식으로 점검한다. 예상 전송 p99와 검수 예산보다 잔여 시간이 짧으면 캐시 결과를 그대로 쓰지 말고 갱신하는 정책을 검토하되 갱신 자체의 지연 시간과 결과 세대도 실측한다.
 
-Replica 목록은 availability 숫자이자 선택 공간이다. 세 replicas가 있어도 모두 같은 failed endpoint나 같은
-disk device를 가리키면 독립 fault domain 세 개가 아니다. 이 장은 hardware topology를 재강의하지 않지만
-descriptor에서 bounded location/type을 추출해 selection trace에 남긴다. Endpoint raw value는 log access policy
-아래 digest로 보존한다.
+복제본 목록은 가용성 숫자이자 선택 공간이지만, 복제본 세 개가 모두 똑같은 고장 난 엔드포인트나 같은 디스크 장치를 가리키고 있다면 독립된 장애 격리 구역이 세 개인 것이 아니다. 출입증에서 제한된 위치·종류 정보를 뽑아 선택 추적에 남기고 원시 엔드포인트 주소는 보안 요약값으로 보관한다.
 
-Query miss도 네 종류로 나눈다. Object가 정말 없는 `OBJECT_NOT_FOUND`, replica가 아직 ready가 아닌 상태,
-empty/invalid replica list와 RPC/control-plane error다. 첫 둘은 application 정책에 따라 wait/recompute가 가능하고,
-후자는 metadata 건강 문제다. 모두 `miss`로 합치면 store population과 control-plane 장애를 구분하지 못한다.
+조회 미적중 역시 ① 객체가 아예 없는 `OBJECT_NOT_FOUND`, ② 복제본이 아직 준비 전인 상태, ③ 비어 있거나 깨진 복제본 목록, ④ RPC·제어 경로 통신 오류 네 종류로 나눈다. 앞의 둘은 정책에 따라 대기나 재계산으로 넘길 수 있고 뒤의 둘은 색인 제어 경로의 건강 문제다. 네 가지를 모두 `miss` 하나로 합치면 캐시 적재율과 제어 서버 장애를 가려낼 수 없다.
 
-Tabletop에서는 K63/2 query가 lease 100 ms인 remote MEMORY와 lease 3초인 DISK를 반환했다고 가정한다. Preference가
-MEMORY를 고르더라도 100 ms가 transfer/validation window를 덮는지는 별 질문이다. 실제 source의 selection을
-존중해 관측하되, 결과가 timeout이면 “locality preference=항상 최적”이라는 가설을 반증한다. Policy 변경은
-runtime measurement 뒤에 한다.
+모의훈련에서는 `K63/2` 조회가 잔여 대여 시간 100 ms짜리 원격 `MEMORY`와 잔여 3초짜리 `DISK`를 동시에 돌려준 상황을 가정해 본다. 고정 선호 규칙이 `MEMORY`를 고르더라도 100 ms가 실제 전송과 검수 시간 창을 덮어 주는지 따져야 하며, 실제로 시간 초과가 난다면 "가까운 메모리 우선 규칙 = 언제나 최적"이라는 가설을 반증하는 근거가 된다. 정책 변경은 반드시 실측 뒤에 수행한다.
 
 ## 63.7 batch put은 caller buffer를 Store slices로 바꾼다
 
-Put은 “K63을 저장해 달라”는 한 문장이지만 실제 입력은 key 배열, buffer 배열, size 배열과 replication config다.
-각 배열의 index가 object part identity를 만든다. 순서나 cardinality가 어긋나면 올바른 byte를 잘못된 key에
-publish할 수 있으므로 network 전의 validation이 correctness boundary다.
+저장은 말로는 "`K63`을 저장해 달라"는 한 마디지만 실제 함수 입력은 열쇠 배열, 버퍼 배열, 크기 배열과 복제 설정이다. 각 배열의 같은 순번이 객체 파트 신원을 이루므로 순서나 개수가 어긋나면 멀쩡한 바이트를 엉뚱한 열쇠에 공개하게 된다. 네트워크 전송 전의 배열 검증이 첫 정합성 국경선인 이유다.
 
 ### C facade에서 RealClient로 넘어가는 ownership
 
-C API의 [`mooncake_store_batch_put_from`](https://github.com/kvcache-ai/Mooncake/blob/6041a609a8c3af35e778f70db344f145c2914980/mooncake-store/src/store_c.cpp#L172-L198)은 caller가 준 keys, buffers와 sizes를
-RealClient 호출로 넘긴다. C 호출 반환 시 buffer를 즉시 재사용해도 되는지는 아래 operation이 동기적으로
-terminal했는지와 API contract를 함께 읽어야 한다. “from”이라는 이름이나 zero-copy 홍보 문구만으로 lifetime을
-결정하지 않는다.
+C API 외관 함수 [`mooncake_store_batch_put_from`](https://github.com/kvcache-ai/Mooncake/blob/6041a609a8c3af35e778f70db344f145c2914980/mooncake-store/src/store_c.cpp#L172-L198)은 호출자가 건넨 열쇠·버퍼·크기 배열을 내부 `RealClient`로 넘긴다. C 함수가 반환되자마자 출발지 버퍼를 즉시 재사용해도 되는지는 하위 연산이 동기식으로 완전 종결됐는지와 API 계약을 함께 읽어야 하며, `from`이라는 함수 이름이나 무복사(zero-copy) 소개 문구만으로 수명을 넘겨짚지 않는다.
 
-M63의 submitted manifest는 각 part에 `key`, source address digest, 256 MiB size, checksum과 caller owner를 둔다.
-P63이 terminal하기 전 owner가 buffer를 바꾸면 transport는 같은 address에서 다른 byte를 읽을 수 있다. 따라서
-put trace에는 caller release 가능 event가 필요하다. 그것이 없으면 API return과 application release 사이를
-unknown으로 둔다.
+`M63` 제출 명세서는 각 파트에 열쇠, 출발지 주소 요약값, `256 MiB` 크기, 체크섬, 호출자 소유자를 적는다. `P63`이 종결되기 전에 소유자가 버퍼 내용을 고쳐 쓰면 전송 엔진은 같은 주소에서 변조된 바이트를 읽게 되므로 저장 추적에는 명시적인 호출자 버퍼 해제 가능 이벤트가 필요하며, 없으면 API 반환과 해제 사이를 미확인(`unknown`)으로 둔다.
 
 ### 세 배열 검증 뒤 slice가 생긴다
 
-[`RealClient::batch_put_from_internal`](https://github.com/kvcache-ai/Mooncake/blob/6041a609a8c3af35e778f70db344f145c2914980/mooncake-store/src/real_client.cpp#L3819-L3865)은 client 초기화와
-keys/buffers/sizes cardinality를 검사한다. 이어 각 user buffer를 `split_into_slices`로 나누고, unordered map에
-모은 slices를 원래 key 순서의 vector로 다시 만든 뒤 `BatchPut`에 넘긴다.
+[`RealClient::batch_put_from_internal`](https://github.com/kvcache-ai/Mooncake/blob/6041a609a8c3af35e778f70db344f145c2914980/mooncake-store/src/real_client.cpp#L3819-L3865)은 클라이언트 초기화와 열쇠·버퍼·크기 세 배열의 개수 일치를 검사한다. 이어서 각 사용자 버퍼를 `split_into_slices`로 나누어 `unordered_map`에 모은 뒤, 원래 열쇠 배열을 다시 순회해 원래 순서를 복원한 벡터를 만들어 `BatchPut`에 넘긴다.
 
-Map을 쓴다는 이유로 order가 사라진다고 단정하면 안 된다. 코드가 original keys를 다시 순회해 ordered vector를
-만든다. 반대로 duplicate key가 입력되면 map entry가 덮이는지, API가 duplicate를 금지하는지는 별도 검증
-질문이다. 이 장의 안전한 fixture는 unique part keys를 쓴다. Production ingestion은 duplicate key와 empty size를
-명시적으로 시험해야 한다.
+중간에 해시 맵을 썼다는 이유만으로 순서가 깨진다고 단정하면 안 된다. 바로 이어서 원래 열쇠 순서대로 벡터를 다시 조립하기 때문이다. 대신 중복 열쇠가 입력됐을 때 맵 항목이 덮어써지는지 API가 사전에 거절하는지는 별도의 검증 질문으로 남기며, 이 장의 기준 모형은 고유한 파트 열쇠를 쓰고 실제 서비스 투입 전에는 중복 열쇠와 빈 크기(0바이트) 입력을 명시적으로 시험한다.
 
-**Store slice와 transport slice를 다시 나눈다.**
+**저장소 조각과 전송 조각의 계층을 다시 한 번 가른다.**
 
-`split_into_slices`가 만든 Store slice는 replica allocation과 object layout을 위한 단위다. Transfer Engine의
-backend가 그 slice를 다시 task로 쪼갤 수 있다. 따라서 P63 ledger에는 다음 관계가 필요하다.
+`split_into_slices`가 만든 저장소 조각은 복제본 공간 할당과 객체 내부 배치를 위한 단위이고, 전송 엔진 백엔드는 그 조각을 다시 여러 하위 작업으로 쪼갤 수 있다. 따라서 `P63` 원장은 다음 계층 관계를 기록한다.
 
 ```text
 K63/0 object part
@@ -678,48 +421,21 @@ K63/0 object part
        └─ B63 entry e3 / transport task t3
 ```
 
-한 transport task가 실패해도 Store slice 전체가 ready인지, retry가 같은 destination range를 덮는지 판단해야
-한다. Idempotent overwrite 가능성은 byte range와 generation이 같고 다른 writer가 없다는 조건에 의존한다.
-그 조건이 없으면 단순 retry가 아니라 새 replica attempt와 cleanup이 필요하다.
+하위 전송 작업 하나가 실패했을 때 저장소 조각 전체가 미완성인지, 재시도가 같은 목적지 구간을 덮어쓰는지 판단해야 한다. 멱등 덮어쓰기가 가능하려면 바이트 구간과 세대 번호가 같고 동시에 쓰는 다른 경쟁자가 없어야 하며, 그 보장이 없으면 새 복제본 시도와 뒷정리로 간다.
 
 ### BatchPut 결과는 key별로 읽는다
 
-함수는 `vector<expected<void, ErrorCode>>`를 직접 반환한다. Batch 호출 하나가 성공 boolean 하나가 아니라 key별
-결과를 갖는 이유다. 네 part 중 세 개만 성공하면 1 GiB object 전체를 visible로 광고해선 안 된다. Application
-manifest가 four-of-four를 요구한다면 Store part 결과를 모은 뒤 별도의 bundle commit을 해야 한다.
+함수는 묶음 성공 스위치 하나가 아니라 `vector<expected<void, ErrorCode>>`를 직접 돌려주어 열쇠별 개별 결과를 알려 준다. 네 파트 중 세 개만 성공하면 `1 GiB` 객체 전체를 공개로 광고해서는 안 되며, 상위 명세서가 `4/4` 전부를 요구한다면 파트 결과를 모두 모은 뒤 별도의 묶음 최종 확정(bundle commit)을 거쳐야 한다.
 
-이 source span은 serving bundle commit을 구현한다고 증명하지 않는다. 오히려 Store key별 terminal과 상위
-object visibility를 구분할 이유를 준다. `put_part_terminal{key,outcome}`, expected/succeeded parts, slice terminal,
-retry bytes와 publish decision을 같은 ledger에 둔다.
+이 소스 구간은 서빙 묶음 확정을 대신 구현해 주지 않으며 오히려 저장소 열쇠별 종결과 상위 객체 가시성을 분리해야 할 근거를 보여 준다. 열쇠별 저장 종결 결과, 기대 대 성공 파트 수, 조각 종결, 재시도 바이트와 공개 판정을 한 원장에 나란히 적는다.
 
-Put ledger는 buffer lifetime도 계산한다. Caller가 P63을 제출한 시각, 각 Store part가 source를 더 읽지 않게 된
-시각과 caller release를 기록한다. 네 parts 중 K63/3만 늦으면 전체 1 GiB source allocation을 묶어 둘지 part별로
-놓을지 ownership contract가 필요하다. Source에서 part별 release를 증명하지 못하면 전체 terminal까지 buffer를
-보존하는 보수적 결정을 쓴다.
+저장 원장은 출발지 버퍼 수명도 함께 회계한다. `P63` 제출 시각, 각 파트가 원본을 더 이상 읽지 않게 된 시각, 호출자 해제 시각을 적으며, 네 파트 중 `K63/3` 하나만 늦어질 때 파트별 부분 해제가 소스로 증명되지 않으면 전체 종결까지 `1 GiB` 원본 전체를 보존하는 보수적 규칙을 택한다.
 
-Backpressure도 key count만으로 정하지 않는다. Four keys가 1 KiB인 batch와 256 MiB인 batch는 registered bytes와
-slice tasks가 다르다. Admission ledger에는 in-flight parts, logical/physical submitted bytes, source-pinned bytes와
-expected slices를 둔다. Queue가 10 batches라는 숫자만으로 큰 M63 하나와 작은 batches 아홉 개의 비용을 설명할
-수 없다.
-
-Partial retry는 original part index를 보존한다. K63/1만 실패해 compact retry vector에서 index 0이 됐다고
-application part 0으로 해석하면 다른 key를 덮는다. Retry manifest는 original part, key digest, source range,
-destination replica generation과 prior attempt를 가진다. Transport entry index는 새 B64에서 바뀔 수 있으므로
-application identity로 쓰지 않는다.
-
-Duplicate key와 empty size도 별 fault case다. Map에서 same key가 덮이는지, BatchPut이 reject하는지 더 좁은
-source 또는 실행 evidence가 필요하다. Safe caller는 unique keys와 nonzero expected sizes를 submit 전에 검증한다.
-Zero-byte metadata object가 필요하면 application semantics를 별도로 정의한다.
-
-Part success 분모와 bundle success를 나눈다. `3/4=75% part success`는 M63 object가 75% commit됐다는 뜻이
-아니다. Object는 required parts가 모두 검증돼 commit됐거나 아니며 incomplete generation은 reader에게 숨긴다.
-Dashboard에는 key별 result와 bundle decision을 모두 둔다.
+역압력 역시 열쇠 개수만으로 정하지 않는다. 열쇠 네 개가 각 `1 KiB`인 묶음과 각 `256 MiB`인 묶음은 등록 바이트와 조각 작업 수가 전혀 다르므로 진입 원장에는 진행 중 파트 수, 논리·물리 제출 바이트, 출발지 고정 바이트, 기대 조각 수를 함께 둔다. 부분 재시도 시에도 `K63/1` 하나만 추린 압축 벡터의 0번 칸을 원래 객체의 파트 0(`K63/0`)으로 오해해 덮어쓰지 않도록 원래 파트 순번과 열쇠 요약값, 목적지 복제본 세대를 보존하며, 중복 열쇠·빈 크기 입력 거절과 파트 성공률(`3/4=75%`) 대 묶음 확정 여부(`0%`, 미완성 세대 비공개) 분리를 대시보드에 함께 반영한다.
 
 ### put의 성공을 세 층으로 기록한다
 
-첫 층은 Transfer Engine tasks terminal이다. 둘째는 Store가 key/replica를 query 가능한 상태로 만든 사건이다.
-셋째는 serving manifest가 네 parts checksum과 generation을 검증해 consumer에게 공개한 사건이다. 구현에 따라
-둘째와 Store BatchPut 반환이 가까울 수 있어도, 첫째나 셋째와 같은 identity로 합치지 않는다.
+저장 성공은 ① 전송 엔진 하위 작업들의 종결, ② 저장소가 열쇠·복제본을 조회 가능 상태로 올린 가시화, ③ 서빙 명세서가 네 파트 체크섬과 세대를 검수해 소비자에게 연 최종 확정의 세 층으로 나누어 기록하며 결코 하나의 신원으로 합치지 않는다.
 
 ```mermaid
 sequenceDiagram
@@ -739,130 +455,72 @@ sequenceDiagram
 
 ## 63.8 get은 destination buffer와 visibility를 연결한다
 
-Query가 replica를 골라도 byte가 들어갈 destination이 없으면 get은 시작할 수 없다. Caller buffer의 address,
-capacity, memory kind와 registration generation은 source replica metadata와 별도 capability다. 특히 GPU destination은
-loader와 registration이 맞아도 선택 path가 직접 쓰기를 지원하는지 확인해야 한다.
+조회가 복제본을 골라 주었더라도 바이트를 받아 담을 목적지 그릇이 없으면 읽기는 출발할 수 없다. 호출자 버퍼의 주소, 수용 용량, 메모리 종류, 등록 세대는 원격 복제본 메타데이터와 별개인 수신 권한 증서이며 특히 GPU 목적지는 로더와 등록이 맞아도 선택된 경로가 직접 쓰기를 지원하는지 확인해야 한다.
 
-**Capacity 검증이 transfer보다 먼저다.**
+**수용 용량 검증이 바이트 전송보다 먼저다.**
 
-`batch_get_into_internal`은 selected replica의 handles로 total size를 계산하고 caller가 준 `sizes[i]`와 비교한다.
-작으면 `INVALID_PARAMS`로 끝내고 transfer plan에 넣지 않는다. 이 validation을 생략해 일부 prefix만 쓰고 성공
-byte를 돌려주면 adjacent GPU/CPU memory를 덮을 수 있다.
-
-M63의 각 part destination은 정확히 256 MiB 이상이어야 한다. Padding이나 storage physical size가 logical KV
-size와 다를 수 있으므로 manifest에 required bytes와 allocated capacity를 둘 다 둔다. Query 결과의 total size,
-caller capacity와 final returned bytes가 맞지 않으면 application commit을 금지한다.
+`batch_get_into_internal`은 선택된 복제본 핸들들로 전체 크기를 구해 호출자가 넘긴 `sizes[i]`와 먼저 비교하고 작으면 `INVALID_PARAMS`로 거절해 전송 계획에 넣지 않는다. 이 검사를 생략해 앞부분만 잘라 쓰거나 넘치게 두면 인접한 GPU·CPU 메모리를 덮어쓰게 된다. `M63`의 각 파트 목적지는 `256 MiB` 이상이어야 하며 필요 크기·할당 용량·최종 반환 바이트가 일치하지 않으면 서빙 확정을 금지한다.
 
 ### MEMORY, LOCAL_DISK와 DISK의 destination path가 다르다
 
-MEMORY replica는 destination caller buffer에 맞춘 slices를 만들고 filtered replica query와 함께 BatchGet에
-넘긴다. Comment는 RDMA direct-to-user-buffer 의도를 드러낸다. 이것을 storage에서 final serving HBM까지
-end-to-end zero-copy라고 확대하지 않는다. Caller buffer가 CPU라면 이후 H2D가 있고, GPU라도 serving block-table
-install과 stream ordering이 남는다.
+`MEMORY` 복제본은 호출자 버퍼에 맞춘 조각과 걸러진 조회 결과를 `BatchGet`에 넘긴다. 주석에는 RDMA로 사용자 버퍼에 직접 쓰려는 의도가 담겨 있지만 이를 저장소에서 최종 서빙 GPU HBM까지 중간 단계가 전혀 없는 완전 무복사라고 과장하지 않는다(호출자 버퍼가 CPU면 뒤에 H2D 복사가 있고 GPU여도 블록 테이블 설치와 스트림 순서 보장이 남는다).
 
-LOCAL_DISK는 local disk operation 묶음으로, DISK는 file I/O가 user GPU buffer에 직접 쓰지 못한다는 조건 때문에
-CPU temporary buffer를 allocate한 뒤 BatchGet과 scatter를 수행한다. 같은 Store query hit가 destination type에
-따라 전혀 다른 byte path를 가진다. `selected_replica=DISK`인데 GPU destination이라고 physical bytes를 한 edge로
-세면 temp allocation과 scatter를 숨긴다.
+`LOCAL_DISK`는 로컬 디스크 연산 묶음을 타고, `DISK`는 일반 파일 I/O가 사용자 GPU 버퍼에 직접 쓰지 못한다는 조건 때문에 호스트 CPU 임시 버퍼를 먼저 할당해 `BatchGet`으로 읽은 뒤 사용자 버퍼로 분산 복사(`scatter`)한다. 똑같은 저장소 조회 적중이라도 복제본 종류에 따라 물리 경로가 완전히 달라지므로 `DISK → GPU` 경로를 단일 이동으로 세어 임시 할당과 복사를 숨기지 않는다.
 
-**Result를 미리 채우는 line과 실제 failure를 함께 읽는다.**
+**예상 크기를 결과 배열에 미리 적어 두는 줄과 실제 실패 덮어쓰기 줄을 함께 읽는다.**
 
-코드는 valid operation을 만들 때 expected total size를 result에 넣고, 뒤의 BatchGet result가 실패하면 해당
-original index를 error로 덮는다. 중간 line만 인용해 “query와 capacity 검증 뒤 bytes transferred를 반환한다”고
-쓰면 실제 transfer failure branch를 놓친다. Function 전체의 terminal path에서 각 result를 판정해야 한다.
-
-BatchGet 배열과 valid operation 배열의 index mapping도 보존한다. Query가 실패한 key는 batch에서 제외되므로
-original request index와 compact batch index가 다르다. Error를 잘못된 key에 돌려주면 cleanup과 retry 대상이
-바뀐다. Ledger에 `original_index`, `batch_index`, key와 chosen replica를 함께 둔다.
+코드는 유효한 작업을 조립할 때 결과 칸에 우선 예상 총크기를 넣어 두었다가 뒤이은 `BatchGet`이 실패하면 해당 원래 순번 칸을 에러 코드로 덮어쓴다. 중간 줄만 떼어 인용해 전송 실패 분기를 놓치지 말아야 하며, 조회 실패 열쇠가 빠진 압축 배열 순번(`batch_index`)과 원래 요청 순번(`original_index`)을 원장에 나란히 보존해 에러가 엉뚱한 열쇠에 돌아가지 않게 지킨다.
 
 ### destination write는 serving visibility가 아니다
 
-네 destination part에 byte가 들어왔어도 model/layout digest, exact byte count, checksum 또는 generation을
-검증하고 block table에 연결해야 한다. GPU 비동기 path라면 copy/transport가 쓰는 stream과 attention consumer의
-ordering도 필요하다. Store get 성공은 이 application commit을 대신하지 않는다.
-
-Safe sequence는 `query → select → capacity validate → destination registration ready → transfer terminal → byte
-count/checksum → block-table install → consumer stream release`다. Store API가 뒤 네 단계 모두를 소유한다고
-쓰지 않는다. Serving integration이 어느 단계를 구현하는지 source가 없으면 runtime-unverified gap으로 남긴다.
+네 파트 버퍼에 바이트가 다 들어왔어도 모델·배치 요약값, 정확한 바이트 수, 체크섬과 세대를 검수해 블록 테이블에 꽂고 GPU 비동기 스트림 대기 순서까지 걸어야 한다. 안전한 읽기 순서는 `조회 → 선택 → 용량 검증 → 목적지 등록 준비 → 전송 종결 → 바이트 수/체크섬 검수 → 블록 테이블 설치 → 소비자 스트림 개방`이며, 저장소 API가 뒤의 네 단계까지 소유한다고 쓰지 않고 서빙 통합 소스가 안 보이면 미검증 공백으로 남긴다.
 
 ### get ledger로 direct와 staged를 비교한다
 
-| part | selected replica | destination | intermediate | returned bytes | validation | committed |
+| 파트 | 선택된 복제본 | 목적지 | 중간 경유 단계 | 반환 바이트 | 검수 | 확정 |
 |---|---|---|---|---:|---|---|
-| K63/0 | MEMORY | GPU/CPU caller | path-dependent | 256 MiB | pending | no |
-| K63/1 | MEMORY | caller | none claimed only if proven | 256 MiB | pending | no |
-| K63/2 | LOCAL_DISK | caller | local disk path | 256 MiB | pending | no |
-| K63/3 | DISK | GPU caller | CPU temp + scatter | 256 MiB | pending | no |
+| `K63/0` | `MEMORY` | GPU / CPU 호출자 | 선택 경로에 따름 | 256 MiB | 대기 | 아니오 |
+| `K63/1` | `MEMORY` | 호출자 | 실측 증명 시에만 무경유 기록 | 256 MiB | 대기 | 아니오 |
+| `K63/2` | `LOCAL_DISK` | 호출자 | 로컬 디스크 경로 | 256 MiB | 대기 | 아니오 |
+| `K63/3` | `DISK` | GPU 호출자 | CPU 임시 버퍼 + 분산 복사 | 256 MiB | 대기 | 아니오 |
 
-이 표의 `returned bytes`는 예시 기대값이고 실행 결과가 아니다. 실제 result와 physical edge bytes를 채워야 한다.
-Intermediate가 unknown이면 none으로 쓰지 않는다. Direct는 특정 API boundary에서만 주장한다.
+위 표의 반환 바이트는 기준 모형 예시 기대값이며 실측 결과와 물리 구간 바이트로 채운다. 중간 경유가 미확인이면 임의로 `없음`이라 적지 않는다.
 
-Get의 request-level timeout은 part별 progress를 지울 수 있다. K63/0과 K63/1이 destination에 도착하고 K63/2가
-disk queue에서 멈췄다면 전체 get timeout 뒤 앞 두 buffers를 곧바로 다른 요청에 주어서는 안 된다. 각 compact
-operation의 terminal, destination range와 serving adoption 여부를 reconcile한다. 사용하지 않을 successful part도
-Transfer Engine handle과 Store result를 닫은 뒤 release한다.
+요청 단위의 읽기 시간 초과는 자칫 파트별 개별 진행 상태를 가려 버릴 수 있다. 예컨대 `K63/0`과 `K63/1`은 이미 목적지 버퍼에 도착했는데 세 번째 파트인 `K63/2`가 디스크 대기열에 발이 묶여 전체 읽기 시간 초과가 났다고 해 보자. 이때 앞의 두 목적지 버퍼를 그 즉시 회수해 다른 새 요청에 내주어서는 절대 안 된다. 압축 배열에 들어갔던 각 하위 작업의 종결 상태와 목적지 구간, 서빙 채택 여부를 먼저 정산해야 하며, 쓰지 않고 버릴 성공 파트들 역시 전송 엔진 핸들과 저장소 결과가 모두 닫힌 것을 확인한 뒤에야 놓아준다.
 
-Destination이 GPU인지 CPU인지 configuration 문자열만 보지 않는다. Pointer kind detection, actual allocated
-device, registration result와 chosen replica path를 같은 row에 둔다. CPU pointer를 GPU라고 잘못 분류하면 direct
-path 가정과 stream ordering이 틀리고, GPU pointer를 disk direct 대상으로 넘기면 temp/scatter requirement를
-놓칠 수 있다. Source의 branch가 선택한 path를 runtime trace에서 확인한다.
+목적지 버퍼가 GPU 메모리인지 CPU 메모리인지 판별할 때도 설정 파일의 문자열 옵션만 믿어서는 안 된다. 실제 포인터 메모리 종류 탐지 결과, 할당된 물리 장치, 등록 결과, 그리고 최종 선택된 복제본 경로 네 가지를 원장의 같은 줄에 나란히 놓고 대조한다. CPU 포인터를 GPU 포인터로 잘못 분류하면 직접 전송 가정과 CUDA 스트림 대기 순서가 통째로 어긋나고, 거꾸로 GPU 포인터를 일반 디스크 직접 쓰기 대상으로 넘기면 필수적인 호스트 임시 버퍼와 분산 복사(`scatter`) 단계를 빼먹게 된다.
 
-Checksum은 전송 전 source, destination transfer terminal 뒤, serving layout 변환 뒤 좌표를 분리한다. 전체 256
-MiB hash가 비싸면 deterministic sampled pages와 byte count를 쓰되 검출 범위를 명시한다. Compression이나 format
-conversion이 있다면 raw source checksum과 final tensor checksum은 직접 같지 않을 수 있으므로 canonical stage를
-정한다.
+체크섬 검수 좌표 역시 ① 전송 출발 전 원본, ② 목적지 전송 종결 직후, ③ 서빙 텐서 배치 변환 완료 뒤의 세 지점을 또렷이 구분한다. 파트마다 `256 MiB` 전체 해시를 매번 계산하는 비용이 부담스럽다면 결정론적 표본 페이지 추출과 정확한 바이트 수 대조를 결합하되 검출 범위를 정직하게 명시한다. 중간에 압축이나 데이터 형식 변환이 끼어 있다면 출발지 원시 바이트 체크섬과 최종 복원 텐서 체크섬이 당연히 다르게 나오므로 어느 단계를 표준 비교 지점으로 삼을지 미리 못 박는다.
 
-Visibility race 시험은 Query와 get 사이에 selected replica를 remove하거나 lease를 만료시킨다. 기대 결과는
-stale metadata를 current payload처럼 commit하지 않는 것이다. Get이 다른 replica로 자동 fallback하는지는 source
-evidence로 확인하고, 없다면 retry policy를 추정하지 않는다. Fault run은 query result, selection, refresh와 final
-destination owner를 보존한다.
+가시성 경합 시험에서는 조회(`Query`)와 실제 읽기(`Get`) 사이의 짧은 틈새에 선택된 복제본을 강제로 제거하거나 대여 기한을 만료시켜 본다. 합격 기준은 낡은 메타데이터가 가리키던 대상을 현행 정상 본문인 양 서빙 확정하지 않는 것이다. 읽기가 자동으로 다른 살아 있는 복제본으로 우회(fallback)하는지는 추측하지 않고 소스 코드 증거로 확인하며, 장애 실행 기록에는 조회 결과·선택·갱신·최종 목적지 소유자를 모두 남긴다.
 
-Buffer-too-small 시험은 required size보다 1 byte 작은 destination, 정확한 size, alignment padding을 포함한 size를
-나눈다. 첫 run이 transfer submit 전에 `INVALID_PARAMS`로 끝나는지, registered range나 temp allocation residue가
-없는지 확인한다. Exact-size run은 expected bytes와 result가 일치해야 하지만 serving commit은 checksum과 layout
-검증 뒤다.
+그릇 크기 부족(`buffer-too-small`) 시험은 필요 크기보다 정확히 `1 byte` 작은 목적지 버퍼, 딱 맞는 크기 버퍼, 정렬 패딩까지 넉넉히 더한 버퍼 세 경우로 나누어 돌린다. 첫 번째 `1 byte` 부족 실행이 실제 네트워크 전송을 제출하기 **전에** 즉시 `INVALID_PARAMS` 오류로 거절되는지, 그리고 실패 뒤 등록 구간이나 호스트 임시 할당 찌꺼기가 0인지 확인한다. 딱 맞는 크기 실행은 기대 바이트와 결과가 일치해야 하지만 최종 서빙 확정은 여전히 체크섬과 배치 검수를 통과한 뒤다.
 
-Disk temp allocation failure도 network failure가 아니다. `NO_AVAILABLE_HANDLE`이면 destination caller buffer에
-부분 scatter가 있었는지, already allocated handles가 RAII로 정리됐는지 관측한다. Capacity pressure를 Store query
-miss로 세지 않고 staging allocator outcome으로 분류한다.
+디스크 복제본 경로에서 호스트 임시 버퍼 할당이 실패하는 사건(`NO_AVAILABLE_HANDLE`) 역시 네트워크 고장이 아니다. 이때 사용자 목적지 버퍼에 반쯤 분산 복사된 흔적이 없는지, 앞서 이미 할당받았던 핸들들이 C++ 자원 자동 관리(RAII) 규칙에 따라 누수 없이 정리됐는지 관측하며, 이 실패를 저장소 조회 미적중으로 잘못 세지 않고 '징검다리 스테이징 할당기 용량 부족'으로 정확히 분류한다.
 
 ## 63.9 completion과 cleanup을 한 owner에게 몰지 않는다
 
-성공 path보다 중요한 것은 일부 상태만 만들어진 뒤 누가 되돌리는가다. Transfer Engine은 batch/slice와 registered
-range를, Store는 key/replica/lease와 allocation을, serving은 destination page와 request manifest를 각각 닫는다.
-한 계층의 timeout이 다른 계층의 작업을 자동 취소하거나 rollback한다고 가정하지 않는다.
+성공 경로보다 더 중요한 것은 절반만 만들어진 상태를 누가 되돌리는가이다. 전송 엔진은 묶음·조각과 등록 구간을, 저장소는 열쇠·복제본·대여권과 저장 할당을, 서빙은 목적지 페이지와 요청 명세서를 각각 닫으며 한 계층의 시간 초과가 다른 계층을 자동 취소·되돌리기한다고 가정하지 않는다.
 
-**Completion matrix를 먼저 만든다.**
+**단계별 완료 판정표를 먼저 세운다.**
 
-| 관측 | transport bytes | Store key visibility | serving consume | cleanup 가능성 |
+| 관측 사건 | 전송 바이트 상태 | 저장소 열쇠 가시성 | 서빙 디코드 소비 | 뒷정리 조건 |
 |---|---|---|---|---|
-| submit accepted | 0 또는 진행 전 | 없음/기존 상태 | 금지 | batch cancel/drain 필요 |
-| 일부 slice terminal | 부분 | publish 금지 | 금지 | completed/failed slice 구분 |
-| batch terminal success | destination bytes 기대 | 아직 별도 | 금지 | validation 전 range 보존 |
-| Store put success/query visible | replica metadata 존재 | yes | 아직 금지 | lease/object owner 존재 |
-| serving commit | 검증 완료 전제 | compatible manifest | 허용 | request 종료 뒤 해제 |
+| 제출 수락(`submit accepted`) | 0 또는 출발 전 | 없음 / 기존 상태 | 금지 | 묶음 취소 및 비움 필요 |
+| 일부 조각 종결 | 부분 채움 | 공개 절대 금지 | 금지 | 완료·실패 조각 구분 추적 |
+| 묶음 전송 성공 | 목적지 바이트 도착 기대 | 아직 별도 | 금지 | 검수 전 구간 보존 |
+| 저장소 저장 성공 / 조회 공개 | 복제본 메타데이터 존재 | 예(`yes`) | 아직 금지 | 대여권·객체 소유자 활성 |
+| 서빙 최종 확정 | 크기·체크섬·세대 검수 완료 | 호환 명세서 연결 | 허용 | 요청 종료 뒤 해제 |
 
-`batch terminal success`의 destination bytes도 checksum과 generation validation 전에는 기대 상태다. Device-visible
-ordering이나 CPU cache coherence 같은 환경 세부는 path에 따라 추가된다. 이 장은 transport status 하나로
-application correctness를 선언하지 않는다.
+묶음 전송 성공 단계의 목적지 바이트 역시 체크섬과 세대 검수, 장치 가시성 순서 확인 전에는 기대 상태일 뿐이므로 하위 전송 상태 하나로 애플리케이션 정합성을 선언하지 않는다.
 
 ### notify도 application commit이 아니다
 
-[`submitTransferWithNotify`](https://github.com/kvcache-ai/Mooncake/blob/6041a609a8c3af35e778f70db344f145c2914980/mooncake-transfer-engine/src/transfer_engine.cpp#L641-L699)는 transfer와 notification을
-잇고 notification polling/get API를 제공한다. Notification은 peer에게 진행 사실을 전달하는 protocol primitive다.
-Payload가 current K63 generation인지, 모든 parts가 맞는지, serving block table이 설치됐는지는 receiver가 확인해야
-한다.
-
-Notify가 먼저 관측되고 late slice error가 생길 수 있는지, notify가 어떤 terminal에 묶이는지는 해당 implementation
-contract를 더 읽어야 한다. Source가 증명하지 않는 ordering은 dashboard event 이름에 넣지 않는다. `notify_received`
-를 `serving_committed`로 rename하지 않는다.
+[`submitTransferWithNotify`](https://github.com/kvcache-ai/Mooncake/blob/6041a609a8c3af35e778f70db344f145c2914980/mooncake-transfer-engine/src/transfer_engine.cpp#L641-L699)는 전송과 알림을 묶고 알림 폴링·수신 API를 제공한다. 알림은 상대에게 진행 사실을 전하는 프로토콜 부품일 뿐 데이터가 현행 `K63` 세대인지, 네 파트가 다 맞는지, 서빙 블록 테이블이 설치됐는지는 받는 쪽이 직접 확인해야 한다. 알림이 마지막 조각 오류보다 먼저 관측될 수 있는지 등 소스가 보증하지 않는 순서를 지레짐작해 `notify_received`를 `serving_committed`로 바꿔 부르지 않는다.
 
 ### cleanup 순서는 새 작업 차단에서 시작한다
 
-Range R63을 없앨 때 metadata publication을 revoke해 새 batch가 stale descriptor를 얻지 않게 한다. 이미 R63을
-reference한 B63 handles가 terminal인지 확인한다. 그 뒤 transport deregistration과 allocator reuse로 간다.
-Store에서는 새 query/put이 object를 선택하지 않게 remove/lease 상태를 바꾸고 replica allocation을 회수한다.
-Serving은 block table reference와 destination owner를 먼저 끊는다.
+구간 `R63`을 없앨 때는 먼저 메타데이터 발행을 철회해 새 묶음이 낡은 출입증을 얻지 못하게 막고, 이미 `R63`을 참조한 `B63` 핸들들이 모두 종결됐는지 확인한 뒤 통신 장비 등록 해제와 할당기 재사용으로 간다. 저장소에서는 새 조회·저장이 객체를 고르지 못하게 제거·대여 상태를 바꾼 뒤 복제본 공간을 회수하고, 서빙은 블록 테이블 참조와 목적지 소유자를 가장 먼저 끊는다.
 
 ```mermaid
 stateDiagram-v2
@@ -877,71 +535,39 @@ stateDiagram-v2
     ReplicaFreed --> BufferReusable
 ```
 
-실제 Store와 Transfer Engine cleanup이 이 하나의 atomic transaction으로 구현됐다는 뜻은 아니다. 필요한 owner
-checklist다. 어느 lane이 먼저 끝나도 다른 lane terminal을 확인한다. Restart recovery는 durable metadata/lease와
-process-local registration record를 따로 sweep한다.
+이는 하나의 원자적 통합 트랜잭션이 이미 구현돼 있다는 그림이 아니라 세 소유자가 서로의 종결을 확인하며 밟아야 할 필수 점검표이며, 재시작 복구 시에는 영구 메타데이터·대여권과 프로세스 내부 등록 기록을 따로 청소한다.
 
 ### timeout은 outcome을 unknown으로 만들 수 있다
 
-Caller가 timeout을 받았을 때 native transfer나 Store RPC가 실제 중단됐는지 알 수 없으면 attempt는 unknown이다.
-같은 K63에 즉시 새 P64를 넣으면 이전 write와 겹칠 수 있다. 먼저 query와 attempt/generation을 확인하고 stale
-replica를 remove하거나 새 unique key/generation으로 retry한다. 구체적인 idempotency policy는 application contract가
-정한다.
+호출자가 시간 초과를 받았을 때 하위 전송이나 저장소 호출이 실제로 멈췄는지 알 수 없으면 시도는 결과 미상(`unknown`)이다. 같은 `K63` 위에 즉시 새 `P64`를 덮어쓰면 옛 쓰기와 충돌할 수 있으므로 먼저 조회와 세대를 확인하고 낡은 복제본을 지우거나 새 고유 열쇠·세대로 재시도한다.
 
-Timeout metric에는 phase(query, registration, submit, transfer, publish, validation), attempt와 last observed
-state를 둔다. 단순 `mooncake_timeout_total`은 owner를 찾지 못한다. Recovery 종료는 “client가 포기했다”가 아니라
-in-flight handle, Store residue와 destination buffer가 모두 terminal로 reconcile된 때다.
+시간 초과 지표에는 반드시 어느 단계에서 멈췄는지(`query, registration, submit, transfer, publish, validation`), 몇 번째 시도인지, 마지막으로 관측된 상태가 무엇인지를 함께 남긴다. 뭉뚱그려진 `mooncake_timeout_total` 숫자 하나로는 세 소유자 중 누구를 찾아가야 할지 전혀 알 수 없다. 복구의 진정한 종료는 "클라이언트가 기다리다 포기하고 에러를 낸 시점"이 아니라 진행 중이던 핸들, 저장소 잔류물, 목적지 버퍼가 모두 종결 상태로 정산된 시점이다.
 
-Cleanup ledger는 resource마다 `created_by`, `last_referenced_by`, `must_release_by`, terminal evidence와 retryable
-cleanup ID를 둔다. Store replica remove가 실패해도 R63 unregister를 무조건 막아야 하는지는 operation 관계에
-달렸다. 반대로 R63을 먼저 없애면 Store가 여전히 그 replica를 reader에게 내줄 위험이 있다. New selection을
-차단하고 data path를 drain하는 순서는 공통이지만 구체적 atomicity는 증거 범위 안에서만 쓴다.
+뒷정리 원장은 개별 자원마다 `생성한 주체(created_by)`, `마지막으로 참조한 묶음(last_referenced_by)`, `해제 책임 주체(must_release_by)`, 종결 증거, 그리고 재시도 가능한 멱등 정리 ID를 기록한다. 저장소 복제본 제거 호출이 일시 실패했다고 해서 `R63` 등록 해제까지 무조건 멈춰야 하는지는 두 연산의 참조 관계에 달려 있지만, 거꾸로 저장소가 여전히 그 복제본을 독자에게 안내하고 있는데 밑에서 `R63` 메모리부터 먼저 없애 버리면 큰일 난다. 따라서 '신규 선택 차단 후 데이터 경로 비움'이라는 큰 순서는 언제나 공통이다.
 
-Partial registration rollback도 확인한다. Multi-transport 환경에서 한 backend registration은 성공하고 다음은
-실패할 수 있다면 성공 handles를 누가 되돌리는지 필요하다. Public facade의 error 하나만으로 모든 backend가
-깨끗하다고 가정하지 않는다. Registered bytes가 실패 전 baseline으로 돌아왔는지, metadata buffer publication이
-남지 않았는지 본다.
+다중 전송 백엔드 환경에서는 부분 등록 되돌리기(partial registration rollback)도 반드시 확인한다. 첫 번째 통신 백엔드 등록은 성공했는데 두 번째 백엔드 등록에서 실패했을 때, 이미 성공한 첫 번째 핸들을 누가 되돌려 놓는지 코드 경로가 있어야 한다. 공개 외관 함수가 에러 하나를 반환했다는 사실만으로 모든 백엔드가 깨끗이 비워졌다고 믿지 말고 등록 바이트 총량이 실패 직전 기준선으로 정확히 돌아왔는지, 메타데이터 버퍼 발행 흔적이 남지 않았는지 대조한다.
 
-Batch cleanup에는 allocate만 된 B63, submit 중 validation 실패, 일부 entries terminal, notify pending과 complete
-batch가 있다. 각 state에서 batch ID를 release하는 조건과 per-entry task owner를 구분한다. Batch ID map entry가
-사라졌다는 로그만으로 device/network work가 drain됐다고 결론내리지 않는다.
+전송 묶음 뒷정리 역시 상태마다 결이 다르다. ① 묶음 ID만 막 할당된 `B63`, ② 제출 도중 인자 검증에서 실패한 묶음, ③ 일부 항목만 종결된 묶음, ④ 알림 대기 중인 묶음, ⑤ 완전 종결된 묶음 다섯 상태에서 각각 언제 묶음 ID를 반환해도 좋은지와 항목별 하위 작업 소유자를 구분한다. 내부 묶음 지도(map)에서 ID 항목이 지워졌다는 로그 한 줄만으로 하드웨어 장치와 네트워크 작업이 완전히 비워졌다고 속단하지 않는다.
 
-Store cleanup은 remove request와 실제 query invisibility, replica allocation reclaim을 나눈다. Force remove가
-있다고 무조건 쓰지 않는다. Active reader lease와 in-flight get을 어떻게 다루는지 확인하고, 안전한 test에서
-remove 중 get race를 주입한다. Reader가 이미 descriptor를 얻었다면 metadata invisibility만으로 destination write가
-중단되지 않을 수 있다.
+저장소 뒷정리는 삭제 요청 접수, 실제 외부 조회 비가시화, 물리 복제본 공간 회수 세 단계를 나눈다. 강제 삭제(`force remove`) 옵션이 있다고 해서 현장에서 무턱대고 남발해서도 안 된다. 이미 대여권을 받아 읽기를 시작한 활성 독자와 진행 중인 `get`을 어떻게 다루는지 확인하고 안전한 시험 환경에서 삭제 중 읽기 경합을 주입해 본다. 독자가 이미 세그먼트 출입증을 손에 쥐고 전송을 제출했다면 저장소 색인에서 이름표만 숨긴다고 진행 중인 목적지 쓰기가 멈추지는 않기 때문이다.
 
-Serving cleanup은 가장 위에서 consumption을 막는다. Block table entry를 publish하지 않았더라도 destination
-GPU page가 pending transfer source/destination이면 allocator free를 늦춘다. Timeout request를 scheduler에서 지운
-사건과 CUDA/network writer가 range를 놓은 사건을 따로 기록한다. 이 원칙은 61장의 일반 protocol을 반복하기보다
-Mooncake의 R63/B63 identity에 적용한 것이다.
+최상위 서빙 뒷정리는 가장 위에서 잘못된 소비를 틀어막는다. 설령 블록 테이블에 항목을 아직 공개하지 않았더라도 목적지 GPU 페이지가 현재 진행 중인 전송의 출발지나 목적지로 걸려 있다면 메모리 할당기 반환을 늦추어야 한다. 시간 초과된 요청을 스케줄러 대기열에서 지운 사건과 실제 CUDA·네트워크 쓰기 주체가 그 메모리 구간을 완전히 놓아준 사건을 별도 줄에 기록해 `R63 / B63` 신원을 끝까지 지킨다.
 
-Soak test의 종료 판정은 `registered_bytes`, batch map, Store replicas와 serving quarantined buffers가 baseline 또는
-의도한 resident set으로 돌아오는지 본다. 평균만 보지 않고 oldest age와 incarnation별 residue를 본다. 새 traffic이
-계속 들어오면 cohort별 created/terminal balance로 누수를 식별한다.
+장기 부하 시험(soak test)의 최종 합격 판정은 `registered_bytes`, 묶음 지도 크기, 저장소 복제본 수, 서빙 격리 버퍼량이 시험 종료 후 초기 기준선(또는 의도한 상주 집합 크기)으로 정확히 복귀하는지로 내린다. 전체 평균만 보지 않고 가장 오래 남았거나 이전 실행 세대에 속한 잔류물을 색출하며, 새 트래픽이 쉼 없이 흐르는 환경에서는 시간대별 코호트의 `생성량 == 종결량` 수지 균형으로 미세한 누수를 잡아낸다.
 
 ## 63.10 CUDA 12와 13의 경계는 loader에서 시작한다
 
-Mooncake의 CUDA 12/13 차이를 kernel 성능 비교로 시작하면 증거를 넘는다. 이 revision에서 확인한 binary artifact는
-distribution name과 dynamic loader dependency다. 먼저 import/load가 어떤 SONAME과 search path를 요구하는지
-검증하고, 그 다음 registration과 transport를 본다.
+Mooncake의 CUDA 12/13 차이를 커널 속도 비교로 시작하면 정적 증거를 넘어서게 된다. 이 고정 판본에서 직접 확인한 바이너리 산출물은 배포판 이름과 동적 로더 의존성이므로, 먼저 `import`와 라이브러리 적재가 어떤 `SONAME`과 탐색 경로를 요구하는지 검증한 뒤 등록과 전송으로 넘어간다.
 
 ### 두 distribution은 같은 이름의 wheel 변형이 아니다
 
-고정 manifest에서 CUDA 12 계열은 `mooncake-transfer-engine`, CUDA 13 계열은
-`mooncake-transfer-engine-cuda13`이라는 별도 distribution이었다. ELF NEEDED에는 각각 `libcudart.so.12`와
-`libcudart.so.13`이 관측됐다. Package resolver, import module name과 native library filename을 구분한다.
+고정 명세서에서 CUDA 12 계열은 `mooncake-transfer-engine`, CUDA 13 계열은 `mooncake-transfer-engine-cuda13`이라는 별도 배포판이었고, ELF `NEEDED`에는 각각 `libcudart.so.12`와 `libcudart.so.13`이 찍혀 있었다. 패키지 해결기, 파이썬 모듈 이름, 네이티브 라이브러리 파일 이름을 각각 구분한다.
 
-이 증거는 “CUDA 13 wheel이 더 빠르다”거나 “CUDA 13에서 RDMA가 자동 활성화된다”를 말하지 않는다. CUDART
-major가 맞아 native object를 load할 수 있는 최소 loader contract를 말한다. Driver compatibility, torch가 가져온
-CUDA libraries, GLIBC/GLIBCXX와 NIC plugin은 별도 dependency다.
+이 증거는 CUDA 13 패키지가 더 빠르다거나 RDMA가 자동 켜진다는 뜻이 아니라 주 버전이 맞는 CUDA 런타임이 있어야 네이티브 객체를 적재할 수 있다는 최소 로더 계약만을 말한다. 드라이버 호환성, 파이토치가 끌고 온 CUDA 라이브러리, `GLIBC / GLIBCXX`, 네트워크 카드 플러그인은 모두 별도 의존성이다.
 
-**Loader 실패를 transport failure와 섞지 않는다.**
+**로더 실패를 전송 실패와 섞지 않는다.**
 
-Import 이전 실패라면 `ldd/readelf` 수준의 NEEDED, RPATH/RUNPATH, loader search order, container library mount와
-architecture를 본다. Import는 되지만 Transfer Engine construction이 실패하면 symbol resolution과 initialization
-log를 본다. Registration에서 실패하면 address memory kind와 backend handles를 본다. Submit 뒤 실패하면 topology,
-descriptor와 transport state를 본다.
+`import` 이전 실패면 `ldd / readelf` 수준의 `NEEDED`, `RPATH / RUNPATH`, 탐색 순서, 컨테이너 마운트와 아키텍처를 본다. `import`는 되지만 전송 엔진 생성이 실패하면 심볼 해석과 초기화 로그를 본다. 메모리 등록에서 실패하면 주소 메모리 종류와 백엔드 핸들을 본다. 제출 뒤에 실패하면 토폴로지, 출입증, 전송 상태를 본다.
 
 ```text
 wheel resolution
@@ -955,236 +581,113 @@ wheel resolution
 → slice terminal
 ```
 
-첫 실패보다 뒤 단계의 tuning을 바꾸지 않는다. `libcudart.so.13 not found`인데 NIC, RDMA queue와 Store lease를
-조정해도 loader는 고쳐지지 않는다. 반대로 import가 성공했다는 사실만으로 GPU memory registration과 data path가
-성공했다고 쓰지 않는다.
+처음 실패한 관문보다 아래 단계의 설정을 만지지 않는다. `libcudart.so.13 not found` 에러 앞에서 네트워크 카드와 RDMA 큐, 저장소 대여 시간을 튜닝해도 로더는 고쳐지지 않으며, 반대로 `import` 성공 사실 하나만으로 GPU 메모리 등록과 데이터 경로 성공을 선언하지도 않는다.
 
-**Artifact digest가 재현 봉투를 닫는다.**
+**산출물 해시 요약값(artifact digest)으로 재현 봉투를 닫는다.**
 
-Wheel filename만 기록하면 같은 version 재업로드나 local modification을 구분하지 못한다. Manifest에 distribution,
-version, wheel SHA-256, unpacked native ELF SHA-256, NEEDED, RPATH/RUNPATH, Python/architecture와 container digest를
-둔다. Runtime 실행 없이 얻은 정적 관측은 `binary-observed`로 표시한다.
-
-CUDA 12와 13 run을 나중에 비교하려면 Mooncake package만 바꾸고 model/workload/topology를 고정해야 한다.
-하지만 이 장은 benchmark를 수행하지 않았다. 따라서 loader matrix는 compatibility evidence이고 performance 표가
-아니다. 다음 비교 장에도 이 한계를 그대로 넘긴다.
+파일 이름만 적어 두면 같은 버전 재업로드나 로컬 수정을 구별할 수 없으므로 배포판, 버전, `.whl` `SHA-256`, 압축 해제 ELF `SHA-256`, `NEEDED`, `RPATH / RUNPATH`, 파이썬·아키텍처, 컨테이너 요약값을 명세서에 남기고 정적 관측은 `binary-observed`로 표시한다. 이 장은 벤치마크를 실행하지 않았으므로 로더 표는 호환성 증거이지 성능 비교표가 아니다.
 
 ### loader에서 Store까지 이어지는 실패 원장
 
-| frontier | success evidence | failure residue | 다음 owner |
+| 경계 관문 | 통과 증거 | 실패 시 잔류물 | 다음 소유자 |
 |---|---|---|---|
-| wheel resolved | exact digest installed | wrong distribution/cache | packaging |
-| ELF loaded | required SONAME/symbol resolved | partial process init | runtime image |
-| engine initialized | local segment/topology ready | daemon/thread residue | Transfer Engine |
-| registration | R63 handle + metadata publication | pinned/partial range | registration owner |
-| transport | B63 slices terminal | partial destination bytes | transport owner |
-| Store | K63 parts query visible | replica/lease residue | Store owner |
-| serving | checksum/layout/block table committed | isolated destination | serving owner |
+| 패키지 해결(`wheel resolved`) | 정확한 요약값 설치됨 | 잘못된 배포판 / 캐시 | 패키징 |
+| ELF 적재(`ELF loaded`) | 필수 `SONAME` / 심볼 해석 | 반쯤 초기화된 프로세스 | 런타임 이미지 |
+| 엔진 초기화(`engine initialized`) | 로컬 세그먼트 / 토폴로지 준비 | 데몬 / 스레드 잔류물 | 전송 엔진 |
+| 메모리 등록(`registration`) | `R63` 핸들 + 메타데이터 발행 | 고정 / 부분 등록 구간 | 등록 소유자 |
+| 바이트 전송(`transport`) | `B63` 조각들 종결 | 목적지 부분 바이트 | 전송 소유자 |
+| 저장소 공개(`Store`) | `K63` 파트들 조회 공개 | 복제본 / 대여권 잔류물 | 저장소 소유자 |
+| 서빙 확정(`serving`) | 체크섬 / 배치 / 블록 테이블 확정 | 격리된 목적지 버퍼 | 서빙 소유자 |
 
-이 표로 CUDA 13 전환 사고를 “Mooncake 전체 실패”에서 첫 divergence로 줄인다. Loader가 원인이면 Store object를
-건드리지 않고 image를 rollback한다. Registration 이후라면 process 종료 전에 cleanup 가능성을 보고, 강제 종료
-후에는 Store lease와 process-local record를 별도로 감사한다.
+이 표로 CUDA 13 전환 사고를 "Mooncake 전체 실패"에서 정확한 첫 분기점으로 좁힌다. 로더가 원인이면 저장소 객체를 건드리지 않고 이미지를 되돌리며, 등록 이후 실패라면 종료 전 정상 정리 가능성을 살피고 강제 종료 뒤에는 저장소 대여권과 로컬 잔류 기록을 따로 감사한다.
 
-Loader matrix는 최소 네 cell이다. CUDA 12 distribution+CUDA 12 image, CUDA 13 distribution+CUDA 13 image가
-intended cells이고 cross-major 두 cell은 명확한 failure 또는 지원 contract가 있는지 확인하는 negative controls다.
-Host driver, container runtime과 mounted libraries를 함께 기록한다. Machine에 우연히 설치된 library가 image
-누락을 가려 통과하면 다른 node에서 재현되지 않는다.
+로더 호환성 시험표는 최소 네 칸으로 구성한다. `CUDA 12 배포판 + CUDA 12 컨테이너 이미지`, `CUDA 13 배포판 + CUDA 13 컨테이너 이미지` 두 칸이 의도된 정상 조합이고, 주 버전을 서로 엇갈려 끼운 나머지 두 칸은 명확한 로더 거절 오류(또는 공식 호환 계약 유무)를 확인하는 음성 대조군이다. 이때 호스트 GPU 드라이버, 컨테이너 런타임, 마운트된 라이브러리 목록을 함께 기록해야 한다. 물리 호스트 장비에 우연히 깔려 있던 라이브러리가 컨테이너 이미지의 파일 누락을 가려 주어 시험을 통과해 버리면 다른 서버 노드에 배포했을 때 어김없이 장애가 터진다.
 
-`LD_LIBRARY_PATH`만 dump하지 않는다. ELF loader가 실제 선택한 absolute object와 build ID를 기록한다. 같은
-SONAME 파일이 여러 directory에 있으면 search order에 따라 다른 binary가 열린다. RPATH와 RUNPATH의 차이,
-dependent object의 search도 고려하되 이 장은 loader 교과서를 반복하지 않는다. 필요한 결과는 “어느 extension이
-어느 libcudart를 열었는가”다.
+환경 변수 `LD_LIBRARY_PATH` 문자열만 덤프해 두는 것으로도 충분하지 않다. 운영체제 ELF 로더가 탐색 순서 끝에 **실제로 선택해 연 공유 라이브러리의 절대 경로와 빌드 ID**를 기록해야 한다. 똑같은 `SONAME`을 가진 파일이 여러 디렉터리에 깔려 있으면 탐색 우선순위(`RPATH`와 `RUNPATH`의 차이 및 하위 의존 객체의 탐색 경로)에 따라 전혀 다른 바이너리가 열릴 수 있다. 우리가 반드시 손에 쥐어야 할 최종 증거는 "어느 네이티브 확장 모듈이 정확히 어느 경로의 `libcudart` 파일을 열었는가"라는 한 줄의 사실이다.
 
-Torch와 Mooncake가 서로 다른 CUDA major runtime을 process에 끌어오는 경우 symbol 충돌 가능성을 source 없이
-단정하지 않는다. 대신 loaded-object map과 error frontier를 보존한다. Import가 됐지만 pointer query에서 실패한
-경우 loader success와 runtime ABI/interop 문제를 분리한다. Error 문자열 하나를 모든 환경에 일반화하지 않는다.
+파이토치(`torch`)와 Mooncake가 한 프로세스 안으로 서로 다른 CUDA 주 버전 런타임을 동시에 끌고 들어오는 경우에도 소스 근거 없이 막연한 추측을 하지 않는다. 대신 프로세스에 실제 적재된 공유 객체 지도(loaded-object map)와 최초로 오류가 터진 관문을 그대로 보존한다. 예컨대 파이썬 `import`까지는 무사히 통과했는데 포인터 속성 조회에서 실패했다면 '동적 로더 적재 성공'과 '런타임 ABI·상호운용성 실패'를 정확히 분리해 기록하며 에러 문자열 하나를 모든 환경의 보편 법칙인 양 일반화하지 않는다.
 
-Pointer kind detection은 [`cudaPointerGetAttributes`](https://github.com/kvcache-ai/Mooncake/blob/6041a609a8c3af35e778f70db344f145c2914980/mooncake-transfer-engine/src/memory_location.cpp#L34-L63)의
-고정 source에서 확인한다. 이 호출이 success로 CUDA memory라고 분류한 사실은 NIC가 그 memory를 직접 접근할
-수 있다는 뜻이 아니다. Registration backend, peer-memory capability와 chosen transport가 뒤따른다.
+포인터가 어느 메모리를 가리키는지 판별하는 로직은 고정 소스의 [`cudaPointerGetAttributes`](https://github.com/kvcache-ai/Mooncake/blob/6041a609a8c3af35e778f70db344f145c2914980/mooncake-transfer-engine/src/memory_location.cpp#L34-L63) 구간에서 확인한다. 이 호출이 성공해 "이 주소는 CUDA 장치 메모리다"라고 분류해 주었다는 사실은 네트워크 카드가 그 메모리에 곧바로 직접 접근할 수 있다는 뜻이 아니며, 그 뒤에 백엔드 등록과 피어 메모리(peer-memory) 지원 여부, 최종 전송 경로 선택이 차례로 뒤따른다.
 
-Negative fixture에는 host malloc pointer, pinned host pointer, current GPU pointer, wrong-device/stale pointer를
-둔다. 각 pointer의 detection result, register result와 cleanup을 기록한다. Invalid pointer 시험은 격리된 process에서
-해야 하며 이 장에서는 실행하지 않았다. 목적은 CUDA major 문제와 address lifetime 문제를 같은 `register failed`
-bucket에서 분리하는 것이다.
+역경 시험 모형에는 ① 일반 호스트 `malloc` 포인터, ② 고정(pinned) 호스트 포인터, ③ 현행 장치의 유효한 GPU 포인터, ④ 다른 장치이거나 이미 해제된 낡은 포인터 네 가지를 준비해 각각의 탐지 결과, 등록 결과, 뒷정리 상태를 기록한다(잘못된 포인터 시험은 격리된 시험 프로세스에서만 수행하며 이 장에서는 실행하지 않았다). 목적은 CUDA 주 버전 로더 문제와 메모리 주소 수명 문제를 똑같은 `register failed` 바구니에서 깨끗이 분리해 내는 것이다.
 
-CUDA 12→13 rollback은 package만 되돌리고 process를 계속 쓰는 방식이 아니다. 이미 다른 native objects가 load된
-process state를 재사용하면 loader 결과가 섞인다. 새 immutable image/process에서 artifact digest를 확인하고
-Store/registration residue는 old incarnation owner로 정리한다. Rollback health가 Store query만 통과했다는 이유로
-data path 검증을 생략하지 않는다.
+마지막으로 CUDA 13에서 CUDA 12로 배포를 되돌릴(rollback) 때는 실행 중인 프로세스를 살려 둔 채 파이썬 패키지만 되돌리는 방식을 절대 쓰지 않는다. 이미 이전 버전의 네이티브 공유 객체들이 메모리에 올라와 있는 프로세스 상태를 재사용하면 로더 심볼 결과가 뒤섞인다. 반드시 깨끗한 새 불변 컨테이너 이미지와 새 프로세스에서 산출물 요약값을 확인해 띄우고, 이전 프로세스가 남긴 저장소 대여권과 등록 잔류물은 옛 실행 세대 소유자 기준으로 별도 감사해 정리한다. 되돌린 뒤 저장소 조회 상태 확인만 통과했다고 안심하지 않고 실제 바이트 데이터 경로 검증까지 마쳐야 완료다.
 
 ## 63.11 여섯 사고를 세 개의 commit 경계로 자르는 법
 
-다음 여섯 사고는 실제 장애 발생률이나 특정 transport의 성능을 주장하지 않는다. 모두 M63을 고정 소스의 상태
-경계에 대입한 조사 연습이다. 조사자는 `B63`의 slice terminal, `K63`의 Store visibility, destination을 검증해
-consumer에게 여는 serving commit을 세 성공으로 나눈다. 첫 성공은 둘째를 포함하지 않고 둘째도 셋째를
-포함하지 않는다. 모든 기록에는 M63, K63, R63, B63, P63을 함께 쓰되 서로 대체하지 않는다.
+다음 여섯 사고는 특정 장비의 고장률을 주장하는 것이 아니라 기준 요청 `M63`을 고정 소스의 상태 경계에 대입한 실전 조사 연습이다. 조사자는 언제나 `B63`의 조각 전송 종결, `K63`의 저장소 가시성, 목적지를 검수해 소비자에게 여는 서빙 확정을 세 개의 독립된 성공으로 나눈다. 첫째가 둘째를 포함하지 않고 둘째도 셋째를 포함하지 않으며, 모든 기록에 `M63, K63, R63, B63, P63` 다섯 신원을 대체 없이 함께 적는다.
 
 ### Store는 miss인데 transfer byte가 보인다
 
-증상은 prefill 쪽에서 1 GiB와 비슷한 traffic이 관측됐지만 decode의 K63 query는 miss인 경우다. Traffic은 K63의
-존재를 증명하지 않는다. 다른 batch, 실패 뒤 retry slice, publish 전 payload도 byte를 만든다. 첫 관측은 writer와
-reader의 canonical key, namespace, generation과 part cardinality다. 이어 P63의 네 key/buffer/size와 B63의
-entry/slice ledger를 나란히 둔다.
+증상은 프리필 쪽에서 `1 GiB` 안팎의 전송 트래픽이 관측됐지만 디코드의 `K63` 조회는 미적중(`miss`)인 상황이다. 선로 트래픽은 `K63`의 저장소 등록을 증명하지 않는다. 다른 묶음이나 실패 후 재시도 조각, 공개 전 본문 이동도 바이트를 만든다. 첫 관측은 쓰는 쪽과 읽는 쪽의 표준 열쇠, 이름공간, 세대 번호와 파트 개수이며 이어서 `P63`의 네 열쇠·버퍼·크기와 `B63`의 항목·조각 원장을 나란히 펼친다.
 
-첫 분기는 key 불일치와 publish 이전 전송이다. Writer가 K63-w, reader가 K63-r을 조회했다면 transport가 정상이어도
-miss가 옳다. Digest가 같으면 P63이 어느 단계까지 갔는지 본다. B63이 terminal이어도 Store put 결과와 replica
-metadata가 확정되지 않았다면 payload만 이동했을 수 있다. Store put 성공 기록이 있다면 동일 attempt인지,
-lease가 정리됐는지, query가 같은 metadata view로 갔는지 확인한다.
+첫 갈림길은 열쇠 불일치와 공개 이전 전송이다. 쓰는 쪽이 `K63-w`, 읽는 쪽이 `K63-r`을 찾았다면 전송이 멀쩡해도 미적중이 당연하다. 열쇠 요약값이 같다면 `P63`이 어디까지 갔는지 본다. `B63`이 종결됐어도 저장소 저장 결과와 복제본 메타데이터가 확정되지 않았다면 바이트 알맹이만 이동한 상태일 수 있다. 저장 성공 기록이 있다면 동일 시도인지, 대여가 벌써 정리됐는지, 조회가 같은 메타데이터 뷰(view)를 보았는지 확인한다.
 
-Key 불일치 가설은 canonical bytes와 part ordering이 같으면 기각한다. Publish 실패 가설은 같은 P63에 대해
-Store가 success를 반환하고 그 직후 K63 replica가 같은 control-plane view에서 조회되면 약해진다. Network byte
-counter는 어느 가설도 확정하지 못한다. Key mapping은 serving owner, B63은 Transfer Engine owner, replica
-visibility는 Store owner다.
+열쇠 불일치 가설은 표준 직렬화 바이트와 파트 순서가 완전히 같으면 기각한다. 공개 실패 가설은 동일 `P63`에 대해 저장소가 성공을 반환하고 그 직후 같은 제어 경로 뷰에서 `K63` 복제본이 조회되면 힘을 잃는다. 네트워크 바이트 계수기 하나는 어느 가설도 확정하지 못하며, 열쇠 매핑은 서빙 소유자, `B63`은 전송 엔진 소유자, 복제본 가시성은 저장소 소유자다.
 
-복구는 outcome 판별부터 한다. 불일치 key는 새 canonical key로 만들되 기존 payload를 임의 publish하지 않는다.
-Publish가 불명확하면 같은 generation을 query한다. 실패가 확인됐을 때만 새 attempt를 만들고 이미 보이는
-replica가 있으면 중복 publish를 피한다. 종료 조건은 네 parts가 동일 generation 아래 보이고 size 합과 checksum이
-맞는 것이다. 그 뒤 serving validation을 통과해야 한다.
+복구는 결과 판별부터 시작한다. 어긋난 열쇠는 새 표준 열쇠로 다시 만들되 이미 날아간 정체불명 바이트를 임의로 공개하지 않는다. 공개 여부가 모호하면 동일 세대를 조회해 실패가 확인됐을 때만 새 시도를 열고 이미 보이는 복제본이 있으면 중복 공개를 피한다. 종결 조건은 네 파트가 동일 세대 아래 모두 조회되고 크기 합과 체크섬이 맞으며 그 뒤 서빙 검수까지 통과하는 것이다.
 
 ### query hit인데 get이 timeout된다
 
-K63 query가 replica와 lease를 반환했지만 destination에 완전한 KV가 오지 않는다. 첫 관측은 selected replica,
-lease expiry와 slices다. 다음으로 segment descriptor가 cache, handshake, storage 중 어디서 왔는지와 refresh를
-기록한다. Destination R63의 range/location/generation을 local registry에서 확인하고, B63이 allocate, submit,
-per-entry terminal 중 어디까지 갔는지 본다.
+`K63` 조회가 복제본과 대여 기한을 잘 돌려주었지만 목적지에 완전한 KV가 오지 않는 사고다. 첫 관측은 선택된 복제본, 대여 만료 시각과 조각 구성이다. 이어서 세그먼트 출입증이 캐시·사전 합의·저장소 중 어디서 왔는지와 갱신 결과를 적고, 로컬 등록부에서 목적지 `R63`의 구간·위치·세대를 확인한 뒤 `B63`이 할당·제출·항목별 종결 중 어디까지 갔는지 본다.
 
-분기는 Store metadata와 transfer path다. Lease가 만료됐거나 replica가 사라졌다면 오래된 placement다. Lease가
-유효하면 peer restart 뒤 cached descriptor가 이전 incarnation인지, R63이 submit 때 등록돼 있었는지 확인한다.
-Descriptor와 registration도 맞으면 dispatch 전 실패, slice 정체 또는 caller timeout이 completion보다 먼저 온
-경우로 내려간다.
+갈림길은 저장소 메타데이터와 전송 경로다. 대여가 만료됐거나 복제본이 사라졌다면 낡은 배치 정보다. 대여가 유효하다면 상대 노드 재시작 뒤 캐시된 출입증이 이전 실행 세대인지, 제출 시점에 `R63`이 등록돼 있었는지 확인한다. 출입증과 등록까지 맞다면 디스패치 전 실패, 특정 조각 정체, 혹은 완료보다 먼저 터진 짧은 호출자 제한 시간으로 내려간다.
 
-Stale lease 가설은 query와 submit 모두에서 같은 replica가 유효하고 Store가 계속 반환하면 기각한다. Stale
-descriptor는 peer incarnation, segment generation과 range가 current publication과 같고 refresh도 같으면
-기각한다. Path failure는 모든 slice가 success terminal이고 destination checksum이 맞으면 기각한다. Submit
-success는 반증이 아니다.
+낡은 대여 가설은 조회와 제출 시점 모두에서 같은 복제본이 유효하고 저장소가 계속 반환하면 기각한다. 낡은 출입증 가설은 상대 실행 세대·세그먼트 세대·구간이 현행 발행본과 같고 갱신 결과도 같으면 기각한다. 전송 경로 실패 가설은 모든 조각이 성공 종결되고 목적지 체크섬이 맞으면 기각하며, 단순 제출 성공은 반증이 되지 못한다.
 
-만료 replica는 다시 query하고 stale descriptor는 refresh 뒤 새 B63으로 낸다. Timeout outcome이 불명확하면
-기존 destination을 allocator로 즉시 돌리지 않는다. Batch를 drain/cancel/격리할 evidence 뒤 새 generation을
-등록한다. 종료는 lease가 transfer window를 덮고 descriptor/R63 generation이 맞으며 모든 slices와 checksum,
-serving commit이 완료된 때다.
+만료 복제본은 다시 조회하고 낡은 출입증은 갱신 뒤 새 묶음으로 낸다. 시간 초과 결과가 모호하면 기존 목적지 버퍼를 할당기로 즉시 돌리지 않고 묶음 비움·취소·격리 증거를 확보한 뒤 새 세대를 등록한다. 종결은 대여 기한이 전송 시간 창을 충분히 덮고 출입증·`R63` 세대가 맞으며 모든 조각과 체크섬, 서빙 확정이 완료된 때다.
 
 ### 일부 slice만 완료됐는데 object가 보인다
 
-16 expected slices 중 14만 success인데 K63 query가 object를 반환하거나 reader checksum이 틀린다. P63의 four
-parts와 B63 interval을 펼쳐 source/destination offset, length, attempt, transport와 terminal을 적는다. Logical,
-physical, retry bytes를 다시 계산하고 Store visibility와 serving commit 시각을 별 열로 둔다.
+기대 전송 조각 16개 중 14개만 성공인데 벌써 `K63` 조회가 객체를 돌려주거나 읽은 쪽 체크섬이 틀리는 위험 사고다. `P63` 네 파트와 `B63` 구간을 펼쳐 출발·목적 시작 위치, 길이, 시도, 백엔드와 종결 상태를 적고 논리·물리·재시도 바이트를 다시 검산하며 저장소 가시성과 서빙 확정 시각을 별도 열에 둔다.
 
-첫 분기는 조기 visibility와 telemetry 누락이다. Metadata가 필수 slices보다 먼저 visible이면 publish boundary
-문제다. Metric이 일부 transport/retry를 빠뜨렸다면 payload는 완전할 수 있다. 다음 분기는 incomplete payload와
-overlap write다. 실패 ranges만 초기값이면 incomplete, 성공 ranges도 다른 attempt와 겹쳐 바뀌면 retry fencing을
-의심한다.
+첫 갈림길은 조기 공개와 계측 누락이다. 필수 조각들이 다 끝나기 전에 메타데이터가 먼저 공개됐다면 공개 경계 버그다(반대로 계측기가 일부 재시도 경로만 빼먹었다면 실제 본문은 완전할 수 있다). 다음 갈림길은 미완성 본문과 겹쳐 쓰기 오염이다. 실패한 구간만 초기 빈값이면 미완성이고, 성공했던 구간까지 다른 시도와 겹쳐 바뀌었다면 재시도 차단 울타리(fencing) 실패를 의심한다.
 
-Visibility가 모든 필수 terminal 뒤이고 동일 P63이면 조기 publish 가설을 기각한다. Transfer Engine batch와
-entry에도 두 slice error가 남으면 telemetry 누락 가설을 기각한다. Attempt intervals가 겹치지 않거나 동일
-generation/bytes라는 증거가 있으면 harmful overlap 가능성이 낮다.
+가시성 시각이 모든 필수 조각 종결 뒤이고 동일 `P63` 소속이면 조기 공개 가설을 기각한다. 전송 엔진 묶음과 항목 기록에도 두 조각 오류가 분명히 남아 있으면 계측 누락 가설을 기각한다. 시도 구간들이 겹치지 않거나 동일 세대·동일 바이트라는 증거가 있으면 해로운 덮어쓰기 가능성은 낮아진다.
 
-복구할 때 serving commit을 중단하고 destination을 격리한다. Incomplete generation을 새 query가 선택하지 못하게
-remove/표시한다. Retry는 기존 attempt가 더 쓰지 못한다는 fencing 뒤 실패 interval 또는 새 generation 전체를
-보낸다. 종료는 expected interval coverage, terminal success, overlap generation과 checksum이 모두 설명되고
-Store visibility와 serving commit이 순서대로 확인된 때다.
+복구 시 즉시 서빙 확정을 멈추고 목적지를 격리하며 미완성 세대를 새 조회가 고르지 못하게 제거·표시한다. 재시도는 이전 시도가 더 이상 쓰지 못한다는 차단 울타리 확인 뒤에 실패 구간 또는 새 세대 전체를 보낸다. 종결은 기대 구간 덮임, 종결 성공, 겹침 세대와 체크섬이 모두 설명되고 저장소 가시성과 서빙 확정이 순서대로 확인된 때다.
 
 ### unregister 뒤 드물게 corruption이 난다
 
-M63 정리 뒤 같은 virtual address를 새 요청이 재사용했고 KV 일부가 바뀐다. 질문은 R63을 참조한 모든 handle이
-terminal되기 전에 revoke, unregister 또는 reuse가 일어났는가다. R63 generation/range, add/remove publication,
-register/unregister와 in-flight count를 모으고 새 allocation 시각과 B63의 마지막 progress/terminal을 잇는다.
+`M63` 뒷정리 직후 똑같은 가상 주소를 새 요청이 재사용했더니 KV 일부가 깨지는 사고다. 핵심 질문은 `R63`을 참조한 모든 핸들이 종결되기 전에 철회, 등록 해제, 재사용 중 하나가 먼저 일어났는가이다. `R63` 세대·구간, 발행 추가·제거, 등록·해제, 미완료 참조 수를 모으고 새 할당 시각과 `B63`의 마지막 진행·종결 시각을 잇는다.
 
-첫 분기는 completion-before-unregister 위반과 stale descriptor reuse다. 어떤 slice라도 terminal 전에 reuse가
-시작됐다면 lifetime ordering 위반이다. 모두 terminal이었다면 peer가 old descriptor로 새 generation에 접근했는지
-본다. Address와 length가 같아도 incarnation/generation이 다르면 같은 capability가 아니다. Transport lifetime은
-닫혔지만 serving destination owner가 commit 전 바뀐 경우도 분리한다.
+첫 갈림길은 '종결 후 등록 해제' 순서 위반과 '낡은 출입증 원격 재사용'이다. 단 한 조각이라도 종결 전에 재사용이 시작됐다면 수명 순서 위반이다. 로컬 핸들이 모두 종결된 뒤였다면 원격 상대가 캐시해 둔 옛 출입증으로 주소와 길이만 같은 새 세대 버퍼에 접근했는지 본다. 전송 수명은 닫혔는데 서빙 목적지 소유자가 확정 전 바뀐 경우도 따로 가른다.
 
-모든 handles가 unregister보다 앞서 terminal이고 ref가 0이면 early unregister를 기각한다. Submit 직전 current
-generation 검증과 mismatch reject evidence가 있으면 stale descriptor 가능성이 낮다. Corrupted range가 어떤
-submitted interval과도 겹치지 않으면 network write 가설의 우선순위를 낮춘다.
+모든 핸들이 등록 해제보다 앞서 종결됐고 참조 수가 0이면 조기 해제 가설을 기각한다. 제출 직전 현행 세대 검증과 불일치 거절 기록이 있으면 낡은 출입증 가능성이 낮아지며, 깨진 바이트 위치가 제출된 어떤 전송 구간과도 겹치지 않으면 네트워크 쓰기 가설의 우선순위를 낮춘다.
 
-Range를 pool에서 격리하고 old batch를 drain한다. Old publication을 revoke하고 peer cache를 refresh하며 새
-generation만 등록한다. Corrupted destination은 부분 보수하지 않고 새 buffer에서 전체 검증한다. 종료 invariant는
-`last terminal < revoke < unregister complete < allocator reuse`다. 이후 corruption이 안 보인다는 사실만이
-아니라 이 순서를 자동 검사해야 한다.
+오염 구간을 풀에서 격리하고 옛 묶음을 비운 뒤 옛 발행을 철회하고 상대 캐시를 갱신해 새 세대만 등록한다. 오염된 목적지는 부분 수선하지 않고 새 버퍼에서 전체 검수한다. 종결 불변식은 **`마지막 조각 종결 < 메타데이터 철회 < 장비 등록 해제 완료 < 할당기 재사용`**이며, 당장 오염이 안 보인다는 사실에 그치지 않고 이 부등식을 자동 검사기로 상시 감시해야 한다.
 
 ### CUDA 13 wheel 전환 뒤 import가 실패한다
 
-Distribution을 CUDA 13 variant로 바꾼 뒤 import/dynamic load에서 죽었다면 segment, R63, B63과 Store operation은
-아직 시작되지 않았다. 첫 관측은 distribution/wheel digest, ELF NEEDED, RPATH/RUNPATH와 실제 resolved CUDA
-runtime path다. 고정 artifact의 `.so.13` dependency를 GPU Direct나 performance 주장으로 확대하지 않는다.
+배포판을 CUDA 13 변형으로 바꾼 직후 `import`나 동적 적재에서 죽었다면 세그먼트도, `R63`도, `B63`도, 저장소 연산도 아직 시작조차 안 됐다. 첫 관측은 배포판·패키지 요약값, ELF `NEEDED`, `RPATH / RUNPATH`, 실제 해석된 CUDA 런타임 경로다. 고정 산출물의 `.so.13` 의존성을 GPU Direct나 속도 주장으로 확대하지 않는다.
 
-분기는 SONAME 부재/search path와 ABI/symbol 문제다. Loader가 libcudart를 찾지 못하면 transport 설정을 볼
-단계가 아니다. Library는 열었지만 undefined symbol/initialization error면 실제 path와 extension build identity를
-비교한다. Import가 성공한 뒤에만 device detection과 registration으로 간다. Store가 다른 process에서 query된다는
-사실은 이 process의 loader 실패를 반증하지 않는다.
+갈림길은 `SONAME` 부재·탐색 경로 문제와 ABI·심볼 충돌 문제다. 로더가 `libcudart` 자체를 못 찾으면 전송 설정을 볼 단계가 아니며, 파일은 열었는데 미정의 심볼이나 초기화 오류가 나면 실제 열린 경로와 확장 모듈 빌드 신원을 대조한다. 옆 프로세스에서 저장소 조회가 잘 된다는 사실은 이 프로세스의 로더 실패를 전혀 반증하지 못한다.
 
-Loader trace가 기대 SONAME과 symbols를 resolve하고 더 늦게 실패하면 SONAME 가설을 기각한다. Import 전에
-종료됐다면 runtime transport 가설은 기각한다. 임의 symlink로 major를 속이지 않고 고정 wheel/container 조합을
-선택해 digest를 남긴다. 종료는 distribution, SONAME, resolved absolute library와 extension ABI가 일치하고
-import/initialize gate가 통과한 때다. Registration과 transfer는 여전히 별 gate다.
+로더 추적이 기대 `SONAME`과 심볼을 모두 해석하고 더 뒤 단계에서 죽었다면 `SONAME` 부재 가설을 기각하고, `import` 전에 종료됐다면 런타임 전송 가설을 기각한다. 임시 심볼릭 링크로 주 버전을 속이지 않고 고정 패키지·컨테이너 조합을 골라 요약값을 남기며, 배포판·`SONAME`·절대 경로 라이브러리·확장 ABI가 일치해 `import`와 초기화 관문을 통과했을 때 이 단계가 닫힌다(등록과 전송은 여전히 다음 별도 관문이다).
 
 ### restart 뒤 orphan이 쌓인다
 
-Restart 후 Store replica/object residue와 registered-memory/pinned-buffer residue가 함께 보인다. 같은 시간에
-늘어도 하나의 GC가 모두 소유하지 않는다. Restart 전후 incarnation, 마지막 heartbeat/lease를 고정한다. Store의
-K63/replica/lease/P63/remove, Transfer의 segment/R63/B63/unregister, serving의 destination commit/cleanup owner를
-각각 모은다.
+프로세스 재시작 후 저장소의 복제본·객체 잔류물과 전송 계층의 등록·고정 버퍼 잔류물이 함께 불어나는 사고다. 같은 시간대에 늘어나도 하나의 쓰레기 수거기(GC)가 두 자원을 다 소유하지 않는다. 재시작 전후 실행 세대와 마지막 생존 신호·대여 기한을 고정하고 저장소(`K63 / 복제본 / 대여권 / P63 / 제거`), 전송(`세그먼트 / R63 / B63 / 등록 해제`), 서빙(`목적지 확정 / 정리`) 기록을 각각 모은다.
 
-분기는 Store orphan만, registration residue만, 둘 다인 경우다. Store replica가 남아도 process-local registration은
-사라졌을 수 있고, Store lease cleanup 뒤에도 pinned range는 남을 수 있다. 둘 다면 restart가 어느 callback
-사이였는지 찾는다. Master failover나 lease 경과가 object visibility를 바꿔도 transport handle unregister를
-뜻하지 않는다.
+갈림길은 저장소 고아만 남은 경우, 등록 잔류물만 남은 경우, 둘 다 남은 경우다. 저장소 복제본이 남았어도 로컬 프로세스 등록은 재시작으로 날아갔을 수 있고, 저장소 대여 정리 뒤에도 다른 노드의 고정 구간은 남을 수 있다. 마스터 장애 조치(failover)나 대여 시간 경과가 조회 가시성을 바꾸더라도 하드웨어 전송 핸들 등록 해제를 뜻하지는 않는다.
 
-Replica가 live owner와 유효 lease 아래 의도적으로 유지되면 Store orphan 가설을 기각한다. 새 process registry에
-old ranges가 없고 registered bytes가 baseline이면 registration leak 가능성이 낮다. Application map entry 제거만은
-backend resource 해제의 증거가 아니다.
+복제본이 살아 있는 소유자와 유효 대여권 아래 의도적으로 유지 중이면 저장소 고아 가설을 기각하고, 새 프로세스 등록부에 옛 구간이 없고 등록 바이트가 기준선이면 등록 누수 가능성이 낮다(단, 상위 파이썬/C++ 맵 항목만 지운 것은 하위 백엔드 자원 해제의 증거가 아니다).
 
-Old incarnation Store objects는 lease/generation으로 식별해 remove하고, transfer 쪽은 새 submit을 막은 뒤 old
-batches를 판별해 revoke/unregister한다. Unknown destination은 즉시 reuse하지 않는다. 종료는 old replicas와
-registrations가 각각 기대치로 돌아오고 batches terminal과 buffer 격리가 증명된 때다. 새 health check 성공만으로
-닫지 않는다.
+옛 실행 세대의 저장소 객체는 대여권·세대로 식별해 제거하고, 전송 쪽은 신규 제출을 막은 뒤 옛 묶음을 판별해 철회·등록 해제하며 정체불명 목적지는 즉시 재사용하지 않는다. 종결은 옛 복제본과 등록이 각각 기대 기준치로 돌아오고 묶음 종결과 버퍼 격리가 증명된 때이며 단순 상태 확인 성공 하나로 닫지 않는다.
 
 ### 여섯 사고를 재현하는 공통 봉투
 
-Fault injection 전에 정상 M63을 세 번 이상 같은 initial state에서 완주해 ledger가 닫히는지 확인한다. 네 Store
-parts, expected Store slices와 16 transport slices의 cardinality, logical 1 GiB와 physical bytes, query/lease,
-R63 generation, B63/P63 terminal, serving checksum과 cleanup이 모두 reconcile돼야 한다. Baseline 자체가 흔들리면
-fault 결과와 기존 race를 분리할 수 없다.
+장애 주입에 앞서 정상 `M63`을 똑같은 초기 상태에서 세 번 이상 완주해 원장이 한 치의 오차 없이 닫히는지 확인한다. 네 저장소 파트, 기대 저장소 조각과 16개 전송 조각 개수, 논리 `1 GiB`와 물리 바이트, 조회·대여권, `R63` 세대, `B63 / P63` 종결, 서빙 체크섬과 뒷정리가 모두 맞아야 기존 숨은 경합과 주입 효과를 분리할 수 있다.
 
-Immutable envelope에는 repository commit, wheel/ELF/container digests, CUDA/driver/GPU, node/segment/topology,
-Store master endpoints와 namespace, replication config, object manifest, timeouts와 clock uncertainty가 들어간다.
-Runtime 값을 비밀 없이 재현할 수 있게 endpoint와 address는 salted digest로 남긴다. Salt와 raw artifact 접근은
-restricted incident bundle에 둔다.
+불변 재현 봉투에는 저장소 커밋, 패키지·ELF·컨테이너 요약값, CUDA·드라이버·GPU, 노드·세그먼트 토폴로지, 저장소 마스터 주소(소금 친 요약값으로 비밀 보호)와 이름공간, 복제 설정, 객체 명세서, 제한 시간과 시계 오차 범위를 담고 원본 접근은 제한된 사고 묶음에 둔다.
 
-각 fault는 한 frontier만 끊는다. Publish failure는 all slices terminal 뒤 Store visibility만 막는다. Stale lease는
-query result를 얻은 뒤 submit까지 지연시킨다. Partial slice는 특정 interval의 terminal을 error/unknown으로 만든다.
-Early unregister는 last handle 전 revoke/reuse 순서를 시험한다. Loader fault는 process import 전에서 멈춘다.
-Restart fault는 query, batch, cleanup 중 하나의 정확한 event 뒤 process incarnation을 바꾼다.
-
-Fault마다 expected first divergence와 forbidden event를 먼저 적는다. Partial slice라면 expected divergence는
-`slice_terminal(error)`이고 forbidden event는 `serving_commit`. Loader failure라면 forbidden events는 R63 register,
-B63 submit과 Store put이다. Forbidden event가 관측되면 cleanup뿐 아니라 계측 correlation이나 test isolation도
-잘못된 것이다.
-
-Outcome은 `SAFE_REJECT`, `SAFE_RETRY`, `UNKNOWN_QUARANTINED`, `UNSAFE_VISIBLE`, `UNSAFE_REUSED`로 제한한다.
-Safe reject는 payload를 publish/consume하지 않고 모든 resource가 terminal이다. Safe retry는 old attempt fencing과
-new generation이 증명됐다. Unknown quarantined는 결과를 판별하지 못했지만 destination과 key가 consumer에서
-격리됐다. Unsafe visible은 incomplete/stale object가 query되고, unsafe reused는 active range가 allocator에
-돌아갔다.
-
-관측 누락은 fault success로 세지 않는다. Slice two errors를 주입했는데 per-entry telemetry가 없으면 application
-checksum이 실패했더라도 first divergence를 transport로 확정할 수 없다. Missing span/counter를 evidence gap으로
-기록하고 가장 작은 probe를 추가해 다시 실행한다.
+각 장애는 딱 한 국경선만 끊는다(전 조각 종료 뒤 저장소 공개만 차단 / 조회 후 제출까지 지연시켜 대여 만료 / 특정 조각만 오류·미상 / 마지막 핸들 전 철회·재사용 시도 / `import` 전 중단 / 조회·묶음·정리 중 한 지점 직후 실행 세대 교체). 실행 전 기대 최초 분기점과 절대 금지 이벤트를 미리 적고, 결과를 `SAFE_REJECT`, `SAFE_RETRY`, `UNKNOWN_QUARANTINED`, `UNSAFE_VISIBLE`, `UNSAFE_REUSED` 다섯 등급으로만 판정하며 계측 누락은 성공으로 세지 않고 가장 작은 탐침을 보강해 재실행한다.
 
 ### 운영 dashboard와 trace join
 
-Dashboard 첫 줄은 Store다. Query outcomes, replica count/type, lease remaining, put/get/remove latency와 part/bundle
-outcome을 보여 준다. 둘째는 Transfer Engine이다. Descriptor source/refresh, registered bytes/ranges, batches,
-entries/slices, terminal outcome와 logical/physical/retry bytes가 있다. 셋째는 serving이다. Destination capacity,
-checksum/layout validation, commit, quarantine와 allocator reuse가 있다.
+대시보드 첫째 줄은 저장소(조회 결과, 복제본 수·종류, 잔여 대여 시간, 저장·읽기·삭제 지연, 파트·묶음 결과), 둘째 줄은 전송 엔진(출입증 출처·갱신, 등록 바이트·구간, 묶음·항목·조각 종결, 논리·물리·재시도 바이트), 셋째 줄은 서빙(목적지 용량, 체크섬·배치 검수, 확정, 격리, 할당기 재사용)으로 배치하고 제한된 지표 라벨과 대표 표본 링크로 `M63` 단일 요청 추적 원장에 연결한다.
 
-세 줄의 집계는 request trace로 join해야 한다. Prometheus label에는 request ID, K63과 raw address를 넣지 않는다.
-Bounded labels는 phase, outcome, transport, memory/replica type, reason과 CUDA distribution major다. Trace/log에는
-M63 correlation, key/range digests와 attempts를 둔다. Exemplar로 spike에서 한 ledger로 이동한다.
-
-유용한 invariant는 다음과 같다.
+상시 감시할 네 가지 보존 불변식은 다음과 같다.
 
 ```text
 serving_committed_parts <= store_visible_valid_parts <= transport_complete_required_parts
@@ -1193,176 +696,87 @@ allocator_reused(R63) => all_referencing_batches_terminal(R63)
 store_visible(K63,g) => bundle_required_parts_terminal_or_explicitly_validated(K63,g)
 ```
 
-둘째 식은 compression이나 sparse representation이 있으면 정의를 조정한다. Fixture처럼 raw copy인 조건에서만
-그대로 쓴다. 넷째 식의 Store visibility가 실제 implementation에서 payload completion보다 앞설 수 있다면
-`serving_committed`를 막는 application validation이 반드시 있어야 한다. Invariant violation은 metric join 오류와
-실제 protocol 오류를 둘 다 후보로 둔다.
-
-Alert는 symptom이 아니라 owner frontier로 route한다. Query not-ready/empty replica와 lease refresh error는 Store,
-descriptor generation mismatch/register error는 Transfer control, slice terminal/timeout은 transport, checksum과
-block-table wait는 serving, `.so` resolution은 packaging/platform에 먼저 간다. Cross-lane incident commander는
-M63 ledger를 보존한다.
-
-Capacity alert는 object count가 아니라 bytes와 age를 본다. Registered bytes, Store replica bytes, quarantined
-destination bytes가 모두 커지면 restart/cleanup incident를 의심한다. Store bytes만 크면 retention/lease/remove,
-registration만 크면 range owner, quarantine만 크면 serving validation/unknown outcome을 조사한다.
+압축 없는 원시 복사 기준 모형에서 둘째 식을 그대로 쓰고, 넷째 식에서 구현상 저장소 가시성이 본문 완료보다 앞설 여지가 있다면 `serving_committed`를 막는 상위 검수가 반드시 서 있어야 한다. 경보 라우팅과 용량 경보(개수가 아닌 등록 바이트·복제본 바이트·격리 바이트와 최고령 나이 기준)를 소유자별로 정확히 분기한다.
 
 ### 종료 보고서가 증명해야 할 것
 
-사고 보고서는 증상, first divergence, source branch, runtime evidence, rejected hypotheses, containment, cleanup
-terminal과 recurrence guard를 가진다. “service restart로 해결”은 cleanup과 fencing을 증명하지 못하므로 종료
-조건이 아니다. Old incarnation의 object/range/batch를 검색해 residue가 없거나 의도적으로 격리됐음을 보인다.
-
-Correctness 사고에는 corrupted/incomplete payload를 재사용하지 않았다는 evidence와 affected generation 범위를
-붙인다. Performance 사고에는 workload, logical/physical bytes, queue/service와 chosen path를 붙인다. Loader 사고에는
-wheel/ELF/resolved library digest를 붙인다. 서로 다른 evidence를 같은 screenshot 하나로 대체하지 않는다.
-
-Recurrence guard는 invariant에 가깝게 둔다. Duplicate metrics를 하나 더 만드는 것보다 submit 전 generation check,
-all-required-parts validation, completion-before-reuse assertion과 startup artifact check가 강하다. Assertion이
-production availability에 미치는 영향은 별도로 설계하지만 silent wrong answer보다 안전한 fallback을 우선한다.
+종결 보고서는 증상, 최초 분기점, 소스 분기, 실행 증거, 기각된 가설, 봉쇄, 뒷정리 종결, 재발 방지 문지기를 모두 담는다. `"서비스 재시작으로 해결"`은 뒷정리와 차단을 증명하지 못하므로 종결 조건이 될 수 없으며, 옛 실행 세대의 잔류물 0 또는 안전 격리 증거, 오염 데이터 미재사용 증거(정합성 사고)·논리/물리 바이트와 경로 증거(성능 사고)·패키지/ELF 요약값 증거(로더 사고), 그리고 제출 전 세대 검사·전 파트 검수·종결 후 재사용 단언문·시작 시 산출물 검사 같은 실질적 재발 방지 장치를 함께 증명해야 닫힌다.
 
 ## 63.12 “Mooncake가 성공했다”를 owner별로 다시 검산한다
 
-출발점은 query hit인데 decode가 기다리는 상황이었다. 답은 특정 daemon이나 transport가 아니다. Store가 K63을
-알고 있는가, B63의 모든 필요한 slices가 terminal인가, serving engine이 검증된 payload를 consumer에게 commit했는가.
-세 질문에 각각 답하지 못하면 “Mooncake 성공”은 정보가 아니라 모호성이다.
+출발점은 `query hit`인데 디코드가 기다리는 장면이었다. 답은 특정 데몬이나 통신 카드 하나에 있지 않다. **저장소가 `K63`을 유효 세대로 알고 있는가, 묶음 `B63`의 모든 필수 조각이 종결됐는가, 서빙 엔진이 검수된 본문을 소비자에게 최종 확정했는가.** 세 질문에 각각 답하지 못하면 "Mooncake 성공"은 정보가 아니라 모호성일 뿐이다.
 
-M63은 하나의 요청이지만 K63 content key, R63 memory capability, B63 transfer progress와 P63 put attempt로 갈라진다.
-같은 trace에 있어야 하지만 같은 값이어서는 안 된다. Query miss와 network byte가 함께 보여도 모순이 아니다.
-Byte는 움직였지만 publish되지 않았거나 다른 key/attempt traffic일 수 있다.
-
-Segment descriptor는 peer memory의 control-plane 정보를 얻었다는 뜻이다. Buffer가 current generation에도 등록돼
-있고 request 끝까지 유지된다는 보장은 따로 확인한다. Store query의 replica/lease도 읽을 후보를 찾았다는 뜻이다.
-Destination write, checksum과 block-table install을 뜻하지 않는다. 반대로 모든 slices가 terminal이어도 key가
-visible하다는 결론은 나오지 않는다.
+`M63`은 하나의 요청이지만 내용물 열쇠 `K63`, 메모리 권한 `R63`, 전송 진행 `B63`, 저장 시도 `P63`으로 갈라진다. 한 추적 기록 안에 나란히 놓이되 결코 같은 값이어서는 안 된다. 조회 미적중과 네트워크 바이트가 동시에 보여도 모순이 아니며(공개 전 이동이거나 다른 시도 트래픽), 세그먼트 출입증 획득이 요청 끝까지의 등록 유지를 뜻하지 않고, 저장소 조회 적중이 목적지 쓰기·체크섬·블록 테이블 설치를 뜻하지 않으며, 모든 조각 종결이 곧 저장소 열쇠 공개를 뜻하지도 않는다.
 
 ### submit, completion과 cleanup을 잇는다
 
-Batch ID allocation, submit acceptance, transport별 task, slice terminal은 서로 다르다. Four Store parts가 transport
-네 operations라는 보장도 없다. Fixture의 16 slices는 성능 예측이 아니라 관측 completeness를 검사하는 도구다.
-Logical/physical/retry bytes와 interval coverage가 맞지 않으면 ledger부터 고친다.
+묶음 ID 할당, 제출 수락, 백엔드별 하위 작업, 조각 종결은 서로 다른 사건이며 네 저장소 파트가 곧 전송 연산 네 개라는 보장도 없다. 기준 모형의 16개 조각 산수는 속도 예측이 아니라 관측 완전성을 검산하는 저울이며 논리·물리·재시도 바이트와 구간 덮임이 안 맞으면 원장 계측부터 고친다.
 
-Cleanup에서는 새 submit 차단, metadata revoke, old batches drain, unregister, allocator reuse의 순서를 확인한다.
-Address/length가 같아도 incarnation/generation이 다르면 같은 memory가 아니다. Store lease 만료는 registration을
-닫지 않고 restart도 두 resource를 함께 정리했다는 보장이 아니다.
+뒷정리에서는 **`신규 제출 차단 → 메타데이터 철회 → 기존 묶음 비움 → 장비 등록 해제 → 할당기 재사용`** 순서를 지키고, 주소와 길이가 같아도 실행 세대와 등록 세대가 다르면 다른 메모리로 다룬다. 저장소 대여 만료가 하드웨어 등록을 닫아 주지 않으며 프로세스 재시작도 두 자원을 한꺼번에 치워 주지 않는다.
 
 ### timeout과 loader의 경계를 보존한다
 
-Caller deadline 뒤 remote write나 put 반영 여부가 unknown일 수 있다. 같은 destination을 재사용하거나 generation을
-무조건 재publish하지 않는다. Query와 batch terminal로 판별하고 불가능하면 old attempt를 fence한 뒤 새 generation을
-쓴다. Retry count보다 interval/attempt와 fencing 시각이 중요하다.
-
-CUDA 12/13 dependency는 loader contract다. Import 전 `.so.13`을 못 찾아 죽었다면 R63/B63은 없다. Import 성공도
-registration, topology, transfer와 Store visibility를 증명하지 않는다. 각 gate는 관측 범위까지만 성공을 말한다.
+호출자 마감 시한 뒤 원격 쓰기나 저장 반영 여부가 미확인(`unknown`)일 때는 같은 목적지를 곧바로 재사용하거나 옛 세대를 무작정 재공개하지 않고 조회와 묶음 종결로 먼저 판별한 뒤 불가능하면 옛 시도에 울타리를 치고 새 세대를 연다. 그리고 모든 런타임 차선보다 앞선 CUDA 12/13 로더 계약에서 `.so.13` 부재로 `import` 전에 멈춘 사고와 `import` 이후의 등록·토폴로지·전송·저장소 관문을 섞지 않고 각 관문이 관측한 범위까지만 성공을 말한다.
 
 ### 교차 ledger가 다음 비교의 입력이다
 
-최종 artifact 왼쪽에는 K63 query, replica, lease, P63과 Store visibility가 있다. 가운데에는 segment generation,
-R63, B63, slices와 terminal이 있다. 오른쪽에는 destination ownership, checksum, serving commit과 cleanup이 있다.
-각 행에는 revision, timestamp, attempt와 residue가 붙는다. 최초로 어긋난 행이 막연한 장애를 조사 가능한 가설로
-바꾼다.
+최종 산출물의 왼쪽에는 `K63` 조회·복제본·대여권·`P63`과 저장소 가시성이, 가운데에는 세그먼트 세대·`R63`·`B63`·조각과 종결이, 오른쪽에는 목적지 소유권·체크섬·서빙 확정과 뒷정리가 놓이며 각 줄에 판본·시각·시도·잔류물이 붙는다. 다음 64장의 제품 비교에서도 열쇠 신원, 등록 수명, 제출 작업, 종결 완료, 메타데이터 가시성, 소비자 확정, 뒷정리를 묻는 이 질문 순서는 그대로 유지된다.
 
-다음 장에서도 이 좌표를 유지한다. 제품마다 descriptor와 lifetime 표현은 달라도 key identity, registered lifetime,
-submitted work, terminal completion, metadata visibility, consumer commit과 cleanup을 묻는 순서는 남는다. 기능표를
-만들기 전에 각 제품이 이 질문에 어떤 artifact로 답하는지 확인한다.
+실무자는 장애 첫 10분 동안 저장소 줄(`K63` 조회, 선택 복제본, 대여권, `P63` 가시성), 전송 줄(세그먼트·`R63` 세대, `B63` 제출, 미완료 조각), 서빙 줄(목적지 용량·체크섬, 블록 테이블 확정, 할당기 상태) 세 줄만 정직하게 채워도(빈칸을 임의 성공으로 채우지 않는다!) `조회 적중 + 전송 없음` / `전송 종결 + 저장소 미적중` / `둘 다 성공 + 디코드 대기`를 즉시 갈라 무작위 호출 시간을 아낄 수 있다.
 
-실무자는 장애 첫 10분에 세 줄만 채워도 방향을 바꿀 수 있다. Store 줄에는 K63 query, chosen replica, lease와
-P63 visibility를 적는다. Transfer 줄에는 segment/R63 generation, B63 submit과 incomplete slices를 적는다.
-Serving 줄에는 destination capacity/checksum, block-table commit과 allocator state를 적는다. 빈칸을 성공으로
-채우지 않는다.
+더 큰 조각 크기(작업 부가 비용 감소 대 재시도·낙오자 단위 증가), 더 긴 출입증 캐시(제어 지연 감소 대 낡은 세대 창 확대), GPU 직접 목적지(징검다리 생략 대 등록·경로·순서 증거 요구), 복제본 근접성 우선(잔여 대여 시간·대기열 간과 가능성) 같은 모든 최적화도 이 좌표 위에서 평가한다. 실패 잔류물 주인이 분명한 시스템은 `P63` 미완성 시 저장소가 신규 선택을 막고, `B63` 미상 시 전송 소유자가 목적지를 비움·격리하며, 서빙은 검수 전 블록 테이블을 열지 않고 재시작 감독자가 세 결과를 실행 세대로 조인한다.
 
-Query hit와 no transfer가 함께면 lease/selection에서 descriptor/registration으로 내려간다. Transfer terminal과
-Store miss가 함께면 key namespace, put result와 publish를 본다. 둘 다 success인데 decode가 기다리면 destination
-validation과 consumer ordering을 본다. 이 분기만으로 network, metadata와 serving owner를 무작위 호출하는 시간을
-줄인다.
+`M63`의 완벽한 정상 종결 선언문은 한 문장으로 닫힌다. "`K63/0..3`이 유효 대여권 복제본으로 조회됐고 `R63`이 현행 세대로 등록·발행됐으며 `B63` 필수 구간이 모두 종결됐고 `P63` 열쇠 결과와 저장소 가시성이 묶음 명세서에 모였으며 목적지 크기·체크섬·배치 검수 뒤 서빙 확정이 소비자를 열었고, 뒷정리는 신규 사용 차단과 저장소·세그먼트 철회 뒤 묶음 비움·등록 해제·할당기 재사용 순으로 닫혔다." 여기에 모호한 `"Mooncake success"` 한 마디는 설 자리가 없다.
 
-최적화도 같은 좌표에서 평가한다. Larger slice는 task overhead를 줄일 수 있지만 retry waste와 straggler 단위를
-키운다. Longer descriptor cache는 control latency를 줄일 수 있지만 stale generation window를 늘린다. Direct GPU
-destination은 staging을 피할 수 있지만 registration/path capability와 ordering evidence를 더 요구한다. Replica
-preference는 locality 대신 lease remaining이나 queue를 놓칠 수 있다.
+이제 독자가 직접 작성해 제출할 네 장의 최종 산출물을 다시 점검해 보자.
+- **첫째 시트(신원, identity)**: `M63` 서빙 요청, `K63` 파트 열쇠들, `R63` 메모리 등록, `B63` 전송 묶음, `P63` 저장 시도가 각각 어떤 세대 번호와 책임 소유자를 갖는지 적는다.
+- **둘째 시트(구간, interval)**: 네 개의 저장소 파트와 기대되는 하위 전송 조각들, 실제로 종결된 구간 범위, 재시도 겹침 여부, 논리 바이트 대 물리 바이트를 적는다.
+- **셋째 시트(시간, time)**: 조회와 대여 기한, 출입증 갱신, 메모리 등록, 제출, 종결, 저장소 가시성, 서빙 확정을 부분 순서(partial order) 화살표로 잇는다.
+- **넷째 시트(뒷정리, cleanup)**: 제거·철회·비움·등록 해제·재사용 순서와 재시작 전후의 실행 세대 번호를 적는다.
 
-안전한 시스템은 failure residue의 owner가 분명해서 회복한다. P63이 incomplete면 Store가 새 reader 선택을 막고,
-B63이 unknown이면 Transfer owner가 destination을 drain/quarantine하며, serving은 검증 전 block table을 publish하지
-않는다. Restart supervisor는 세 결과를 incarnation으로 join한다. 다른 layer가 알아서 rollback했다고 추정하지
-않는다.
+네 시트에 적힌 숫자들은 서로 빈틈없이 검산되어야 한다. 열쇠별 크기 합계는 논리 객체 전체 크기와 같아야 하고, 필수 종결 구간들의 합집합은 기대 범위를 빠짐없이 덮어야 한다. 압축 없는 원시 복사 기준 모형에서 시도된 물리 바이트는 확정된 논리 바이트보다 절대 작을 수 없다. 저장소에 공개된 세대 번호는 서빙 명세서가 가리키는 세대 번호와 정확히 일치해야 하며, 할당기에서 재사용된 메모리 구간은 그 구간을 참조했던 모든 전송 묶음들의 종결 시각보다 반드시 뒤에 재사용되어야 한다. 숫자가 어긋나면 그럴듯한 평균으로 어물쩍 보정하지 않고 숫자를 처음 만든 생산자 지점으로 되돌아간다.
 
-M63의 정상 terminal을 한 문장으로 닫자. K63/0..3은 valid lease의 replicas로 query됐고 R63은 current generation으로
-등록·publish됐으며 B63 expected intervals가 모두 terminal했다. P63 key results와 Store visibility가 bundle manifest에
-모였다. Destination size/checksum/layout 검증 뒤 serving commit이 consumer를 열었다. Cleanup은 새 use를 차단하고
-Store와 segment visibility를 revoke한 뒤 batches drain, unregister와 allocator reuse로 갔다. 이 문장에는 하나의
-모호한 “Mooncake success”가 없다.
+직접 관측할 수 없었던 칸에는 정직하게 `unknown`(미확인)을 적어 넣는다. 저장 시간 초과 직후 실제 공개가 됐는지, 알림 도착과 마지막 조각 종결의 선후가 어떠했는지, 강제 재시작 직후 네이티브 핸들이 언제 풀렸는지를 눈으로 보지 못했다면 거짓 성공이나 거짓 실패로 꾸며 채우지 않는다. 미확인 상태인 객체와 메모리 구간은 즉시 격리(quarantine)하고, 다음번에는 그 빈칸을 메울 가장 작은 상태 조회나 체크섬, 등록부 탐침을 하나 추가한다. 이 보수적 원칙이 약간의 응답 지연을 부르더라도 덜 채워지거나 낡은 KV 기억을 디코드에 먹여 오답을 내는 것보다 백배 안전하다.
 
-이제 독자가 제출할 artifact를 다시 점검한다. 첫 sheet는 identity다. M63 request, K63 part keys, R63 registration,
-B63 batch와 P63 put attempt가 각각 어떤 generation과 owner를 갖는지 적는다. 둘째는 interval이다. Four Store parts와
-expected transport slices, actual terminal ranges, retry overlap과 logical/physical bytes를 적는다. 셋째는 time이다.
-Query/lease, descriptor refresh, registration, submit, terminal, Store visibility와 serving commit을 partial order로
-잇는다. 넷째는 cleanup이다. Remove/revoke/drain/unregister/reuse와 restart incarnation을 적는다.
+일상 운영 점검표는 여덟 가지 질문으로 깔끔하게 압축된다.
+1. 쓴 쪽과 읽는 쪽의 표준 열쇠가 완전히 같은가?
+2. 복제본 대여 기한이 실제 전송과 검수 시간 창을 넉넉히 덮는가?
+3. 세그먼트와 메모리 등록의 세대 번호가 현행 세대인가?
+4. 목적지 버퍼 수용 용량과 메모리 종류가 선택된 전송 경로와 맞는가?
+5. 필수 하위 조각 구간들이 빈틈없이 모두 정상 종결됐는가?
+6. 저장소 조회 가시성이 미완성이 아닌 완전한 세대만을 가리키는가?
+7. 서빙 체크섬·배치 검수와 소비자 스트림 대기 순서가 모두 닫혔는가?
+8. 뒷정리가 옛 세대의 신규 접근부터 막고 비움을 거쳐 할당기 재사용까지 순서대로 갔는가?
+이 여덟 질문 하나하나마다 명확한 소유자와 관측 증거가 짝지어져 있다.
 
-Artifact의 숫자는 서로 검산돼야 한다. Key별 sizes 합은 logical object size와 같고, required terminal interval
-union은 expected range를 덮어야 한다. Physical attempted bytes는 raw-copy fixture에서 committed logical bytes보다
-작을 수 없다. Store visible generation은 serving manifest generation과 같아야 한다. Reused range는 자신을
-reference한 모든 batches보다 늦은 terminal을 가져야 한다. 불일치는 그럴듯한 평균으로 보정하지 않고 최초
-producer로 돌아간다.
+거꾸로 현장의 대시보드와 장애 회의에서 영구히 지워 버려야 할 **일곱 개의 거짓 등호**도 분명하다.
+- `query hit = KV 읽기 준비 완료`
+- `submit OK = 바이트 전송 완료`
+- `batch complete = Store 공개 완료`
+- `Store get OK = 디코드 소비 안전`
+- `lease expired = 하드웨어 메모리 등록 해제됨`
+- `process restarted = 고아 자원 청소 완료`
+- `CUDA 13 wheel installed = GPU Direct 자동 활성화`
+이 일곱 등호는 모두 서로 다른 소유자의 국경선을 하나로 뭉개 버리는 착시다. 등호(`=`)를 지우고 그 자리에 추적 화살표와 검수 문지기를 세운다.
 
-관측할 수 없는 칸에는 unknown을 쓴다. Put timeout 뒤 publish 여부, notification과 last slice ordering, restart
-뒤 native handle release를 보지 못했다면 false success나 false failure로 채우지 않는다. Unknown object/range는
-quarantine하고 가장 작은 query, status poll, checksum 또는 registry probe를 추가한다. 이 원칙이 성능 저하를
-일으킬 수 있어도 stale/incomplete KV를 decode에 넣는 것보다 안전하다.
+이 장이 이렇게까지 집요하게 경계를 가르는 이유는 Mooncake를 어렵고 복잡하게 보이려는 데 있지 않다. 오히려 뒤엉킨 복잡성을 원래 주인에게 정확히 돌려주어 **현장 엔지니어의 조사 범위를 단숨에 3분의 1로 줄여 주는 데** 있다. 조회가 이상하면 저장소 메타데이터와 대여권에서 시작하고, 출입증이나 등록이 이상하면 전송 제어 경로로 가며, 조각 전송이 멈추면 데이터 경로로, 체크섬이나 블록 테이블이 막히면 서빙 엔진으로 곧장 간다. 그리고 동적 로더 단계에서 이미 실패했다면 이 모든 런타임 차선을 뒤지느라 밤을 새우지 않는다.
 
-운영 checklist는 여덟 질문으로 줄어든다. Writer와 reader key가 같은가. Replica lease가 transfer window를 덮는가.
-Segment/registration generation이 current인가. Destination capacity와 memory kind가 path와 맞는가. Required slice
-interval이 모두 terminal인가. Store visibility가 complete generation을 가리키는가. Serving checksum/layout과
-consumer ordering이 닫혔는가. Cleanup이 old generation을 새 use에서 막고 allocator reuse까지 갔는가. 이 질문
-하나마다 owner와 evidence가 있다.
+이어지는 64장의 제품 간 횡단 비교에는 특정 함수 이름 대신 바로 이 원장의 열(column)들을 그대로 넘긴다. 다른 캐시 제품이 저장소와 전송 엔진을 한 프로세스 안에 합쳐 놓았더라도 '열쇠 가시성'과 '바이트 전송 종결'은 논리적으로 똑같이 구분할 수 있으며, 명시적인 기한부 대여권(`lease`)을 쓰지 않는 커넥터라 하더라도 메타데이터 신선도와 자원 수명 질문에는 어떤 방식으로든 답해야 한다. 홍보용 기능 개수보다 각 국경선에서 어떤 완료 증거를 내놓고 실패 잔류물을 누가 치우는지가 실무 제품 선택에서 훨씬 더 값진 기준이다.
 
-반대로 지워야 할 dashboard 문장도 있다. `query hit=KV ready`, `submit OK=transfer complete`, `batch complete=Store
-published`, `Store get OK=decode safe`, `lease expired=registration freed`, `process restarted=orphan cleaned`, `CUDA 13
-wheel installed=GPU Direct active`는 모두 서로 다른 경계를 합친다. 각 등호를 trace edge와 validation으로
-바꾼다.
+마지막 독해 연습으로 평소 무심코 지나치던 로그 한 줄을 정직한 이름으로 고쳐 써 보자. 화면에 `Mooncake get success`라는 로그가 찍혔을 때, 실제로 그 코드가 확인한 것이 열쇠 조회·선택 복제본과 대여권·목적지 등록·기대 대 실제 조각·반환 바이트·본문 검수·서빙 확정 가운데 고작 `BatchGet` 함수 반환 하나뿐이라면 이벤트 이름도 정직하게 `store_batch_get_return`으로 제한해 부른다. 이 정직한 이름표가 뒤따르는 상위 계층이 자기 검수 문지기를 생략하지 않도록 지켜 준다.
 
-이 장의 가치는 Mooncake를 복잡하게 보이게 하는 데 있지 않다. 복잡성을 올바른 owner에게 되돌려 조사 범위를
-줄이는 데 있다. Query가 문제라면 Store metadata와 lease에서 시작하고, descriptor/register가 문제라면 Transfer
-control path로, slice가 문제라면 data path로, checksum/block table이 문제라면 serving으로 간다. Loader 전에
-실패했다면 이 모든 runtime lane을 조사하지 않는다.
+`Mooncake cleanup complete` 로그 역시 똑같이 분해해 본다. 저장소 열쇠가 조회에서 숨겨졌는가, 복제본 할당이 회수됐는가, 세그먼트 발행이 철회됐는가, `B63` 핸들들이 모두 종결됐는가, `R63`이 장비에서 등록 해제됐는가, 서빙 할당기가 구간을 안전하게 재사용했는가. 여섯 개 가운데 일부만 끝났다면 그것은 전체 완료(`complete`)가 아니라 **정리 진행(`progress`)**일 뿐이다. 진행 기록은 소중히 남기되 전체 종결을 거짓으로 앞당겨 선언하지 않는다.
 
-다음 장의 횡단 비교에는 구현 이름 대신 이 artifact columns를 넘긴다. 다른 제품이 Store와 transport를 하나의
-process에 넣어도 key visibility와 byte terminal은 논리적으로 구분할 수 있다. 다른 connector가 lease를 쓰지
-않아도 metadata freshness와 resource lifetime에 답해야 한다. 제품별 feature 수보다 각 경계에서 어떤 증거를
-제공하고 failure residue를 누가 정리하는지가 실제 선택에 더 유용하다.
+결국 하나의 거대한 분산 시스템을 깊이 이해한다는 것은 수백 개의 내부 함수 이름을 달달 외우는 일이 아니다. 서로 다른 성공의 의미와 수명 신원을 정확히 짝지어 잇고, 정적 소스 코드가 보장해 주지 않는 빈칸을 런타임 증거로 정직하게 남기는 습관이다. 바로 그 습관이 "조회 적중이라는데 디코드가 멈춰 선" 막막한 첫 장면을 누구나 재현할 수 있는 명쾌한 진단과 안전한 복구로 바꾸어 놓는다.
 
-마지막 독해 연습은 log 한 줄을 다시 쓰는 것이다. `Mooncake get success`를 보면 key/query, chosen replica와
-lease, destination registration, expected/actual slices, returned bytes, validation과 serving commit 중 무엇을
-관측했는지 묻는다. 답이 BatchGet return뿐이면 event 이름도 `store_batch_get_return`으로 제한한다. 이 정직한
-이름이 이후 layer가 자기 gate를 생략하지 않게 한다.
+이 엄격한 기준은 장애 대응뿐만 아니라 평소의 정상 배포 운영에도 그대로 쓰인다. 새 릴리스를 카나리아 서버에 올릴 때 `조회 → 전송 → 저장소 가시성 → 서빙 확정` 네 국경선 각각의 지연 시간과 결과를 이전 고정 판본과 나란히 비교한다. 어느 한 국문이 빨라졌더라도 재시도 물리 바이트나 고아 자원 경과 나이, 체크섬 거절률이 함께 늘었다면 전체 성능 개선으로 승인하지 않는다. 반대로 보수적인 검수 문지기 덕분에 아주 약간의 지연 시간이 더해졌더라도 위험한 미완성 객체 노출을 실제로 막아 냈다면 그 정합성 방어 가치를 별도로 높이 인정한다.
 
-`Mooncake cleanup complete`도 같은 방식으로 분해한다. Store key가 query에서 숨겨졌는가, replica allocation이
-회수됐는가, segment publication이 revoke됐는가, B63 handles가 terminal인가, R63이 deregister됐는가, serving
-allocator가 range를 재사용했는가. 일부만 끝났다면 완료가 아니라 progress다. Progress를 보존하되 전체 terminal을
-거짓으로 선언하지 않는다.
-
-결국 한 시스템을 깊게 이해한다는 것은 모든 함수 이름을 외우는 일이 아니다. 서로 다른 성공과 수명 identity를
-정확히 연결하고, source가 보장하지 않는 칸을 runtime evidence로 남기는 일이다. 그 습관이 query hit인데 decode가
-멈춘 최초 장면을 재현 가능한 diagnosis와 안전한 recovery로 바꾼다.
-
-이 기준은 정상 운영에도 쓴다. 새 release를 canary에 올릴 때 query→transfer→Store visibility→serving commit의
-각 frontier latency와 outcome을 이전 pinned revision과 비교한다. 한 frontier가 빨라졌어도 retry physical bytes,
-orphan age나 checksum rejection이 늘면 전체 개선으로 승인하지 않는다. 반대로 보수적 validation 때문에 약간의
-latency가 늘었더라도 unsafe visibility를 차단했다면 correctness 효과를 별도로 인정한다.
-
-회고의 마지막 문장은 그래서 간단하다. Byte를 옮긴 주체, object를 보이게 한 주체, 그 byte를 KV로 믿은 주체를
-각각 말할 수 있어야 한다. 세 주체와 terminal evidence가 한 ledger에서 만날 때만 M63은 끝난다.
+그래서 이 긴 여정을 닫는 회고의 마지막 문장은 놀라울 만큼 단순하다. **바이트를 옮긴 주체, 객체를 보이게 한 주체, 그리고 그 바이트를 기억으로 믿고 읽은 주체**를 각각 명확히 부를 수 있어야 한다. 세 주체와 그들의 종결 증거가 한 장의 원장 위에서 같은 세대 번호로 만날 때, 비로소 요청 `M63`의 여행은 안전하게 끝난다.
 
 ### 소스 노트
 
-이 장은 Mooncake tag `v0.3.12.post1`, commit `6041a609a8c3af35e778f70db344f145c2914980`에 고정했다.
-소스 범위는 Transfer Engine metadata·registration·batch/transport와 Store RealClient의 put/get/query boundary를
-관찰한 증거다. 주석의 의도, API return과 runtime durability를 같은 등급으로 합치지 않았다.
+이 장은 Mooncake 태그 `v0.3.12.post1`, 고정 커밋 `6041a609a8c3af35e778f70db344f145c2914980`에 맞추어 작성했다. 정적 소스 분석 범위는 전송 엔진의 메타데이터·등록·묶음/다중 전송과 저장소 `RealClient`의 저장·읽기·조회 경계에서 직접 관찰한 증거이며, 코드 주석의 설계 의도와 API 반환 형식, 실제 실행 환경의 내구성을 같은 확신 등급으로 섞지 않았다.
 
-Binary 설명은 pinned wheel manifest와 unpacked ELF에서 관측한 distribution, SHA-256, NEEDED와 RPATH/RUNPATH
-범위다. CUDA 12/13 performance, chosen transport와 GPU Direct를 이 정적 artifact로 주장하지 않는다. 실행
-결과가 추가되면 source-observed, binary-observed와 runtime-measured evidence를 분리한다.
+바이너리 관련 설명은 고정 패키지 명세서와 압축 해제한 ELF 파일에서 직접 관측한 배포판 이름, `SHA-256`, `NEEDED` 목록, `RPATH / RUNPATH` 범위다. CUDA 12/13 실행 성능, 런타임 선택 전송 백엔드, GPU Direct 활성화 여부를 이 정적 산출물만으로 주장하지 않으며 향후 실측 결과가 더해질 때도 `source-observed`, `binary-observed`, `runtime-measured` 증거를 분리한다.
 
-Store consistency, lease cleanup 시간과 restart recovery, Transfer completion 뒤 serving visibility는 source walk가
-보편 증명하지 않는다. 본문의 fault envelope가 이 unknown을 runtime에서 닫는 계약이다. 제품 비교와 일반 retry,
-LMCache tier policy는 인접 장에 남기고 여기서는 Mooncake 내부 owner mapping만 닫았다.
-
+저장소 분산 일관성, 대여 만료 후 실제 정리 소요 시간과 재시작 복구, 전송 완료 뒤 서빙 가시성은 정적 코드 산책만으로 보편 증명되지 않으므로 본문의 장애 주입 봉투가 이 미확인 구간을 실행 환경에서 검증해 닫는 계약서다. 제품 간 횡단 비교와 일반 재시도 프로토콜, LMCache 계층 정책은 인접 장에 맡기고 여기서는 Mooncake 내부의 소유자 경계 매핑을 닫았다.

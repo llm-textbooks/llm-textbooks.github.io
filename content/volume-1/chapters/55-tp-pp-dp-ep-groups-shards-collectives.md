@@ -1,12 +1,17 @@
 # 55장. 한 tensor의 소유권으로 읽는 TP·PP·DP·EP
 
-분산 추론 장애를 설명할 때 “all-reduce가 꼬였다”, “TP가 안 맞는다”는 말을 자주 듣는다. 그러나 collective 이름은 원인이 아니다. Collective 직전에 각 rank가 무엇을 소유했고 그 값이 완전한 feature shard인지, 더해야 하는 partial sum인지, 다른 expert에게 보내야 할 token인지 모르면 all-reduce와 all-gather 가운데 무엇이 필요한지도 판단할 수 없다.
+> **이 장의 킥** — TP·PP·DP·EP 네 가지 분산 병렬화는 외워야 할 약어 사전이 아니라 **“지금 각 GPU가 들고 있는 텐서가 완성된 퍼즐 조각(`feature shard`)인가, 같은 자리에 더해야 할 반쪽짜리 부분합(`partial sum`)인가, 아니면 다른 전문가·다음 층으로 넘길 우편물인가”**를 추적하는 소유권 장부이며, 어떤 집합 통신(`all-gather` vs `all-reduce` vs `all-to-all` vs `send/recv`)을 써야 하는지는 오직 그 의미에서 자동으로 결정된다.
+>
+> - **왜 읽는가:** 모양(`[T, H]`)이 똑같다는 이유로 부분합 텐서를 완성된 활성값처럼 써 버리거나 그룹 세대(generation)가 어긋나 멈추는 분산 추론 장애를, 네트워크 케이블이나 NCCL을 의심하기 전에 텐서 소유권 전이표 하나로 단번에 가려낼 수 있다.
+> - **읽기 가이드:** **꼭 읽을 때** — 텐서·파이프라인·데이터·전문가 병렬이 섞인 멀티 GPU 서빙 구조를 정확히 이해하거나 분산 멈춤(hang)과 레플리카 간 출력 불일치를 디버깅할 때 · **건너뛰어도 될 때** — 병렬 그룹과 텐서 분할 의미는 이미 명확하고 실제 `ncclAllReduce`가 스트림 위에서 언제 완료되는지부터 보고 싶다면 56장으로 바로 넘어가도 좋다.
 
-이 장은 병렬화 용어를 정의하는 사전이 아니다. `X[2,4]`와 `W[6,4]`라는 작은 행렬 하나를 rank 두 개에 놓고, 한 output 좌표가 어디에서 계산되고 누구에게 전달되는지 손으로 따라간다. 같은 request를 pipeline stage와 data-parallel replica, expert group에 넣어 owner가 바뀌는 순간을 기록한다.
+분산 추론 서버에서 장애가 터지면 흔히 “`all-reduce`가 꼬였다”거나 “TP 설정이 안 맞는다”는 말부터 나온다. 하지만 집합 통신(collective) 함수 이름은 원인이 아니라 결과일 뿐이다. 통신을 부르기 직전에 각 GPU(rank)가 손에 쥐고 있는 숫자가 **이미 계산이 끝난 전체 결과의 한 귀퉁이 조각(`feature shard`)**인지, **모두 합쳐야 비로소 한 칸의 값이 완성되는 반쪽짜리 영수증(`partial sum`)**인지, 아니면 **다른 전문가 창구로 배달해야 할 손님 토큰**인지 먼저 알지 못하면 `all-reduce`를 불러야 할지 `all-gather`를 불러야 할지조차 판단할 수 없다.
 
-핵심 질문은 매 경계에서 같다. Global logical tensor는 무엇인가. 현재 rank가 소유한 coordinate range는 어디인가. Local op의 결과는 완전한 값인가 partial sum인가. 다음 consumer는 replicated tensor와 shard 중 무엇을 요구하는가. 그 요구를 만족시키는 collective 뒤 새 owner는 누구인가.
+퍼즐과 영수증에 비유하면 차이가 한눈에 들어온다. 두 사람이 그림 퍼즐의 왼쪽 절반과 오른쪽 절반을 각각 완성했다면 두 조각을 옆으로 나란히 이어 붙이기만 하면 된다(`all-gather`). 이때 두 조각을 겹쳐 더해 버리면(`all-reduce`) 그림이 완전히 망가진다. 반대로 두 사람이 한 달 식비 영수증의 전반기 묶음과 후반기 묶음을 나눠 합산했다면 각자 손에 든 금액은 아직 미완성 부분합이므로 반드시 두 숫자를 더해야(`all-reduce`) 진짜 총액이 나온다. 이 미완성 부분합 두 개를 옆으로 나란히 이어 붙이면(`all-gather`) 항목 수만 두 배로 늘어난 엉뚱한 장부가 된다.
 
-NCCL이 ring을 쓰는지 tree를 쓰는지, NVLink와 RDMA가 byte를 어떻게 운반하는지는 다음 장의 질문이다. 여기서는 all-reduce, all-gather, reduce-scatter, all-to-all, send/recv가 tensor 의미를 어떻게 바꾸는지만 본다. 의미가 먼저 닫혀야 transport profile도 정확히 읽을 수 있다.
+그래서 이 장은 병렬화 용어를 나열하는 사전처럼 쓰지 않는다. `X[2,4]`와 `W[6,4]`라는 손바닥만 한 행렬 하나를 두 GPU에 올려놓고, 출력 좌표 하나가 어디서 계산되어 누구에게 넘어가는지 손으로 직접 따라간다. 이어서 똑같은 요청을 파이프라인 단계(PP), 데이터 병렬 복제본(DP), 전문가 그룹(EP)으로 넓혀 가며 총 8개 GPU 사이에서 텐서의 주인이 바뀌는 순간을 빠짐없이 기록한다.
+
+경계를 지날 때마다 던지는 핵심 질문은 늘 똑같다. 원래의 전체 논리 텐서는 무엇인가? 지금 이 GPU가 맡고 있는 좌표 구간은 어디인가? 방금 끝난 지역 연산의 결과는 완성된 조각인가, 더해야 할 부분합인가? 다음 연산은 전체 복제본을 원하는가, 조각난 상태를 그대로 읽는가? 그리고 집합 통신이 끝난 뒤 새로운 주인은 누구인가? NCCL이 내부에서 링(Ring)으로 돌지 트리(Tree)로 돌지, NVLink와 RDMA가 바이트를 어떻게 실어 나르는지는 바로 다음 장(56장)의 몫이다. 여기서 값의 의미와 소유권을 먼저 단단히 닫아 두어야 통신 속도 프로파일도 헛다리 없이 읽을 수 있다.
 
 ## 55.1 여덟 rank에서 partial tensor를 complete로 오인한 사건
 
@@ -89,7 +94,7 @@ parameter slice 번호를 가질 수 있지만 서로 다른 stage 또는 replic
 
 vLLM pinned source는 rank tensor를 `ExternalDP×DP×PP×PCP×TP` 순서로 reshape하고, TP는 마지막 축을 그대로
 묶고 PP와 DP는 해당 축을 transpose한 뒤 마지막 축으로 펼친다.
-[vLLM model-parallel group construction](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/distributed/parallel_state.py#L1746-L1915)
+[vLLM model-parallel group construction](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/distributed/parallel_state.py#L2172-L2410)
 따라서 이 fixture는 이름에서 추측한 것이 아니라 실제 layout rule을 축소한 것이다. Source가 PCP/DCP 또는 elastic EP를
 포함하면 우리가 적은 3차원 좌표를 그대로 강요하지 않고 그 축을 manifest에 추가한다.
 
@@ -155,13 +160,13 @@ Source×destination send matrix의 각 cell과 receiver column sum을 대조한�
 vLLM MoE runner는 naive dispatch 조건에서 EP group의 `dispatch_router_logits`로 hidden과 router logits를 옮기고,
 compute 뒤 `combine`을 호출하며 PCP fallback에서는 all-gather와 reduce-scatter를 짝짓는다.
 
-[vLLM MoE dispatch/combine boundary](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/model_executor/layers/fused_moe/runner/moe_runner.py#L783-L909)
+[vLLM MoE dispatch/combine boundary](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/model_executor/layers/fused_moe/runner/moe_runner.py#L889-L1015)
 이 링크는 모든 backend가 같은 permutation 구현을 쓴다는 뜻이 아니다. 오히려 dispatch producer와 combine consumer 사이에
 backend-specific metadata contract가 있다는 탐색 좌표다.
 
 SGLang에서도 group coordinator와 MoE backend를 따로 읽는다. Group wrapper가 내놓는 local/global rank, communicator와
 all-to-all API를 확인하고, backend가 만든 send/recv counts, top-k indices와 restore order를 잇는다.
-[SGLang group coordinator](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/distributed/parallel_state.py#L1-L260)
+[SGLang group coordinator](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/distributed/parallel_state.py#L1-L385)
 Server option의 EP size가 같다는 사실만으로 vLLM과 동일한 expert placement나 token packing을 가정하지 않는다.
 
 Transformers TP plan은 비교용으로 중요하다. Module에 colwise/rowwise strategy를 적용하면서 desired input/output
@@ -493,7 +498,7 @@ TP group은 dp, pp, ep coordinate를 고정하고 tp만 변화시킨다. PP grou
 
 Group ledger에는 global ranks의 ordered list, current global/local rank, group size, creation generation과 owner object를 둔다. `[0,1]`과 `[1,0]`은 같은 set처럼 보여도 collective rank order와 split interpretation에 영향을 줄 수 있다. 모든 process가 같은 order로 group을 만들고 같은 sequence로 collective를 호출해야 한다.
 
-vLLM의 process group 구성은 [`parallel_state.py`](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/distributed/parallel_state.py#L1-L260), SGLang의 group coordinator는 [`parallel_state.py`](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/distributed/parallel_state.py#L1-L260)에서 current pin의 실제 member construction과 accessor를 따라가야 한다. 이름이 같다고 coordinate ordering까지 같다고 가정하지 않는다.
+vLLM의 process group 구성은 [`parallel_state.py`](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/distributed/parallel_state.py#L1-L308), SGLang의 group coordinator는 [`parallel_state.py`](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/distributed/parallel_state.py#L1-L385)에서 current pin의 실제 member construction과 accessor를 따라가야 한다. 이름이 같다고 coordinate ordering까지 같다고 가정하지 않는다.
 
 ### 첫 deadlock 조사
 
@@ -535,7 +540,7 @@ Bias ownership도 본다. 모든 rank partial에 bias를 더한 뒤 all-reduce�
 
 Reduce-scatter output이 hidden feature가 아니라 token/sequence axis shard일 수 있다. Tensor parallel과 sequence parallel이 결합되면 input/output placement를 식으로 적는다. Collective 이름만 보고 shard axis를 추정하지 않는다.
 
-vLLM의 parallel linear는 [`linear.py`](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/model_executor/layers/linear.py#L1-L260)에서 parameter loader와 forward collective를 함께 읽는다. Weight shard 방식과 output reduction이 한 계약인지 확인한다.
+vLLM의 parallel linear는 [`linear.py`](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/model_executor/layers/linear.py#L1-L286)에서 parameter loader와 forward collective를 함께 읽는다. Weight shard 방식과 output reduction이 한 계약인지 확인한다.
 
 ## 55.6 transformer layer 하나에서 TP collective를 배치한다
 
@@ -1059,7 +1064,7 @@ eight-entry table, four combined outputs, vocab global token7, group/member dige
 비교할 때는 같은 `world_size`만 맞추지 않는다. 각 tensor의 global shape, local slice 범위, producer rank, collective 종류와 consumer shape를 한 행에 기록한다. Group membership이 맞아도 shard axis가 다르면 collective는 정상 종료하면서 틀린 값을 만들 수 있다. 반대로 shape가 달라도 PP stage 사이 activation처럼 의도된 경계일 수 있으므로 source의 producer/consumer 계약으로 판정한다.
 
 - [Transformers v5.15.1 — tensor parallel integration](https://github.com/huggingface/transformers/blob/550d7b3834670483a4df436541272c055dc364bf/src/transformers/integrations/tensor_parallel.py#L1-L220)
-- [vLLM v0.27.1 — parallel state](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/distributed/parallel_state.py#L1-L260)
-- [vLLM v0.27.1 — parallel linear layers](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/model_executor/layers/linear.py#L1-L260)
-- [SGLang v0.5.18 — distributed parallel state](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/distributed/parallel_state.py#L1-L260)
+- [vLLM v0.36.0 — parallel state](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/distributed/parallel_state.py#L1-L308)
+- [vLLM v0.36.0 — parallel linear layers](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/model_executor/layers/linear.py#L1-L286)
+- [SGLang v1.0.1 — distributed parallel state](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/distributed/parallel_state.py#L1-L385)
 - [llama.cpp v0.2.0 — model loader placement boundary](https://github.com/ggml-org/llama.cpp/blob/bb4caa7540188872173c44d161602d9271386413/src/llama-model-loader.cpp#L1-L220)

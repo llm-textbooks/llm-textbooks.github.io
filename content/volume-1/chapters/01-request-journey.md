@@ -1,5 +1,10 @@
 # 1장. 한 요청의 여행: HTTP에서 첫 token까지
 
+> **이 장의 킥** — 추론 서버는 질문을 한 번 받아 답을 한 번 돌려주는 단일 함수가 아니라, 요청이 API·스케줄러·KV 예약·GPU 실행 사이를 토큰마다 되돌아 도는 ‘소유권 이어달리기’이며, 심지어 사용자가 창을 닫은 뒤에도 전달·논리·물리의 세 단계에 걸쳐 세 번 끝난다.
+>
+> - **왜 읽는가:** “GPU 사용률이 90%인데 첫 글자가 늦어요”나 “취소 요청이 몰린 뒤 메모리가 안 돌아와요” 같은 현장에서 엉뚱하게 커널부터 뜯어보다 며칠을 허비하는 대신, 가장 먼저 어긋난 경계를 15분 만에 짚어 내게 해 준다.
+> - **읽기 가이드:** **꼭 읽을 때** — LLM 서빙 엔진의 전체 큰 그림을 처음 잡거나 요청 지연·연결 끊김(disconnect)·메모리 회수 경계를 추적해야 할 때 · **건너뛰어도 될 때** — 이미 API·스케줄러·러너의 수명 분리를 훤히 알고 있고 당장 지연 지표(TTFT·ITL) 트레이드오프부터 계산해야 한다면 2장으로 바로 넘어가도 좋다.
+
 채팅 창에 질문을 쓰고 전송 버튼을 누르면 잠시 뒤 글자가 하나씩 나타난다. 화면만 보면
 서버가 질문을 모델에 넣고 답을 돌려준 것처럼 보인다. 이 설명은 틀리지는 않지만, 자동차가
 “연료를 넣으면 움직이는 기계”라는 설명만큼이나 많은 것을 감춘다. 답이 늦거나, 중간에
@@ -22,10 +27,7 @@ flowchart LR
   F -->|다음 step| D
 ```
 
-그림에서 되돌아가는 화살표가 중요하다. prompt를 처리하는 첫 구간이 끝나도 요청의 여행은
-끝나지 않는다. 새 token 하나를 선택할 때마다 그 token이 다음 입력이 되어 scheduling과 GPU
-실행을 다시 거친다. 이 반복 때문에 첫 token까지의 지연과 이후 token 사이의 지연을 따로
-측정해야 한다.
+그림에서 되돌아가는 화살표가 중요하다. 여기서 **토큰(token)**은 모델이 글을 읽고 쓸 때 다루는 작은 조각 단위다(단어 하나일 수도 있고 글자 일부분일 수도 있다). 사용자의 질문인 **프롬프트(prompt)**를 처음 읽는 구간이 끝나도 요청의 여행은 끝나지 않는다. 모델이 다음 토큰 후보들의 점수표(**logits**)를 계산해 새 토큰 하나를 고를 때마다, 방금 고른 그 토큰이 다시 다음 단계의 입력이 되어 작업 배정(**scheduling**)과 GPU 실행을 되풀이한다. 이때 앞에서 이미 읽은 문맥을 매번 처음부터 다시 계산하지 않으려고 GPU 메모리에 남겨 두는 작업 메모 공간이 **KV 캐시(KV cache)**다. 이 순환 구조 때문에 ‘첫 글자가 나오기까지의 대기 시간’과 ‘그 뒤 글자들이 이어지는 간격’을 따로 측정해야 한다.
 
 ## 1.1 사용자가 보낸 것은 아직 모델 입력이 아니다
 
@@ -109,21 +111,17 @@ engine은 다른 질문을 맡는다.
 - 어느 GPU와 어느 실행 backend를 사용할 것인가?
 - 계산이 끝나거나 실패했을 때 예약한 상태를 어떻게 되돌릴 것인가?
 
-이 분리는 불필요한 관료제가 아니다. API 연결은 느린 client, retry와 인증 같은 network
-문제를 만나고, engine은 GPU memory, batch shape와 collective 같은 계산 문제를 만난다. 한
-객체가 둘을 모두 소유하면 client 한 명의 backpressure가 GPU scheduling을 막거나, GPU
-worker의 실패가 열린 socket을 정리하지 못하는 식으로 서로 다른 수명이 엉킨다.
+이 분리는 불필요한 관료제가 아니다. API 연결은 느린 client, 재시도(retry), 인증 같은 네트워크
+문제를 만나고, engine은 GPU 메모리, 묶음 처리 모양(batch shape), 여러 GPU 사이의 집합 통신(collective) 같은 계산 문제를 만난다. 만약 한
+객체가 둘을 모두 소유하면 어떻게 될까? 고속도로 출구 한 곳이 막혔을 때 뒤따르는 본선 차선까지 줄줄이 멈춰 서는 **배압(backpressure)** 현상처럼, 수신이 느린 사용자 한 명 때문에 GPU 전체의 작업 배정이 멈추거나 반대로 GPU 작업자의 오류가 열린 네트워크 소켓을 정리하지 못하는 식으로 서로 다른 수명이 엉켜 버린다.
 
-요청이 engine 경계를 넘을 때는 표현도 바뀐다. HTTP body 전체가 그대로 scheduler에
-들어가는 것이 아니라 request ID, token ID, sampling parameter, multimodal input descriptor와
-도착 시각처럼 실행에 필요한 상태로 압축된다. 이 경계는 디버깅의 첫 분기점이다.
+요청이 engine 경계를 넘을 때는 데이터의 모습도 바뀐다. 무거운 HTTP 본문 전체가 그대로 scheduler에
+들어가는 것이 아니라 request ID, token ID 열, sampling 설정, 이미지·음성 같은 멀티모달 입력 기술자(descriptor),
+도착 시각처럼 실제 실행에 꼭 필요한 알짜 상태로 압축된다. 바로 이 경계가 디버깅의 첫 분기점이다.
 
-request ID는 로그를 보기 좋게 만드는 꼬리표 이상이다. API의 output collector, engine의
-request state, scheduler의 collection, runner의 row와 최종 stream을 같은 수명으로 묶는
-상관 키다. ID를 너무 일찍 재사용하거나 서로 다른 process가 generation을 구분하지 못하면
-늦게 도착한 output이나 abort가 새 요청에 적용되는 ABA 문제가 생길 수 있다. 그래서 오래
-사는 server는 문자열 ID뿐 아니라 내부 generation, wave 또는 incarnation을 함께 관리하기도
-한다.
+여기서 request ID는 로그를 보기 좋게 꾸미는 단순한 꼬리표가 아니다. API의 출력 수집기(output collector), engine의
+요청 상태, scheduler의 대기·실행 목록, runner의 행(row) 번호와 최종 응답 스트림을 하나의 수명으로 묶어 주는
+연결 열쇠(상관 키)다. 만약 식당에서 손님이 취소한 대기 번호 `7번`을 곧바로 다음 손님에게 다시 주었는데 주방에서 뒤늦게 나온 옛 `7번` 요리가 새 손님 식탁으로 배달된다면 큰 혼선이 빚어질 것이다. 컴퓨터 시스템에서는 이처럼 식별자가 재사용되면서 옛 작업의 뒤늦은 결과나 취소 신호가 새 요청에 잘못 적용되는 현상을 **ABA 문제**라고 부른다. 그래서 오랫동안 떠 있는 서버는 문자열 ID 하나만 믿지 않고, ‘몇 번째로 발급된 요청인지’를 뜻하는 내부 세대 번호(**generation**, **wave** 또는 **incarnation**)를 함께 붙여 구분한다.
 
 request identity를 추적할 때는 “어디에 존재하는가”도 적는다.
 
@@ -156,23 +154,23 @@ client disconnect 감지
   → KV·runner·output collector 해제
 ```
 
-이 흐름을 처음 읽을 때는 request `r7`, batch `b12`, KV lease `k31` 세 이름만 적으면 된다. 연결이
-끊긴 순간 사라진 것은 `r7`의 전송 경로뿐이다. Abort는 아직 frontend queue에 있고 `b12`는 이미
-GPU stream에 들어갔다. 따라서 allocator가 `k31`을 즉시 다른 요청에 주면 새 주인의 주소에
-`b12`의 늦은 write가 도착할 수 있다. 취소를 빨리 보이게 하는 것과 메모리를 빨리 재사용하는 것은
-같은 최적화가 아니다.
+이 흐름을 처음 읽을 때는 요청 `r7`, 실행 묶음(batch) `b12`, KV 메모리 대여권(lease) `k31`이라는 세 이름표만 적어 보면 훨씬 명쾌해진다. 사용자가 창을 닫아 연결이
+끊긴 순간 사라진 것은 `r7`에게 글자를 보내던 전송 통로뿐이다. 취소 명령(Abort)은 아직 앞단 대기열에 머물러 있고, `b12` 묶음은 이미
+GPU 실행 줄(stream)에 들어가 계산이 한창이다. 따라서 메모리 관리자가 성급하게 `k31` 공간을 회수해 다른 새 요청에게 넘겨주면, 새 주인이 쓰는 메모리 주소 위에
+아직 끝나지 않은 `b12`의 뒤늦은 쓰기(write)가 덮어써지는 대형 사고가 난다. 사용자 화면에서 취소를 빨리 처리한 것처럼 보이게 하는 것과 실제 GPU 메모리를 안전하게 재사용하는 것은
+결코 같은 최적화가 아니다.
 
-여기서 API owner가 보장할 것은 GPU 중단이 아니라 새 작업을 더 만들지 않도록 올바른 incarnation의
-abort를 전달하는 일이다. 동일 request ID가 재사용될 수 있으므로 ID만 비교하지 않고 generation과
-ADD sequence를 함께 본다. Abort가 ADD보다 먼저 도착하면 해당 generation을 terminal tombstone으로
-남겨 뒤늦은 ADD를 거절한다. 다음 generation의 ADD는 별도 요청으로 받아들여야 한다. 이 경계가
-없으면 빠른 control queue가 오히려 client 없는 작업을 만들 수 있다.
+여기서 API 계층이 보장해야 할 일은 달리는 GPU를 억지로 급정거시키는 것이 아니라, 더 이상 새 작업을 만들지 않도록 정확한 세대 번호(incarnation)의
+취소 신호를 전달하는 일이다. 같은 request ID가 재사용될 수 있으므로 문자열 ID만 비교하지 않고 세대 번호(generation)와
+등록 순서(ADD sequence)를 함께 대조한다. 만약 취소 신호(Abort)가 요청 등록(ADD)보다 먼저 도착하더라도 해당 세대 번호에 ‘이미 취소된 자리’라는 취소 표지판(**terminal tombstone**)을
+남겨 두어 뒤늦게 도착한 등록 요청을 안전하게 거절한다. 물론 다음 세대 번호로 들어온 새 등록 요청은 별개의 요청이므로 정상적으로 받아들여야 한다. 이 방어선이
+없으면 취소 신호를 빠르게 전달하려고 만든 우선순위 통로가 오히려 주인 없는 유령 작업을 만들어 낼 수 있다.
 
-각 단계는 idempotent해야 한다. network retry로 abort가 두 번 오거나 정상 finish와 abort가
-경합해도 block을 두 번 free하거나 새 request state를 지우면 안 된다. 반대로 abort 요청만
-로그에 남고 마지막 해제가 없으면 취소 폭주 뒤 usable KV가 회복되지 않는 것처럼 보일 수
-있다. model이 stop condition을 만난 것, scheduler가 terminal로 표시한 것, 자원을 회수한 것,
-client가 마지막 event를 받은 것은 서로 다른 사실이다.
+또한 정리 단계의 각 동작은 같은 취소 신호가 두 번 들어와도 한 번 처리한 것과 똑같이 안전하게 유지되는 성질, 즉 **멱등성(idempotency)**을 갖춰야 한다. 네트워크 재시도로 abort가 두 번 오거나 정상 종료와 abort가
+동시에 부딪히더라도 메모리 블록을 두 번 해제하거나 다른 새 요청의 상태를 지우면 안 된다. 반대로 취소 요청만
+로그에 찍히고 마지막 자원 해제가 빠지면, 취소 요청이 몰려든 뒤 실제로 쓸 수 있는 KV 공간이 영영 돌아오지 않는 메모리 누수처럼 보일 수
+있다. 모델이 멈춤 조건을 만난 것, scheduler가 종료 상태로 표시한 것, 물리 자원을 회수한 것,
+사용자가 마지막 알림을 받은 것은 모두 서로 다른 시점의 사건이다.
 
 | 관찰한 현상 | 먼저 확인할 경계 | 아직 켤 필요가 없는 도구 |
 |---|---|---|
@@ -226,18 +224,16 @@ request state에 반영한 순간은 다르다. 비유의 한계는 GPU 실행�
 있는데 token을 생성됐다고 세면 안 되고, device output이 있다고 client가 받았다고 세어도
 안 된다.
 
-긴 prompt를 처음 처리하는 prefill은 한 번에 많은 query token을 계산한다. 답을 한 token씩
-만드는 decode는 query가 작지만 지금까지 쌓인 KV를 읽는다. scheduler는 긴 prefill을 chunk로
-나눠 decode와 섞을 수도 있다. 이렇게 하면 한 사용자의 긴 prompt가 다른 사용자의 다음
-token을 오래 막는 상황을 줄일 수 있지만, chunk 수가 늘어 scheduling과 launch overhead도
-늘어난다. 뒤 장에서 TTFT와 ITL이 서로 싸우는 이유를 이 지점에서 정량화한다.
+사용자가 보낸 긴 질문을 처음 한꺼번에 읽고 준비하는 **프리필(prefill)** 단계는 한 번에 많은 질문 토큰(query token)을 몰아서 계산한다. 반면 그 뒤로 답변을 한 조각씩 이어 쓰는 **디코드(decode)** 단계는 새로 들어가는 토큰이 보통 1개뿐이지만 지금까지 쌓아 둔 과거 KV 메모를 매번 다시 읽어야 한다. 비유하자면 프리필은 시험지 지문 전체를 처음 읽으며 핵심 내용을 노트에 정리하는 일이고, 디코드는 그 노트를 계속 들춰 보며 답안지를 한 글자씩 써 내려가는 일이다. scheduler는 긴 프리필을 적당한 조각(**chunk**)으로
+나눠 디코드 작업과 섞어 실행할 수도 있다. 이렇게 하면 한 사용자의 긴 질문 때문에 이미 답변을 받고 있던 다른 사용자의 화면이 오래 멈추는 현상을 줄일 수 있지만, 조각 수가 늘어나는 만큼 작업 배정과 커널 호출(launch) 부담도
+함께 늘어난다. 바로 다음 장에서 첫 토큰 지연(TTFT)과 토큰 간 지연(ITL)이 서로 줄다리기를 하는 이유를 이 지점에서 숫자로 확인한다.
 
 ## 1.4 KV cache는 기억이 아니라 예약된 공간이다
 
-autoregressive model은 다음 token을 계산할 때 이전 token의 key와 value를 다시 사용한다.
-매번 과거 전체를 처음부터 계산하지 않기 위해 layer별 K와 V를 보관하는데, 이것이 KV
-cache다. “모델의 기억”이라는 표현은 직관에는 도움이 되지만 운영에서는 위험하다. KV cache는
-추상적인 기억이 아니라 GPU memory의 구체적인 byte, block과 주소표다.
+앞 문맥에 이어 다음 토큰을 한 조각씩 생성하는 자기회귀 모델(**autoregressive model**)은 새 토큰을 계산할 때마다 이전 토큰들의 열쇠(Key)와 값(Value) 정보를 다시 참고한다.
+글자 하나를 더 쓸 때마다 앞 문장 전체를 처음부터 다시 계산하면 너무 느리기 때문에 각 층(layer)마다 계산해 둔 K와 V를 메모리에 보관해 두는데, 이것이 **KV
+cache**다. 흔히 이를 “모델의 단기 기억”이라고 비유하면 첫 직관을 얻기에는 좋지만, 실제 서버를 운영할 때는 위험한 착각이 되기 쉽다. KV cache는
+머릿속의 추상적인 기억이 아니라 GPU 메모리의 구체적인 바이트(byte), 블록(block), 그리고 주소표이기 때문이다.
 
 요청의 context가 길어지면 KV도 커진다. 매우 단순화하면 layer 수를 `N`, KV head 수를
 `H_kv`, head dimension을 `D`, 저장 token 수를 `L`, 원소 byte를 `s`라고 할 때 요청 하나의
@@ -267,10 +263,10 @@ cluster byte를 자동으로 없애지는 않는다. replication, padding과 ran
 CPU offload나 remote cache는 HBM resident byte를 줄이는 대신 PCIe나 network transfer와
 completion state를 산다. capacity 문제를 다른 계층의 latency 문제로 옮기는 선택이다.
 
-잘못된 회수는 취소된 요청이 아니라 다음 요청을 망가뜨린다. Terminal flag를 보고 `k31`을 반환한
-뒤 새 요청 `r8`이 같은 block을 generation 44로 받았는데, 이전 batch가 generation 43의 KV를 늦게
-쓴다고 하자. `r7`의 output은 버려져 오류가 보이지 않고 `r8`의 decode만 틀린다. 부하가 낮아 lease가
-즉시 재사용되지 않으면 재현되지 않으므로, 이를 단순 cancel leak으로 분류하면 반대 수정을 하게 된다.
+회수를 너무 서두르면 취소된 요청이 아니라 정작 그다음에 들어온 멀쩡한 요청이 망가진다. 예를 들어 종료 표시(terminal flag)만 보고 블록 대여권 `k31`을 곧바로 반납 처리한
+뒤 새 요청 `r8`이 같은 블록을 44번 세대(generation 44)로 배정받았는데, 아직 GPU에서 돌고 있던 직전 묶음 작업이 43번 세대의 KV 데이터를 뒤늦게
+덮어쓴다고 해 보자. 이미 취소된 `r7`의 출력은 버려지므로 겉으로는 아무 오류가 안 보이고, 엉뚱하게도 새 요청 `r8`의 답변만 조용히 틀려진다. 게다가 서버가 한산할 때는 반납된 블록이
+즉시 재사용되지 않아 버그가 숨어 있다가 부하가 몰릴 때만 나타나므로, 이를 단순한 취소 메모리 누수로 오해하면 정반대 방향으로 코드를 고치게 된다.
 
 서버가 paged KV를 사용하는 이유는 요청 길이가 제각각이고 종료 시각도 다르기 때문이다.
 모든 요청에 최대 context만큼 연속 공간을 미리 주면 대부분이 비고, 필요할 때마다 큰 연속
@@ -291,16 +287,15 @@ scheduler의 결정은 Python request 객체의 목록으로 끝나지 않는다
 주소와 sampling에 필요한 row mapping을 만든다. 논리적인 “요청 세 개”가 GPU 관점에서는
 연속 token buffer와 여러 metadata tensor가 된다.
 
-Scheduler가 abort를 적용하면 요청은 다음 batch 후보에서 빠지지만 이미 제출된 kernel은 계속 간다.
-Worker가 CUDA event 완료를 관측한 뒤에야 allocator는 그 batch가 lease를 다시 만지지 않는다고 말할
-수 있다. Reference count와 generation을 확인해 free list로 publish하는 시점이 물리 완료다. Event
-완료와 publish 사이의 짧은 간격은 누수가 아니라 안전성 검증 시간일 수 있다.
+여기서 앞서 본 취소 안전성과 GPU 실행의 경계가 다시 만난다. scheduler가 취소 신호(abort)를 반영하면 그 요청은 다음 차례의 묶음 후보에서는 즉시 빠지지만, 이미 GPU로 출발한 커널(kernel)은 멈추지 않고 끝까지 달린다.
+따라서 작업 프로세서(worker)가 GPU 작업 줄에 찍어 둔 완료 도장(**CUDA event**)을 직접 확인한 뒤에야, 메모리 할당자는 “이제 그 묶음 작업이 대여 공간을 다시 건드리지 않는다”고 확신할
+수 있다. 참조 횟수(reference count)와 세대 번호를 모두 확인하고 빈 공간 목록(free list)에 내놓는 바로 이 순간이 진짜 물리적 완료다. 완료 도장이 찍힌 시점과 실제 빈 목록에 공개되는 시점 사이의 아주 짧은 간격은 메모리 누수가 아니라 안전벨트를 풀기 전 마지막으로 정차 여부를 확인하는 검증 시간일 수 있다.
 
-Device owner의 증거는 host 함수가 반환했다는 로그가 아니다. 해당 batch를 발행한 stream의 event가
-완료됐고, 다른 stream이 그 buffer를 읽거나 쓰는 dependency도 닫혔다는 사실이다. Shared batch에서
-한 request만 취소됐다고 kernel 전체를 강제 synchronize하면 안전할 수는 있지만 다른 요청의 ITL까지
-늘어난다. 그래서 현재 batch는 drain하고 취소 요청의 output만 폐기하며, 다음 schedule부터 row를
-제외하는 경계가 보통 더 안전한 출발점이다.
+GPU 쪽 소유권이 끝났다는 진짜 증거는 CPU 쪽 호출 함수가 끝났다는 로그 한 줄이 아니다. 해당 묶음을 실행한 GPU 스트림의 완료 이벤트가
+끝났고, 다른 보조 스트림이 그 버퍼를 읽거나 쓰는 의존성(dependency)까지 모두 닫혔다는 사실이다. 여러 요청이 한 묶음으로 달리는 도중(shared batch)에
+한 요청만 취소됐다고 해서 GPU 전체를 강제로 멈춰 세우면(synchronize) 안전하기야 하겠지만, 같은 차에 타고 있던 다른 요청들의 토큰 간 지연(ITL)까지
+길어진다. 그래서 이미 출발한 현재 묶음은 자연스럽게 끝까지 비워 내고(**drain**) 취소된 요청의 결과물만 버리며, 바로 다음 스케줄 단계부터 그 요청의 자리를
+빼는 방식이 훨씬 안전하고 매끄러운 출발점이다.
 
 이 변환에서 shape만 기록하면 의미를 잃기 쉽다. 길이 128인 tensor가 prompt token인지,
 128개 request의 decode token인지에 따라 attention과 memory access가 전혀 다르다. 그래서
@@ -696,34 +691,34 @@ collective 또는 kernel 내부로 더 깊게 들어가면 된다. 이것이 이
 단어인 “취소”로 묶으면 API metric은 즉시 성공하는데 GPU memory와 compute는 한동안 줄지 않는
 현상을 설명하지 못한다.
 
-먼저 세 완료 시점을 이름 붙이자. **전달 완료**는 더 보낼 byte가 없거나 client에게 보낼 길이
-사라진 시점이다. **논리 완료**는 scheduler가 해당 request를 더 이상 admission하지 않고
-waiting·running 상태와 output collector를 terminal로 바꾼 시점이다. **물리 완료**는 이미 제출된
-GPU work가 stream ordering을 따라 끝나고 KV block, adapter reference, output buffer를 안전하게
-재사용할 수 있게 된 시점이다. 정상 요청에서는 세 시점이 가까울 수 있다. disconnect 사건에서는
-전달 완료가 먼저 오고 논리 완료와 물리 완료가 뒤따른다. 이 순서를 metric 하나로 압축하지 않는
+먼저 세 완료 시점에 분명한 이름을 붙이자. 배달 음식을 주문했다가 취소하는 상황을 떠올리면 직관적이다. 앱 화면에서 취소 처리가 끝난 순간과, 주방 주문판에서 주문서를 떼어 낸 순간, 그리고 이미 불 위에 올라간 프라이팬을 비우고 다음 요리에 쓸 수 있게 된 순간은 서로 다르다. 서버에서도 마찬가지다. **전달 완료**는 더 보낼 바이트가 없거나 사용자에게 보낼 네트워크 통로가
+사라진 시점이다. **논리 완료**는 scheduler가 해당 요청을 더 이상 새 실행에 끼워 넣지 않고
+대기·실행 상태와 출력 수집기를 종료(terminal) 상태로 바꾼 시점이다. **물리 완료**는 이미 제출된
+GPU 작업이 스트림 순서를 따라 모두 끝나고 KV 블록, 어댑터 참조, 출력 버퍼를 다른 요청이 안전하게
+재사용할 수 있게 된 시점이다. 정상 종료에서는 세 시점이 거의 붙어 있지만, 연결 끊김(disconnect) 사건에서는
+전달 완료가 먼저 오고 논리 완료와 물리 완료가 차례로 뒤따른다. 이 세 시점을 지표 하나로 뭉뚱그리지 않는
 것이 첫 원칙이다.
 
 ### 고정된 소스에서 abort가 어디까지 가는지 읽는다
 
-vLLM commit `6e448d0ea9bf3d88d898b65449ca6dc2aec170ac`의
-[`AsyncLLM.generate`](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/v1/engine/async_llm.py#L544)는
+vLLM commit `770a0d5eab903ce8c34f7fd24334cb190dabae94`의
+[`AsyncLLM.generate`](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/v1/engine/async_llm.py#L773)는
 output collector에서 결과를 yield하는 front-side lifetime을 보여 준다. 이 generator의 취소와
 종료 경로를 읽을 때는 `finally`가 있다는 사실만 확인하고 끝내지 않는다. internal request ID로
 abort를 보내는 지점, collector를 닫는 지점, core 쪽 request 제거가 비동기 메시지인지 차례로
 적는다. front object cleanup은 core scheduler cleanup의 증거가 아니기 때문이다.
 
 이어서 같은
-revision의 [`Scheduler.schedule`](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/v1/core/sched/scheduler.py#L439)로
+revision의 [`Scheduler.schedule`](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/v1/core/sched/scheduler.py#L802)로
 내려가 취소된 request가 다음 token budget에서 제외되는지 확인한다. 여기까지 닫혀야 논리 완료를
 말할 수 있다.
 
 SGLang에서도 연결 감지와 자원 회수의 owner는 하나가 아니다. commit
-`71de97b264b04dcd514cf904003028aefe9775c8`에서 TokenizerManager의 response wait·abort 제어는
-[`tokenizer_manager.py:1733-1830`](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/managers/tokenizer_manager.py#L1733-L1830)에,
+`48602b700b00aab999a28a1925c8012bec4c604a`에서 TokenizerManager의 response wait·abort 제어는
+[`tokenizer_manager.py:3271-3384`](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/managers/tokenizer_manager.py#L3271-L3384)에,
 
 scheduler가 waiting·running·chunked request를 찾아 finish와 cleanup을 수행하는 경로는
-[`scheduler.py:4442-4562`](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/managers/scheduler.py#L4442-L4562)에
+[`scheduler.py:7462-7602`](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/managers/scheduler.py#L7462-L7602)에
 있다.
 
 앞 함수가 `AbortReq`를 보냈다는 로그는 제어 메시지 제출 증거다. 뒤 함수가 올바른 request
@@ -749,13 +744,12 @@ object, queue node와 문자열 overhead는 이 계산에 포함되지 않았다
 크다. queue를 무한대로 두면 GPU는 계속 생성하고 host memory와 응답 지연이 커진다. queue를
 작게 두고 producer를 await시키면 backpressure가 model output loop까지 전파될 수 있다.
 
-여기서 중요한 질문은 “queue 크기를 얼마로 할까”가 아니라 “막힌 await가 누구를 함께
-멈추는가”다. request별 독립 producer라면 느린 client 하나가 자기 request만 늦출 수 있다. 여러
-request의 detokenization과 delivery를 한 loop가 순차 처리하고 bounded send에서 기다린다면 한
-client의 정체가 다른 request의 first byte까지 늦추는 head-of-line blocking이 된다. 반대로
-frontend queue만 비우기 위해 결과를 버리면서 engine을 계속 돌리면 사용자에게 전달되지 않을
-token이 GPU budget을 소비한다. 따라서 backpressure policy는 buffer capacity, producer blocking,
-abort threshold, already-generated output accounting을 한 묶음으로 정의해야 한다.
+여기서 중요한 질문은 “대기열 크기를 얼마로 잡을까”가 아니라 “전송이 막혀 멈춰 선 작업이 누구의 발목까지 함께
+붙잡는가”다. 요청마다 전송 담당자가 독립돼 있다면 수신이 느린 사용자 한 명은 자기 응답만 늦출 뿐이다. 하지만 여러
+요청의 글자 복원(detokenization)과 전송을 하나의 루프가 순서대로 처리하면서 꽉 찬 전송 버퍼 앞에서 기다린다면, 맨 앞 계산대 손님 한 명이 지체하는 바람에 뒷줄 손님 전체가 함께 멈춰 서는 **맨 앞줄 막힘(head-of-line blocking)** 현상이 벌어져 다른 요청의 첫 글자까지 늦어진다. 반대로
+앞단 대기열만 비우려고 결과를 마구 버리면서 뒤쪽 engine은 계속 돌리면, 어차피 사용자에게 전달되지도 않을
+토큰이 귀한 GPU 예산을 갉아먹는다. 따라서 배압(backpressure) 정책은 버퍼 용량, 생산자 대기 여부,
+자동 취소 임계치, 이미 생성된 출력의 회계 처리를 한 묶음으로 설계해야 한다.
 
 작은 용량 계산으로 upper bound를 정할 수 있다. 조각 최대 크기 4 KiB, request별 queue 32개,
 동시 streaming request 1,000개라면 payload 상한만 `4 KiB×32×1,000=125 MiB`다. queue metadata가
@@ -997,14 +991,14 @@ forward 한 번이다”처럼 지도를 한 칸으로 줄이고 싶을 때, 실
 ### 1.11.2 경계별 고정 소스 좌표
 
 - vLLM의 API-side request 수명은
-  [`AsyncLLM.generate`](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/v1/engine/async_llm.py#L544)와
+  [`AsyncLLM.generate`](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/v1/engine/async_llm.py#L773)와
   output handler에서 시작한다.
 - vLLM이 step의 token·KV 결정을 만드는 중심은
-  [`Scheduler.schedule`](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/v1/core/sched/scheduler.py#L439)이다.
+  [`Scheduler.schedule`](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/v1/core/sched/scheduler.py#L802)이다.
 - SGLang은
-  [`TokenizerManager.generate_request`](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/managers/tokenizer_manager.py#L765)에서
+  [`TokenizerManager.generate_request`](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/managers/tokenizer_manager.py#L1327)에서
   입력 계층의 요청 수명을 드러내고,
-  [`Scheduler.event_loop_normal`](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/managers/scheduler.py#L1719)에서
+  [`Scheduler.event_loop_normal`](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/managers/scheduler.py#L2453)에서
   오래 사는 scheduling loop를 드러낸다.
 - Transformers의 고전 호출 수명은
   [`GenerationMixin.generate`](https://github.com/huggingface/transformers/blob/550d7b3834670483a4df436541272c055dc364bf/src/transformers/generation/utils.py#L2261),

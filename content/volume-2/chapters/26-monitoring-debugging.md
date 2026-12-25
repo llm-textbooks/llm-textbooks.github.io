@@ -1,6 +1,11 @@
 # 26장 모니터링과 디버깅: 숫자를 원인으로 바꾸는 법
 
-25장의 `SafetyDecision-025`는 출시 허가가 아니다. 그 판정이 production과 같은 경로에서 지속되는지 볼 수 있어야 27장의 promotion 심사로 넘어간다. 이 장은 GR-001의 학습·평가·안전 신호를 공통 `RunID/UpdateID/CaseID/IncidentID`로 결합하고, 경보를 재현 가능한 회귀 fixture로 닫는다.
+> **이 장의 킥** — 화려한 대시보드 숫자는 범인을 가리키는 이름표가 아니라 내부 상태가 바뀔 때 바닥에 드리운 그림자일 뿐이다. 분자·분모가 분리된 상태 전이 원장과 '최초 불일치(first divergence)' 시간축을 맞추는 순간, "통신(NCCL)이 느리다"거나 "학습이 정체됐다"는 착시가 걷히고 진짜 늦게 도착한 작업자(straggler)와 숨은 동기화 병목이 모습을 드러낸다.
+>
+> - **왜 읽는가:** 패딩이 늘어난 것을 처리량 향상으로 착각하거나, 한 작업자의 데이터 지연을 네트워크 고장으로 오진하거나, 혼합 정밀도(AMP) 수치 넘침으로 걸음을 건너뛰는 상태를 학습 정체기(plateau)로 잘못 판정해 엉뚱한 하이퍼파라미터를 건드리는 현장 사고를 막아 준다.
+> - **읽기 가이드:** **꼭 읽을 때** — 학습 손실이 갑자기 튀거나(`NaN`), GPU 사용률은 높은데 걸음 시간이 느려지거나, 재시작 뒤 학습 곡선이 미묘하게 갈라지는 원인을 좁혀야 할 때 지금 바로 정독한다 · **건너뛰어도 될 때** — 이미 토큰 가중 전역 손실 집계와 Prometheus 카디널리티 예산, 트레이스 임계 경로 분석이 몸에 배어 있고 당장 모델 패키징·서명·출시 검증부터 닫아야 한다면 27장으로 바로 넘어가도 좋다.
+
+25장에서 얻은 안전성 판정(`SafetyDecision-025`)은 그 자체로 출시 허가증이 아니다. 실험실의 정적 시험을 통과했더라도, 실제 서비스(production)와 똑같은 실행 경로에서 그 안전성과 학습 품질이 흔들림 없이 유지되는지 눈으로 확인하고 추적할 수 있어야 비로소 27장의 승격(promotion) 심사로 넘어갈 수 있다. 이 장에서는 기준 실행인 `GR-001`의 학습·평가·안전 신호를 공통 식별자(`RunID/UpdateID/CaseID/IncidentID`)라는 하나의 실로 꿰어 묶고, 경보(alert)가 울렸을 때 이를 막연한 추측이 아니라 언제든 다시 재현할 수 있는 회귀 시험 장치(regression fixture)로 마무리하는 방법을 다룬다.
 
 ## 26.0 GR-001 관측 계약: 한 metric을 원인과 복구까지 운반한다
 
@@ -30,11 +35,11 @@ flowchart LR
 |safety family|`indirect-injection`|예, bounded enum|25장의 risk budget과 연결|
 |`IncidentID`|`INC-026-02`|metric에는 아니오|alert→가설→조치→회귀 시험의 parent|
 
-valid-token loss가 rank $r$에서 $(N_r,D_r)$로 관측되면 global loss는
+유효 토큰 손실(valid-token loss)이 각 작업자(rank $r$)에서 손실 합과 유효 토큰 수의 쌍인 $(N_r,D_r)$로 관측될 때, 전체 학습의 전역 손실(global loss)은 다음과 같이 정의된다.
 
 $$L={\sum_r N_r\over\sum_r D_r}$$
 
-이다. $\frac1R\sum_r(N_r/D_r)$와 같지 않다. throughput도 $T=\sum_r tokens_r/\Delta t$인지, 최저 rank의 step rate인지 먼저 정의한다.
+이 값은 각 작업자가 제각기 평균을 낸 뒤 다시 산술평균을 취한 $\frac1R\sum_r(N_r/D_r)$와 같지 않다. 비유하자면 10km 구간을 달린 속력과 90km 구간을 달린 속력을 합쳐 전체 평균 속력을 구할 때, 두 속력을 단순히 더해 반으로 나누면 짧은 10km 구간의 영향력이 아홉 배나 부풀려지는 것과 같다. 전체 이동 거리를 전체 걸린 시간으로 나누어야 진짜 평균 속력이 나오듯, 분산 학습에서도 모든 rank의 손실 분자 합($\sum_r N_r$)을 모든 rank의 유효 토큰 분모 합($\sum_r D_r$)으로 나누어야 패딩이나 길이 차이로 인한 착시를 막을 수 있다. 처리량(throughput) 역시 전체 토큰 합 기준인 $T=\sum_r tokens_r/\Delta t$인지, 가장 느린 rank의 걸음 속도(step rate)인지부터 먼저 분명히 정의해야 한다.
 
 |기호|instrumentation 객체|source/aggregation|
 |---|---|---|
@@ -49,17 +54,17 @@ PromQL 예시는 목적을 드러내야 한다. `sum(rate(train_loss_numerator_t
 
 ### 반증 실험과 27장 인계
 
-`OBS-026-M1`은 rank 3 exporter만 멈추되 학습 process는 살려 둔다. 값 0이 아니라 `up=0`과 stale timestamp로 감시자 실패를 검출해야 한다. `M2`는 긴 sample을 한 rank에 몰아 GPU util은 높지만 collective 대기를 늘린다. trace의 collective span과 rank step skew가 최초 차이를 가리켜야 한다. `M3`는 `SampleID`를 metric label로 넣어 cardinality budget gate가 배포 전에 거부해야 한다. `M4`는 W&B alias를 재지정한다. immutable artifact digest 비교가 같은 run이라는 오판을 막아야 한다([W&B resume 시스템 시험](https://github.com/wandb/wandb/blob/367110d0f2df864e881251f678bf8c6ed649075d/tests/system_tests/test_core/test_resume.py#L15-L37)).
+관측 체계가 제대로 작동하는지 확인하려면 일부러 고장을 내 보는 반증 실험이 필요하다. `OBS-026-M1`은 rank 3의 수집기(exporter)만 멈추고 학습 프로세스는 그대로 살려 두는 실험이다. 이때 대시보드가 GPU 사용률을 숫자 `0`으로 그리면 안 되고, 수집 대상 연결 끊김(`up=0`)과 갱신 시각 멈춤(stale timestamp)으로 '감시자의 실패'를 정확히 가려내야 한다. `M2`는 유독 긴 표본(sample)을 한 rank에만 몰아 주어 해당 GPU는 바쁘게 돌아가지만 다른 GPU들의 집합 통신(collective) 대기 시간을 늘리는 실험이다. 추적 기록(trace)의 통신 구간(collective span)과 rank 간 진행 시간 편차(step skew)가 어디서 처음 차이가 벌어졌는지를 정확히 가리켜야 한다. `M3`는 매번 달라지는 `SampleID`를 시계열 이름표(metric label)로 밀어 넣어, 카디널리티 예산 관문(cardinality budget gate)이 배포 전에 이를 차단하는지 확인한다. `M4`는 W&B의 별칭(alias)만 다른 실행으로 슬쩍 바꿔치기하는 실험인데, 변하지 않는 산출물 해시(immutable artifact digest) 비교가 두 실행을 같은 학습이라고 착각하는 오판을 막아 내야 한다([W&B resume 시스템 시험](https://github.com/wandb/wandb/blob/367110d0f2df864e881251f678bf8c6ed649075d/tests/system_tests/test_core/test_resume.py#L15-L37)).
 
-재현 절차는 [NaN](../playbooks/01-nan.md), [OOM](../playbooks/05-oom.md), [rank hang](../playbooks/06-rank-hang.md) 플레이북을 사용한다. 27장에는 `{EvidenceBundle-026, metric-schema revision, alert rules digest, closed IncidentID set, unresolved risk set}`을 넘긴다. 아래의 Prometheus·DCGM·W&B·profiler 심화 절은 모두 이 schema와 IncidentID를 확장하며 독립된 대시보드 설명으로 읽지 않는다.
+구체적인 재현 절차는 [NaN](../playbooks/01-nan.md), [OOM](../playbooks/05-oom.md), [rank hang](../playbooks/06-rank-hang.md) 플레이북을 따른다. 27장에는 `{EvidenceBundle-026, metric-schema revision, alert rules digest, closed IncidentID set, unresolved risk set}`을 인계한다. 이어지는 Prometheus·DCGM·W&B·profiler 심화 절들은 모두 이 스키마와 `IncidentID`를 확장하는 부품들이므로, 서로 동떨어진 대시보드 사용법으로 읽지 않아야 한다.
 
-대시보드의 수가 늘어도 원인을 좁힐 수 없다면 시스템은 관측 가능하지 않다. loss의 token 분모가 바뀌면 같은 모델도 다른 곡선을 만들고, nominal throughput은 padding 증가를 성능 향상처럼 보이게 할 수 있으며, GPU 평균은 한 rank의 지연을 숨긴다. 따라서 metric마다 먼저 분자·분모와 집계 범위를 복원하고, 그 값이 만들어진 tensor와 rank로 내려가야 숫자를 진단 근거로 쓸 수 있다.
+화면에 띄운 대시보드 창이 아무리 많아도 정작 장애가 났을 때 원인을 좁힐 수 없다면 그 시스템은 '관측 가능하다'고 말할 수 없다. 손실(loss)을 계산하는 토큰 분모가 슬쩍 바뀌면 똑같은 모델도 전혀 다른 학습 곡선을 그리고, 패딩을 포함한 명목 처리량(nominal throughput)은 빈칸 채우기 연산이 늘어난 것을 마치 성능 향상처럼 보이게 속일 수 있으며, 전체 GPU 평균 사용률은 유독 뒤처진 한 rank의 지연을 감쪽같이 숨긴다. 따라서 모든 지표는 먼저 분자·분모와 집계 범위부터 원래대로 복원하고, 그 숫자를 만들어 낸 실제 텐서(tensor)와 rank까지 곧장 내려갈 수 있어야 비로소 진단 근거로 쓸 수 있다.
 
-관측성의 목적은 “현재 GPU 사용률이 몇 퍼센트인가”에 답하는 데 있지 않다. 더 중요한 질문은 **어느 학습 상태 전이가 처음 달라졌고, 그 차이가 어떤 artifact까지 전파됐으며, 어디까지 되돌려야 다시 안전한 update를 만들 수 있는가**이다. 이 질문에 답하려면 학습 loop를 단순한 반복문이 아니라 다음 사건 원장으로 읽어야 한다.
+관측성(observability)의 진짜 목적은 “지금 GPU 사용률이 몇 퍼센트인가”를 중계하는 데 있지 않다. 훨씬 본질적인 질문은 **어느 학습 상태 전이가 처음 기준선과 달라졌고, 그 차이가 어떤 산출물(artifact)까지 번졌으며, 어디까지 되돌려야 다시 안전한 다음 업데이트를 이어 갈 수 있는가**이다. 이 질문에 답하려면 학습 루프를 단순한 코드 반복문이 아니라 다음과 같이 단계마다 책임이 넘어가는 '사건 원장(event ledger)'으로 읽어야 한다.
 
 `BatchPrepared → ForwardCommitted → LossReduced → BackwardCompleted → GradientsReduced → OptimizerCommitted → SchedulerAdvanced → CheckpointPublished`
 
-각 화살표는 metric을 기록하기 좋은 임의의 위치가 아니라 상태의 소유권이 바뀌는 경계다. `OptimizerCommitted` 전에 AMP overflow가 검출되면 parameter·optimizer·scheduler는 전진하지 않아야 한다. `CheckpointPublished`는 파일 하나가 생긴 시점이 아니라 model·optimizer·sampler·RNG와 parent generation을 함께 재개할 수 있다고 durable manifest가 선언한 시점이다. 따라서 같은 `global_step=842`라는 문자열도 microbatch 처리 횟수, 시도한 update, 실제 commit된 optimizer update, scheduler clock 가운데 무엇을 뜻하는지 밝히지 않으면 correlation key가 될 수 없다.
+각 화살표는 지표를 찍기 편한 임의의 지점이 아니라, 상태의 소유권이 다음 단계로 넘어가는 엄격한 검문소다. 예를 들어 `OptimizerCommitted` 직전에 혼합 정밀도(AMP) 수치 넘침(overflow)이 감지되면, 모델 가중치(parameter)는 물론 옵티마이저와 학습률 스케줄러도 한 발짝도 앞으로 나아가지 않아야 한다. 마치 저울의 측정 한계를 넘긴 과적 화물이 올라왔을 때, 엉터리 눈금을 장부에 적는 대신 이번 계량을 무효로 치고 저울 배율만 조정한 뒤 제자리에 멈춰 서는 안전장치와 같다. 또한 `CheckpointPublished`는 디스크에 파일 하나가 생겼다는 뜻이 아니라, 모델·옵티마이저·데이터 샘플러·난수 생성기(RNG) 상태와 부모 세대 계보를 빠짐없이 되살릴 수 있다고 영구 명세서(durable manifest)가 공식 선언한 시점이다. 따라서 똑같은 `global_step=842`라는 기록이라도 그것이 마이크로배치 처리 횟수인지, 업데이트 시도 횟수인지, 실제로 반영(commit)된 옵티마이저 걸음 수인지, 아니면 스케줄러 시계인지를 밝히지 않으면 서로 다른 로그를 이어 주는 연결 열쇠(correlation key)로 쓸 수 없다.
 
 이 장은 다음 경로를 반복해서 사용한다.
 
@@ -72,17 +77,17 @@ PromQL 예시는 목적을 드러내야 한다. `sum(rate(train_loss_numerator_t
 | 재시작해도 되는가 | last durable CheckpointID, data cursor, optimizer/scaler/RNG clock | 복구 완료 |
 | 복구됐는가 | 첫 다음 batch와 첫 committed update, numerical·sample invariant, 새 checkpoint commit | 재발하지 않는다는 보장 |
 
-이 표의 마지막 열이 중요하다. 신호는 가설을 여는 증거이지 원인 이름표가 아니다. GPU busy가 낮다는 사실은 input starvation·host synchronization·collective wait를 구분하지 못하고, NCCL kernel이 길다는 사실은 늦게 도착한 rank와 fabric 전송 지연을 구분하지 못한다. 도구가 관찰하지 못하는 영역까지 결론을 넓히지 않는 것이 디버깅의 첫 규칙이다.
+이 표의 마지막 열인 '아직 결론낼 수 없는 것'이 특히 중요하다. 관측 신호는 조사할 가설의 문을 여는 단서일 뿐, 곧바로 범인을 지목하는 이름표가 아니다. GPU가 한가하다는(busy가 낮다는) 수치만으로는 데이터 공급이 끊긴 것(input starvation)인지, CPU 동기화에 발이 묶인 것인지, 다른 GPU와 통신하며 기다리는 중(collective wait)인지 가려내지 못한다. 마찬가지로 NCCL 통신 커널이 길게 찍혔다는 사실만으로는 아직 늦게 도착한 동료 GPU를 기다린 시간(`late arrival`)과 실제 네트워크 선로 전송 지연(`slow collective`)을 구분할 수 없다. 비유하자면 여덟 명이 기차역 개찰구 앞에 모두 모여야 출발하는 단체 여행에서 한 명이 길에서 늦어 나머지 일곱 명이 개찰구 앞에서 30분을 기다렸을 때, '개찰구 대기 30분'이라는 기록만 보고 개찰구 기계(네트워크)가 고장 났다고 단정하는 것과 같다. 도구가 직접 보지 못하는 영역까지 섣불리 결론을 넓히지 않는 것이 디버깅의 첫 번째 규칙이다.
 
 ## 26.1 관측 신호를 학습 상태 전이로 되돌린다
 
-dashboard의 숫자를 원인으로 취급하지 않고 BatchID, UpdateID, checkpoint와 collective가 만든 상태 변화의 관측값으로 읽는다.
+대시보드의 숫자를 원인 자체로 취급하지 않고, `BatchID`, `UpdateID`, 체크포인트와 집합 통신(collective)이 만들어 낸 내부 상태 변화의 그림자로 읽어야 한다.
 
 ### 한 update에 붙이는 상태 좌표
 
-운영 로그와 trace에는 적어도 `(RunID, AttemptID, WorldGeneration, UpdateID, MicrobatchID, Rank, ProcessGeneration)`을 기록한다. 이 중 metric label에는 cardinality가 제한된 값만 남기고, MicrobatchID·batch digest·stack 같은 고카디널리티 좌표는 exemplar가 가리키는 structured event에 둔다. hostname은 identity가 아니다. elastic restart 뒤 같은 rank가 다른 GPU에 놓일 수 있으므로 `(rank ↔ process ↔ GPU UUID ↔ NIC ↔ node)` mapping을 시간 구간별 inventory edge로 보존한다.
+운영 로그와 트레이스에는 적어도 `(RunID, AttemptID, WorldGeneration, UpdateID, MicrobatchID, Rank, ProcessGeneration)`이라는 일곱 가지 좌표를 남긴다. 여기서 주의할 점은 Prometheus 같은 시계열 데이터베이스의 이름표(metric label)에는 종류가 몇 개 안 되는 저카디널리티(low-cardinality) 값만 남겨야 한다는 것이다. 도서관 책장에 '과학', '역사' 같은 큼직한 분류표를 붙이는 대신 방문객 한 명 한 명의 영수증 번호마다 새 책장을 하나씩 짜 넣으면 서고가 순식간에 터져 버리듯, 매번 새로 생기는 `MicrobatchID`·배치 해시·콜스택 같은 고카디널리티 좌표를 시계열 라벨에 넣으면 관측 서버가 멈춘다. 대신 이런 세밀한 좌표는 히스토그램의 대표 표본 고리인 이그젬플러(exemplar)가 가리키는 구조화 로그(structured event) 서랍 속에 넣어 둔다. 또한 호스트 이름(hostname)을 작업자의 고유 신분증으로 믿어서는 안 된다. 탄력적 재시작(elastic restart)을 거치면 같은 `rank 3`이라도 이전과 전혀 다른 서버의 다른 GPU에 배치될 수 있으므로, `(rank ↔ process ↔ GPU UUID ↔ NIC ↔ node)`의 연결 관계를 시간 구간별 장비 대장(inventory edge)으로 보존해야 한다.
 
-학습 event producer는 값뿐 아니라 전이 결과를 기록한다. 예를 들어 AMP update 사건은 `scale_before`, `found_inf`, `optimizer_committed`, `scale_after`, `scheduler_advanced`를 같은 UpdateID에 묶는다. `loss=NaN`만 남기면 NaN이 forward에서 생겼는지, backward에서 overflow가 생겨 update가 건너뛰었는지, logging reduction이 잘못됐는지 알 수 없다. checkpoint 사건도 `Writing → Validating → Committing → Published`를 분리하고 generation·parent·digest를 남긴다.
+학습 이벤트를 내보내는 코드는 단순한 결과 숫자뿐 아니라 '상태 전이가 실제로 일어났는지'를 함께 기록해야 한다. 예를 들어 혼합 정밀도(AMP) 업데이트 사건은 `scale_before`, `found_inf`, `optimizer_committed`, `scale_after`, `scheduler_advanced`를 같은 `UpdateID` 아래 한 묶음으로 남긴다. 달랑 `loss=NaN` 한 줄만 남기면 순전파(forward) 계산 중 숫자가 깨진 것인지, 역전파(backward)에서 수치 넘침(overflow)이 생겨 이번 업데이트만 안전하게 건너뛴 것인지, 아니면 로그 집계 코드만 잘못 짠 것인지 가려낼 길이 없다. 체크포인트 사건 역시 `Writing → Validating → Committing → Published` 단계를 명확히 나누고 세대 번호·부모 세대·해시 다이제스트를 함께 남긴다.
 
 ### 최초 불일치가 원인 탐색의 기준점이다
 
@@ -116,7 +121,7 @@ dashboard의 숫자를 원인으로 취급하지 않고 BatchID, UpdateID, check
 | Verified | 첫 batch·첫 committed update·새 durable checkpoint의 invariant | 단순한 process 생존을 넘어 의미가 복원됨 |
 | FixturePromoted | 최소 synthetic fault, expected first signal, recovery assertion | 같은 failure family가 release gate에 편입됨 |
 
-`Recovered`와 `Verified`를 합치지 않는다. process가 다시 움직여도 sampler cursor가 되감겨 batch가 중복됐거나, optimizer는 step 842인데 scheduler만 843에서 시작했거나, incomplete checkpoint를 읽었다면 복구가 아니다. 사건을 닫는 마지막 산출물은 RCA 문서가 아니라 같은 결함을 다시 주입했을 때 최초 신호와 안전한 복구를 자동 판정하는 fixture다.
+여기서 **`Recovered`(재가동됨)와 `Verified`(검증됨)를 절대 하나로 합치지 않는다.** 멈췄던 공장 컨베이어 벨트에 다시 전원이 들어와 벨트가 돌아가기 시작한 상태(`Recovered`)와, 벨트 위 상자 번호가 멈추기 직전 번호 다음부터 빈틈이나 중복 없이 정확히 이어지고 품질 검사까지 통과한 상태(`Verified`)는 전혀 다르기 때문이다. 학습 프로세스가 다시 돌아가더라도 데이터 샘플러의 책갈피(cursor)가 되감겨 이미 학습한 배치를 중복 소비했거나, 옵티마이저는 842스텝인데 스케줄러만 843스텝의 학습률로 앞서 나갔거나, 쓰다만 불완전 체크포인트를 읽었다면 그것은 복구가 아니라 조용한 오염이다. 따라서 사건을 마무리하는 최종 산출물은 사후 분석 보고서(RCA 문서) 한 장이 아니라, 똑같은 결함을 다시 주입했을 때 최초 이상 신호와 안전한 복구 여부를 자동으로 판정해 주는 회귀 시험 장치(fixture)여야 한다.
 
 **먼저 보는 결정 트리**
 
@@ -147,17 +152,17 @@ loss, throughput, utilization과 error rate의 분자·분모·시간창을 적�
 
 ### loss와 gradient
 
-train loss 옆에 유효 label 수, modality/task별 contribution, accumulation microbatch 수를 기록한다. gradient norm은 clip 전·후와 parameter group별로 나눈다. AMP에서는 scale, overflow, skipped step을 같이 보지 않으면 평평한 loss를 optimizer 정체로 오판한다.
+학습 손실(train loss) 옆에는 실제로 손실 계산에 참여한 유효 라벨 수, 모달리티·과제별 기여도, 그래디언트 누적(accumulation) 마이크로배치 수를 나란히 기록한다. 그래디언트 크기(norm)는 자르기(clipping) 전후와 파라미터 그룹별로 나누어 본다. 특히 혼합 정밀도(AMP) 학습에서는 스케일 배율(scale), 수치 넘침(overflow), 건너뛴 스텝(skipped step)을 함께 보지 않으면 큰 착각에 빠진다. 수치 넘침이 연속으로 발생해 옵티마이저가 가중치 갱신을 계속 건너뛰고 있는 상태를, 겉으로 보이는 평평한 손실 곡선만 보고 "모델이 학습 정체기(plateau)에 빠졌다"고 오진하기 쉽기 때문이다.
 
 ### throughput과 memory
 
-nominal tokens는 `batch×sequence`이고 actual tokens는 padding을 뺀 수, loss-bearing tokens는 ignore label을 뺀 수다. 세 값을 모두 낸다. memory는 allocated, reserved, active, inactive split과 peak 시점을 구분한다. OOM 직전 snapshot 없이는 “모델이 커서”라는 결론을 내리지 않는다.
+명목 토큰(nominal tokens)은 단순히 `배치 크기 × 시퀀스 길이`를 곱한 값이고, 실제 토큰(actual tokens)은 빈칸 채우기용 패딩을 뺀 수이며, 손실 기여 토큰(loss-bearing tokens)은 프롬프트 등 무시 라벨(`ignore_index`)까지 제외한 진짜 학습 대상 토큰 수다. 대시보드에는 이 세 값을 모두 내보내야 한다. 메모리 역시 프레임워크가 실제로 텐서에 배정한 양(allocated), 재사용을 위해 미리 쥐고 있는 예약 공간(reserved), 그 안의 활성(active)·비활성(inactive) 블록 비율과 최대치(peak) 발생 시점을 구분해 기록한다. OOM(메모리 부족) 직전의 할당 스냅샷도 없이 막연히 “모델이 너무 커서 터졌다”는 결론을 내려서는 안 된다.
 
 ### 평균 loss가 만들어지는 정확한 순서
 
-분산 학습에서 `loss=2.1`은 적어도 네 가지 뜻을 가질 수 있다. 각 rank가 자기 유효 token으로 평균한 뒤 rank 평균을 낼 수도 있고, 모든 rank의 loss 합과 유효 token 합을 각각 all-reduce한 뒤 나눌 수도 있다. sequence별 평균을 먼저 내고 batch 평균을 낼 수도 있으며, microbatch loss를 accumulation 횟수로만 나눌 수도 있다. 길이가 다르면 네 값은 같지 않다.
+분산 학습 화면에 찍힌 `loss=2.1`이라는 숫자 하나는 집계 순서에 따라 적어도 네 가지 서로 다른 뜻을 가질 수 있다. 첫째, 각 rank가 자기 유효 토큰으로 먼저 평균을 낸 뒤 그 평균들을 rank끼리 다시 평균 낼 수 있다. 둘째, 모든 rank의 손실 총합과 유효 토큰 총합을 각각 전역 합산(all-reduce)한 뒤 마지막에 한 번 나눌 수 있다. 셋째, 문장(sequence)별 평균을 먼저 내고 배치 평균을 낼 수도 있으며, 넷째, 마이크로배치 손실을 유효 토큰 비율과 무관하게 누적 횟수로만 나눌 수도 있다. 각 배치나 문장의 유효 길이가 조금이라도 다르면 이 네 계산법은 결코 같은 값을 내지 않는다.
 
-rank `r`의 token loss 합을 `S_r`, 유효 token 수를 `M_r`라 하자. 우리가 원하는 global token mean은 `L=(Σ_r S_r)/(Σ_r M_r)`다. `mean_r(S_r/M_r)`는 `M_r`가 모두 같을 때만 같다. 마지막 partial batch, multimodal mask, packed response-only SFT에서는 이 조건이 쉽게 깨진다. metric exporter에는 numerator와 denominator를 별도 counter로 내고 대시보드에서 ratio를 만든다. 그래야 집계 window가 달라도 의미가 보존된다.
+이를 수식으로 확인해 보자. rank `r`의 토큰 손실 합을 `S_r`, 유효 토큰 수를 `M_r`이라 할 때, 우리가 진짜로 알고 싶은 전역 토큰 평균은 `L=(Σ_r S_r)/(Σ_r M_r)`다. 반면 rank별 평균의 단순 평균인 `mean_r(S_r/M_r)`는 모든 rank의 `M_r`이 똑같을 때만 전역 평균과 일치한다. 에포크 마지막의 자투리 배치(partial batch), 멀티모달 마스크, 여러 대화를 이어 붙인 응답 전용(response-only) SFT에서는 rank마다 유효 토큰 수가 크게 달라지므로 이 조건이 쉽게 깨진다. 따라서 메트릭 수집기(exporter)에는 성급하게 나눈 평균값 대신 분자(`S_r`)와 분모(`M_r`)를 각각 별도의 누적 카운터(counter)로 내보내고, 대시보드 질의 단계에서 두 증가율의 비율을 계산해야 어떤 시간 구간으로 묶어 보더라도 수학적 의미가 훼손되지 않는다.
 
 gradient norm도 마찬가지다. FSDP shard의 local norm 평균은 full parameter norm이 아니다. 제곱합을 reduce한 뒤 제곱근을 취하는지, clipping 함수가 이미 global norm을 반환하는지 구현을 확인한다. clipping 전 norm, clipping coefficient `min(1,c/(||g||+ε))`, clipping 후 norm을 같은 optimizer step ID에 붙인다.
 
@@ -348,7 +353,7 @@ metric 이름은 설치한 DCGM exporter의 실제 field mapping에 맞춰 소�
 
 rank별 histogram bucket을 job 전체로 합칠 때 `le` label을 유지한 채 rate를 합친다. bucket을 먼저 quantile로 바꾸고 rank 결과를 평균하면 global distribution이 아니다. sample이 request인지 step인지도 명시한다. batch마다 token 수가 다른 step latency p99는 사용자 token latency와 다르다.
 
-bucket 경계가 `[0.25,0.5,1,2,+Inf]`이고 대부분 step이 0.8~1.1초면 p99 변화가 거칠게 보인다. baseline과 SLO 근처에 더 촘촘한 bucket을 둔다. native histogram을 사용한다면 schema와 Prometheus version을 소스 명세서에 남긴다.
+bucket 경계가 `[0.25,0.5,1,2,+Inf]`이고 대부분 step이 0.8–1.1초 사이에 몰려 있다면 p99 변화가 뭉툭하고 거칠게 보인다. 기준선(baseline)과 목표 서비스 수준(SLO) 근처에 더 촘촘한 구간(bucket)을 배치해야 미세한 지연을 포착할 수 있다. native histogram을 사용한다면 스키마와 Prometheus 버전을 소스 명세서에 함께 남긴다.
 
 tail alert에는 sample count 하한을 둔다. 새 job의 세 step으로 계산한 p99는 안정적이지 않다. warm-up과 compile phase를 별도로 태깅하고 steady sample 수가 채워진 뒤 gate를 활성화한다. tail이 나빠졌어도 어떤 rank와 trace exemplar가 기여했는지 이동할 수 있어야 한다.
 
@@ -362,7 +367,7 @@ structured log에서 slow sample의 media type, byte size와 cache hit를 비식
 
 **trace 사례: hidden synchronization**
 
-logging callback이 매 microstep `loss.item()`을 호출하면 device 결과를 CPU로 가져오며 stream synchronization이 생길 수 있다. trace에는 반복되는 CUDA synchronize와 CPU wait가 보이고 kernel 사이 overlap이 줄어든다. 로그 빈도를 낮추거나 device-side numerator를 accumulation 끝에 reduce하는 ablation으로 확인한다.
+로그를 찍는 콜백 함수가 매 마이크로스텝마다 `loss.item()`을 호출하면, 비동기로 앞서 달려가던 GPU 계산 결과를 CPU 메모리로 끌어오느라 강제 대기(stream synchronization)가 걸린다. 마치 고속도로 하이패스 차로를 달리던 차들을 매 구간 요금소마다 완전히 정차시켜 영수증을 끊게 만드는 격이다. 트레이스를 열어 보면 반복되는 CUDA 동기화와 CPU 대기 구간이 찍히고, 원래 겹쳐서 돌아가야 할 커널 사이의 중첩(overlap)이 사라진다. 로그 출력 주기를 늦추거나, GPU 위에서 분자·분모 텐서만 조용히 더해 두었다가 누적(accumulation)이 끝나는 경계에서 한 번만 읽어 오는 비교 실험(ablation)으로 이를 바로 확인할 수 있다.
 
 정상과 문제 run에서 같은 batch/dtype, profiler-off 반복 median을 비교한다. callback을 끄자 빨라졌다는 사실만으로 끝내지 않고 source 좌표에서 `.item()` 호출과 실행 조건을 고정한다. metric 값과 step alignment가 변경 뒤에도 맞는지 golden exporter fixture를 실행한다.
 
@@ -612,7 +617,7 @@ histogram으로 step latency를 볼 때 `histogram_quantile`은 bucket별 rate�
 
 **W&B와 checkpoint의 교차 검산.**
 
-checkpoint manifest가 optimizer step 842, tokens seen 4.1B, scheduler step 842를 가리키는데 W&B latest step이 850이라면 resume 시작점을 UI 값으로 고르지 않는다. 843~850은 checkpoint commit 뒤 비내구 metric일 수 있다. 새 process는 842 state에서 시작하고 logging은 동일 step의 duplicate policy를 적용하거나 child run을 만든다.
+체크포인트 명세서(manifest)가 옵티마이저 842스텝, 누적 소비 토큰 4.1B, 스케줄러 842스텝을 가리키는데 W&B 화면의 최신 스텝이 850에 가 있다면, 재개(resume) 시작점을 화면 숫자에 맞춰 골라서는 안 된다. 843–850스텝은 체크포인트가 디스크에 확정(commit)된 뒤 메모리에만 남았다가 날아간 비내구(non-durable) 기록일 수 있기 때문이다. 새 프로세스는 반드시 영구 저장된 842스텝 상태에서 다시 출발하고, 로깅 계층은 겹치는 스텝 구간에 중복 처리 정책을 적용하거나 자식 실행(child run)으로 가지를 나눠 기록한다.
 
 W&B artifact에는 checkpoint directory를 무조건 올리지 않고 signed manifest와 content-addressed shard를 연결한다. upload completion과 training checkpoint completion은 다른 event다. network 장애로 artifact upload가 실패해도 local checkpoint가 완전할 수 있고, 반대도 가능하다. 두 상태를 각각 metric과 event로 둔다.
 
@@ -628,7 +633,7 @@ XID가 발생하면 GPU UUID, driver, process와 가장 이른 CUDA/NCCL error�
 
 **Nsight capture playbook.**
 
-첫 run은 framework profiler로 문제 step과 operator를 좁힌다. 두 번째 run은 Nsight Systems에서 문제 전후 3~5 step만 capture하고 NVTX와 CUDA/NCCL timeline을 얻는다. 세 번째는 동일 shape의 선택 kernel을 Nsight Compute로 분석한다. 세 도구를 한 번에 full capture해 overhead와 파일 크기를 폭발시키지 않는다.
+첫 번째 실행은 프레임워크 기본 프로파일러로 문제가 생긴 스텝과 연산자 범위를 좁힌다. 두 번째 실행은 Nsight Systems로 문제 구간 전후 3–5스텝만 짧게 포착해 NVTX 구간과 CUDA/NCCL 시간축을 얻는다. 세 번째 실행에서 비로소 동일한 텐서 모양(shape)의 핵심 커널 하나만 골라 Nsight Compute로 깊게 해부한다. 세 도구를 처음부터 한꺼번에 전체 구간에 걸어 측정 오버헤드와 파일 크기를 폭발시키지 않는다.
 
 capture manifest에는 command, tool version, rank, start/end condition, sampling·trace flag, environment와 output digest를 둔다. 문제 run과 baseline은 같은 clock/power, shape와 profiler 설정을 사용한다. trace 파일에 host path나 command argument의 secret이 들어갈 수 있으므로 export 전 redaction과 접근 통제를 한다.
 
@@ -864,7 +869,7 @@ W&B resume도 단순한 UI 이어 붙이기가 아니다. revision `367110d0f2df
 
 **실패 주입 26-V.** 한 worker의 Prometheus process만 재시작하고 학습은 유지한다. raw counter 감소, reset-aware rate, 전체 rank 합과 dashboard annotation이 예상대로 움직이는지 확인한다. 다음에는 histogram bucket을 shadow metric에서만 바꾸고 old/new quantile 차이를 보존한다.
 
-**실패 주입 26-W.** 같은 W&B run ID로 `resume='must'`를 요청하되 의도적으로 한 step 오래된 checkpoint를 로드한다. UI의 history가 이어져도 checkpoint generation 불일치가 출시 관문를 막아야 한다. 반대로 tracker가 끊겨 새 run을 만들더라도 동일 checkpoint에서 복원된 학습 상태를 parent IncidentID로 연결할 수 있어야 한다.
+**실패 주입 26-W.** 같은 W&B run ID로 `resume='must'`를 요청하되 의도적으로 한 step 오래된 checkpoint를 로드한다. UI의 history가 이어져도 checkpoint generation 불일치가 출시 관문을 막아야 한다. 반대로 tracker가 끊겨 새 run을 만들더라도 동일 checkpoint에서 복원된 학습 상태를 parent IncidentID로 연결할 수 있어야 한다.
 
 **디버깅 판정표.** GPU utilization만 낮으면 먼저 data wait와 collective wait를 나눈다. framebuffer 사용량이 계단식으로 늘면 allocator reserved가 아니라 active allocation의 생존 stack을 본다. XID가 나타나면 해당 GPU의 rank, 직전 collective sequence, checkpoint generation을 결합한다. counter가 감소하면 성능 회복으로 읽지 말고 target restart 여부를 확인한다. run history의 step이 겹치면 logger 문제로 닫지 말고 optimizer step과 checkpoint generation을 대조한다.
 
@@ -874,11 +879,11 @@ W&B resume도 단순한 UI 이어 붙이기가 아니다. revision `367110d0f2df
 
 **loss와 처리량의 분모를 코드 경계에 고정한다.**
 
-학습 대시보드에서 가장 그럴듯하면서도 가장 자주 틀리는 값은 평균 loss다. 각 rank가 자기 batch의 평균을 계산한 뒤 그 평균들을 다시 평균 내면, 유효 token 수가 서로 다른 rank에 같은 가중치를 준다. padding, sequence packing, label mask, 마지막 불완전 batch가 있으면 이 값은 전역 token 평균과 다르다. 올바른 전역 값은 각 rank의 loss 합을 먼저 더하고 유효 label 수를 따로 더한 뒤 나눈다.
+학습 대시보드에서 가장 그럴듯해 보이면서도 가장 자주 틀리는 숫자가 바로 평균 손실(loss)이다. 각 rank가 자기 배치의 평균을 먼저 구한 뒤 그 평균들을 다시 평균 내면, 유효 토큰 수가 서로 다른 rank들에 똑같은 비중을 주는 왜곡이 생긴다. 패딩, 시퀀스 패킹, 라벨 마스크, 에포크 마지막의 자투리 배치가 섞여 있으면 이 값은 전역 토큰 평균과 어긋난다. 올바른 전역 평균을 얻으려면 각 rank의 손실 총합을 먼저 모두 더하고, 유효 라벨 수를 따로 모두 더한 뒤 마지막에 한 번 나누어야 한다.
 
-\[ L_{global}=\frac{\sum_r\sum_{i\in V_r}\ell_i}{\sum_r |V_r|} \]
+$$L_{global}=\frac{\sum_r\sum_{i\in V_r}\ell_i}{\sum_r |V_r|}$$
 
-여기서 \(V_r\)는 rank \(r\)에서 `labels != ignore_index`인 위치다. numerator와 denominator는 같은 collective에 참여하고 같은 optimizer update에 귀속되어야 한다. numerator만 지연 보고되거나 denominator가 microbatch 기준이면 그래프는 부드러워도 의미가 없다. metric payload에는 `optimizer_step`, `microstep`, `tokens_valid`, `tokens_padded`, `samples`, `sequence_length_bucket`을 분리해 넣는다. 모든 차원을 Prometheus label로 내보내지는 않는다. 고정되고 작은 차원만 시계열 label로 쓰고, batch별 상세는 bounded artifact에 남긴다.
+여기서 $V_r$는 rank $r$에서 `labels != ignore_index`인 유효 위치 집합이다. 분자(numerator)와 분모(denominator)는 반드시 같은 집합 통신(collective)에 참여하고 같은 옵티마이저 업데이트에 귀속되어야 한다. 분자만 뒤늦게 보고되거나 분모가 마이크로배치 기준이면 곡선은 매끄러워 보여도 물리적 의미가 사라진다. 메트릭 페이로드에는 `optimizer_step`, `microstep`, `tokens_valid`, `tokens_padded`, `samples`, `sequence_length_bucket`을 분리해 담는다. 물론 이 모든 차원을 Prometheus 시계열 라벨로 내보내지는 않는다. 종류가 고정되고 작은 차원만 시계열 라벨로 쓰고, 배치별 세부 내역은 크기가 제한된 산출물(bounded artifact)에 남긴다.
 
 처리량도 `samples/s`, 입력 token/s, 유효 학습 token/s, padding을 포함한 계산 token/s가 서로 다른 질문에 답한다. 긴 sequence를 짧게 자르면 samples/s가 좋아져도 같은 corpus를 처리하는 시간은 악화될 수 있다. packing을 켜면 계산 token/s는 비슷한데 유효 token/s가 상승할 수 있다. 따라서 최적화 전후 비교표에는 적어도 다음 세 분모를 함께 둔다.
 
@@ -906,19 +911,19 @@ Prometheus histogram의 bucket은 서버에서 나중에 원자료처럼 다시 
 
 **label 하나가 만드는 시계열 수를 배포 전에 계산한다.**
 
-Prometheus의 비용은 metric 이름 수보다 label 조합 수에 가깝다. `job_id × rank × gpu_uuid × model × dataset × phase × error_message`를 무심코 결합하면 가능한 series 수는 각 집합 크기의 곱이다. 특히 `request_id`, sample ID, checkpoint path, exception 전문처럼 실행마다 새 값이 생기는 차원은 시계열 label이 되어서는 안 된다. 이것들은 log field, trace attribute 또는 digest가 붙은 artifact로 보낸다.
+Prometheus의 저장·질의 비용은 메트릭 이름의 개수보다 라벨 조합이 만들어 내는 갈래 수(cardinality)에 좌우된다. `job_id × rank × gpu_uuid × model × dataset × phase × error_message`를 무심코 한 메트릭에 묶으면, 만들어질 수 있는 시계열(series) 수는 각 라벨 집합 크기를 모두 곱한 값으로 불어난다. 비유하자면 우편물 분류함에 '지역', '배송 단계' 같은 몇 가지 큰 칸막이만 두는 대신, 송장 번호나 반송 사유 문장마다 새 사서함을 하나씩 만드는 것과 같다. 특히 `request_id`, 표본 ID(`SampleID`), 체크포인트 파일 경로, 예외 메시지 전문처럼 실행할 때마다 끝없이 새 값이 태어나는 차원은 절대 시계열 라벨이 되어서는 안 된다. 이런 정보는 구조화 로그 필드, 트레이스 속성, 또는 해시 다이제스트가 붙은 별도 산출물에 담아 두고, 시계열에서는 이그젬플러(exemplar)라는 작은 참조 고리로만 연결한다.
 
-배포 전 cardinality worksheet에는 label별 최대 집합 크기, series 수 상한, sample 주기, retention, remote-write 복제 계수를 적는다. 예를 들어 100개 job, job당 64 rank, rank당 GPU 1개, phase 6개, error class 20개를 한 metric에 모두 조합하면 768,000 series 후보가 된다. 실제로 모든 조합이 나타나지 않더라도 장애 순간 error class가 늘며 head memory와 query latency가 급증할 수 있다.
+배포 전 카디널리티 계산표에는 라벨별 최대 원소 수, 전체 시계열 상한, 수집(scrape) 주기, 보관 기간, 원격 전송(remote-write) 복제 배수를 미리 적어 본다. 예를 들어 작업 100개, 작업당 64개 rank, rank당 GPU 1개, 단계 6가지, 오류 분류 20가지를 한 메트릭에 모두 곱하면 잠재 시계열만 768,000개에 이른다. 평소에 모든 조합이 등장하지 않더라도 장애가 터지는 순간 오류 갈래가 한꺼번에 쏟아지며 관측 서버의 헤드 메모리(head memory)와 질의 지연이 치솟아 정작 사고 현장을 볼 수 없게 된다.
 
-카디널리티를 줄인다는 이유로 진단력을 없애서도 안 된다. fleet dashboard에는 `cluster`, `job`, `phase`, bounded `error_class`만 두고, rank 편차는 max/min과 top-k artifact로 축약한다. incident가 열리면 짧은 기간에만 rank별 debug metric을 켜고 자동 만료시킨다. 상세 모드의 시작·종료와 예상 series 증가량을 audit log에 남긴다.
+카디널리티를 줄인다는 이유로 정밀 진단 능력을 포기해서도 안 된다. 상시 운영 대시보드에는 `cluster`, `job`, `phase`, 크기가 제한된 `error_class`만 두고, rank 간 편차는 최댓값/최솟값과 상위 이상치 산출물(top-k artifact)로 요약한다. 실제 사고(`IncidentID`)가 열렸을 때만 짧은 시간 동안 rank별 상세 디버그 메트릭을 켰다가 자동으로 만료시키고, 상세 모드의 시작·종료 시각과 예상 시계열 증가량을 감사 로그에 남긴다.
 
-**실패 주입 26-X.** exporter fixture가 매 scrape마다 새로운 `sample_id`를 생성하게 한다. series 증가율, Prometheus head memory, rule evaluation time, remote-write backlog가 사전 한도를 넘기 전에 guard가 exporter를 거부하거나 label을 drop해야 한다. 단순히 backend가 살아 있다는 판정은 실패다. 학습 node의 CPU·network overhead가 예산 안에 있고, 핵심 alert series가 계속 도착해야 성공이다.
+**실패 주입 26-X.** 테스트용 수집기(exporter fixture)가 매 수집 주기마다 새로운 `sample_id`를 라벨로 찍어 내게 만든다. 시계열 증가율, Prometheus 헤드 메모리, 규칙 평가 시간, 원격 전송 대기열이 사전 한도를 넘어서기 전에 방어벽(guard)이 해당 수집기를 차단하거나 문제 라벨을 잘라내야 한다. 단순히 관측 서버가 죽지 않고 살아 있다는 것만으로는 합격이 아니다. 학습 노드의 CPU·네트워크 부담이 예산 안에 머물고 핵심 경보 시계열이 지연 없이 계속 도착해야 통과다.
 
 **absent, zero, stale을 구분한다.**
 
-GPU utilization 0과 sample 부재는 전혀 다르다. 0은 exporter가 GPU를 관측했고 지정 window의 활동이 없었다는 값이다. 부재는 target down, service discovery 누락, scrape timeout, relabel drop, exporter crash 가운데 하나일 수 있다. dashboard가 빈 값을 0으로 채우면 관측 계층 장애가 GPU idle로 위장한다.
+GPU 사용률이 `0`인 상태와 측정값 자체가 도착하지 않은 부재(absent) 상태는 하늘과 땅 차이다. 온도계가 `0도`를 가리키는 것과 온도계 전선이 끊어져 아무 신호도 오지 않는 것을 구분하는 일과 같다. `0`은 수집기(exporter)가 GPU를 정상 관측했고 그 구간에 연산 활동이 없었다는 적극적인 측정값이다. 반면 부재는 수집 대상 다운, 서비스 탐색 누락, 수집 시간 초과, 라벨 필터링 탈락, 수집기 프로세스 충돌 가운데 하나일 수 있다. 대시보드가 빈칸을 편의상 `0`으로 메워 그리면, 관측 계층의 고장이 마치 GPU가 놀고 있는 것(idle)처럼 위장된다.
 
-모든 핵심 panel에는 값과 함께 last sample age, scrape success, expected target count를 둔다. alert도 `low_utilization`과 `telemetry_missing`을 분리한다. 후자는 모델 최적화 담당자가 아니라 observability owner에게 먼저 간다. process restart 뒤 counter reset은 `rate` 계열 함수가 해석할 수 있지만, exporter가 identity label을 바꾸어 새 series가 되면 이전 값과 이어지지 않는다. deployment revision과 target identity를 annotation으로 남겨야 한다.
+따라서 모든 핵심 패널에는 수치 옆에 마지막 표본 경과 시간(last sample age), 수집 성공 여부, 기대 수집 대상 수를 함께 띄운다. 경보 역시 `low_utilization`(실제 사용률 저하)과 `telemetry_missing`(관측 신호 단절)을 엄격히 분리해, 후자는 모델 최적화 담당자가 아니라 관측 인프라 담당자에게 먼저 전달되게 한다. 프로세스 재시작 뒤 카운터가 0으로 초기화되는 현상은 `rate` 계열 함수가 보정해 주지만, 수집기가 신원 라벨까지 새 값으로 갈아타면 이전 시계열과 끈이 끊어지므로 배포 리비전과 대상 신원을 주석(annotation)으로 남겨 두어야 한다.
 
 ## 26.9 GPU·W&B·profiler 신호를 반증 가능한 RCA로 바꾼다
 
@@ -936,7 +941,7 @@ XID는 특히 조심한다. 마지막 XID gauge가 nonzero인 것은 관측 wind
 
 **allocator 수치를 생존 객체와 연결한다.**
 
-`reserved - allocated`가 크다고 곧 fragmentation은 아니다. caching allocator가 재사용을 위해 segment를 보존할 수 있다. 반대로 allocated가 계속 증가하면 Python reference, graph retention, tensor list 축적처럼 살아 있는 객체가 늘었을 수 있다. OOM 직전 수치 하나가 아니라 phase별 allocated, reserved, active, inactive split, retry와 allocation request 크기의 시간 변화를 본다.
+`reserved - allocated` 차이가 크다고 해서 곧바로 메모리 단편화(fragmentation)나 누수(leak)가 났다고 단정할 수는 없다. PyTorch의 캐싱 할당자(caching allocator)는 매번 OS나 드라이버에 손을 벌리지 않으려고 한 번 빌려 온 큰 메모리 덩어리(segment)를 반납하지 않고 재사용 창고처럼 쥐고 있기 때문이다. 반대로 실제 사용 중인 `allocated` 수치가 스텝마다 계단처럼 끝없이 올라간다면, 파이썬 리스트에 텐서를 담아 두거나 계산 그래프 참조를 놓아주지 않는 등 '살아남은 객체'가 계속 쌓이고 있다는 강력한 신호다. 따라서 OOM 직전 숫자 하나만 보지 말고, 학습 단계별 `allocated`, `reserved`, 활성·비활성 블록 비율, 할당 재시도(retry) 횟수와 요청 크기의 시간 흐름을 함께 읽어야 한다.
 
 memory snapshot을 켤 때도 overhead와 개인정보를 고려한다. stack과 tensor shape는 코드 귀속성을 주지만 trace는 크고 내부 경로를 노출할 수 있다. golden run과 동일 shape 순서에서 짧은 window만 캡처한다. 수정 뒤에는 OOM이 사라졌다는 사실뿐 아니라 peak, retry, step time, 다음 update 수치가 기준 범위에 들어오는지 확인한다. batch를 줄여 숨긴 OOM은 처리량·최적화 계약이 바뀐 완화이지 동일 조건의 수정이 아니다.
 
@@ -1055,7 +1060,7 @@ alert annotation에는 실행 가능한 query와 playbook version을 넣는다. 
 
 ## 26.10 NaN·throughput·보안 incident를 최초 불일치로 좁힌다
 
-최초 비정상 tensor, critical path owner와 telemetry 노출 범위를 찾아 수정과 출시 관문를 연결한다.
+최초 비정상 tensor, critical path owner와 telemetry 노출 범위를 찾아 수정과 출시 관문을 연결한다.
 
 ### nonfinite은 결과가 아니라 전파 경로다
 
@@ -1346,7 +1351,7 @@ Prometheus는 pull 시점의 sample을 time series에 붙인다. 동일 metric n
 
 counter `training_tokens_total`에서 60초 동안 12,000,000이 늘었다면 평균은 초당 200,000 token이다. 하지만 scrape 하나가 빠졌거나 worker가 재시작했으면 두 점을 단순 빼면 안 된다. `rate` window는 적어도 여러 scrape를 포함해야 하고 reset을 처리해야 한다. 15초 scrape에 `[20s]` window는 경계에서 sample 두 개도 얻지 못할 수 있다. `[2m]`는 안정적이지만 10초 stall을 희석한다. 빠른 detector는 step heartbeat나 short-window rate를, capacity 추세는 long-window rate를 사용하고 서로 다른 목적을 panel 제목에 적는다.
 
-histogram에서는 bucket이 누적 counter다. latency bucket 경계가 1, 2, 5, 10초이고 대부분 step이 2.1초라면 p95는 2~5초 bucket 안에서 선형 보간될 뿐 정확한 2.1초가 아니다. alert threshold가 2.2초라면 이 histogram으로 판정할 수 없다. bucket을 SLO 경계 주변에 배치하거나 raw distribution을 profiler trace에서 확인한다. 여러 worker histogram을 합칠 수 있지만 client-side summary quantile은 일반적으로 합쳐 전체 p95를 만들 수 없다는 차이도 명시한다.
+histogram에서는 각 구간(bucket)이 누적 카운터다. 지연 시간 구간 경계가 1, 2, 5, 10초뿐이고 대부분의 스텝이 2.1초에 걸친다면, p95 추정치는 2–5초 구간 안에서 단순 직선으로 어림짐작(선형 보간)될 뿐 실제 2.1초라는 정밀도를 담지 못한다. 만약 경보 기준선이 2.2초라면 이 히스토그램으로는 정상과 지연을 전혀 가려낼 수 없다. 따라서 구간 경계는 반드시 목표 서비스 수준(SLO) 주변에 촘촘히 배치하거나 프로파일러 트레이스의 원시 분포로 교차 확인해야 한다. 또한 여러 작업자의 히스토그램 구간은 합산해 전체 분위수를 구할 수 있지만, 클라이언트 쪽에서 미리 계산해 버린 요약 분위수(summary quantile)는 서로 더해 전체 p95를 만들 수 없다는 수학적 차이도 명확히 적어 둔다.
 
 label은 원인 축으로 제한한다. `job_id`, `cluster`, `node`, `gpu`, `rank`, `phase`도 모두 항상 필요한 것은 아니다. node와 GPU UUID가 안정 mapping을 제공하면 volatile pod name을 recording rule에서 제거할 수 있다. error text 전체를 label로 넣지 않고 bounded error category를 label로, 상세 stack과 SampleID는 trace/log field로 보낸다. label budget 표에는 예상 cardinality, worst case, owner와 drop rule을 둔다.
 
@@ -1876,7 +1881,7 @@ trace handler upload failure, process fork와 rank collision을 시험한다. ra
 
 **distributed flight recorder를 collective black box로 쓴다**
 
-PyTorch distributed flight recorder 또는 NCCL trace buffer는 최근 collective event, sequence, timing과 stack을 ring buffer에 보존해 hang 시점을 찾는다. 모든 환경에서 같은 field가 지원된다고 가정하지 않고 fixed framework revision과 environment option을 기록한다.
+항공기 사고 원인을 밝힐 때 조종석의 마지막 몇 분을 기록한 블랙박스를 열어 보듯, PyTorch 분산 비행 기록기(distributed flight recorder)나 NCCL 트레이스 버퍼는 최근 집합 통신 이벤트, 순서 번호(sequence), 시각과 호출 스택을 원형 버퍼(ring buffer)에 계속 덮어쓰며 보존해 멈춤(hang) 직전의 결정적 순간을 포착한다. 모든 실행 환경에서 똑같은 필드가 켜져 있다고 가정하지 말고, 고정된 프레임워크 리비전과 환경 변수 옵션을 명세서에 함께 기록한다.
 
 ring buffer 크기는 관측 window와 memory 비용의 trade-off다. 너무 작으면 hang 원인 전 event가 덮이고 너무 크면 host memory와 dump 비용이 커진다. 정상 collective rate로 몇 초/step이 보존되는지 계산한다. trigger와 dump가 전 rank에서 같은 IncidentID로 수집되게 한다.
 
@@ -2026,7 +2031,7 @@ golden run은 synthetic data로 두 rank, uneven valid tokens와 accumulation을
 
 profiler는 scheduled short window에서만 켜고 capture/off overhead를 측정한다. Nsight가 필요한 hardware cell은 실제 tool/version과 command를 별 시험으로 둔다. 접근하지 못한 GPU counter·topology는 NotExecuted다. 가상의 성능 개선 수치를 쓰지 않는다.
 
-recovery는 last durable checkpoint에서 first next update, data cursor와 new commit을 검증한다. alert가 사라져도 numerical·sample invariant가 깨지면 실패다. incident package에는 query/rule/dashboard/소스 리비전s와 raw evidence digest를 넣는다.
+recovery는 last durable checkpoint에서 first next update, data cursor와 new commit을 검증한다. alert가 사라져도 numerical·sample invariant가 깨지면 실패다. incident package에는 query/rule/dashboard/소스 리비전과 raw evidence digest를 넣는다.
 
 independent reviewer는 임의 counter의 producer call site에서 report panel까지, 임의 incident의 symptom에서 first divergence와 rollback까지 양방향으로 추적한다. 이 run을 framework, hardware, topology와 collector upgrade 뒤 반복한다.
 
@@ -2234,7 +2239,7 @@ certificate의 report cell은 RunID, UpdateID, metric schema, exact query, time 
 
 ## 26.16 GR-001/Incident fork — signal에서 safe recovery까지
 
-DCGM, W&B, profiler/memory snapshot, NCCL timeout과 MLflow 증보는 `IncidentID` 실행 순서로 합친다. metric 값은 학습 상태가 아니며 producer freshness, collection path와 해당 UpdateID의 durable event를 join해야 한다.
+앞에서 살펴본 DCGM 하드웨어 지표, W&B 추적기, 프로파일러·메모리 스냅샷, NCCL 타임아웃과 MLflow 기록은 따로 노는 도구가 아니라 하나의 사건 번호(`IncidentID`) 아래 정해진 실행 순서로 맞물린다. 화면에 찍힌 메트릭 숫자는 학습 상태 그 자체가 아니므로, 데이터를 내보낸 생산자의 신선도(freshness), 수집 경로, 그리고 해당 `UpdateID`의 영구 기록(durable event)을 반드시 함께 대조(join)해야 오진을 막을 수 있다.
 
 ```mermaid
 flowchart LR
@@ -2248,10 +2253,10 @@ flowchart LR
 
 | signal | 필수 좌표 | 흔한 오판 |
 |---|---|---|
-| DCGM/Xid | GPU UUID, field status, timestamp·age | stale/missing `0`을 정상 0으로 봄 |
-| W&B/MLflow | RunID, UpdateID, artifact digest, finalize | alias·chart 존재를 commit으로 봄 |
-| profiler | schedule/window, `prof.step` owner, overhead control | 관측 run을 baseline 성능으로 봄 |
-| memory snapshot | allocator generation, ring coverage, stack | reserved-allocated를 usable free로 봄 |
-| NCCL | PG generation, ordinal/op/count/dtype, rank phase | timeout rank를 원인 rank로 단정 |
+| DCGM/Xid | GPU UUID, field status, timestamp·age | 오래되거나 누락된 `0`을 정상 가동 `0`으로 착각함 |
+| W&B/MLflow | RunID, UpdateID, artifact digest, finalize | 별칭(alias)이나 차트 선이 이어진 것을 영구 저장 완료(commit)로 착각함 |
+| profiler | schedule/window, `prof.step` owner, overhead control | 무거운 프로파일러를 켠 실행 속도를 원래 기준선 성능으로 오인함 |
+| memory snapshot | allocator generation, ring coverage, stack | `reserved - allocated` 차이를 당장 쓸 수 있는 연속 여유 공간으로 착각함 |
+| NCCL | PG generation, ordinal/op/count/dtype, rank phase | 타임아웃을 외친 피해 rank를 장애를 일으킨 원인 rank로 단정함 |
 
-telemetry loss와 실제 update 실패를 동시에 주입해 둘을 분리한다. duplicate param batch는 partial write가 없어야 하고, profiler/history off paired control은 동일 B117의 loss·gradient·delta를 보존해야 한다. label cardinality budget과 alert `for`/inhibition 상태도 revisioned policy다. triage는 [rank hang](../playbooks/06-rank-hang.md), [OOM](../playbooks/05-oom.md), [NaN](../playbooks/01-nan.md)으로 분기하며, 27장에는 실제 loaded component·collector revision을, 29장에는 detector/failure injection point를 넘긴다.
+검증 단계에서는 관측 신호 단절(telemetry loss)과 실제 업데이트 실패를 동시에 주입해 두 현상을 정확히 가려내는지 확인한다. 중복 파라미터 배치는 부분 쓰기(partial write)가 남지 않아야 하며, 프로파일러와 메모리 이력 기록을 끈 대조군(paired control)은 동일 배치 `B117`의 손실·그래디언트·파라미터 변화량(delta)을 그대로 보존해야 한다. 라벨 카디널리티 예산과 경보 대기 시간(`for`)·억제(inhibition) 상태 역시 버전으로 관리되는 정책이다. 현장 초기 분류(triage)는 증상에 따라 [rank hang](../playbooks/06-rank-hang.md), [OOM](../playbooks/05-oom.md), [NaN](../playbooks/01-nan.md) 플레이북으로 갈라지며, 다음 27장에는 실제로 메모리에 적재된 부품과 수집기 리비전을, 29장에는 탐지기와 실패 주입 지점을 인계한다.

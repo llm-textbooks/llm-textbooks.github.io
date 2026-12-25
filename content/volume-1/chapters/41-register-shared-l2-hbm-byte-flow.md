@@ -1,16 +1,21 @@
 # 41장. 바이트는 어디에 살고, 누가 다음 장소로 옮기는가
 
-새 모델을 올린 뒤 첫 부하 시험을 시작했다고 하자. GPU 메모리 사용량은 예상 범위이고 오류도 없다. 그런데 attention kernel이 긴 시간을 차지한다. 한 사람은 “HBM이 느려서 그렇다”고 말하고, 다른 사람은 “shared memory로 올리면 된다”고 답한다. 세 번째 사람은 register를 더 쓰도록 tile을 키우자고 한다. 네 번째 사람은 L2 cache hit가 높으니 메모리 문제는 아니라고 결론 내린다. 모두 메모리 계층의 이름을 알고 있지만, 지금 느린 바이트가 어느 주소 공간에 있고 어느 경로를 지나며 무엇과 용량을 다투는지는 아직 아무도 말하지 않았다.
+> **이 장의 킥** — "GPU 메모리가 느리다"는 말은 진단이 아니다. 바이트가 지금 작업자의 두 손(레지스터), 분대 공용 작업대(공유 메모리), 공장 중앙 물류장(L2 캐시), 외부 대형 창고(HBM) 중 어디에 놓여 있고 누가 다음 자리로 옮기며 무엇과 자리싸움을 하는지 따라가야 진짜 병목이 보인다.
+>
+> - **왜 읽는가:** HBM 대역폭 병목인 줄 알고 공유 메모리 타일을 두 배로 키웠다가, 오히려 한 SM에 동시에 들어갈 분대(CTA) 수가 반 토막 나고 합동 신호등(barrier) 대기만 늘어나 커널이 20% 더 느려지는 흔한 튜닝 참사를 막아 준다.
+> - **읽기 가이드:** **꼭 읽을 때** — FlashAttention이나 GEMM 커널의 레지스터 압박·스필(local spill)·공유 메모리 스테이징·L2 재사용 상하한을 손으로 계산하고 Nsight 지표와 대조할 때 · **건너뛰어도 될 때** — 메모리 계층별 역할은 이미 익숙하고 워프 32개 레인이 요청한 주소가 어떻게 32바이트 섹터 트랜잭션으로 합쳐지는지부터 보고 싶다면 42장으로 넘어가도 좋다.
+
+새 모델을 올린 뒤 첫 부하 시험을 시작했다고 하자. GPU 메모리 사용량은 예상 범위이고 오류도 없다. 그런데 어텐션 커널이 유독 긴 시간을 잡아먹는다. 회의실의 첫 번째 사람은 "HBM이 느려서 그렇다"고 말하고, 두 번째 사람은 "공유 메모리(shared memory)로 올리면 해결된다"고 답한다. 세 번째 사람은 레지스터를 더 쓰도록 타일을 키우자고 제안하고, 네 번째 사람은 L2 캐시 적중률이 높으니 메모리 문제는 아니라고 잘라 말한다. 네 사람 모두 메모리 계층의 이름은 정확히 알고 있지만, 정작 **지금 느려진 바이트가 어느 주소 공간에 머물고 어느 통로를 지나며 무엇과 제한된 자리를 다투고 있는지**는 아직 아무도 말하지 않았다.
 
 이 상태에서 최적화를 시작하면 원인보다 이름을 고치게 된다. shared tile을 크게 만든 결과 한 CTA가 쓰는 shared memory가 늘어 동시에 상주할 CTA가 줄 수 있다. 중간값을 register에 오래 붙잡아 둔 결과 register pressure가 커지고, 컴파일러가 일부 값을 local memory로 spill할 수도 있다. L2 hit가 높아도 shared staging과 barrier가 critical path일 수 있다. 반대로 profiler에 HBM traffic이 보인다고 해서 모든 global load가 매번 HBM까지 갔다고 말할 수도 없다. global은 CUDA의 주소 공간이고 HBM은 물리 저장 장치이며 L2가 그 사이에 있기 때문이다.
 
 이 장은 메모리 이름 암기표가 아니다. 질문을 바꾼다. 한 byte는 지금 어디에 주소를 갖는가. 그 byte를 어느 thread, block, cluster, device가 볼 수 있는가. 얼마 동안 살아 있어야 하는가. 다음 소비자는 누구인가. 그 소비자에게 전달하려고 어떤 copy, synchronization, layout conversion이 필요한가. 그리고 그 선택이 register 수, shared capacity, L2 residency, device-memory bandwidth에 어떤 압력을 만드는가.
 
-중심 사례는 vLLM v0.27.1의 CMake가 실제로 고정한 FlashAttention 포크의 forward kernel이다. 현재 pin `28e862d21806bc3580207aa0ad4e2759151e9827`의 [`flash_fwd_kernel.h` 163–212행](https://github.com/vllm-project/flash-attention/blob/28e862d21806bc3580207aa0ad4e2759151e9827/csrc/flash_attn/src/flash_fwd_kernel.h#L163-L212)에서 Q, K, V가 global tensor view에서 shared tile로 들어가고, MMA fragment와 accumulator가 되고, online softmax를 거쳐 output으로 저장되는 경로를 한 함수 안에서 추적한다. 코드를 실행하거나 성능을 측정하지 않는다.
+중심 사례는 vLLM v0.36.0의 CMake가 실제로 고정한 FlashAttention 포크의 forward kernel이다. 현재 pin `cb32b88131573a3d10784b851e583f3d8d47d406`의 [`flash_fwd_kernel.h` 163–212행](https://github.com/vllm-project/flash-attention/blob/cb32b88131573a3d10784b851e583f3d8d47d406/csrc/flash_attn/src/flash_fwd_kernel.h#L163-L212)에서 Q, K, V가 global tensor view에서 shared tile로 들어가고, MMA fragment와 accumulator가 되고, online softmax를 거쳐 output으로 저장되는 경로를 한 함수 안에서 추적한다. 코드를 실행하거나 성능을 측정하지 않는다.
 
 코드가 보장하는 구조와 손으로 계산할 수 있는 자원 모델, 나중에 관측해야 할 증거를 구분한다.
 
-이 pin은 이름이 비슷한 오래된 checkout에서 추정한 값이 아니다. vLLM v0.27.1 commit `6e448d0ea9bf3d88d898b65449ca6dc2aec170ac`의 [`vllm_flash_attn.cmake` 38–44행](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/cmake/external_projects/vllm_flash_attn.cmake#L38-L44)이 지정한 `GIT_TAG`를 따른다. 이전 조사 pin과 현재 pin을 Git object 단위로 실제 diff한 결과, 이 파일에는 include와 dropout seed unpack 조건부 처리에서 8행 추가·1행 변경이 있었고, 이로 인해 뒤의 byte-flow 구간 행 번호가 일곱 줄 이동했다.
+이 pin은 이름이 비슷한 오래된 checkout에서 추정한 값이 아니다. vLLM v0.36.0 commit `770a0d5eab903ce8c34f7fd24334cb190dabae94`의 [`vllm_flash_attn.cmake` 38–44행](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/cmake/external_projects/vllm_flash_attn.cmake#L38-L44)이 지정한 `GIT_TAG`를 따른다. 이전 조사 pin과 현재 pin을 Git object 단위로 실제 diff한 결과, 이 파일에는 include와 dropout seed unpack 조건부 처리에서 8행 추가·1행 변경이 있었고, 이로 인해 뒤의 byte-flow 구간 행 번호가 일곱 줄 이동했다.
 
 Q/K/V staging, MMA, online softmax, epilogue의 본체가 diff에서 바뀌지 않았다는 것을 확인한 뒤 아래 좌표를 현재 pin에 다시 맞췄다. “비슷해 보이니 같다”는 가정이 아니라 두 Git object의 파일 diff와 현재 파일의 line view를 근거로 한다.
 
@@ -32,9 +37,9 @@ Q/K/V staging, MMA, online softmax, epilogue의 본체가 diff에서 바뀌지 �
 
 ### 41.1.2 local이라는 이름도 함정이다
 
-`local memory`는 CPU 개발자가 떠올리는 작은 on-chip scratchpad가 아니다. CUDA의 local address space는 thread-private naming을 제공하지만, 물리적으로 register file과 동의어가 아니다. 컴파일러가 register에 담지 못한 값, 주소를 취한 자동 배열, 동적 index가 필요한 큰 thread-local 객체가 local memory access가 되면 device memory 계층의 load와 store를 만들 수 있다. 이름의 “local”은 공유 범위를 말하지 속도를 보장하지 않는다.
+CUDA에서 가장 많은 오해를 부르는 이름이 바로 `local memory`다. 이름만 들으면 CPU 코어 바로 옆에 붙은 아주 빠른 개인용 수첩(on-chip scratchpad)처럼 느껴지지만, 실상은 정반대다. 여기서 'local'은 "다른 스레드는 못 보고 나 혼자만 쓰는 개인 주소 범위(thread-private scope)"라는 뜻일 뿐, 속도가 빠르다는 보장이 전혀 아니다. 오히려 작업자의 두 손인 레지스터(register)가 모자라 손에서 놓친 값(spill), 포인터 주소를 직접 취한 배열, 실행 중에야 번호가 정해지는 큰 지역 배열이 **칩 바깥의 느린 장치 메모리 계층(L1/L2를 거쳐 HBM까지 내려가는 경로)으로 밀려난 임시 보관소**에 가깝다.
 
-이 차이는 register pressure를 진단할 때 결정적이다. source에 local array가 보이지 않아도 compiler allocation 결과에서 spill load와 spill store가 생길 수 있다. 반대로 C++ scalar가 많아 보여도 최적화가 값을 제거하거나 live range를 줄일 수 있다. source variable 개수를 세어 register 수를 확정하지 말아야 한다. source는 압력의 후보를 보여 주고, compiler resource report와 disassembly는 실제 배치를 보여 주며, profiler는 실행 중 영향을 보여 준다. 이 장은 첫 단계와 손계산 설계까지만 수행한다.
+이 반전을 기억해야 레지스터 압박(register pressure)을 제대로 진단할 수 있다. 소스 코드에 큰 지역 배열을 한 줄도 안 적었더라도, 한 스레드가 쥐고 있으려는 변수가 너무 많으면 컴파일러가 넘치는 값을 `local memory`로 흘려보내며 몰래 읽기·쓰기(spill load/store) 명령을 끼워 넣는다. 반대로 C++ 코드에 스칼라 변수가 많아 보여도 컴파일러 최적화가 수명을 짧게 줄여 레지스터 몇 개로 거뜬히 돌려 쓸 수도 있다. 따라서 소스 코드의 변수 개수만 눈으로 세어 레지스터 수를 단정해서는 안 된다. 소스는 압박의 후보를 보여 줄 뿐이고, 컴파일러 자원 리포트(`ptxas`)와 디스어셈블리가 실제 배치를 증명하며, 프로파일러가 실행 중 실제 트래픽 영향을 보여 준다.
 
 ### 41.1.3 cache와 scratchpad는 관리 주체가 다르다
 
@@ -46,15 +51,15 @@ L1과 L2는 hardware-managed cache다. 프로그램은 load를 발행하고 일�
 
 ## 41.2 memory incident에서 byte 생애의 첫 불일치를 찾는다
 
-관측은 attention kernel duration이 baseline 대비 35% 늘고 GPU memory usage가 높다는 것이다. 팀은 HBM 병목이라 판단해 shared tile을 두 배로 늘렸다. candidate는 duration이 다시 20% 악화됐고 process VRAM은 거의 같았다. “GPU memory” 하나로 allocation capacity와 traffic/staging을 섞었다.
+실제 실패 장면을 따라가 보자. 어텐션 커널 실행 시간이 기준선보다 35% 늘어났고 대시보드의 GPU 메모리 사용량도 높게 찍혀 있었다. 팀은 "HBM이 병목이다"라고 성급히 결론 내리고 공유 메모리 스테이징 타일을 두 배로 키웠다. 그런데 수정본(candidate)은 커널 실행 시간이 오히려 20% 더 느려졌고 프로세스 VRAM 사용량은 거의 그대로였다. 'GPU 메모리'라는 한 단어 속에 **할당되어 자리를 차지한 용량(capacity)**과 **실행 중 오가는 데이터 이동·스테이징(traffic/staging)**을 한데 뒤섞었기 때문이다.
 
-첫 분기는 capacity와 data movement다. process allocated/reserved bytes는 model/KV arena 때문에 높지만 kernel step 동안 추가 allocation은 없다. OOM도 없다. duration 회귀는 runtime traffic, resource residency, synchronization 또는 compute다. VRAM 사용량을 HBM bandwidth 증거로 쓰지 않는다.
+첫 번째 분기는 '용량'과 '데이터 이동'을 가르는 일이다. 프로세스의 할당·예약 바이트는 모델 가중치와 미리 잡아 둔 KV 아레나 때문에 원래 높게 유지될 뿐, 커널이 도는 동안 추가 할당도 OOM도 없었다. 그렇다면 실행 시간 악화는 런타임 트래픽, SM 상주율(residency), 동기화 대기, 혹은 연산 자체의 문제다. `nvidia-smi`에 찍힌 VRAM 총량을 HBM 대역폭 포화의 증거로 써서는 안 된다.
 
-roofline 손계산은 baseline logical FLOPs와 HBM upper bytes가 같고 candidate도 global input/output bytes를 줄이지 않는다고 예측한다. shared double stage만 16KiB에서 32KiB로 늘었다. 목적은 copy-compute overlap이지 off-chip payload 감소가 아니다. “shared가 커져 HBM load가 절반”이라는 기대가 잘못됐다.
+종이 위에서 루프라인(roofline) 손계산을 해 보면 기준선과 수정본 모두 논리 연산량(FLOPs)과 칩 밖에서 읽어 올 총 입력·출력 바이트 수가 똑같다. 공유 메모리의 이중 버퍼(double stage) 크기만 16KiB에서 32KiB로 키웠을 뿐인데, 이중 버퍼의 목적은 '복사와 계산 시간을 겹치는 것'이지 'HBM에서 읽어 올 총량을 절반으로 줄이는 것'이 아니다. 애초에 "공유 메모리를 키우면 HBM 읽기가 절반으로 줄겠지"라는 기대 자체가 번지수를 잘못 찾은 셈이다.
 
-compile evidence에서 baseline dynamic shared32KiB/CTA, registers96/thread, candidate shared64KiB/CTA, registers104/thread라고 하자. occupancy model은 resident CTAs가 baseline2에서 candidate1로 줄 가능성을 보인다. actual limit은 architecture capacity/granularity와 other constraints로 확인한다.
+컴파일 리포트를 열어 보니 기준선은 CTA당 동적 공유 메모리 32KiB와 스레드당 레지스터 96개를 썼는데, 수정본은 CTA당 공유 메모리 64KiB와 스레드당 레지스터 104개로 불어났다. 점유율 계산기에 넣어 보면 한 SM에 동시에 머물 수 있는 분대(resident CTA) 수가 기준선 2개에서 수정본 1개로 반 토막 날 조건이다.
 
-Nsight evidence는 DRAM bytes와 throughput이 baseline/candidate 거의 같고 peak의 45% 수준이다. L2 hit도 비슷하다. candidate barrier stall과 not-eligible cycles가 늘고 achieved resident warps가 줄었다. local traffic은 소폭 증가하지만 dominant하지 않다. HBM saturation 가설은 반증된다.
+실제 Nsight 프로파일러 증거도 이를 뒷받침한다. 실제 DRAM 이동 바이트와 대역폭은 기준선과 수정본이 거의 같고 장비 최대치의 45% 수준에 불과했다. L2 적중률도 비슷했다. 대신 수정본에서는 배리어 대기(barrier stall)와 명령을 내리지 못하는 사이클(not-eligible cycles)이 뚜렷이 늘고 실제 상주 워프 수가 줄어들었다. 이로써 'HBM 대역폭 포화' 가설은 깨끗이 기각된다.
 
 source branch는 stage-count option이 shared storage union/array와 async copy pipeline을 바꾸고 wait distance를 옮기는 지점이다. candidate는 tail/short sequence에서도 double stage를 할당하지만 loop iterations가 적어 overlap 이득을 얻지 못한다. 늘어난 shared/register capacity만 지불한다.
 
@@ -411,7 +416,7 @@ Blackwell의 tensor memory 같은 기능은 흥미롭지만, 이 장의 대표 s
 
 `acc_o`의 lifetime은 특히 길다. K/V block loop가 진행되는 동안 이전 block의 partial output이 계속 살아 있고, online softmax가 새 block의 maximum과 normalization factor에 맞춰 기존 accumulator를 rescale한다. 긴 live range는 재료를 다시 읽지 않는 장점과 register pressure라는 비용을 동시에 만든다. compiler가 실제 몇 register를 할당하는지는 source fragment 크기만으로 확정하지 않지만, 압력 후보는 명확하다.
 
-### 41.6.4 [254–287행](https://github.com/vllm-project/flash-attention/blob/28e862d21806bc3580207aa0ad4e2759151e9827/csrc/flash_attn/src/flash_fwd_kernel.h#L254-L287): 비동기 copy는 완료 계약을 요구한다
+### 41.6.4 [254–287행](https://github.com/vllm-project/flash-attention/blob/cb32b88131573a3d10784b851e583f3d8d47d406/csrc/flash_attn/src/flash_fwd_kernel.h#L254-L287): 비동기 copy는 완료 계약을 요구한다
 
 257행의 `FLASH_NAMESPACE::copy`가 global Q partition에서 shared Q partition으로 prologue copy를 발행한다. shape가 block에 딱 맞지 않으면 coordinate와 predicate가 유효 row와 head-dimension element만 복사한다. 259행은 Q를 register에 유지하는 trait일 때 `cp_async_fence`를 발행한다. fence는 앞서 발행한 async operation group의 경계를 만든다.
 
@@ -423,7 +428,7 @@ Q와 K가 shared를 공유하지 않지만 Q를 register에 둘 때도 282–287
 
 성능 의도도 정확성 protocol 뒤에 놓인다. Q copy와 다른 준비 작업, K copy와 이전 tile의 compute를 겹치면 memory latency를 숨길 수 있다. 하지만 pipeline stage가 늘면 shared에 여러 tile을 동시에 보유해야 하고 address/predicate state가 register를 차지한다. wait를 늦추면 overlap 가능성이 늘지만 consumer 전에 완료되지 않을 위험이 있고, 너무 일찍 기다리면 overlap이 사라진다. 최적 위치는 instruction dependency와 tile latency의 함수다.
 
-### 41.6.5 [310–351행](https://github.com/vllm-project/flash-attention/blob/28e862d21806bc3580207aa0ad4e2759151e9827/csrc/flash_attn/src/flash_fwd_kernel.h#L310-L351): score를 만들고 전체 행렬을 저장하지 않는다
+### 41.6.5 [310–351행](https://github.com/vllm-project/flash-attention/blob/cb32b88131573a3d10784b851e583f3d8d47d406/csrc/flash_attn/src/flash_fwd_kernel.h#L310-L351): score를 만들고 전체 행렬을 저장하지 않는다
 
 masking loop가 시작되면 310행에서 `acc_s` score accumulator fragment를 만들고 311행에서 clear한다. 312행의 async wait와 313행의 block barrier 뒤에 현재 K tile을 읽어도 된다. 동시에 315–324행은 다음 V tile을 shared로 가져오기 시작한다. compute와 다음 operand 이동이 pipeline으로 엮인다.
 
@@ -449,7 +454,7 @@ V tile은 앞선 async copy로 shared에 도착했고, MMA가 요구하는 trans
 
 여기서 “FlashAttention은 memory efficient하다”를 더 정확히 말할 수 있다. 핵심은 모든 데이터를 더 빠른 곳에 한꺼번에 넣는 것이 아니다. Q/K/V를 block tile로 나누고, score와 probability의 lifetime을 짧은 register fragment로 제한하며, online normalization으로 output accumulator만 loop를 가로질러 유지하여 중간 tensor의 global read/write를 제거한다. tile은 유한한 register와 shared 예산 안에서 반복된다.
 
-### 41.6.7 [438–499행](https://github.com/vllm-project/flash-attention/blob/28e862d21806bc3580207aa0ad4e2759151e9827/csrc/flash_attn/src/flash_fwd_kernel.h#L438-L499): 결과도 곧바로 global에 쓰지 않는다
+### 41.6.7 [438–499행](https://github.com/vllm-project/flash-attention/blob/cb32b88131573a3d10784b851e583f3d8d47d406/csrc/flash_attn/src/flash_fwd_kernel.h#L438-L499): 결과도 곧바로 global에 쓰지 않는다
 
 loop가 끝나면 440행은 final log-sum-exp와 normalization을 계산한다. 442–443행은 FP32 `acc_o`를 output element type의 register fragment `rO`로 변환한다. output dtype이 FP16/BF16이면 이 지점에서 rounding이 발생한다. LSE는 backward나 split 결합 등 option에 따라 별도 global output으로 저장될 수 있다.
 
@@ -673,7 +678,7 @@ tail shape는 반드시 재현에 포함한다. exact multiple shape에서는 pr
 
 이 장에서 가장 중요한 변화는 메모리 계층을 빠르기 순서로 외우지 않고 byte의 생애로 읽게 된 것이다. global address는 물리 HBM 위치를 보장하지 않고, device allocation은 주소 공간과 다른 수명 문제이며, L2는 software가 shared처럼 소유하는 공간이 아니다. register와 shared는 가까운 대신 유한하고, 값을 오래 붙잡거나 tile을 크게 만들수록 동시 실행 예산을 소비한다.
 
-현재 vLLM v0.27.1이 고정한 FlashAttention commit `28e862d…`의 한 forward 함수에서 그 원리를 확인했다. global Q/K/V view와 copy partition을 만들고, async copy가 shared tile을 채우며, wait와 barrier가 소비 가능 시점을 증명한다. MMA fragment와 accumulator는 register pressure를 만들고, online softmax는 전체 score matrix의 global materialization을 피한다. output은 accumulator에서 shared epilogue layout으로 재배열되고 predicated global store로 끝난다.
+현재 vLLM v0.36.0이 고정한 FlashAttention commit `cb32b88…`의 한 forward 함수에서 그 원리를 확인했다. global Q/K/V view와 copy partition을 만들고, async copy가 shared tile을 채우며, wait와 barrier가 소비 가능 시점을 증명한다. MMA fragment와 accumulator는 register pressure를 만들고, online softmax는 전체 score matrix의 global materialization을 피한다. output은 accumulator에서 shared epilogue layout으로 재배열되고 predicated global store로 끝난다.
 
 따라서 최적화 질문은 “어느 메모리가 빠른가”가 아니다. 어느 producer가 byte를 만들고, 어느 scope가 공유하며, 마지막 consumer가 언제 읽고, 어느 synchronization 뒤에 storage를 재사용할 수 있는지 묻는다. 그다음 register 수와 shared bytes를 손으로 계산하고 compile artifact로 확인하며, 마지막에 계층별 traffic과 stall을 workload shape와 함께 관측한다. 이 순서를 지키면 성능 추측과 correctness 검증이 같은 수명표 위에서 만난다.
 

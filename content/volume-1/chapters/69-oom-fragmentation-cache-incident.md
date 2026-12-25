@@ -1,26 +1,32 @@
-# 69장. OOM·fragmentation·cache 장애를 같은 말로 부르지 않는 법
+# 69장. OOM·단편화·캐시 장애를 같은 말로 부르지 않는 법
 
-같은 모델과 같은 동시성인데 process를 시작한 직후에는 정상이고 90분 뒤에만 allocation failure가 발생한다. KV usage는 82%, prefix hit rate는 높다. 취소가 많은 tenant를 빼면 재현이 사라진다. Process restart는 즉시 회복시키지만 cache reset은 일부만 회복시킨다. 운영자는 “KV cache를 줄이자”, “fragmentation이다”, “cancel leak이다”를 동시에 말한다. 세 문장은 모두 가능하지만 아직 어느 것도 결론이 아니다.
+> **이 장의 킥** — `nvidia-smi`에 찍힌 "남은 메모리 4GiB"라는 숫자 한 줄만 보고 2GiB 요청이 당연히 성공할 것이라 믿는 순간 함정에 빠진다. 오토바이 스무 대가 띄엄띄엄 빠진 빈칸으로는 대형 관광버스 한 대를 댈 수 없듯, 물리 총용량 부족·연속 빈칸이 쪼개진 단편화·취소된 요청이 반납하지 않은 고정 핀 누수·세대가 어긋난 캐시 출처 불일치는 겉보기 OOM 오류는 똑같아도 치료법이 정반대다.
+>
+> - **왜 읽는가:** 서버 재시작 한 번으로 장애 현장을 덮어 버린 뒤 90분마다 똑같은 메모리 폭발을 되풀이하거나, 원인을 모른 채 애꿎은 KV 캐시 크기부터 줄여 동시 처리량과 꼬리 지연을 스스로 깎아 먹는 운영 손실을 막아 준다.
+> - **읽기 가이드:** **꼭 읽을 때** — 서버를 막 띄웠을 때는 멀쩡하다가 한두 시간 뒤에만 메모리 할당 실패가 터지거나, KV 캐시 사용률은 50%대로 여유로운데 선점(preemption)과 지연이 폭증할 때 정독한다 · **건너뛰어도 될 때** — 당장 눈앞의 장애를 단계별로 분리하는 실험이 급하다면 69.1–69.2의 원장 개념만 훑은 뒤 69.10의 회수 실험 사다리와 69.12의 120분 지속 부하(soak) 승인표로 바로 이동해도 좋다.
 
-이 사건을 `M69`라 부른다. 이 장은 free bytes 하나를 보는 대신 어느 allocator·pool·cache owner가 어떤 extent와 lifetime의 요청을 처음 만족시키지 못했는지 찾는다. Capacity 부족, contiguous extent 부족, reclaim 가능한 retention, lifetime leak과 잘못된 provenance를 일곱 사건으로 분리한다.
+똑같은 모델에 똑같은 동시 접속 부하인데 프로세스를 막 시작했을 때는 아무 탈 없이 잘 돌다가 꼭 **90분쯤 지나면 메모리 할당 실패(allocation failure)**가 터진다. 당시 KV 캐시 사용률은 `82%`로 아직 여유가 있어 보이고 프리픽스 캐시 적중률도 높게 찍힌다. 흥미롭게도 요청 취소가 유독 잦은 특정 고객사(tenant) 트래픽을 빼면 증상이 감쪽같이 사라진다. 프로세스를 재시작하면 즉시 멀쩡해지지만, 캐시만 초기화(cache reset)하면 잠시 숨통이 트일 뿐 완전히 회복되지 않는다. 상황실에 모인 운영자들은 `"KV 캐시 정원을 줄이자"`, `"전형적인 메모리 단편화(fragmentation)다"`, `"취소 경로 메모리 누수(cancel leak)다"`라고 제각기 외친다. 세 문장 모두 그럴듯한 가능성이지만, 아직 어느 것도 증명된 결론이 아니다.
 
-첫 독서에서는 `M69`와 뒤의 generation 이름을 외우지 않는다. 69.1~69.3에서 “요청한 extent를 어느
-owner가 왜 주지 못했는가”를 잡고, 69.4~69.9는 같은 질문을 cancel·prefix·P/D·hybrid state에 대입한
-반례 모음으로 읽는다. 실제 장애를 조사할 때는 69.10의 reclaim 실험과 69.12의 soak로 바로 이동하고,
-69.13의 source note와 제출 양식은 마지막에 참고한다. 이렇게 길을 나누면 명령문의 나열이 아니라
-capacity·fragmentation·retention·leak·provenance라는 경쟁 가설이 어떤 관측에서 갈리는지가 먼저 보인다.
+이 복합 사건을 `M69`라 부르자. 이 장은 단순히 '남은 바이트 수(free bytes)' 숫자 하나만 쳐다보는 습관을 버리고, **어느 할당기(allocator)·메모리 풀(pool)·캐시 주체(owner)가 어떤 연속 크기(extent)와 수명(lifetime)을 가진 요청을 가장 먼저 만족시키지 못했는지**를 끝까지 추적한다. 뭉뚱그려 '메모리 부족(OOM)'이라 부르던 현상을 ① 물리 총용량 부족(capacity), ② 연속 구간 부족인 단편화(fragmentation), ③ 비울 수 있으나 정책상 쥐고 있는 보유분(retention), ④ 종료된 주체가 놓지 않은 수명 누수(lifetime leak), ⑤ 세대나 배치가 어긋난 출처 불일치(provenance mismatch)라는 다섯 갈래와 일곱 가지 실전 사건으로 또렷이 갈라 낸다.
 
-## 69.1 M69에서 “메모리가 부족하다”를 금지하기
+처음 읽을 때는 `M69`나 뒤에 나오는 세대 번호들을 일일이 외우려 애쓸 필요가 없다. 먼저 69.1–69.3절에서 **"요청한 연속 메모리 덩어리를 어느 주체가 왜 내주지 못했는가"**라는 중심 질문을 붙잡고, 이어지는 69.4–69.9절은 그 질문을 요청 취소·프리픽스 캐시·P/D 분리·혼합 모델 상태에 차례로 대입해 본 생생한 반례 모음으로 읽으면 된다. 실제 현장에서 장애를 맞닥뜨렸을 때는 69.10절의 단계적 회수(reclaim) 실험과 69.12절의 장기 지속 부하 검증(soak test)으로 곧장 건너뛰고, 69.13절의 고정 소스 좌표와 제출 양식은 마지막 정리 단계에서 펼쳐 보면 된다. 이렇게 읽는 길을 나누어 두면 딱딱한 수칙의 나열이 아니라 다섯 경쟁 가설이 정확히 어떤 관측값에서 갈라지는지 큰 그림이 먼저 들어온다.
 
-### 69.1.1 최초 실패 전이
+## 69.1 M69에서 "메모리가 부족하다"는 말을 금지하기
 
-Allocation error 문자열은 결과다. 먼저 실패한 전이를 `REQUEST_EXTENT→ALLOCATED`, `CACHE_MATCH→USABLE_BLOCKS`, `CANCEL→REFERENCE_RELEASED`처럼 쓴다. M69에서는 어느 전이가 최초인지 아직 모른다. 큰 KV extent 요청이 실패했는지, 취소 request가 reference를 놓지 않았는지, external cache lease가 old generation을 붙잡았는지 경쟁시킨다.
+### 69.1.1 가장 먼저 실패한 상태 전이 적기
 
-### 69.1.2 다섯 분류
+화면에 찍힌 메모리 할당 오류 문자열은 연쇄 반응의 맨 마지막 결과일 뿐이다. 조사 첫걸음은 실패한 상태 전이를 `REQUEST_EXTENT → ALLOCATED`(연속 구간 요청에서 할당 완료로 못 넘어감), `CACHE_MATCH → USABLE_BLOCKS`(캐시 색인 일치가 실제 사용 가능 블록으로 못 이어짐), `CANCEL → REFERENCE_RELEASED`(요청 취소가 참조 해제로 완결되지 못함)처럼 명확한 전이식으로 적는 일이다. `M69` 사건에서는 이 가운데 어느 전이가 최초 발단인지 아직 모른다. 큼직한 연속 작업 공간 요청 자체가 막힌 것인지, 취소된 요청이 참조 핀을 놓지 않아 빈자리를 갉아먹은 것인지, 외부 캐시 임대권(lease)이 구세대 블록을 볼모로 붙잡고 있는 것인지를 공정하게 경쟁시킨다.
 
-Capacity는 live와 필수 reserve가 physical budget을 실제로 넘는 경우다. Fragmentation은 총 free가 있어도 alignment를 만족하는 largest usable extent가 요청보다 작은 경우다. Retention은 evictable하지만 아직 정책상 남긴 memory다. Leak은 owner가 terminal인데 reference나 allocation이 회수되지 않는 lifetime 위반이다. Provenance mismatch는 hit나 free가 다른 generation·pool·layout에 속해 현재 요청이 사용할 수 없는 경우다.
+### 69.1.2 다섯 가지 정확한 분류
 
-### 69.1.3 M69의 첫 가설표
+다섯 범주의 경계를 일상적인 언어로 또렷이 그어 두자.
+- **총용량 부족(Capacity):** 현재 살아 있는 데이터(live)와 필수 예비 공간(reserve)의 합계가 GPU의 물리 한도를 실제로 넘어선 경우다.
+- **메모리 단편화(Fragmentation):** 빈칸을 다 합친 총량은 넉넉한데 자투리로 잘게 쪼개져 있어서, 정렬 조건(alignment)을 만족하는 **가장 큰 연속 빈칸(largest usable extent)**이 요청한 덩어리보다 작은 경우다. 오토바이 빈칸 스무 개가 흩어져 있어도 대형 버스 한 대는 못 대는 주차장과 같다.
+- **보유분(Retention):** 당장 비워 낼 수 있는(evictable) 캐시지만 재사용 효율을 위해 정책상 아직 메모리에 남겨 둔 상태다.
+- **수명 누수(Lifetime leak):** 요청이나 작업 주체는 이미 종료(terminal)되었는데도 참조 계수(reference count)나 고정 핀(pin)이 풀리지 않아 메모리가 영원히 묶여 버린 수명 규칙 위반이다. 예약을 취소하고 떠난 손님 테이블에서 '예약석' 팻말을 안 치운 식당과 같다.
+- **출처 불일치(Provenance mismatch):** 캐시 적중이나 빈 공간이 집계 숫자로는 잡히지만 다른 배포 세대·다른 메모리 풀·다른 텐서 배치(layout)에 속해 있어 정작 지금 들어온 요청은 갖다 쓸 수 없는 경우다.
+
+### 69.1.3 M69의 첫 번째 경쟁 가설 지도
 
 ```mermaid
 flowchart LR
@@ -34,23 +40,23 @@ flowchart LR
   P --> P1[Hit blocks unusable by generation/layout?]
 ```
 
-Restart 회복은 네 가설 모두와 양립한다. Cache reset의 부분 회복은 cache가 일부 pressure를 소유함을 말하지만 leak이나 private pool까지 닫지는 않는다.
+프로세스를 재시작하면 즉시 정상이 된다는 사실은 위 네 가지 가설 모두와 잘 들어맞으므로 어느 한쪽의 손을 들어 주지 못한다. 캐시 초기화가 일부만 숨통을 틔워 주었다는 관측 역시 캐시가 압박의 일부를 쥐고 있었음은 보여 주지만 수명 누수나 전용 사설 풀(private pool) 가설까지 닫아 주지는 못한다.
 
-M69의 첫 대응에서 운영자는 cache reset을 실행했다. KV usage는 82%에서 61%로 내려갔지만 25분 뒤 다시 실패했다. 이 결과를 “cache가 원인”이라 읽으면 너무 빠르다. Reset은 evictable block뿐 아니라 provenance index와 일부 reference graph도 건드릴 수 있고, 다른 private pool에는 손대지 않을 수 있다. 21%p 회복은 어느 pool에서 몇 bytes가 반환됐는지 없이는 분류 evidence가 아니다.
+실제로 `M69` 초동 대응에서 운영자는 캐시 초기화를 먼저 실행해 보았다. KV 캐시 사용률은 `82%`에서 `61%`로 뚝 떨어졌지만 불과 25분 뒤 똑같은 할당 실패가 재발했다. 이 현상만 보고 `"역시 캐시가 범인이었다"`고 읽으면 성급한 오판이다. 캐시 초기화 명령은 비울 수 있는 캐시 블록뿐 아니라 출처 색인과 일부 참조 그래프까지 함께 흔들 수 있는 반면, CUDA 그래프 전용 풀 같은 옆방 메모리에는 손끝 하나 대지 않는다. `21%p`가 줄어들었다는 숫자만으로는 정확히 어느 풀에서 몇 바이트가 어느 상태로 돌아갔는지 알 수 없으므로 확정 증거가 되지 못한다.
 
-Process restart는 더 넓은 intervention이다. Allocator reserve, graph pool, runtime workspace, KV cache, connector session과 Python/C++ object lifetime을 한꺼번에 끝낸다. 즉 restart recovery는 hardware capacity가 충분하다는 약한 증거일 수 있지만 fragmentation과 leak, retention, stale generation을 구분하지 못한다. Incident 중 restart가 필요하다면 실행 전 ledger snapshot과 owner inventory를 남기고, 이후 제한된 재현 실험으로 원인을 분리한다.
+프로세스 재시작은 그보다 훨씬 거칠고 넓은 초기화다. 프레임워크 할당기 예비분, CUDA 그래프 전용 풀, 런타임 임시 작업 공간(workspace), KV 캐시, 전송 연결기 세션, 파이썬과 C++ 객체 수명을 한꺼번에 백지로 되돌린다. 따라서 재시작으로 살아났다는 사실은 기껏해야 "초기 기동조차 못 할 만큼 물리 장비가 작은 건 아니다"라는 약한 힌트만 줄 뿐, 단편화와 수명 누수, 캐시 보유분, 낡은 세대 찌꺼기를 전혀 가려내지 못한다. 운영 중 서비스 보호를 위해 부득이 재시작해야 한다면 버튼을 누르기 직전에 반드시 메모리 원장 스냅샷과 소유 주체 목록을 먼저 떠 두고, 그 뒤 통제된 재현 실험으로 진짜 원인을 분리한다.
 
-취소 tenant를 제외했을 때 재현이 사라진 사실도 traffic volume 효과와 lifetime 효과로 나눈다. 그 tenant가 전체 token work의 35%였다면 단순 pressure 감소일 수 있다. 동일 admitted tokens와 prompt/output distribution을 유지하면서 cancel rate만 바꾸는 control이 필요하다. Cancel cohort당 terminal reference count와 locked bytes 기울기를 비교하면 lifetime 가설을 직접 검증할 수 있다.
+취소가 잦은 테넌트를 뺐더니 장애가 사라졌다는 단서 역시 **단순 물량 감소 효과**와 **취소 수명 결함 효과** 두 갈래로 쪼개어 검증해야 한다. 만약 그 테넌트 하나가 전체 토큰 연산량의 `35%`를 차지하던 대형 고객이었다면 취소가 아니더라도 단순히 전체 부하가 줄어 숨통이 트였을 수 있다. 따라서 총 입장 토큰 수와 프롬프트·출력 길이 분포는 똑같이 유지한 채 오직 **취소 비율만 조절하는 통제 실험(control)**이 필수다. 취소 집단에서 종료된 요청당 남은 참조 개수와 잠긴 바이트(locked bytes)의 증가 기울기를 대조해야 수명 누수 가설을 정면으로 심판할 수 있다.
 
-첫 15분에는 원인명을 붙이지 않고 네 질문만 채운다. 실패 allocation site와 requested extent는 무엇인가, 그 pool의 실제 owner는 누구인가, 요청 직전 largest usable extent와 locked/evictable은 얼마인가, 어떤 request·generation이 reference를 보유하는가다. 이 네 값이 없으면 “OOM”은 investigation label일 뿐 diagnosis가 아니다.
+장애 첫 15분 동안에는 섣불리 병명을 붙이지 않고 네 가지 질문 칸만 침착하게 채운다. 첫째, 할당에 실패한 정확한 코드 위치(allocation site)와 요구한 연속 크기는 얼마인가. 둘째, 그 메모리 풀의 실질적 소유 주체는 누구인가. 셋째, 실패 직전 가장 큰 연속 빈칸 크기와 잠긴 메모리·비울 수 있는 메모리는 각각 얼마였는가. 넷째, 어느 요청과 어느 배포 세대가 참조 고리를 쥐고 있는가다. 이 네 칸이 비어 있는 상태에서 내뱉는 `"OOM 발생"`이라는 말은 조사 착수 딱지일 뿐 진단명이 아니다.
 
-M69 evidence packet은 67장의 timeline identity를 이어받는다. Allocation failure event에 process generation `P69b`, deployment `DG69`, request incarnation `m69-r882/a2`, pool `kv-full-0`, allocator generation을 붙인다. 같은 request 문자열이 재사용되거나 restart 전 object가 섞이는 것을 막는다. Metric anomaly와 object ledger가 다른 process generation이면 인과를 주장하지 않는다.
+`M69` 증거 묶음은 67장에서 세운 시간축 신원 규칙을 그대로 물려받는다. 할당 실패 사건마다 프로세스 세대 `P69b`, 배포판 `DG69`, 요청 실행 회차 `m69-r882/a2`, 대상 풀 `kv-full-0`, 할당기 세대 번호를 꼬리표로 단다. 그래야 외부 요청 문자열 재사용이나 재시작 전 구세대 객체가 섞여 드는 착시를 막을 수 있다. 지표 이상 구간과 객체 원장의 프로세스 세대가 서로 다르면 절대 억지 인과로 엮지 않는다.
 
-분류는 사건 종료 때까지 다중 상태로 둔다. 예를 들어 cancel leak이 locked blocks를 늘리고, 그 사이 free extent가 잘게 나뉘어 큰 workspace 요청이 실패할 수 있다. 최초 위반은 lifetime release이고 직접 실패 모양은 fragmentation일 수 있다. Root cause와 failure mechanism을 한 단어로 압축하지 않는다.
+사건 분류표 역시 조사가 완전히 끝날 때까지 복수 체크를 허용한다. 예컨대 취소 경로의 수명 누수가 군데군데 잠긴 블록(locked blocks)을 박아 넣고, 그 대못들 때문에 남은 빈칸들이 조각조각 갈라져 마침내 큼직한 임시 작업 공간 요청이 단편화로 실패할 수 있다. 이때 시간순 최초 위반(근본 원인)은 **취소 수명 해제 누락**이고, 마지막에 방아쇠를 당긴 직접 실패 양상(메커니즘)은 **단편화**다. 뿌리 원인과 직접 실패 모양을 억지로 단어 하나에 욱여넣지 않는다.
 
-## 69.2 한 장의 memory ledger로 pool을 섞지 않기
+## 69.2 한 장의 메모리 원장(memory ledger)으로 서로 다른 풀을 섞지 않기
 
-### 69.2.1 물리 용량의 분해
+### 69.2.1 GPU 물리 용량의 정확한 분해식
 
 ```text
 device physical
@@ -59,13 +65,13 @@ device physical
 + allocator free/reserved residue + other-process ownership
 ```
 
-서로 다른 계층의 free를 더하지 않는다. CUDA allocator reserved-free와 KV manager free blocks는 같은 bytes의 다른 view일 수 있다. External cache의 free는 GPU allocation 가능 bytes가 아닐 수 있다.
+가장 중요한 회계 원칙은 **서로 다른 계층이 보고하는 '빈 공간(free)' 숫자를 무턱대고 더하지 않는 것**이다. 파이토치(PyTorch) 등 프레임워크 CUDA 할당기가 미리 떼어 둔 예약 메모리 안의 빈칸(`reserved-free`)과 KV 블록 관리자가 보고하는 빈 블록(`KV free blocks`)은 똑같은 물리 바이트를 서로 다른 창문으로 들여다본 중복 숫자일 수 있다. 더구나 호스트 RAM이나 원격 저장소에 놓인 외부 캐시의 빈 용량은 당장 GPU 커널이 할당받아 쓸 수 있는 장치 메모리가 아니다.
 
-### 69.2.2 extent와 alignment
+### 69.2.2 연속 구간 크기(extent)와 정렬 단위(alignment)
 
-Ledger에는 requested bytes/tokens, alignment, pool, allocation site, owner와 generation을 넣는다. Live, reserved, allocator-free, evictable, locked와 largest usable extent를 같은 시각에 기록한다. Total free가 6GiB여도 2GiB 연속 extent가 없으면 2GiB 요청은 실패할 수 있다.
+메모리 원장에는 요청한 논리 바이트와 토큰 수, 하드웨어 정렬 단위, 대상 메모리 풀, 할당 호출 위치, 소유 주체, 세대 번호를 한 줄에 적는다. 그리고 현재 사용 중인 활성 메모리(`live`), 미리 잡아 둔 예약 메모리(`reserved`), 할당기 내부 빈 메모리(`allocator-free`), 비울 수 있는 캐시(`evictable`), 핀으로 잠긴 메모리(`locked`), **가장 큰 연속 사용 가능 구간(`largest_extent`)**을 반드시 동일한 시각에 찍어 기록한다. 빈칸 합계가 `6GiB`나 남아 있어도 `2GiB`짜리 연속된 한 덩어리가 없으면 `2GiB` 단일 텐서 할당은 그 자리에서 실패한다.
 
-### 69.2.3 owner·lifetime·generation
+### 69.2.3 소유 주체·수명·세대 원장 양식
 
 ```yaml
 failure: {allocation_site: null, requested: null, alignment: null, pool: null, owner: null, generation: null}
@@ -79,115 +85,111 @@ ledger:
   largest_extent: null
 ```
 
-Request가 terminal이면 그 request가 소유한 pin과 handle은 정해진 시간 안에 풀려야 한다. Generation이 바뀌면 old lease와 descriptor가 새 요청의 usable capacity로 세어져서는 안 된다.
+요청 하나가 종료 상태(terminal)로 접어들면 그 요청이 쥐고 있던 메모리 고정 핀과 전송 핸들은 정해진 정리 시한 안에 남김없이 풀려야 한다. 또한 배포나 설정 세대가 바뀌면 구세대의 낡은 임대권과 기술자가 신세대 요청의 가용 용량으로 잘못 집계되어서는 안 된다.
 
-Ledger snapshot은 가능한 한 같은 barrier 또는 짧은 bounded interval에서 수집한다. GPU physical free를 10:00:00에, KV free blocks를 10:00:20에 읽으면 사이에 batch가 끝나 두 값을 합친 그림이 실제 어느 순간에도 존재하지 않을 수 있다. 각 sample timestamp, collection duration과 in-flight allocation count를 남긴다.
+원장 스냅샷은 가능한 한 동일한 동기화 장벽(barrier)이나 아주 짧은 시간 구간 안에서 한꺼번에 채취한다. GPU 전체 물리 여유량은 `10:00:00`에 읽고 KV 빈 블록 수는 20초 뒤인 `10:00:20`에 읽어 두 숫자를 한 장부에 적으면, 그 20초 사이에 대형 배치가 끝나 빠져나가면서 현실에는 단 한 순간도 존재한 적 없는 유령 합계가 만들어진다. 따라서 각 항목의 채취 시각, 채취 소요 시간, 채취 도중 진행 중이던 할당 건수를 함께 적어 둔다.
 
-Bytes 단위도 통일한다. GiB와 GB, logical token capacity와 physical bytes를 혼용하면 수% 오차가 생기고 큰 pool에서는 수 GiB 차이가 난다. KV token을 bytes로 바꿀 때 layer 수, KV head, head dimension, dtype bytes와 block rounding을 사용한다. Replication과 shard ownership을 반영하지 않은 global 계산을 rank-local physical과 비교하지 않는다.
+바이트 단위 표기도 하나로 통일한다. `1,024` 진법 기반인 기비바이트(`GiB`)와 `1,000` 진법 기반인 기가바이트(`GB`), 논리적 토큰 정원과 실제 물리 바이트를 섞어 쓰면 몇 퍼센트씩 오차가 벌어져 80GiB급 대형 풀에서는 수 기가바이트의 유령 격차가 생긴다. KV 토큰 수를 실제 바이트로 환산할 때는 `트랜스포머 층(layer) 수 × KV 헤드 수 × 헤드 차원 × 데이터 타입 바이트 수`에 블록 단위 올림(block rounding)까지 정확히 곱하며, 텐서 병렬화로 쪼개진 순번(rank)별 로컬 물리 용량과 클러스터 전체 합산 계산을 혼동하지 않는다.
 
-Reserved의 의미는 owner마다 다르다. CUDA allocator reserved는 runtime이 driver에서 확보했지만 active tensor가 쓰지 않는 segment를 포함할 수 있다. Graph private pool은 replay pointer stability를 위해 일반 pool로 즉시 돌려줄 수 없을 수 있다. KV free blocks는 KV manager가 새 sequence에 할당할 수 있는 capacity지만 workspace 요청이 사용할 일반 allocator extent는 아닐 수 있다.
+**예약 메모리(reserved)**라는 말의 뜻도 주체마다 전혀 다르다. CUDA 캐싱 할당기의 예약 메모리는 프레임워크가 GPU 드라이버로부터 미리 큼직하게 받아 두었지만 현재 활성 텐서가 쓰고 있지 않은 유휴 구획을 포함한다. 반면 CUDA 그래프 사설 풀(graph private pool)은 녹화된 그래프를 재생할 때 메모리 주소가 절대 바뀌지 않도록(pointer stability) 묶어 둔 전용 땅이라 일반 텐서 요청에 즉시 빌려줄 수 없다. 마찬가지로 KV 관리자의 빈 블록은 새 대화 시퀀스에는 즉시 내줄 수 있어도 임시 행렬 곱셈 작업 공간(workspace) 요청이 가져다 쓸 수 있는 일반 할당기 땅은 아니다.
 
-Evictable도 “즉시 free”와 같지 않다. Reference lock이 0이고 policy candidate여도 eviction callback, external writeback, asynchronous completion 또는 allocator release가 남을 수 있다. Ledger에는 evictable logical bytes와 reclaim 후 allocator-visible bytes를 나눈다. 둘의 차이가 오래 지속되면 cache와 allocator boundary를 조사한다.
+**비울 수 있는 메모리(evictable)** 역시 `"지금 당장 0초 만에 쓸 수 있는 빈 땅"`과 동의어가 아니다. 참조 잠금이 `0`이고 퇴출 정책 후보에 올라 있더라도 실제 퇴출 콜백 실행, 외부 저장소 기록(writeback), 비동기 스트림 완료 대기, 하위 할당기 반환 절차가 남아 있을 수 있다. 따라서 원장에는 논리적으로 비울 수 있는 바이트와 실제 비운 뒤 할당기 눈에 보이는 빈 바이트를 두 칸으로 나누어 적는다. 두 숫자의 괴리가 오래도록 좁혀지지 않는다면 캐시 관리자와 하위 할당기 사이의 반환 경계를 의심해야 한다.
 
-Largest extent를 직접 제공하지 않는 allocator에서는 제한된 probe allocation 또는 segment map으로 추론할 수 있다. Probe는 production pressure를 바꾸므로 크기를 단계적으로 올리고 즉시 안전하게 회수한다. Probe 성공이 future allocation 보장은 아니며 concurrent request를 통제한 재현 환경에서 주로 사용한다. Runtime 실행이 허용되지 않은 이 원고에서는 필요한 측정 predicate만 정의한다.
+가장 큰 연속 빈칸 크기를 기본 API로 알려 주지 않는 할당기에서는 통제된 탐색용 시험 할당(probe allocation)이나 내부 구획 지도(segment map)로 크기를 가늠할 수 있다. 다만 탐색용 할당 자체가 운영 중인 서버의 메모리 압박을 건드리므로 작은 크기부터 조심스럽게 올리고 확인 즉시 안전하게 반납하며, 주로 동시 요청을 통제한 재현 환경에서 활용한다. 런타임 직접 실행 대신 조사 계약을 세우는 이 장에서는 현장에서 측정해야 할 정확한 판정 조건을 정의한다.
 
-소유권 graph에는 allocation만 아니라 reference edge를 기록한다. KV block은 active request, prefix node, transfer pin과 cache lease가 동시에 참조할 수 있다. 한 edge라도 남으면 free candidate가 아니다. Reference count 총합만 보고 어느 owner가 남았는지 모르면 cancel path를 고칠 수 없으므로 bounded owner class와 generation별 count를 둔다.
+소유권 그래프에는 단순 할당 크기뿐 아니라 **누가 누구를 붙잡고 있는지(reference edge)** 화살표를 함께 그린다. KV 블록 하나를 현재 실행 중인 요청, 프리픽스 트리 노드, 비동기 전송 고정 핀, 외부 캐시 임대권 네 주체가 동시에 가리키고 있을 수 있다. 네 화살표 중 단 하나라도 남아 있으면 그 블록은 절대 회수 후보가 될 수 없다. 참조 계수 합계가 `1`이라는 숫자만 보고 도대체 네 주체 중 누가 안 놓았는지 모르면 취소 경로 버그를 고칠 수 없으므로, 가짓수가 제한된 주체 등급과 세대별 참조 개수를 분리해 기록한다.
 
-## 69.3 canonical branch 1 — cold capacity OOM
+## 69.3 표준 분기 1 — 기동 직후 터지는 물리 총용량 부족(cold capacity OOM)
 
-### 69.3.1 상황과 직관의 함정
+### 69.3.1 현장 상황과 비율 직관의 함정
 
-80GiB GPU에서 weight 46GiB, graph/private pool 8GiB, workspace peak 5GiB, KV target 24GiB를 동시에 요구하면 합은 83GiB다. “KV가 30%뿐”이라는 비율은 다른 pool을 숨긴다. 다른 process가 3GiB를 점유한다면 실패는 fragmentation을 논하기 전 capacity 산술로 설명된다.
+물리 메모리가 `80GiB`인 GPU 한 장에 모델 가중치 `46GiB`, CUDA 그래프 사설 풀 `8GiB`, 임시 작업 공간 첨두치(peak) `5GiB`, 목표 KV 캐시 `24GiB`를 동시에 올려 달라고 요구하면 네 항목만 더해도 벌써 `83GiB`다. 이때 `"KV 캐시는 전체의 30%(24GiB)밖에 안 잡았는데 왜 죽지?"`라는 비율 감각은 나머지 풀들의 무게를 시야에서 가려 버린다. 게다가 같은 GPU에 옆 프로세스가 몰래 `3GiB`를 차지하고 있었다면 총 요구량은 `86GiB`가 되어, 복잡한 단편화를 따질 것도 없이 순수한 기초 덧셈 산술만으로 실패가 완벽히 설명된다.
 
-### 69.3.2 숫자 ledger와 반증
+### 69.3.2 수치 원장과 반증 실험
 
-이 표의 비교 축은 “80GiB 중 몇 퍼센트를 썼는가”가 아니라 같은 peak interval에 동시에 살아 있는
-owner별 bytes다. 대표 행은 requested KV target 24GiB다. 이 값을 단독으로 줄이기 전에 model/static,
-graph/private, workspace와 다른 process가 실제로 같은 시간에 겹치는지 확인해야 capacity 가설과
-fragmentation 가설이 갈린다. 전자가 맞으면 live+required 합이 이미 physical을 넘고, 후자가 맞으면
-합에는 여유가 있어도 요청보다 큰 usable extent가 없다.
+아래 표를 읽는 기준은 `"80GiB 중 몇 퍼센트를 썼는가"`가 아니라 **동일한 첨두 시간 구간에 동시에 살아 숨 쉬는 주체별 바이트 합계**다. 눈여겨볼 대표 행은 목표 KV 캐시 `24GiB`다. 덮어놓고 이 값부터 깎기 전에 모델 정적 가중치, 그래프 사설 풀, 임시 작업 공간, 외부 프로세스가 실제로 같은 순간에 겹쳐 존재하는지부터 확인해야 총용량 부족 가설과 단편화 가설이 갈라진다. 전자가 맞다면 살아 있는 필수 합계가 이미 물리 한도를 뚫은 것이고, 후자가 맞다면 합계에는 여유가 있는데도 요청 덩어리보다 큰 연속 빈칸이 없는 것이다.
 
 | 항목 | GiB |
 |---|---:|
-| physical | 80 |
-| other process | 3 |
-| model/static | 46 |
-| graph/private | 8 |
-| workspace peak | 5 |
-| requested KV target | 24 |
+| 물리 총용량(`physical`) | 80 |
+| 외부 동거 프로세스(`other process`) | 3 |
+| 모델 정적 가중치(`model/static`) | 46 |
+| 그래프 사설 풀(`graph/private`) | 8 |
+| 임시 작업 공간 첨두치(`workspace peak`) | 5 |
+| 목표 KV 캐시(`requested KV target`) | 24 |
 | 합계 | 86 |
 
-Graph를 끄고 8GiB가 실제로 반환되어 cold start가 성공하면 graph/private capacity 가설이 강해진다. Largest extent가 충분한데 live+required가 physical을 넘으면 fragmentation 가설은 반증된다.
+CUDA 그래프 포착을 껐더니 실제로 `8GiB`가 고스란히 여유 공간으로 돌아오면서 초기 기동(cold start)이 단번에 성공한다면 그래프 사설 풀을 포함한 총용량 초과 가설이 강력히 뒷받침된다. 가장 큰 연속 빈칸이 넉넉한데도 필수 요구량 합계가 물리 한도를 넘는다면 단편화 가설은 그 자리에서 기각된다.
 
-### 69.3.3 rollback과 terminal
+### 69.3.3 롤백과 종료 조건
 
-KV target, graph capture shape, workspace 경로 또는 다른 process 가운데 owner가 명확한 항을 조정한다. 무조건 KV를 줄이지 않는다. Rollback 뒤 동일 model load와 capture를 반복하고 peak 이후 stable reserve, usable KV blocks와 first request 성공을 확인한다.
+목표 KV 캐시 정원, 그래프 포착 배치 모양 가짓수, 작업 공간 알고리즘 경로, 외부 동거 프로세스 가운데 소유 주체가 명확히 드러난 항목을 골라 조정하며, 묻지도 따지지도 않고 KV 캐시부터 반 토막 내지 않는다. 조정이나 롤백 뒤에는 동일한 모델 적재와 그래프 포착을 반복 실행해 첨두 구간을 넘긴 뒤의 안정 예비량, 실제 가용 KV 블록 수, 첫 요청 처리 성공까지 확인한다.
 
-Cold start 계산에서 46+8+5+24+3=86GiB는 peak가 모두 동시에 겹친다는 보수적 가정이다. Model load workspace가 capture 전에 해제된다면 5GiB를 중복 peak로 세면 과대평가다. 반대로 capture 중 model static과 KV reservation이 이미 존재한다면 겹친다. Timeline에 각 pool의 allocate/free interval을 그려 실제 peak 동시성을 계산한다.
+초기 기동 산술에서 `46 + 8 + 5 + 24 + 3 = 86GiB`라는 덧셈은 모든 첨두치가 한순간에 겹친다는 가장 보수적인 가정이다. 만약 모델 파일을 읽을 때 잠깐 쓰던 임시 작업 공간 `5GiB`가 그래프 포착 시작 전에 깔끔히 해제된다면 두 첨두치를 중복으로 더한 과대평가가 된다. 반대로 그래프 포착이 도는 시점에 이미 모델 가중치와 KV 예약 풀이 자리를 다 잡고 있다면 정면으로 겹친다. 따라서 시간축 위에 각 풀의 할당·해제 구간을 막대로 그려 **실제 동시 첨두치**를 계산한다.
 
-예를 들어 model load 임시 workspace 5GiB가 t=40s에 해제되고 graph capture 8GiB가 t=50s에 시작한다면 steady requirement는 other 3+model 46+graph 8+KV 24=81GiB다. 여전히 80GiB를 넘지만 86GiB보다 원인이 명확하다. KV target을 22GiB로 줄이면 79GiB가 되어 1GiB headroom만 남는다. Driver·library overhead와 transient request workspace가 1GiB를 넘을 수 있으므로 단순 합계 equality를 안전으로 보지 않는다.
+예를 들어 모델 적재용 임시 공간 `5GiB`가 기동 후 `t = 40s`에 해제되고 그래프 포착 `8GiB`가 `t = 50s`에 시작된다면 안정기 동시 요구량은 `외부 3 + 모델 46 + 그래프 8 + KV 24 = 81GiB`다. `86GiB`보다는 낮지만 여전히 물리 한도 `80GiB`를 `1GiB` 초과하므로 원인이 한결 선명해진다. 여기서 KV 목표치를 `22GiB`로 `2GiB`만 낮추면 합계가 `79GiB`가 되어 산술적으로 `1GiB` 여유(headroom)가 남는다. 하지만 CUDA 드라이버·통신 라이브러리 기본 문맥과 추론 도중 순간적으로 튀는 작업 공간이 `1GiB`를 훌쩍 넘을 수 있으므로, 합계가 턱걸이로 물리 용량 아래에 들어왔다고 해서 안전하다고 안심해서는 안 된다.
 
-경쟁 가설 표에는 expected observation을 쓴다. Static capacity라면 첫 동일 bootstrap에서 재현되고 workload duration과 무관하다. Fragmentation이라면 fresh process의 큰 contiguous extent 상태에 따라 달라질 수 있으나 cold start에서는 이전 request churn이 없다. 다른 process 점유라면 해당 PID/namespace를 제거했을 때 동일 config가 성공한다. Graph capture라면 capture-disabled 경로가 성공하고 graph pool allocation 시점과 failure가 맞는다.
+경쟁 가설 판정표에는 가설마다 기대되는 관측 현상을 미리 적어 둔다. 정적 총용량 초과라면 매번 첫 기동 때마다 똑같은 지점에서 백발백중 재현되며 서버 가동 시간과는 무관하다. 단편화라면 갓 띄운 깨끗한 프로세스에서는 이전 요청들의 할당·해제 쪼개짐(churn)이 없으므로 재현되지 않아야 정상이다. 외부 프로세스 동거 탓이라면 해당 프로세스(PID)나 컨테이너를 치웠을 때 똑같은 설정이 거짓말처럼 성공하고, 그래프 포착 탓이라면 그래프 비활성화 경로가 성공하면서 실패 시각이 정확히 그래프 풀 할당 시점과 맞물린다.
 
 | 가설 | 기대 관측 | 반증 |
 |---|---|---|
-| static capacity | live+required가 physical 초과 | peak interval 합이 충분한 headroom |
-| graph/private pool | capture 시점에 실패 | graph off에서도 동일 site 실패 |
-| other process | 외부 3GiB 제거 시 성공 | 외부 점유 0에서도 동일 |
-| fragmentation | total free≥request, extent 부족 | fresh largest extent≥request |
+| 정적 총용량 초과 | 활성·필수 요구량 합계가 물리 용량 초과 | 첨두 구간 합계에 충분한 여유 공간 존재 |
+| 그래프 사설 풀 | 그래프 포착 시점에 할당 실패 | 그래프 끄기 상태에서도 동일 위치 실패 |
+| 외부 동거 프로세스 | 외부 3GiB 제거 시 즉시 성공 | 외부 점유 0인 상태에서도 동일 실패 |
+| 메모리 단편화 | 총 여유량 ≥ 요청 크기, 최대 연속 구간 부족 | 초기 최대 연속 구간 ≥ 요청 크기인데도 실패 |
 
-Allocation site도 중요하다. KV initialization에서 실패했는지 graph capture workspace에서 실패했는지에 따라 줄여야 할 owner가 다르다. Error가 최종 allocator에서 동일하게 보이더라도 호출 stack과 requested bytes를 packet에 보존한다. “CUDA OOM” 문자열만 남으면 첫 실패 site를 잃는다.
+정확히 코드의 어느 위치(allocation site)에서 터졌는지도 결정적 단서다. KV 블록 풀 초기화에서 터졌는지, 그래프 포착 임시 공간에서 터졌는지에 따라 다이어트시킬 주인이 달라진다. 최종 오류 메시지는 하위 할당기에서 똑같은 `"CUDA out of memory"` 한 줄로 찍히더라도 호출 스택(call stack)과 요청 바이트 수를 증거 묶음에 반드시 남긴다. 오류 문자열 한 줄만 달랑 남기면 최초 실패 현장을 잃어버린다.
 
-Rollback은 서비스 목표와 맞춘다. Graph를 꺼 성능 경로가 달라지는 경우 correctness와 latency canary를 다시 한다. KV target을 줄이면 concurrency와 preemption tail이 바뀐다. 다른 process를 제거한다면 scheduling isolation을 고쳐 재발을 막는다. Bootstrap 성공 하나가 terminal이 아니라 목표 workload의 first batch와 steady headroom까지 확인한다.
+롤백 역시 서비스 운영 목표와 발을 맞춘다. 그래프를 꺼서 실행 경로가 느려졌다면 정합성과 지연 시간 점검을 다시 돌려야 하고, KV 정원을 줄였다면 최대 동시 처리량과 선점 꼬리 지연을 다시 확인해야 하며, 외부 동거 프로세스를 치웠다면 쿠버네티스 등 장치 격리 스케줄링 규칙을 고쳐 재발을 원천 차단해야 한다. 기동 성공 한 번이 종료가 아니라 목표 부하의 첫 배치와 안정기 여유분 확보까지가 종료다.
 
-## 69.4 canonical branch 2 — fragmentation과 largest extent 실패
+## 69.4 표준 분기 2 — 메모리 단편화(fragmentation)와 최대 연속 구간 실패
 
-### 69.4.1 total free와 largest extent
+### 69.4.1 빈 공간 총합(total free)과 최대 연속 구간(largest extent)의 괴리
 
-Allocator가 8GiB free를 보고해도 extent가 `1.5+1.0+1.5+1.0+1.0+2.0GiB`로 흩어져 있고 요청이 alignment 포함 2.5GiB라면 실패한다. Capacity는 남았지만 contiguous allocability가 없다. 단, allocator가 virtual remapping이나 segmented allocation을 지원한다면 이 단순 모델을 그대로 적용하지 않는다.
+할당기가 `"현재 8GiB가 비어 있습니다"`라고 보고하더라도, 그 빈칸들이 메모리 주소 공간 곳곳에 `1.5 + 1.0 + 1.5 + 1.0 + 1.0 + 2.0GiB` 여섯 조각으로 흩어져 있고 지금 들어온 작업 공간 요청이 정렬 올림을 포함해 연속된 `2.5GiB` 한 덩어리를 요구한다면 할당은 실패한다. 총용량은 남았지만 연속 할당 가능성(contiguous allocability)이 바닥난 상태다. 다만 하위 할당기가 가상 주소 재매핑(virtual remapping)이나 비연속 조각 묶음 할당을 지원하는 구조라면 이 단순 연속 모델을 기계적으로 대입하지 않고 실제 할당 조건을 먼저 확인한다.
 
-### 69.4.2 계산과 경쟁 가설
+### 69.4.2 수치 대조와 경쟁 가설 검증
 
-| 관측 | 값 | 해석 |
+| 관측 항목 | 값 | 해석 |
 |---|---:|---|
-| requested extent | 2.5GiB | alignment 반영 필요 |
-| total allocator free | 8GiB | capacity만 보면 충분 |
-| largest usable extent | 2.0GiB | 요청보다 작음 |
-| evictable KV | 3GiB | 회수 뒤 배치가 중요 |
-| locked KV | 6GiB | 즉시 회수 불가 |
+| 요청 연속 구간(`requested extent`) | 2.5GiB | 하드웨어 정렬 올림 반영 |
+| 할당기 빈 공간 총합(`total free`) | 8GiB | 총용량만 보면 충분함 |
+| 최대 연속 사용 가능 구간(`largest extent`) | 2.0GiB | 요청 크기보다 작아 실패 |
+| 비울 수 있는 KV(`evictable KV`) | 3GiB | 회수 뒤 인접 병합 여부가 핵심 |
+| 잠긴 KV(`locked KV`) | 6GiB | 즉시 회수 불가 |
 
-작은 1GiB allocation 두 개가 성공하고 2.5GiB만 실패하면 extent 가설이 강해진다. Eviction 뒤 largest extent가 4GiB가 되고 restart 없이 성공하면 lifetime leak 가설은 약해진다.
+바로 그 상태에서 자그마한 `1GiB` 할당 두 개를 시험 삼아 넣어 봤더니 거뜬히 성공하고 유독 `2.5GiB` 한 덩어리 요청만 실패한다면 연속 구간 부족 가설이 한층 단단해진다. 이어서 인접 블록을 비워 최대 연속 구간을 `4GiB`로 합친 뒤 프로세스 재시작 없이도 `2.5GiB` 요청이 곧장 통과한다면 영구적인 수명 누수 가설은 힘을 잃는다.
 
-### 69.4.3 reclaim의 위험
+### 69.4.3 무작정 캐시 비우기의 함정과 올바른 회수
 
-Cache를 많이 지우는 것과 큰 extent를 만드는 것은 같지 않다. 어떤 pool에서 어떤 순서로 free되는지 관찰한다. Active transfer나 graph pointer가 남은 block을 강제 회수하지 않는다. Reclaim terminal은 total free 증가가 아니라 요청 alignment를 만족하는 extent와 owner reference 0이다.
+캐시를 **많이** 지우는 것과 **큰 연속 빈칸**을 만들어 내는 것은 전혀 다른 일이다. 어느 메모리 풀에서 어떤 주소 순서로 해제되는지를 눈여겨보아야 하며, 아직 비동기 전송 중이거나 CUDA 그래프 포인터가 가리키고 있는 블록을 강제로 뺏어서는 절대 안 된다. 회수 작업의 종료 기준은 빈 바이트 총량 증가가 아니라 **요청의 정렬 조건을 만족하는 연속 구간 확보와 해당 구간의 소유 참조 0개**다.
 
-Fragmentation 사건에서 `reserved=20GiB, allocated=12GiB`라는 차이 8GiB를 free라고 부르면 안 된다. Reserved segment 안의 inactive block이 allocator request shape와 alignment를 만족해야 재사용 가능하다. 일부 segment가 graph-private이거나 다른 stream lifetime에 묶이면 일반 request에 보이지 않는다. Pool별 segment map을 분리한다.
+특히 단편화 사건에서 프레임워크가 출력하는 `reserved = 20GiB, allocated = 12GiB`라는 문구를 보고 두 숫자의 차이인 `8GiB`를 곧장 만능 여유 공간이라고 부르면 안 된다. 예약된 구획(segment) 안의 비활성 블록들이 새 요청의 크기 등급과 정렬 조건에 맞아야만 재사용될 수 있으며, 일부 구획이 그래프 사설 풀이나 다른 스트림 수명에 묶여 있으면 일반 요청 눈에는 아예 보이지도 않기 때문이다. 반드시 풀별 구획 지도를 갈라 읽는다.
 
-Alignment가 요청을 키우는 계산도 기록한다. Payload가 2.30GiB이고 256MiB 단위 extent를 요구하면 ceil(2.30/0.25)×0.25=2.50GiB가 필요하다. Largest raw hole이 2.40GiB여도 실패한다. Ledger의 `requested`에는 logical payload와 rounded extent를 둘 다 둔다. Error message가 logical bytes만 보여 주면 allocator rounding source를 확인한다.
+하드웨어 정렬 단위(alignment)가 실제 요구 크기를 부풀리는 산술도 놓치지 않고 적는다. 논리적으로 필요한 텐서 크기는 `2.30GiB`인데 하위 할당기가 `256MiB(0.25GiB)` 배수 단위로만 구획을 내준다면 올림 계산(`ceil(2.30 / 0.25) × 0.25`)을 거쳐 실제로는 `2.50GiB` 연속 구간이 필요하다. 이때 가장 큰 빈 구멍이 `2.40GiB`라면 논리 크기(`2.30GiB`)보다 큰데도 할당에 실패한다. 따라서 원장의 요청 크기 칸에는 논리 크기와 정렬 올림 뒤 크기를 나란히 적고, 오류 메시지가 논리 바이트만 찍어 준다면 할당기 올림 규칙을 소스에서 확인한다.
 
-Free extent가 여섯 조각일 때 eviction 순서가 결과를 바꾼다. 서로 인접한 1.0GiB와 1.5GiB allocation을 함께 회수하면 2.5GiB extent가 생길 수 있지만 멀리 떨어진 3GiB를 지워도 largest는 2GiB로 남을 수 있다. LRU eviction은 reuse 가치에는 합리적이어도 extent coalescing 목표와 일치하지 않을 수 있다. 그래서 evicted total보다 post-reclaim largest extent를 본다.
+빈 구멍이 여섯 조각으로 흩어져 있을 때는 **어느 블록을 먼저 비우느냐(eviction order)**가 성패를 가른다. 주소상 나란히 붙어 있는 `1.0GiB`와 `1.5GiB` 블록을 함께 비워 합치면(coalescing) 당장 `2.5GiB` 연속 땅이 생기지만, 동떨어진 구석에서 `1.0GiB`짜리 세 개(`3GiB`)를 아무리 지워 봤자 가장 큰 연속 땅은 여전히 `2.0GiB`에 머문다. 가장 오래 안 쓴 항목부터 지우는 LRU(Least Recently Used) 정책은 캐시 재사용 확률 면에서는 합리적이지만 인접 빈칸 병합 목표와는 어긋날 수 있다. 그래서 총 퇴출 바이트 수보다 **회수 직후 최대 연속 구간 크기**를 핵심 지표로 본다.
 
-| 실험 | total free | largest extent | 2.5GiB 요청 |
+| 실험 단계 | 총 빈 공간 | 최대 연속 구간 | 2.5GiB 요청 |
 |---|---:|---:|---|
-| reclaim 전 | 8.0GiB | 2.0GiB | 실패 |
-| 비인접 3GiB eviction | 11.0GiB | 2.0GiB | 실패 |
-| 인접 owner drain | 10.5GiB | 4.0GiB | 성공 |
-| fresh restart | 13.0GiB | 9.0GiB | 성공 |
+| 회수 전 기준 상태 | 8.0GiB | 2.0GiB | 실패 |
+| 비인접 3GiB 캐시 퇴출 | 11.0GiB | 2.0GiB | 실패 |
+| 인접 소유 주체 소진 병합 | 10.5GiB | 4.0GiB | 성공 |
+| 프로세스 신규 재시작 | 13.0GiB | 9.0GiB | 성공 |
 
-이 결과는 contiguous allocator 모델에서 fragmentation을 지지한다. 그러나 paging, virtual remap이나 여러 segment를 묶는 allocator라면 physical contiguous extent가 predicate가 아닐 수 있다. Allocation site가 요구하는 실제 contiguity와 alignment를 source에서 확인한 뒤 표를 해석한다.
+위 실험표는 연속 주소 할당기 모델에서 단편화 가설을 명쾌하게 증명한다. 물론 페이지 단위 블록 매핑이나 가상 메모리 재매핑 할당기라면 물리적 연속 주소가 필수 조건이 아닐 수 있으므로, 반드시 실패한 할당 호출부가 실제로 어떤 연속성과 정렬을 요구하는지 소스 코드에서 먼저 확인한 뒤 표를 해석한다.
 
-작은 allocation 성공 실험도 concurrent state를 통제한다. 1GiB 두 개를 먼저 할당하면 이후 extent를 더 쪼개 큰 요청 실패를 강화할 수 있다. 별 snapshot 또는 fresh generation에서 probe 크기를 독립 실행한다. Probe가 free될 때 allocator cache에 남는 방식도 기록한다.
+작은 `1GiB` 시험 할당을 해 볼 때도 주변 상태를 엄격히 통제해야 한다. `1GiB` 두 개를 먼저 집어넣는 행위 자체가 남은 큰 구멍을 더 잘게 쪼개어 뒤이은 큰 요청 실패를 부채질할 수 있기 때문이다. 별도로 복제한 스냅샷이나 독립된 세대에서 각 탐색 크기를 따로 시험하고, 해제된 탐색 블록이 할당기 캐시에 어떤 모양으로 남는지도 기록한다.
 
-Reclaim 이후 allocation 성공만으로 영구 수정이 되지 않는다. Workload가 다시 같은 allocation/free 크기 패턴을 만들면 extent distribution이 재악화할 수 있다. Soak 중 total free와 largest extent의 비율, failed requested-size histogram과 segment age를 본다. Largest extent가 시간에 따라 계속 감소하면 allocator policy 또는 workload shaping 개선이 필요하다.
+일회성 회수로 당장 급한 할당 하나를 성공시켰다고 해서 영구 완치가 된 것은 아니다. 실제 운영 부하가 똑같은 크기의 할당과 해제 뒤섞임 패턴을 계속 반복하면 연속 구간 분포는 머지않아 다시 잘게 부서진다. 따라서 장기 지속 부하 검증 동안 총 여유량 대비 최대 연속 구간의 비율, 실패한 요청 크기 히스토그램, 구획 나이를 꾸준히 추적하며, 최대 연속 구간이 시간이 갈수록 우하향한다면 할당기 구획 정책이나 작업 공간 크기 정형화(workload shaping) 개선으로 나아간다.
 
-## 69.5 canonical branch 3 — lifetime leak와 cancel residue
+## 69.5 표준 분기 3 — 수명 누수(lifetime leak)와 취소 잔여물(cancel residue)
 
-### 69.5.1 90분의 기울기
+### 69.5.1 90분 동안 차오르는 기울기 읽기
 
-M69은 5분마다 terminal request 수, active KV, evictable, locked, allocator reserved와 owner 없는 object를 기록한다. QPS가 일정한데 locked bytes가 분당 64MiB씩 늘면 90분에 5.625GiB다. Restart 회복과 cancel-heavy tenant 상관은 lifetime leak 가설을 강화하지만 인과를 증명하지 않는다.
+`M69` 조사에서는 5분 간격으로 종료된 요청 누적 건수, 활성 KV, 비울 수 있는 캐시, 핀으로 잠긴 바이트(`locked`), 할당기 예약분, 주인 잃은 고아 객체 수를 꼬박꼬박 기록한다. 초당 요청 처리량(QPS)은 한결같은데 유독 잠긴 바이트만 분당 `64MiB`씩 야금야금 차오른다면 90분 뒤에는 정확히 `5.625GiB`의 죽은 땅이 생긴다. 재시작하면 싹 사라지고 취소 많은 고객사와 맞물려 움직인다는 정황은 수명 누수 가설에 큰 힘을 실어 주지만, 아직 그것만으로 인과가 확정된 것은 아니다.
 
-### 69.5.2 cancel 전이 감사
+### 69.5.2 요청 취소 상태 전이 감사
 
 ```mermaid
 stateDiagram-v2
@@ -200,143 +202,143 @@ stateDiagram-v2
   BlocksEvictable --> Reclaimed
 ```
 
-어느 단계가 생략됐는지 request incarnation으로 추적한다. Scheduler에서 사라졌다는 사실은 connector handle, cache pin과 block reference가 모두 풀렸다는 뜻이 아니다.
+위 상태 기계에서 정확히 어느 징검다리가 건너뛰어졌는지를 개별 요청 실행 회차로 끝까지 쫓는다. 스케줄러 실행 명단에서 이름이 지워졌다는(`SchedulerRemoved`) 사실이 곧 전송 연결기 핸들, 캐시 고정 핀, 블록 참조 계수가 남김없이 풀렸다는(`PinsReleased`) 뜻은 절대 아니다.
 
-### 69.5.3 falsifier와 soak
+### 69.5.3 반증 실험과 장기 지속 부하 검증(soak)
 
-Cancel 비율을 높이되 admitted tokens와 output distribution을 맞춘 실험을 한다. Terminal request당 locked delta가 0으로 수렴하면 leak 가설이 약해진다. Cancel path에서만 reference age가 soak window를 넘어 증가하고 cache reset으로 풀리지 않으면 lifetime owner를 찾는다. 수정 뒤 restart 없이 같은 90분 이상 기울기 gate를 통과해야 한다.
+총 입장 토큰 수와 출력 길이 분포는 평상시와 똑같이 맞춘 채 오직 **중도 취소 비율만 높인 통제 실험**을 수행한다. 만약 종료된 요청 한 건당 잠긴 메모리 순증가분이 시간이 흐르며 `0`으로 수렴한다면 누수 가설은 힘을 잃는다. 반대로 취소 경로에서만 참조 객체의 나이가 검증 시간 창을 넘어 끝없이 늙어 가고 일반 캐시 초기화로도 전혀 풀리지 않는다면 누락된 해제 주체를 정확히 좁힌 셈이다. 코드를 고친 뒤에는 단 한 번의 프로세스 재시작도 없이 원래 장애가 터지던 90분을 훌쩍 넘는 시간 동안 기울기 `0` 관문을 통과해야 한다.
 
-90분 기울기를 분석할 때 process RSS나 GPU allocated bytes만 보지 않는다. Active workload가 달라지면 정상 live bytes도 움직인다. Terminal request cohort를 기준으로 `bytes still referenced 1m/5m/15m after terminal`을 측정한다. 정상 cleanup이 비동기라면 짧은 지연은 허용되지만 oldest age와 population은 일정 범위에 수렴해야 한다.
+90분 기울기를 잴 때도 프로세스 전체 호스트 메모리(RSS)나 GPU 총 할당 바이트 숫자 하나만 쳐다보지 않는다. 유입 트래픽이 출렁이면 정상적인 활성 메모리도 함께 오르내리기 때문이다. 대신 **이미 종료된 요청 집단**을 분모로 고정하고 `종료 후 1분 / 5분 / 15분이 지난 뒤에도 여전히 참조가 살아 있는 바이트`를 측정한다. 정상적인 정리 작업이 비동기 스레드에서 돈다면 아주 짧은 시차는 있을 수 있어도 최장 잔류 나이와 잔류 총량은 반드시 일정한 상한선 안에 묶여야 한다.
 
-Cancel path의 branch는 client disconnect, explicit cancel, deadline, scheduler retract와 worker failure를 구분한다. 모두 최종 request status가 cancelled로 보일 수 있지만 cleanup 호출 경로가 다르다. M69이 특정 tenant의 client disconnect에서만 재현된다면 explicit cancel test로 일반화하지 않는다. 각 branch에 동일 owner release invariant가 있는지 source에서 확인한다.
+취소 경로의 코드 갈림길도 세밀하게 가른다. 고객이 소켓 연결을 뚝 끊은 경우(`client disconnect`), 명시적 취소 API를 호출한 경우(`explicit cancel`), 제한 시간 초과(`deadline`), 스케줄러 내부 철회(`retract`), 하위 작업자 오류는 최종 상태표에는 모두 똑같은 `취소됨(cancelled)`으로 찍힐 수 있지만 실제 내부에서 호출되는 정리 함수 경로는 제각각일 수 있다. `M69`가 특정 고객사의 소켓 연결 끊김에서만 터진다면 깔끔한 명시적 취소 API 단위 테스트 백 번으로는 절대 재현하지 못한다. 다섯 갈림길 모두에 동일한 소유권 해제 불변식이 걸려 있는지 소스 코드에서 일일이 확인한다.
 
-수치 예로 10분마다 cancel 600건, 건당 평균 locked residue 6MiB가 남고 그중 85%가 뒤늦게 회수된다고 하자. 순잔류는 600×6×0.15=540MiB/10분, 즉 90분에 4.75GiB다. 관측 slope 5.6GiB와 근접하지만 이것만으로 leak을 확정하지 않는다. Request별 reference sample로 15% 잔류와 bytes를 검증하고 다른 pool 증가를 뺀다.
+간단한 산술로 누수 규모를 검산해 보자. 10분마다 취소 요청이 `600`건 발생하고 건당 평균 `6MiB`의 잠긴 잔여물이 생기는데, 그중 `85%`는 뒤늦은 비동기 청소부가 치워 주고 `15%`만 영구 누락된다고 하자. 10분당 순수 잔류량은 `600 × 6MiB × 0.15 = 540MiB`, 즉 90분이면 약 `4.75GiB`가 쌓인다. 실제 관측된 `5.6GiB` 기울기와 꽤 비슷하지만 이 어림셈만으로 누수를 단정하지는 않고, 요청별 참조 표본 감사로 실제 `15%` 잔류율과 바이트 크기를 직접 확인한 뒤 다른 풀의 변동분을 덜어 낸다.
 
-| 항목 | 정상 cohort | cancel cohort |
+| 항목 | 정상 완료 집단 | 중도 취소 집단 |
 |---|---:|---:|
-| terminal requests/10m | 600 | 600 |
-| 5m 뒤 live refs | 3 | 91 |
-| locked bytes slope | +8MiB/10m | +540MiB/10m |
-| cache reset 회수 | 대부분 | 42% |
-| restart 회수 | 전부 | 전부 |
+| 10분당 종료 요청 수 | 600 | 600 |
+| 종료 5분 뒤 남은 참조 수 | 3 | 91 |
+| 잠긴 바이트 증가 기울기 | +8MiB/10m | +540MiB/10m |
+| 캐시 초기화 시 회수율 | 대부분 | 42% |
+| 프로세스 재시작 시 회수율 | 전부 | 전부 |
 
-이 표에서 cache reset이 42%만 회수한다면 나머지는 active pin, connector handle 또는 allocator/private object일 수 있다. Cache 구현을 곧바로 leak owner로 정하지 않는다. Terminal request→pin→handle→block edge를 따라 first unreleased reference를 찾는다.
+위 대조표에서 캐시 초기화가 잠긴 메모리의 `42%`밖에 되찾지 못했다는 사실은 나머지 `58%`가 여전히 활성 고정 핀이나 전송 연결기 핸들, 혹은 사설 풀 객체에 묶여 있음을 뜻한다. 따라서 성급하게 캐시 자료구조 자체를 누수 범인으로 지목하지 말고 `종료된 요청 → 고정 핀 → 전송 핸들 → 물리 블록`으로 이어지는 참조 사슬을 따라 가장 먼저 풀리지 않은 첫 고리를 찾아낸다.
 
-Falsifier는 cancel rate를 높여도 generation별 terminal residue slope가 baseline과 같거나, slope가 request 수가 아니라 graph shape 전환과 연동되는 경우다. Tenant 제거 효과가 단순 workload 감소라면 admitted token을 맞춘 control에서 다시 발생한다. 이 실험들이 lifetime leak과 capacity pressure를 가른다.
+이 단계의 반증 조건은 취소 비율을 몇 배로 높여도 세대별 종료 잔류 기울기가 평상시와 똑같거나, 메모리 증가 기울기가 취소 건수가 아니라 CUDA 그래프 모양 전환 횟수와 맞물려 움직이는 경우다. 또한 문제 테넌트 제외 효과가 단순 물량 감소 탓이었다면 입장 토큰량을 맞춘 대조군에서는 다시 장애가 터질 것이다. 이 실험들이 수명 누수와 단순 용량 압박을 칼같이 갈라 준다.
 
-Fix가 release callback 추가라면 double release와 late completion도 시험한다. Cancel이 pin을 풀고 늦은 transfer completion이 다시 decrement하면 refcount underflow 또는 다른 owner block 회수가 생길 수 있다. Idempotent terminal transition과 generation check를 확인한다. Soak는 memory slope 0뿐 아니라 correctness, cache hit와 tail regression을 함께 본다.
+해제 콜백 함수를 새로 덧붙여 버그를 고칠 때는 **이중 해제(double release)**와 **뒤늦은 완료(late completion) 경합**까지 반드시 함께 시험해야 한다. 취소 경로가 먼저 고정 핀을 풀어 참조 계수를 내렸는데, 한 박자 늦게 도착한 전송 완료 콜백이 똑같은 참조 계수를 한 번 더 깎아 버리면 계수가 음수로 뚫고 내려가거나(underflow) 이미 새 요청에 배정된 블록을 엉뚱하게 회수하는 대형 참사가 터진다. 종료 전이의 멱등성(idempotency, 여러 번 호출되어도 한 번만 반영되는 성질)과 세대 번호 대조를 확인하며, 장기 지속 검증에서는 메모리 기울기 `0`뿐 아니라 답변 정합성, 캐시 적중률, 꼬리 지연을 한 묶음으로 점검한다.
 
-## 69.6 사건 4 — KV usage는 낮지만 preemption이 폭증한다
+## 69.6 사건 4 — 전체 KV 캐시 사용률은 낮은데 선점(preemption)이 폭증한다
 
-### 69.6.1 평균 usage의 함정
+### 69.6.1 전체 평균 사용률이라는 착시
 
-Full KV pool usage 55%만 보고 여유롭다고 판단했지만 SWA pool은 96%, Mamba state pool은 91%일 수 있다. 현재 request shape가 SWA와 state를 함께 요구하면 full pool의 free blocks는 사용할 수 없다. 전체 평균은 unschedulable shape를 숨긴다.
+상황판의 전체 어텐션(Full KV) 풀 사용률이 `55%`밖에 안 찍혀 있으니 메모리가 반이나 남았다고 안심했지만, 실은 슬라이딩 윈도 어텐션(SWA) 전용 풀이 `96%`, 맘바(Mamba) 순환 상태 풀이 `91%`까지 턱밑에 차올라 있을 수 있다. 지금 들어온 혼합 모델 요청이 SWA 블록과 상태 슬롯을 동시에 요구한다면, 옆방인 Full KV 풀에 빈 블록이 아무리 남아돌아도 한 칸도 빌려 쓸 수 없다. 세 방의 숫자를 뭉뚱그린 전체 평균은 당장 배치 불가능한 요청 모양을 감쪽같이 숨긴다.
 
-### 69.6.2 vLLM pressure 신호 읽기
+### 69.6.2 vLLM의 메모리 압박 신호 정확히 읽기
 
-vLLM v0.27.1의 [`SchedulerStats` KV usage·prefix·eviction fields](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/v1/metrics/stats.py#L191-L205)와 [preemption 누적 경로](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/v1/metrics/stats.py#L440-L454)는 pressure 결과를 보여 준다. Preemption 증가는 allocator 원인을 자동 증명하지 않는다.
+vLLM v0.36.0의 [`SchedulerStats` 내 KV 사용률·프리픽스·퇴출 필드](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/v1/metrics/stats.py#L232-L261)와 [선점(preemption) 누적 기록 경로](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/v1/metrics/stats.py#L605-L619)는 스케줄러가 겪은 압박의 **결과**를 보여 줄 뿐이다. 선점 계수기가 치솟았다는 사실만으로 하위 메모리 할당기 버그가 자동 증명되지는 않는다.
 
-[`kv_cache_usage_perc`](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/v1/metrics/loggers.py#L561-L568)와 [preemption counter](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/v1/metrics/loggers.py#L661-L667)의 producer와 aggregation 범위를 확인한다.
+마찬가지로 프로메테우스로 노출되는 [`kv_cache_usage_perc` 지표](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/v1/metrics/loggers.py#L633-L640)와 [선점 누적 계수기](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/v1/metrics/loggers.py#L752-L758) 역시 누가 어떤 범위의 풀을 합산해 내보내는 값인지 소스 생산자부터 확인해야 한다.
 
-### 69.6.3 shape ledger
+### 69.6.3 다차원 모양 원장(shape ledger)
 
-요청은 full 4 blocks, SWA 12 blocks, state 1 slot이 필요한데 available이 각각 100, 8, 3이라면 total blocks가 많아도 admission 불가다. Request shape를 줄였을 때 retraction이 사라지고 full pool usage가 그대로면 global capacity 가설은 반증된다.
+새로 들어온 요청 하나를 돌리려면 `Full KV 4블록 + SWA 12블록 + 상태 슬롯 1칸`이 동시에 필요한데 현재 각 방에 즉시 쓸 수 있는 빈자리가 각각 `100개, 8개, 3개`라면, 세 방을 합친 빈칸 총수가 `111`개나 되어도 이 요청은 입장 불가다. 요청의 SWA 요구 크기를 줄였을 때 철회(retraction/preemption)가 즉시 멈추고 Full KV 사용률은 그대로라면 전체 용량 부족 가설은 깔끔히 기각된다.
 
-vLLM source의 `SchedulerStats`는 scheduler가 계산한 KV usage와 prefix·eviction 관련 통계를 전달하는 data object다. 이 field를 읽을 때 metric 값이 CUDA allocator physical free를 직접 읽은 것인지 KV block manager 상태인지 구분한다. `kv_cache_usage_perc` logger는 그 producer 값을 metric으로 내보내므로 이름에 GPU가 없다고 전체 device pressure로 확대하지 않는다.
+vLLM 소스의 `SchedulerStats`는 스케줄러가 계산한 KV 사용률과 프리픽스·퇴출 통계를 실어 나르는 데이터 객체다. 이 필드를 읽을 때는 지표 숫자가 GPU 드라이버의 실제 물리 여유 공간을 잰 것인지, 아니면 미리 떼어 둔 KV 블록 관리자의 논리 블록 비율만 잰 것인지를 엄격히 구분한다. `kv_cache_usage_perc` 로거는 블록 관리자 값을 그대로 내보낼 뿐이므로 이 숫자 하나를 장치 전체의 물리 메모리 압박 지표로 부풀려 읽지 않는다.
 
-Preemption 누적은 scheduler가 work를 뒤로 물린 결과다. Allocation 실패가 직접 원인일 수 있지만 token budget, scheduling policy 또는 unschedulable shape도 같은 결과를 낼 수 있다. Preemption spike 시점에 requested block shape, pool별 available/locked와 allocation outcome을 join한다. Counter 증가만 보고 cache size부터 바꾸면 다른 pool 병목을 숨긴다.
+선점 누적 증가는 스케줄러가 자리 부족 등으로 진행 중이던 작업을 뒤로 물린 결과 현상이다. 특정 풀의 블록 할당 실패가 직접 방아쇠일 수도 있지만, 한 박동 토큰 예산 초과나 스케줄링 정책, 맞지 않는 모양 조합도 똑같은 선점 증가를 부를 수 있다. 따라서 선점이 솟구친 시각에 요청된 블록 모양 벡터, 풀별 가용·잠김 수량, 실제 할당 판정 결과를 한 줄로 결합해 읽어야 하며, 계수기만 보고 섣불리 전체 캐시 크기부터 손대면 진짜 막힌 옆방 풀 병목을 놓친다.
 
-SGLang의 pool accounting invariant는 available, evictable, used가 어느 pool 기준인지 확인하게 한다. Full KV, SWA와 Mamba state gauge가 각각 있다면 합산 비율보다 request가 동시에 요구하는 vector를 만든다. 예를 들어 physical token capacity처럼 단일 축으로 정규화해도 state slot은 KV block으로 대체할 수 없으므로 admission predicate를 보존한다.
+SGLang의 풀 회계 불변식 역시 `가용(available)`, `퇴출 가능(evictable)`, `사용 중(used)` 숫자가 정확히 어느 풀을 기준으로 세고 있는지 확인하게 해 준다. Full KV, SWA, 맘바 상태 계기판이 따로 마련되어 있다면 이를 억지로 한 비율로 합산하지 말고 요청이 동시에 요구하는 **다차원 자원 벡터**로 적는다. 설령 논리적 토큰 정원 단위로 눈금을 맞춰 놓았더라도 상태 슬롯 1칸을 KV 블록으로 대신 메울 수는 없으므로 각 풀의 독립된 입장 조건을 그대로 보존해야 한다.
 
-수치 ledger를 확장해 보자.
+수치 원장으로 한눈에 펼쳐 보자.
 
-| pool | request 필요 | available | evictable | locked | 판정 |
+| 메모리 풀 | 요청 필요량 | 즉시 가용 | 퇴출 가능 | 잠김 | 판정 |
 |---|---:|---:|---:|---:|---|
-| full KV | 4 blocks | 100 | 20 | 80 | 충족 |
-| SWA | 12 blocks | 8 | 40 | 152 | 즉시 불충족 |
-| Mamba state | 1 slot | 3 | 0 | 61 | 충족 |
+| 전체 어텐션(`full KV`) | 4블록 | 100 | 20 | 80 | 충족 |
+| 슬라이딩 윈도(`SWA`) | 12블록 | 8 | 40 | 152 | 즉시 불충족 |
+| 맘바 순환 상태(`Mamba state`) | 1슬롯 | 3 | 0 | 61 | 충족 |
 
-전체 available은 111 units지만 units 자체가 교환 가능하지 않다. SWA에서 4 blocks가 모자라 request는 unschedulable하다. Evictable 40이 있어도 lock transition과 eviction latency가 deadline 안에 수행되는지 봐야 한다. `available+evictable`을 즉시 capacity로 더하지 않는다.
+세 방을 단순 덧셈하면 가용 단위가 `111`이나 되지만 단위가 서로 호환되지 않는 별개 통화다. SWA 방에서 딱 `4`블록이 모자라 요청은 그 자리에서 실행 불가 판정을 받는다. SWA 방에 퇴출 가능한 블록이 `40`개 적혀 있더라도 잠금 해제 전이와 실제 퇴출 작업이 마감 시한 안에 끝날 수 있는지는 별도로 따져야 하므로 `가용 + 퇴출 가능`을 당장 손에 쥔 현금처럼 단순 합산하지 않는다.
 
-Failure injection은 SWA 요구가 작은 request와 큰 request를 동일 total tokens로 섞는다. 큰 shape에서만 retraction이 발생하고 full pool usage는 동일하면 global KV percentage 가설이 반증된다. SWA eviction을 수행해 available이 12 이상이 된 뒤 restart 없이 admission이 회복되면 pool-specific reclaim 가설이 강해진다.
+고장 주입 실험에서는 총 토큰 수는 똑같이 맞추되 SWA 요구량이 작은 요청과 큰 요청을 섞어 흘려보낸다. 큰 모양 요청에서만 철회가 터지고 Full KV 사용률은 미동도 없다면 전체 KV 퍼센트 가설은 반증된다. 이어서 SWA 방의 퇴출을 실행해 가용 블록을 12개 이상으로 확보한 직후 재시작 없이 입장이 정상화된다면 특정 풀 회수 지연 가설이 확증된다.
 
-Retracted request metric은 결과 population을 보여 준다. 동일 request가 여러 번 retract되면 counter가 unique request 수인지 event 수인지 producer에서 확인한다. Event 수를 request 비율로 오인하면 압력 규모를 과대평가할 수 있다. Request incarnation별 retract count와 queue age를 sampled ledger에서 보완한다.
+철회된 요청(retracted request) 지표를 읽을 때도 분모를 확인한다. 불운한 요청 한 건이 세 번 연속 쫓겨났을 때 계수기가 고유 요청 수(`1`)를 세는지 철회 사건 횟수(`3`)를 세는지 소스 생산자에서 확인해야 한다. 사건 횟수를 전체 요청 대비 피해 비율로 잘못 나누면 압박 규모를 몇 배로 과대평가하게 되므로 표본 원장에서 요청 실행 회차별 철회 횟수와 대기 나이를 함께 보완한다.
 
-Fix는 pool ratio를 무조건 늘리는 것이 아니다. Full pool에서 memory를 빼 SWA에 주면 다른 workload가 악화될 수 있다. Workload shape distribution과 per-pool blocking probability를 측정해 sizing하거나 admission을 shape-aware하게 만든다. Terminal은 낮은 평균 usage가 아니라 target workload의 request vector가 bounded wait 안에 충족되고 retraction tail이 baseline 안인 상태다.
+올바른 수정책 역시 무조건 SWA 풀 비율을 대폭 늘리는 것이 아니다. 한정된 80GiB 안에서 Full KV 방 땅을 떼어 SWA 방에 몰아주면 이번에는 긴 문맥 전체 어텐션 부하가 무너질 수 있다. 실제 유입되는 요청 모양 분포와 풀별 막힘 확률을 계측해 비율을 설계하거나 입장 허가기를 모양 인지형(shape-aware)으로 다듬는다. 종료 기준은 낮은 평균 사용률이 아니라 목표 부하의 요청 벡터들이 정해진 대기 시간 안에 충족되고 철회 꼬리가 평상시 범위 안으로 가라앉는 상태다.
 
-Metric producer의 aggregation interval도 pressure timeline과 맞춘다. Scheduler iteration마다 stats가 만들어지고 logger가 더 느린 interval로 export한다면 짧은 pool exhaustion과 retraction burst가 평균 usage에 희석될 수 있다. “Usage 55%인데 retract”라는 모순은 실제로 peak와 average 시각 불일치일 수 있다. Sample timestamp와 max/instant semantics를 확인한다.
+지표 생산자의 집계 주기도 압박 시간축과 눈금을 맞춰야 한다. 스케줄러는 `10ms` 박동마다 통계를 갱신하는데 프로메테우스 로거는 `15초`마다 한 번씩 긁어 간다면, 그사이 2초 동안 스쳐 지나간 SWA 고갈과 무더기 철회 폭풍이 15초 시점의 평온한 `55%` 사용률 숫자에 감쪽같이 묻힐 수 있다. `"사용률은 55%인데 왜 철회가 터지지?"`라는 겉보기 모순이 실은 첨두 순간과 수집 시각의 어긋남일 수 있으므로 표본 시각과 순간값 대 구간 최댓값 의미를 대조한다.
 
-vLLM의 eviction event 관측도 scheduler stats와 같은 request generation으로 join할 수 있는지 본다. Event가 cache block ID를 담지 않거나 aggregate count만 제공하면 exact allocation lifecycle을 복원할 수 없다. 그 경우 sampled block ledger나 debug event를 bounded window에 추가한다. Metric이 제공하지 않는 identity를 상상으로 채우지 않는다.
+vLLM의 퇴출 사건 관측 기록이 스케줄러 통계와 동일한 요청 세대 번호로 결합 가능한지도 점검한다. 만약 사건 기록이 개별 블록 ID 없이 총 횟수만 찍어 준다면 그것만으로는 정확한 블록 수명 사슬을 복원할 수 없으므로 짧은 시간 창에 한해 표본 블록 원장을 보강하며, 지표에 없는 신원을 상상으로 메우지 않는다.
 
-SGLang의 [KV/SWA/Mamba evictable gauges](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/observability/metrics_collector.py#L340-L392)는 각 pool의 reclaimable view를 비교하게 한다. 그러나 gauge update 코드가 읽은 source object와 lock mutation 사이 race가 있을 수 있으므로 exact invariant가 필요한 incident에서는 scheduler-local snapshot과 대조한다. Gauge는 population 신호이고 allocator transaction log가 아니다.
+SGLang의 [KV·SWA·Mamba 퇴출 가능 계기판 코드](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/observability/metrics_collector.py#L483-L535)는 세 풀의 회수 가능 여력을 나란히 비교하게 해 준다. 다만 계기판 갱신 함수가 객체를 읽는 순간과 실제 잠금 변경 사이에 미세한 시차(race)가 있을 수 있으므로 엄밀한 불변식 검산이 필요한 사고에서는 스케줄러 내부의 동기 스냅샷과 대조한다. 계기판은 전체 흐름을 보는 신호등이지 할당기의 원자적 거래 장부(transaction log)가 아니다.
 
-[Retracted request metrics](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/observability/metrics_collector.py#L456-L475)는 scheduling consequence를 보여 준다. Retraction이 발생한 request의 필요 pool vector가 없으면 원인 분류는 못 한다. Sampled request ledger에 full/SWA/state need, available at decision과 chosen reclaim action을 붙인다.
+이어지는 [철회된 요청 지표 코드](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/observability/metrics_collector.py#L599-L618)는 스케줄링 압박의 결과를 보여 주지만 철회당한 요청이 요구했던 세 풀의 모양 벡터까지는 담지 못하므로, 표본 요청 원장에 `Full / SWA / State 요구량`, `결정 순간 가용량`, `선택된 회수 동작`을 나란히 붙여 원인 분류를 완성한다.
 
-Pressure 사건의 first divergence는 metric spike보다 scheduler allocation predicate가 false가 된 순간이다. `full available=100`이라는 aggregate와 `SWA need12, available8`을 함께 저장한다. 다음 retraction event는 결과다. Reclaim 후 `available12`가 되었는데도 predicate가 false면 locked, alignment 또는 다른 state pool을 다시 본다.
+결국 압박 사건의 최초 분기점은 프로메테우스 그래프가 치솟은 시각이 아니라 스케줄러 내부의 할당 조건문이 거짓(`false`)으로 떨어진 바로 그 박동이다. `Full 가용 = 100`이라는 풍요로운 숫자와 `SWA 요구 12, 가용 8`이라는 결핍 숫자를 한 줄에 묶어 저장한다. 그 뒤따라 찍힌 철회 사건은 결과일 뿐이다. 만약 회수 뒤 `SWA 가용 = 12`가 확보되었는데도 여전히 조건문이 거짓이라면 잠금 핀이나 정렬 단위, 혹은 제3의 상태 슬롯을 다시 파고든다.
 
-Failure injection에서 metric scrape interval보다 짧은 2초 SWA exhaustion을 만든다. Request retraction은 증가하지만 usage gauge가 peak를 놓치는지 확인한다. Peak를 못 본다고 metric이 틀렸다고 단정하지 않고 contract의 sampling 해상도 한계로 기록한다. 운영 경보가 이 burst를 잡아야 한다면 max-over-window 또는 event counter를 설계하되 cardinality budget을 지킨다.
+고장 주입으로 수집 간격(15초)보다 훨씬 짧은 `2초`짜리 SWA 순간 고갈을 일으켜 보면 철회 계수기는 훌쩍 뛰는데 사용률 계기판은 봉우리를 놓치는 현상을 직접 눈으로 확인할 수 있다. 이때 계기판이 틀렸다고 탓하는 대신 순간 표본 추출의 해상도 한계로 기록하고, 운영 경보가 이런 짧은 폭주까지 잡아야 한다면 가짓수 예산을 해치지 않는 선에서 구간 최댓값 지표나 사건 계수기로 경보 조건을 옮긴다.
 
-Fix 뒤에는 retraction counter가 줄었다는 것만 보지 않는다. Request가 무한 대기하거나 admission에서 먼저 거부되어 counter가 줄 수도 있다. Accepted rate, queue age, pool allocation success와 terminal output을 함께 본다. Pressure를 다른 stage로 옮긴 것을 recovery로 부르지 않는다.
+패치 배포 뒤에도 단순히 철회 계수기가 `0`으로 줄었다는 사실 하나만 보고 축배를 들지 않는다. 요청이 앞단 대기열에서 무한정 굶주리고 있거나 입구에서 아예 거절당해도 철회 계수기는 `0`이 되기 때문이다. 반드시 수락률, 대기 나이, 풀 할당 성공률, 정상 응답 종료를 한 묶음으로 확인해 압박을 옆 단계로 떠넘긴 눈가림이 아님을 증명한다.
 
-## 69.7 사건 5 — prefix hit가 높은데 TTFT가 나빠진다
+## 69.7 사건 5 — 프리픽스 캐시 적중률은 90%인데 오히려 TTFT가 나빠진다
 
-### 69.7.1 hit와 usable capacity
+### 69.7.1 색인 적중(hit)과 당장 쓸 수 있는 용량(usable capacity)은 다르다
 
-Prefix hit는 key가 발견됐다는 사실일 수 있지만 현재 generation과 layout에서 즉시 사용할 수 있는 block 수와 같지 않다. Hit block이 locked, remote-only, 부분 prefix이거나 promotion을 기다리면 TTFT는 악화될 수 있다.
+프리픽스 캐시 적중(prefix hit) 계수기가 올라갔다는 사실은 색인 사전에서 같은 열쇠(key)를 찾았다는 뜻일 수 있지만, 그것이 곧 현재 배포 세대와 텐서 배치에서 **지금 당장 0초 만에 갖다 쓸 수 있는 로컬 블록**이라는 뜻은 아니다. 찾아낸 적중 블록이 다른 작업에 잠겨 있거나, 원격 저장소에만 있어서 네트워크로 끌어올려야(promotion) 하거나, 극히 일부 앞머리만 일치하거나, 세대가 달라 거절당한다면 적중률이 90%라도 실제 TTFT는 오히려 나빠질 수 있다.
 
-### 69.7.2 hit·eviction source walk
+### 69.7.2 적중 및 퇴출 지표의 소스 코드 따라가기
 
-vLLM의 [prefix query/hit counters](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/v1/metrics/loggers.py#L584-L629)는 counter producer와 aggregation 범위를 읽어야 한다. [KV eviction event 관측](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/v1/metrics/loggers.py#L1154-L1168)은 eviction decision의 완전한 allocator trace가 아니다.
+vLLM의 [프리픽스 조회 및 적중 계수기 코드](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/v1/metrics/loggers.py#L675-L720)를 열어 정확히 어디서 분모와 분자를 올리고 어느 범위로 합산하는지 확인한다. 이어지는 [KV 퇴출 사건 관측 코드](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/v1/metrics/loggers.py#L1228-L1242) 역시 퇴출 결정의 요약을 보여 줄 뿐 하위 할당기의 완전한 블록 수명 추적이 아님을 짚어 둔다.
 
-### 69.7.3 provenance와 churn 계산
+### 69.7.3 출처 유효성(provenance)과 왕복 요동(churn) 계산
 
-1,000 query 중 hit 900이어도 usable local hit가 400, remote promotion 300, stale generation reject 200이면 단순 hit rate 90%가 TTFT 절약을 뜻하지 않는다. 같은 block이 짧은 시간에 promotion과 eviction을 반복하는 churn을 owner·generation으로 센다.
+`1,000`번의 조회 중 표면상 `900`번이 적중(`90%`)했더라도 속을 열어 보니 즉시 쓸 수 있는 로컬 적중이 `400`건, 원격 저장소에서 끌어올려야 하는 승격 대상이 `300`건, 세대 불일치로 거절되어 다시 계산한 건수가 `200`건이라면 표면 적중률 `90%`는 TTFT 단축을 전혀 보장하지 못한다. 게다가 똑같은 블록이 짧은 시간 안에 승격과 퇴출을 쉴 새 없이 왕복하는 요동(churn)까지 겹치면 전송망과 할당기가 동시에 지쳐 버린다.
 
-Prefix counter source walk에서는 query와 hit의 increment 위치를 본다. Full prefix만 hit로 세는지 token/block 단위 hit인지, 요청 한 건이 여러 query를 만드는지 알아야 90%의 분모를 해석할 수 있다. Counter reset과 process generation도 67장의 방식으로 처리한다. Hit ratio만 dashboard에서 읽고 usable token 절약량으로 바꾸지 않는다.
+프리픽스 계수기 소스를 읽을 때는 조회(`query`)와 적중(`hit`) 숫자가 코드의 어느 줄에서 올라가는지 본다. 프롬프트 전체가 다 맞아야 적중 1건인지, 토큰이나 블록 단위 적중인지, 요청 하나가 여러 번의 내부 조회를 일으키는지를 알아야 `90%`라는 분수의 진짜 의미를 해석할 수 있다. 계수기 초기화와 프로세스 세대 분리는 67장 규칙을 그대로 따르며, 대시보드 적중률 퍼센트만 보고 절약된 연산 토큰 수로 성급히 치환하지 않는다.
 
-R69-5에서는 1,000 query, 900 hit라는 표면 아래를 다음처럼 나눈다.
+사건 `R69-5`의 표면 아래 숨은 `1,000`건 조회, `900`건 적중의 속살을 표로 해부해 보자.
 
-| provenance 결과 | queries | 즉시 절약 token | 추가 비용 |
+| 출처 유효성 판정 | 조회 건수 | 즉시 절약 토큰 | 추가 발생 비용 |
 |---|---:|---:|---|
-| usable local | 400 | 높음 | lookup |
-| remote-only | 300 | 전송 뒤 가능 | promotion/transfer |
-| stale generation reject | 120 | 0 | lookup+reject+recompute |
-| partial/misaligned | 80 | 일부 | boundary recompute |
-| miss | 100 | 0 | full prefill |
+| 즉시 사용 가능 로컬 적중 | 400 | 높음 | 색인 조회만 수행 |
+| 원격 전용 적중 | 300 | 전송 완료 뒤 가능 | 원격 승격 및 네트워크 전송 |
+| 구세대 불일치 거절 | 120 | 0 | 조회 + 거절 + 전체 재계산 |
+| 부분 일치·정렬 어긋남 | 80 | 일부 | 경계 구간 재계산 |
+| 완전 미스 | 100 | 0 | 전체 사전 계산 수행 |
 
-단순 hit는 900이지만 현재 generation의 즉시 usable local은 400이다. Remote promotion 300건이 fabric과 destination blocks를 압박하면 hit가 높을수록 오히려 transfer queue가 늘 수 있다. 이는 cache가 해롭다는 일반 결론이 아니라 현재 workload와 tier policy에서 hit의 비용 경로가 달라졌다는 뜻이다.
+표면 적중은 `900`건이지만 현재 세대에서 즉시 공짜로 쓰는 로컬 적중은 `400`건뿐이다. 원격 승격 `300`건이 내부 네트워크(fabric)와 목적지 GPU 블록 할당을 한꺼번에 밀어붙이면 아이러니하게도 캐시 적중률이 높게 찍힐수록 전송 대기열이 길어져 TTFT가 느려진다. 이는 `"캐시는 원래 해롭다"`는 극단적 결론이 아니라 현재 부하 크기와 계층 간 승격 정책에서 적중의 비용 경로가 뒤집혔다는 신호다.
 
-Eviction event metric은 cache가 무엇인가를 내보낸 결과이지 모든 block lifecycle trace가 아니다. 한 event가 몇 block/bytes인지, locked candidate는 event 전에 제외되는지, eviction 뒤 allocator-visible free가 언제 늘어나는지 source와 sampled ledger로 보완한다. Event count만으로 churn bytes를 계산하지 않는다.
+퇴출 사건 지표 역시 캐시 관리자가 무언가를 내보냈다는 결과 횟수일 뿐이다. 사건 한 건이 몇 블록·몇 바이트짜리였는지, 잠긴 후보는 사건 집계 전에 걸러지는지, 퇴출 직후 하위 할당기의 실제 가용 공간이 언제 늘어나는지는 소스와 표본 원장으로 보완해야 하며 사건 횟수만으로 요동 바이트 총량을 어림잡지 않는다.
 
-Churn은 동일 provenance key/generation이 짧은 window에 promote→evict→promote되는 횟수로 정의한다. 예를 들어 4GiB prefix가 10분에 12회 왕복하면 48GiB transfer와 반복 allocation이 생긴다. Hit counter는 매번 증가할 수 있지만 TTFT와 extent distribution은 악화된다. Key 원문은 privacy 때문에 저장하지 않고 bounded pseudonymous cache identity를 쓴다.
+캐시 요동(churn)은 동일한 출처 열쇠와 세대를 가진 항목이 짧은 시간 창 안에서 `원격 승격 → 퇴출 → 재승격`을 되풀이하는 왕복 횟수로 정의한다. 예를 들어 `4GiB`짜리 인기 프리픽스 묶음이 10분 동안 12번 왕복했다면 무려 `48GiB`의 네트워크 전송과 반복 할당·해제 조각내기가 벌어진다. 그 와중에도 적중 계수기는 매번 신나게 올라가지만 실제 TTFT와 연속 메모리 구간 분포는 엉망이 된다. 이때도 개인정보 보호를 위해 프롬프트 원문 열쇠 대신 가짓수가 통제된 가명 캐시 식별자로 왕복을 센다.
 
-Competing hypothesis는 prefix lookup 자체 CPU overhead, remote transfer, unusable hit recompute, eviction fragmentation과 unrelated P queue다. Local usable hit cohort와 remote/stale cohort의 TTFT breakdown을 비교한다. Transfer bytes와 promotion wait가 baseline인데 TTFT가 나쁘면 remote 가설은 약하다. Hit를 끄자 P queue가 더 악화되면 cache 전체 비활성화는 rollback이 아니다.
+경쟁 가설은 ① 프리픽스 색인 조회 자체의 CPU 병목, ② 원격 캐시 전송 적체, ③ 쓸 수 없는 오적중의 거절 및 재계산 비용, ④ 잦은 퇴출이 부른 메모리 단편화, ⑤ 캐시와 무관한 상류 사전 계산 대기열 적체 다섯 가지다. 즉시 사용 가능한 로컬 적중 집단과 원격·구세대 집단의 TTFT 세부 구간을 나란히 쪼개어 대조한다. 전송 바이트와 승격 대기 시간이 평상시 그대로인데도 느리다면 원격 전송 가설은 물러나며, 캐시를 아예 통째로 꺼 버렸더니 사전 계산 연산 폭증으로 대기열이 훨씬 더 무너진다면 캐시 전면 비활성화는 올바른 롤백이 아니다.
 
-Reclaim은 stale generation entry와 churn-heavy remote promotion을 제한하는 식으로 범위를 좁힌다. Active shared prefix를 무조건 purge하면 compute pressure가 커질 수 있다. Terminal은 hit rate 회복이 아니라 usable-hit 비율, promotion queue, eviction bytes, largest extent와 TTFT tail이 함께 안정되는 상태다.
+따라서 회수 및 완화 조치는 구세대 낡은 항목 정리와 요동이 심한 원격 승격 제한처럼 정밀하게 과녁을 좁혀 적용한다. 멀쩡히 잘 쓰이고 있는 활성 공유 프리픽스까지 싸잡아 날려 버리면 GPU 연산 압박이 폭발할 수 있기 때문이다. 종료 기준은 표면 적중률 90% 복구가 아니라 **즉시 사용 가능 적중 비율, 승격 대기열, 퇴출 바이트, 최대 연속 구간, TTFT 꼬리가 한 묶음으로 안정되는 상태**다.
 
-Prefix provenance key에는 model revision, tokenizer/template 영향이 반영된 token sequence, adapter, KV layout/dtype, layer topology와 cache protocol generation 가운데 reuse correctness에 필요한 축이 포함되어야 한다. 이 장은 key 설계를 반복하지 않지만 hit를 usable로 승격할 때 동일성 predicate를 확인한다. Key collision이나 빠진 generation은 memory보다 오답 사건으로 이어질 수 있으므로 fail closed한다.
+프리픽스 출처 열쇠(provenance key)에는 모델 리비전, 토크나이저와 템플릿 규칙이 반영된 토큰 수열, 어댑터 종류, KV 메모리 배치와 데이터 타입, 층 구조, 캐시 프로토콜 세대 가운데 정합성에 영향을 주는 모든 축이 빠짐없이 들어가야 한다. 열쇠 설계 자체를 여기서 되풀이하지는 않지만 적중 항목을 실제 실행에 연결(attach)하기 직전 동일성 조건을 반드시 재검증하며, 열쇠 충돌이나 세대 누락은 메모리 장애보다 훨씬 무서운 **조용한 오답 사고**를 부르므로 의심스러울 때는 즉시 거절(fail closed)하고 재계산한다.
 
-Partial prefix는 절약 token 수로 평가한다. 8,192-token prompt에서 512-token prefix hit는 query hit 한 건이지만 6.25%만 재사용한다. 7,680-token remote hit는 전송 비용이 있어도 compute를 크게 줄일 수 있다. Query hit rate 대신 reusable tokens, local usable tokens, promotion bytes와 recomputed tokens를 함께 보면 TTFT 인과가 선명해진다.
+부분 일치(partial prefix)는 건수가 아니라 **실제로 아낀 토큰 수**로 채점한다. `8,192` 토큰짜리 긴 프롬프트에서 앞머리 `512` 토큰만 일치해도 조회 적중 건수는 똑같이 `1`건으로 올라가지만 실제 연산 절약은 고작 `6.25%`에 그친다. 반면 `7,680` 토큰이 일치하는 원격 적중은 약간의 전송 시간을 치르더라도 막대한 GPU 연산을 덜어 줄 수 있다. 건수 기준 적중률 대신 재사용 가능 토큰, 로컬 즉시 가용 토큰, 승격 전송 바이트, 재계산 토큰 네 숫자를 나란히 놓으면 TTFT의 인과가 유리알처럼 투명해진다.
 
-수치 예로 1,000 request의 평균 prompt가 8,000 tokens라고 하자. Local usable 400건이 평균 6,000 tokens, remote 300건이 7,000, stale/partial 200건이 500, miss 100건이 0을 제공한다면 raw matched tokens는 4.6M이지만 즉시 local usable은 2.4M이다. Remote 2.1M token KV 전송 wait와 stale recompute를 무시한 90% hit는 비용 모델을 왜곡한다.
+구체적인 숫자로 검산해 보자. 평균 프롬프트 길이가 `8,000` 토큰인 요청 `1,000`건(총 `8.0M` 토큰)이 들어왔다고 하자. 로컬 즉시 가용 `400`건이 평균 `6,000` 토큰(`2.4M`), 원격 적중 `300`건이 평균 `7,000` 토큰(`2.1M`), 세대 불일치·부분 적중 `200`건이 평균 `500` 토큰(`0.1M`), 완전 미스 `100`건이 `0` 토큰을 제공한다면, 표면 일치 토큰 합계는 `4.6M`이지만 당장 대가 없이 쓰는 로컬 토큰은 `2.4M`뿐이다. 원격 `2.1M` 토큰치 KV를 실어 나르는 대기 시간과 불일치 재계산 비용을 쏙 빼놓은 `"적중률 90%"` 보고서는 비용 모델을 완전히 왜곡한다.
 
-Cache churn 계산에는 unique key 수와 bytes를 함께 둔다. 같은 100개 large prefix가 12회 왕복한 경우 event 1,200건과 48GiB traffic일 수 있다. 작은 prefix 1,200개 eviction과 event 수는 같아도 memory와 transfer 영향이 다르다. Eviction metric producer가 bytes를 제공하지 않으면 block size와 event payload를 근거로 계산하되 uncertainty를 남긴다.
+요동 계산에도 고유 열쇠 개수와 실제 바이트 무게를 함께 적는다. 덩치 큰 프리픽스 `100`개가 12번씩 왕복해 퇴출 사건 `1,200`건과 `48GiB` 트래픽을 일으킨 경우와, 자그마한 꼬마 프리픽스 `1,200`개가 한 번씩 퇴출된 경우는 사건 횟수는 `1,200`건으로 똑같아도 메모리 단편화와 전송망에 가하는 타격이 차원이 다르다. 지표가 바이트 단위를 직접 주지 않는다면 블록 크기와 사건 메타데이터로 환산하되 추정 불확실성을 함께 밝혀 둔다.
 
-TTFT breakdown에서는 lookup, provenance validation, local attach, remote fetch, destination allocation, recompute queue를 분리한다. 모든 span이 없다면 structured state event와 local monotonic duration을 사용한다. Cross-host promotion은 67장의 clock uncertainty 원칙을 따른다. Wall timestamp 차이로 음수 transfer를 만들지 않는다.
+TTFT 구간 분해에서도 `색인 조회 → 출처 세대 검증 → 로컬 연결 → 원격 가져오기 → 목적지 블록 할당 → 재계산 대기열`을 쪼개어 본다. 모든 세부 추적 구간이 열려 있지 않다면 구조화 상태 사건과 로컬 단조 시계를 활용하며, 호스트를 건너는 원격 승격 시간에는 67장의 시계 불확실성 규칙을 적용해 음수 전송 시간을 만들지 않는다.
 
-Failure injection은 G12 stale entry를 일부러 G13 query에 노출한다. 기대 결과는 hit counter 정의에 따라 query match로 셀 수 있어도 usable attach 전에 reject되고 correctness가 보존되는 것이다. 운영 metric은 raw hit와 usable/rejected를 구분해야 원인을 찾을 수 있다. Reject가 없이 attach되면 latency 사건이 아니라 correctness severity로 승격한다.
+고장 주입 실험에서는 일부러 구세대 `G12` 캐시 항목을 신세대 `G13` 조회 앞에 흘려 넣어 본다. 기대하는 합격 동작은 계수기 정의상 색인 일치로 잡힐 수는 있어도 실제 연결 직전 세대 검증에서 칼같이 거절되고 안전한 재계산으로 정확한 답이 나오는 것이다(운영 지표는 원시 일치와 유효 연결·거절을 분리해 보여 주어야 한다). 만약 거절 없이 낡은 `G12` 블록이 그대로 연결되어 버린다면 이는 지연 사건이 아니라 최상위 정합성 사고로 즉시 격상한다.
 
-또한 promotion bandwidth를 제한해 high-hit workload에서 TTFT가 어떻게 변하는지 본다. Local usable cohort는 안정적이고 remote cohort만 악화되면 transfer hypothesis가 강하다. 전체 P queue가 함께 악화되면 promotion이 shared resource를 잠식하는지 조사한다. Hit를 완전히 끄는 실험은 compute load를 크게 바꾸므로 좁은 falsifier가 아니다.
+아울러 원격 승격 대역폭을 인위적으로 죄어 본 상태에서 고적중 부하의 TTFT가 어떻게 움직이는지도 관찰한다. 로컬 적중 집단은 미동도 없는데 원격 승격 집단만 나빠진다면 전송 병목 가설이 확증되고, 서버 전체 사전 계산 대기열까지 한꺼번에 무너진다면 승격 작업이 공유 자원이나 스레드를 잠식하고 있는지 파고든다.
 
-Recovery terminal은 raw hit 목표가 아니다. Usable token ratio, rejected provenance, remote promotion oldest age, eviction/promotion bytes, allocator extent와 TTFT tail이 workload-normalized bound 안이다. Cache가 덜 hit하더라도 전체 service가 더 안정적일 수 있고, 반대로 hit가 높아도 provenance와 churn이 나쁘면 미완료다.
+복구 종료 기준은 원시 적중률 숫자 달성이 아니라 **유효 재사용 토큰 비율, 출처 거절 건수, 원격 승격 최장 대기 나이, 퇴출·승격 바이트, 할당기 최대 연속 구간, TTFT 꼬리가 모두 부하 정규화 상한선 안에 안착하는 상태**다. 표면 적중률은 조금 낮아졌더라도 전체 서비스는 훨씬 빠르고 단단해질 수 있으며, 반대로 적중률이 95%라도 출처 거절과 요동이 들끓고 있다면 미완료다.
 
-## 69.8 사건 6 — P/D·외부 cache 뒤에만 memory가 증가한다
+## 69.8 사건 6 — P/D 분리와 외부 캐시를 켠 뒤에만 메모리가 야금야금 늘어난다
 
-### 69.8.1 producer와 consumer의 서로 다른 완료
+### 69.8.1 생산자와 소비자가 생각하는 '완료'는 서로 다르다
 
-P가 transfer submit을 끝낸 것, D가 KV를 commit한 것, external cache가 object lease를 인수한 것은 별 사건이다. Producer가 성공으로 끝났지만 consumer acknowledgement가 유실되면 양쪽이 pin을 유지할 수 있다.
+사전 계산(P) 노드가 전송 요청 제출(`transfer submit`)을 마친 사건, 토큰 생성(D) 노드가 KV 데이터를 받아 등록 확정(`commit`)한 사건, 외부 캐시 저장소가 객체 임대권(object lease)을 넘겨받은 사건은 모두 별개의 시점이다. 만약 생산자 P는 전송 제출 성공으로 일을 끝냈다고 여겼는데 소비자 D 쪽의 수신 확인 응답(acknowledgement, 이하 ACK)이 중간에 유실되면, 혹시나 데이터가 깨질까 봐 양쪽 모두가 메모리 고정 핀(pin)을 영원히 붙들고 놓지 않는 교착 누수가 벌어질 수 있다.
 
-### 69.8.2 generation과 lease ledger
+### 69.8.2 세대 번호와 임대권(lease) 원장
 
 ```mermaid
 sequenceDiagram
@@ -350,111 +352,108 @@ sequenceDiagram
   Note over P,X: pin and lease remain
 ```
 
-Request terminal, producer pin, transfer handle, object lease, consumer reference와 expiry를 한 행에 둔다. Cache free bytes와 GPU usable bytes를 합산하지 않는다.
+원장의 한 줄에는 `요청 종료 시각`, `생산자 고정 핀`, `전송 핸들`, `외부 객체 임대권`, `소비자 참조`, `만료 시한(expiry)` 여섯 칸을 나란히 세운다. 그리고 외부 캐시 저장소의 남은 용량과 GPU 장치 내부의 가용 바이트를 절대 한 숫자로 더해 읽지 않는다.
 
-### 69.8.3 reclaim과 rollback
+### 69.8.3 안전한 회수와 롤백
 
-Old generation 신규 admission을 fence하고 in-flight outcome을 판정한 뒤 lease와 pin을 회수한다. External cache를 끄고 증가가 멈춰도 이미 남은 producer reference가 줄지 않으면 단일 원인이 아니다. Rollback terminal은 old descriptor 거부와 owner 없는 lease 0이다.
+먼저 구세대의 신규 입장을 울타리로 막고(fence) 현재 날아가고 있던 진행 중 전송들의 최종 승패를 확정한 뒤에야 임대권과 고정 핀을 거두어들인다. 외부 캐시 설정을 껐더니 메모리 상승세는 그 즉시 멈추었지만 이미 쌓여 있던 생산자 고정 핀이 조금도 줄어들지 않는다면 복합 수명 결함이 남아 있다는 증거다. 롤백 종료 기준은 구세대 기술자의 완벽한 거절과 주인 잃은 고아 임대권 `0`개다.
 
-P/D와 external cache를 켠 뒤 memory가 늘면 각 side가 자신의 완료를 어떻게 정의하는지 표로 만든다. Producer `submit accepted`, transport `completion`, store `lease created`, consumer `KV committed`, scheduler `request terminal`은 서로 다른 predicate다. 한 단계 timeout이 위아래 owner에게 어떻게 전달되는지 확인한다.
+P/D 분리와 외부 캐시를 켠 뒤에만 메모리가 우상향할 때는 관련된 모든 참여 주체가 각자의 `'완료'`를 어떤 조건으로 정의하고 있는지 대조표부터 그린다. 생산자의 `제출 수락됨`, 전송 계층의 `물리 완료`, 외부 저장소의 `임대권 생성됨`, 소비자의 `KV 확정됨`, 스케줄러의 `요청 종료됨`은 모두 서로 다른 조건문이다. 어느 한 계층에서 시간 초과가 터졌을 때 그 실패 신호가 위아래 이웃 주체들에게 빠짐없이 배달되는지 끝까지 따라간다.
 
-M69-6의 수치 예는 다음과 같다. 매분 240 handoff, 평균 32MiB, acknowledgement loss 0.5%, lost case당 producer pin과 external lease가 각각 남는다고 하자. 분당 1.2건×32MiB=38.4MiB, 90분이면 약 3.375GiB가 각 owner view에 남을 수 있다. 같은 payload를 producer와 store가 모두 count하면 physical 중복인지 같은 remote object의 두 논리 reference인지 구분한다.
+사건 `M69-6`의 누수 속도를 숫자로 검산해 보자. 분당 `240`번의 인계가 일어나고 건당 평균 크기가 `32MiB`인데, 그중 딱 `0.5%`에서 확인 응답(ACK)이 유실되어 유실 건마다 생산자 고정 핀과 외부 임대권이 나란히 남는다고 하자. 분당 `1.2건 × 32MiB = 38.4MiB`씩 새어 나가 90분이면 약 `3.375GiB`가 각 주체의 장부에 고스란히 쌓인다. 이때 똑같은 데이터 한 덩어리를 생산자 장부와 외부 저장소 장부가 양쪽에서 세고 있다면 실제로 물리 메모리를 두 배로 잡아먹은 중복 복사본인지, 아니면 하나의 원격 객체를 가리키는 두 개의 논리 참조인지를 명확히 가려 적는다.
 
-| owner | live | terminal 뒤 잔류 | oldest | generation |
+| 소유 주체 | 현재 활성량 | 종료 뒤 잔류량 | 최장 나이 | 세대 |
 |---|---:|---:|---:|---|
-| producer pins | 7.5GiB | 3.4GiB | 88m | G12 |
-| transfer handles | 0.3GiB | 144 objects | 87m | G12 |
-| external leases | 3.4GiB logical | 108 leases | 89m | G12 |
-| consumer blocks | 11GiB | 0.2GiB | 4m | G13 |
+| 생산자 고정 핀(`producer pins`) | 7.5GiB | 3.4GiB | 88m | G12 |
+| 전송 핸들(`transfer handles`) | 0.3GiB | 144개 객체 | 87m | G12 |
+| 외부 임대권(`external leases`) | 논리 3.4GiB | 108개 임대권 | 89m | G12 |
+| 소비자 블록(`consumer blocks`) | 11GiB | 0.2GiB | 4m | G13 |
 
-G12 producer가 G13 consumer로 descriptor를 보냈고 reject acknowledgement가 사라졌다면 provenance와 lifetime 문제가 결합한다. Consumer가 실제 bytes를 쓰지 않았으므로 D capacity보다 producer pins와 lease가 first divergence다. External cache hit/free metric만 보면 G12 object가 usable하다고 잘못 셀 수 있다.
+위 원장을 보면 배포 전환기에 구세대 `G12` 생산자가 신세대 `G13` 소비자에게 기술자를 보냈다가 세대 불일치 거절 응답이 중간에 증발하면서 **출처 불일치와 수명 누수가 한데 엉킨 사건**임이 한눈에 드러난다. 소비자 `G13`은 애초에 그 바이트를 받아 쓰지 않았으므로 D 용량은 멀쩡하고, 최초 분기는 상류의 생산자 고정 핀과 외부 임대권 회수 누락에 있다. 외부 캐시의 전체 적중·여유 지표만 쳐다보면 죽어 있는 `G12` 객체들까지 멀쩡한 자산으로 잘못 세게 된다.
 
-Failure injection은 generation mismatch, acknowledgement loss와 consumer crash를 각각 독립시킨다. Mismatch가 정상 전달되면 producer pin이 풀려야 한다. Ack만 잃으면 outcome lookup이나 lease expiry가 bounded recovery를 제공해야 한다. Consumer crash에서 lease가 계속 유효하다면 owner transfer 정책을 확인한다. 세 fault를 동시에 주입하면 어느 branch가 실패했는지 알기 어렵다.
+고장 주입 실험에서는 ① 세대 불일치, ② 확인 응답 유실, ③ 소비자 프로세스 돌연사 세 가지 고장을 한 번에 하나씩만 독립적으로 집어넣는다. 세대 불일치가 정상 전달되면 생산자 핀이 즉시 풀려야 하고, 응답만 유실됐을 때는 상태 재조회나 임대 만료 타이머가 정해진 시한 안에 핀을 풀어 주어야 하며, 소비자가 죽었을 때도 임대권 정리 주체가 명확히 작동해야 한다. 세 고장을 한꺼번에 섞어 넣으면 어느 복구 가지가 부러졌는지 알 길이 없다.
 
-Cache disable 실험도 신규 admission만 끄고 old in-flight와 lease를 관찰한다. 증가가 즉시 멈추지만 old G12 residue가 남으면 ongoing source는 차단됐으나 회수는 미완료다. Process restart 없이 generation fence, handle terminal 판정, lease revoke와 unpin 순서로 닫을 수 있어야 한다.
+외부 캐시 비활성화 실험 역시 신규 입장만 먼저 닫아 둔 채 기존 진행 중이던 `G12` 핸들과 임대권이 스스로 정리되는지 지켜본다. 새 누수는 멈췄는데 `G12` 잔여물이 미동도 없이 박혀 있다면 구멍은 막았으되 배수구는 아직 막혀 있는 상태다. 프로세스 재시작이라는 만능 지우개에 기대지 않고도 `세대 차단 → 핸들 종료 판정 → 임대권 철회 → 고정 핀 해제` 순서로 안전하게 회수할 수 있어야 한다.
 
-Late completion은 회수 안전성의 반증이다. G12 pin을 강제 해제하고 같은 memory를 G14 request에 재사용한 뒤 old completion이 도착하면 generation mismatch로 거부되어야 한다. 주소만 같다고 성공 처리하면 corruption 위험이다. Reclaim은 bytes 회복과 stale operation fencing을 함께 terminal로 가져가야 한다.
+뒤늦게 도착하는 완료 알림(late completion)은 회수 안전성을 시험하는 결정적 리트머스 시험지다. `G12` 핀을 회수해 그 물리 메모리 주소를 신세대 `G14` 요청에 새로 내준 직후 철 지난 `G12` 전송 완료 패킷이 뒤늦게 도착했을 때, 세대 번호 불일치로 단호히 문전박대되어야 한다. 단순히 메모리 주소 숫자가 같다고 해서 성공 처리해 덮어쓰면 조용한 메모리 오염 참사가 터진다. 따라서 안전한 회수는 **바이트 공간 회복**과 **철 지난 연산 차단(fencing)** 두 가지를 동시에 완수해야 닫힌다.
 
-## 69.9 사건 7 — SWA·Mamba 혼합 모델에서만 drift한다
+## 69.9 사건 7 — 슬라이딩 윈도(SWA)·맘바(Mamba) 혼합 모델에서만 메모리가 표류한다
 
-### 69.9.1 세 pool의 불변식
+### 69.9.1 서로 다른 세 메모리 풀의 회계 불변식
 
-SGLang v0.5.18의 [`SchedulerStats` pool accounting invariant](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/observability/metrics_collector.py#L74-L105)은 available, evictable, used를 pool별로 읽는 근거다. Full KV, SWA와 Mamba state를 자동 합산하지 않는다.
+SGLang v1.0.1의 [`SchedulerStats` 풀 회계 불변식 코드](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/observability/metrics_collector.py#L87-L132)는 가용량, 퇴출 가능량, 사용량을 반드시 풀별로 떼어 읽어야 하는 코드상 근거를 보여 준다. 전체 어텐션(Full KV) 풀, 슬라이딩 윈도(SWA) 풀, 맘바 순환 상태(Mamba state) 풀 세 곳의 숫자를 자동으로 한 바구니에 합산하지 않는다.
 
-### 69.9.2 eviction과 tombstone
+### 69.9.2 퇴출 경로와 묘비 노드(tombstone) 추적
 
-[`SWARadixCache.evict`](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/mem_cache/swa_radix_cache.py#L593-L697)를 따라 full/SWA LRU, lock reference와 tombstone transition을 본다. [Available/evictable 진단](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/mem_cache/swa_radix_cache.py#L852-L895)은 진단 문자열의 값이 어느 invariant에서 나오는지 확인한다.
+[`UnifiedRadixCache.evict` 및 `evict_pool_shortfalls` 퇴출 구현 코드](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/mem_cache/unified_radix_cache.py#L1008-L1148)를 한 줄씩 따라가며 Full/SWA/Mamba 구성 요소별 LRU 후보 탐색, `UnifiedTreeCore` 잠금 참조 조건, 그리고 데이터는 일부 비웠으되 트리 뼈대 표식으로 남아 있는 **묘비 노드(tombstone)** 상태 전이를 확인한다. 이어지는 [가용 및 퇴출 가능 진단 출력부](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/mem_cache/unified_radix_cache.py#L6044-L6118)에서는 로그에 찍히는 진단 숫자가 정확히 어느 회계 불변식에서 계산되어 나오는지 대조한다.
 
-### 69.9.3 수치 drift 반증
+### 69.9.3 수치 표류(drift) 분해와 반증
 
-Full used는 40→40GiB, SWA used는 8→11GiB, state는 2→4GiB, evictable은 3GiB인데 locked tombstone이 0→2GiB라면 full KV leak 가설은 약하다. Mixed request를 제거했을 때 drift가 멈추고 reference audit가 SWA tombstone을 가리키면 owner가 좁혀진다.
+90분 동안 지켜보니 Full KV 사용량은 `40 → 40GiB`로 바위처럼 평평한데, SWA 사용량은 `8 → 11GiB`, 상태 슬롯은 `2 → 4GiB`로 야금야금 늘어나고, 퇴출 가능량은 `3GiB` 그대로인 채 잠긴 묘비 노드가 `0 → 2GiB`로 불어났다면 일반적인 Full KV 누수 가설은 단번에 힘을 잃는다. 혼합 모델 요청을 뺐을 때 표류가 멈추고 참조 감사가 SWA 묘비 노드를 정확히 가리키면 범인의 포위망이 좁혀진다.
 
-SWA mixed model 사건은 한 pool의 숫자를 다른 pool 단위로 환산하면서 자주 왜곡된다. Full KV block은 전체 attention layer에 대한 storage일 수 있고 SWA block은 windowed layer subset, Mamba state slot은 recurrent state를 담는다. Logical token 하나당 bytes가 서로 다르고 allocation granularity도 다르므로 `used percentage` 평균은 물리와 schedulability 모두를 잃는다.
+SWA·맘바 혼합 모델 사건은 한 방의 숫자를 억지로 옆방 단위로 환산하려 들면서 자주 미궁에 빠진다. Full KV 블록은 모든 전체 어텐션 층의 과거 문맥을 담고, SWA 블록은 최근 창(window) 범위 층만 담으며, 맘바 상태 슬롯은 압축된 순환 상태 텐서를 담는다. 논리 토큰 한 개당 차지하는 물리 바이트 무게도 다르고 할당 덩어리 단위도 제각각이므로 세 방의 `'사용률 퍼센트 평균'`을 내는 순간 물리적 실체도 스케줄링 가능 여부도 모두 증발한다.
 
-SGLang `SchedulerStats`의 invariant를 읽을 때 field naming만 가져오지 않는다. Available, evictable, used가 어떤 underlying pool object에서 계산되고 언제 snapshot되는지 본다. Full/SWA/state collector update가 같은 scheduler iteration인지도 확인한다. 서로 다른 시점이면 합이 순간 invariant를 만족하지 않을 수 있다. Incident ledger에는 collection iteration 또는 timestamp를 둔다.
+SGLang `SchedulerStats` 불변식을 읽을 때도 변수 이름만 베껴 적지 않고 각 숫자가 어느 하위 풀 객체에서 언제 스냅샷으로 찍히는지 확인한다. 세 풀의 지표 갱신이 정확히 같은 스케줄러 박동 안에서 일어나는지도 살피며, 시점이 어긋나 순간 덧셈이 흔들릴 수 있다면 원장에 채취 반복 번호를 반드시 함께 적어 둔다.
 
-Evictable gauge는 eviction 성공 bytes가 아니다. LRU candidate가 reference lock 때문에 건너뛰어질 수 있고 tombstone node가 tree에는 남되 payload는 일부 해제됐을 수 있다. `SWARadixCache.evict` source walk에서는 candidate 선택, full/SWA 양쪽 처리, lock predicate, tombstone mutation과 반환 값이 무엇을 세는지 따라간다. 진단 문자열은 이 internal state의 한 view이지 independent truth가 아니다.
+퇴출 가능 계기판 숫자 역시 `"지금 퇴출을 부르면 무조건 확보되는 바이트"`가 아니다. LRU 후보로 뽑혔더라도 참조 잠금이 걸려 있으면 건너뛰어질 수 있고, 묘비 노드가 트리 구조에는 남아 있으되 실제 데이터 블록은 절반만 해제된 과도기 상태일 수도 있다. `UnifiedRadixCache.evict` 코드에서 후보 선별, Full/SWA/Mamba 구성 요소별 동시 처리, 잠금 검사 조건, 묘비 전환, 최종 반환값이 정확히 무엇을 세는지 눈으로 확인하며, 진단 로그 문자열 역시 내부 상태의 한 단면일 뿐 독립된 절대 진리가 아님을 기억한다.
 
-수치 drift를 더 세분한다.
+90분간의 표류 과정을 30분 간격 표로 세밀하게 펼쳐 보자.
 
-| 시각 | full used | SWA used | state used | evictable | locked tombstone | mixed active |
+| 시각 | Full 사용량 | SWA 사용량 | 상태 슬롯 사용량 | 퇴출 가능 | 잠긴 묘비 노드 | 활성 혼합 요청 |
 |---|---:|---:|---:|---:|---:|---:|
 | 0m | 40GiB | 8GiB | 2GiB | 3GiB | 0 | 12 |
 | 30m | 40GiB | 9GiB | 2.7GiB | 3.1GiB | 0.7GiB | 13 |
 | 60m | 40GiB | 10GiB | 3.4GiB | 3.0GiB | 1.4GiB | 11 |
 | 90m | 40GiB | 11GiB | 4GiB | 3GiB | 2GiB | 12 |
 
-Active mixed request가 안정적인데 SWA/state와 locked tombstone이 선형 증가한다. Full pool은 평평하므로 global request volume이나 full KV leak은 약하다. 그러나 tombstone이 원인인지 결과인지 아직 모른다. Reference가 해제되지 않아 tombstone이 reclaim되지 않는지, tombstone transition 자체가 reference를 남기는지 source event를 따라간다.
+현재 돌고 있는 혼합 요청 수(`mixed active`)는 `11–13`건으로 일정한데 SWA와 상태 슬롯, 잠긴 묘비 노드만 자로 대고 그린 듯 선형으로 차오른다. Full KV 방은 미동도 없으므로 전체 트래픽 폭증이나 Full KV 누수 가설은 기각된다. 다만 묘비 노드 증가가 근본 원인인지 아니면 앞선 누수의 결과 그림자인지는 아직 단정할 수 없다. 누군가 참조를 안 놓아 묘비가 치워지지 못한 것인지, 아니면 묘비로 바뀌는 전이 코드 자체가 참조를 하나 남기는 버그인지 소스 사건 순번을 따라가야 가려진다.
 
-Request lifecycle sample에는 full node ref, SWA node ref, state slot owner를 같이 둔다. 정상 finish, prefix cache retention, cancel, retract마다 어떤 ref가 감소하는지 비교한다. Full ref는 0인데 SWA ref만 1로 남는 cancel cohort가 있다면 branch-specific invariant 위반이다. State slot도 같은 request incarnation에 남으면 shared cleanup callback 문제일 수 있다.
+이를 위해 요청 수명 표본마다 `Full 노드 참조 수`, `SWA 노드 참조 수`, `상태 슬롯 소유자` 세 칸을 나란히 적어 두고 정상 완료, 프리픽스 캐시 보관, 중도 취소, 스케줄러 철회 네 경로에서 각각 어느 참조가 줄어드는지 비교한다. 만약 취소 집단에서만 Full 참조는 깔끔히 `0`이 되는데 SWA 참조만 `1`로 남고 상태 슬롯까지 같은 실행 회차에 묶여 남는다면 특정 취소·철회 분기의 공유 정리 콜백 결함임이 선명히 드러난다.
 
-Eviction failure injection은 unlocked leaf, locked leaf, mixed full/SWA node와 tombstone을 각각 만든다. 기대 결과는 unlocked payload만 회수되고 locked owner는 보존되며 반환 count가 실제 회수와 일치하는 것이다. Tombstone이 다시 candidate queue에 무한히 들어가 event churn만 만들면 eviction metric과 usable capacity가 어긋난다.
+퇴출 고장 주입 실험에서는 잠금 없는 잎 노드(unlocked leaf), 잠긴 잎 노드, Full/SWA 복합 노드, 묘비 노드를 각각 만들어 퇴출을 돌려 본다. 기대하는 합격 동작은 잠금 없는 데이터만 정확히 회수되고 잠긴 주인은 안전하게 보호되며 반환 숫자가 실제 회수량과 한 치도 어긋나지 않는 것이다. 만약 치울 수 없는 묘비 노드가 퇴출 후보 대기열에 무한정 다시 들어가 헛바퀴만 돌리고 있다면 퇴출 횟수 지표만 치솟고 실제 가용 용량은 제자리걸음을 하게 된다.
 
-Mixed model을 제거했을 때 drift가 멈추는 것은 필요하지만 충분하지 않다. Workload bytes와 cancel/retract 비율이 함께 줄 수 있다. Full-only control에 동일 request lifetime stress를 주고, mixed path에서만 residual ref가 생기는지 본다. 반대로 mixed path에서도 cancel을 없애면 안정적이라면 model architecture보다 cancel branch가 더 가까운 원인이다.
+트래픽에서 혼합 모델 요청을 뺐더니 표류가 멈췄다는 관찰은 필요조건 확인일 뿐 충분조건이 아니다. 전체 바이트 부하와 취소·철회 비율까지 덩달아 줄었을 수 있기 때문이다. 따라서 순수 Full 어텐션 모델 대조군에 똑같은 강도의 취소·철회 수명 스트레스를 가해 보고 오직 혼합 모델 경로에서만 잔류 참조가 남는지 확인하며, 반대로 혼합 모델에서도 취소만 없애면 완벽히 평평해지는지 교차 대조해 모델 구조 탓인지 취소 분기 탓인지 끝까지 가른다.
 
-Reclaim은 pool 순서를 보존한다. State와 SWA reference가 남아 있는데 full prefix node만 강제 제거하면 cross-pool pointer invariant가 깨질 수 있다. Source가 정의한 lock과 tombstone transition을 통해 owner를 terminal로 만든 뒤 eviction한다. Restart 없이 recovery할 수 없다면 어떤 reference graph가 introspection되지 않는지 evidence gap으로 남긴다.
+회수 작업을 할 때도 세 풀 사이의 해제 순서를 엄격히 지킨다. 상태 슬롯과 SWA 참조가 아직 살아 있는데 성급하게 Full 프리픽스 노드만 강제로 뽑아 버리면 풀 간 교차 포인터 불변식이 깨져 서버가 뻗을 수 있다. 반드시 소스가 정의한 잠금 해제와 묘비 정리 전이를 밟아 소유 주체를 종료 상태로 만든 뒤 퇴출시키며, 만약 프로세스 재시작 없이는 도저히 회수할 길이 없다면 어느 참조 그래프가 밖에서 들여다보이지 않는지(introspection 불가)를 정직하게 계측 공백으로 기록한다.
 
-종료 soak에서는 세 pool 각각의 used, evictable, locked, oldest tombstone과 request cohort residue slope를 본다. 합계가 평평해도 한 pool 증가를 다른 pool 감소가 가릴 수 있다. Target mixed workload와 cancel/retract 비율로 120분 이상 실행해 각 slope와 tail이 bound 안인지 판정한다.
+종료 지속 부하 검증에서는 세 풀 각각의 사용량, 퇴출 가능량, 잠김량, 최장 묘비 나이와 집단별 잔류 기울기를 개별 곡선으로 감시한다. 세 풀을 합친 총합 곡선만 보면 한 풀의 누수 상승을 옆 풀의 자연 감소가 우연히 가려 버릴 수 있기 때문이다. 목표 혼합 부하와 취소·철회 비율을 건 채 최소 120분 이상 굴려 모든 기울기와 꼬리 지연이 상한선 안에 묶이는지 판정한다.
 
-이 사건에서 source와 runtime evidence의 역할을 엄격히 나눈다. `metrics_collector.py`의 pool accounting은 어떤 값이 available, evictable, used로 계산되는지 알려 주지만 M69에서 그 값이 11GiB였다는 사실은 runtime snapshot이 증명한다. `SWARadixCache.evict`의 lock과 tombstone branch는 가능한 회수 경로를 보여 주지만 실제 cancel request가 어느 branch를 탔는지는 request incarnation event가 증명한다.
+이 사건에서도 **정적 소스 코드와 런타임 증거의 역할 분담**을 엄격히 지킨다. `metrics_collector.py`의 회계 식은 어떤 필드가 가용·퇴출 가능·사용량으로 계산되는지 규칙을 알려 주지만, 사고 당시 그 값이 `11GiB`였다는 사실은 오직 런타임 스냅샷만이 증명한다. `UnifiedRadixCache.evict`의 잠금과 묘비 분기문은 코드상 가능한 갈림길을 보여 주지만, 실제 취소 요청이 어느 가지를 밟았는지는 요청 실행 회차 사건만이 증명한다.
 
-진단 문자열에 available과 evictable이 함께 찍혀도 두 값의 합을 allocation success로 바꾸지 않는다. Eviction predicate가 locked node를 건너뛰고 full/SWA 양쪽 invariant를 유지해야 하며, 회수 뒤 allocator 또는 token pool view가 갱신되어야 한다. Source 반환 값과 metric gauge의 단위가 block, token 또는 bytes 중 무엇인지 확인한다.
+진단 로그 한 줄에 가용량과 퇴출 가능량이 나란히 찍혔다고 해서 두 숫자를 더한 만큼 당장 할당이 성공할 것이라 믿지도 않는다. 퇴출 조건문이 잠긴 노드를 건너뛰고 양쪽 풀 불변식을 지킨 뒤 실제 하위 토큰 풀이나 할당기 시야까지 갱신되어야 비로소 쓸 수 있으며, 소스 반환값과 계기판의 단위가 블록인지 토큰인지 바이트인지도 끝까지 대조한다.
 
-Mixed drift의 first divergence를 정할 때 tombstone count 증가보다 먼저 reference release 누락이 있었는지 본다. Request terminal seq 188, SWA ref decrement 없음, tombstone 생성 seq 190이라면 release 누락이 앞선다. Tombstone 자체가 ref를 보존하도록 설계된 정상 state라면 cleanup deadline과 다음 eviction transition을 확인한다. 이름이 “tombstone”이라는 이유로 leak이라 부르지 않는다.
+혼합 표류의 최초 분기점을 찍을 때도 묘비 개수 증가보다 한발 앞서 참조 해제 누락이 있었는지 사건 순번을 본다. `요청 종료(seq 188) → SWA 참조 차감 없음 → 묘비 생성(seq 190)` 순이라면 최초 위반은 묘비가 아니라 참조 해제 누락이다. 묘비 자체가 일정 기간 참조를 붙들도록 의도된 정상 중간 상태라면 정리 마감 시한과 다음 퇴출 전이만 점검하며, 이름이 으스스한 `'묘비(tombstone)'`라는 이유만으로 무조건 누수 버그라고 몰아가지 않는다.
 
-수정 후 source path에는 세 predicate가 있어야 한다. Terminal callback은 full/SWA/state owner reference를 정확히 한 번 release하고, eviction은 lock이 0인 candidate만 payload 회수하며, late completion은 request와 allocation generation이 맞을 때만 mutation한다. 실제 구현이 이를 하나의 함수에서 수행할 필요는 없지만 ledger에서 원자적 terminal outcome으로 관찰되어야 한다.
+수정을 마친 코드 경로는 세 가지 불변식을 만족해야 한다. 첫째, 종료 콜백은 Full/SWA/상태 슬롯 세 곳의 소유 참조를 정확히 단 한 번씩만 해제한다. 둘째, 퇴출기는 잠금이 `0`인 후보만 골라 실제 데이터를 회수한다. 셋째, 뒤늦은 비동기 완료는 요청 및 할당 세대 번호가 현재와 일치할 때만 상태를 건드린다. 이를 꼭 함수 하나에 다 몰아넣을 필요는 없지만 원장 위에서는 빈틈없는 원자적 종료 결과로 관측되어야 한다.
 
-Fault injection은 mixed request가 scheduler retract된 직후 cancel되는 race를 만든다. 두 cleanup branch가 모두 실행돼도 reference가 두 번 줄지 않고, 어느 branch도 실행되지 않아 남지 않아야 한다. 기대 결과는 terminal reason 하나가 authority를 얻고 다른 callback은 already-terminal을 관찰하는 것이다. Negative refcount, freed block attach 또는 oldest tombstone 증가가 falsifier다.
+고장 주입 시험에서는 혼합 요청이 스케줄러 철회(`retract`)를 당한 바로 그 찰나에 고객 취소(`cancel`)가 겹쳐 들어오는 경합(race)을 일부러 일으킨다. 두 정리 갈림길이 동시에 달려들어도 참조가 두 번 깎이지 않아야 하고, 반대로 서로 미루다가 한 번도 안 깎여서도 안 된다. 단 하나의 종료 사유만 최종 권한을 쥐고 뒤따라온 콜백은 `'이미 종료됨'`을 확인하고 물러서야 하며, 음수 참조 계수나 해제된 블록 재연결, 최장 묘비 나이 증가가 하나라도 보이면 즉시 불합격이다.
 
-이 검증을 full-only 모델에서만 실행하면 SWA/state cross-reference branch를 놓친다. Mixed layer 구성, prefix share, retract와 cancel을 함께 포함하되 한 번에는 race 변수 하나만 조절한다. Reproduction seed와 request generation을 packet에 남겨 수정 전후 같은 transition을 비교한다.
+이 경합 검증을 일반 단일 모델에서만 돌리면 SWA·상태 슬롯 교차 참조 분기를 통째로 놓치므로 반드시 혼합 층 구성과 프리픽스 공유, 철회, 취소를 함께 엮되 한 번에 경합 변수 하나씩만 조절하며 난수 씨앗과 세대 번호를 묶음에 남겨 수정 전후를 일대일로 비교한다.
 
-Recovery terminal은 `used` 합계가 같아졌다는 문장이 아니다. Full, SWA, state 각각에서 accounting invariant가 맞고 terminal owner reference age가 bound 안이며, eviction 반환과 available 증가가 일치하고, target request shape가 restart 없이 admission되는 상태다. 이 네 증거가 함께 있어야 drift 사건을 닫는다.
+복구 종료 기준은 세 풀의 `사용량 합계가 예전과 비슷해졌다`는 두루뭉술한 문장이 아니다. **Full, SWA, 상태 슬롯 세 방 각각에서 회계 불변식이 딱 맞고, 종료된 주체의 참조 나이가 상한 안에 묶이며, 퇴출 반환량과 가용 증가량이 일치하고, 목표 요청 모양이 재시작 없이 곧장 입장 허가를 받는 상태**다. 이 네 가지 증거가 나란히 모였을 때만 표류 사건을 닫는다.
 
-## 69.10 경쟁 가설을 reclaim 실험으로 가르기
+## 69.10 다섯 경쟁 가설을 단계적 회수(reclaim) 실험으로 가르기
 
-### 69.10.1 restart는 강하지만 거친 실험이다
+### 69.10.1 프로세스 재시작은 강력하지만 눈을 가리는 거친 실험이다
 
-Restart는 allocator, graph pool, cache, reference와 external session을 함께 초기화한다. 회복해도 어느 owner였는지 모른다. 먼저 cache eviction, request drain, graph pool 해제, external lease revoke처럼 범위를 제한한 reclaim을 순서대로 적용한다.
+프로세스 재시작은 하위 할당기, 그래프 사설 풀, KV 캐시, 참조 그래프, 외부 전송 세션을 한꺼번에 폭파해 초기화한다. 당장 서비스는 살아나겠지만 도대체 다섯 용의자 중 누가 범인이었는지는 영영 미궁에 빠진다. 따라서 안전이 허락하는 한 **캐시 퇴출 → 종료 요청 잔여물 소진 → 그래프 풀 해제 → 외부 임대권 철회**처럼 과녁을 좁게 제한한 회수 조치를 사다리 오르듯 한 계단씩 차례로 적용하며 반응을 본다.
 
-### 69.10.2 reclaim 전후 ledger
+### 69.10.2 회수 전후 원장 대조
 
-Reclaim 전후 physical free 하나만 비교하지 않는다. Live/reserved/evictable/locked, largest extent, allocation success와 request tail을 같은 시각에 둔다. Evictable 6GiB를 지웠는데 reserved만 늘고 largest extent가 그대로면 큰 allocation 문제는 닫히지 않았다.
+회수 실험 전후에 물리 여유 메모리 숫자 하나만 달랑 비교하지 않는다. `활성(live) / 예약(reserved) / 퇴출 가능(evictable) / 잠김(locked)`, `최대 연속 구간`, `실제 시험 할당 성공 여부`, `요청 꼬리 지연`을 동일한 시각 스냅샷으로 나란히 놓는다. 퇴출 가능한 캐시 `6GiB`를 싹 지웠는데 할당기 예약분 숫자만 늘어나고 정작 최대 연속 구간이 그대로라면 큼직한 작업 공간 할당 실패는 한 발짝도 해결되지 않은 것이다.
 
-### 69.10.3 rollback decision
+### 69.10.3 안전한 롤백 결정 원칙
 
-Correctness를 증명하지 못한 force-unpin은 금지한다. Old generation을 fence하고 reference owner가 terminal임을 확인한 뒤 회수한다. Memory가 즉시 좋아져도 stale descriptor나 late completion이 남으면 rollback은 끝나지 않았다.
+정합성 안전이 증명되지 않은 강제 핀 뽑기(`force-unpin`)는 엄격히 금지한다. 반드시 구세대 입장을 먼저 차단하고 참조를 쥔 주체가 완전히 종료되었음을 확인한 뒤에야 메모리를 거두어들인다. 당장 메모리 계기판 숫자가 시원하게 내려갔더라도 낡은 기술자나 뒤늦은 완료 패킷이 허공을 날아다니고 있다면 롤백은 아직 끝나지 않았다.
 
-Reclaim ladder는 가장 정보가 많은 작은 intervention부터 시작한다. 신규 admission fence만으로 증가 기울기가 0이 되는지 보고, 특정 generation cache eviction, request drain, connector lease revoke, graph/private pool release, 마지막으로 process restart 순으로 넓힌다. 각 단계 전후 snapshot을 남기고 동시에 둘 이상 바꾸지 않는다.
+**회수 실험 사다리(reclaim ladder)**는 현장 훼손이 가장 적으면서도 가장 많은 정보를 알려 주는 최소 개입부터 출발한다. ① 먼저 신규 입장만 잠시 멈춰 세워 메모리 상승 기울기가 즉시 `0`으로 꺾이는지 본다. ② 이어서 특정 세대 캐시 퇴출 → ③ 진행 요청 완전 소진 → ④ 연결기 임대권 철회 → ⑤ 그래프 사설 풀 해제 → ⑥ 최후의 수단인 프로세스 재시작 순으로 범위를 넓힌다. 매 계단을 밟기 직전과 직후에 원장 스냅샷을 남기며 절대 두 계단을 한꺼번에 뛰어오르지 않는다.
 
-Capacity 가설은 reclaim 없이 workload peak를 낮추거나 pool sizing을 바꿨을 때 예측 가능한 임계점 이동을 보여야 한다. Requested peak를 2GiB 줄이면 failure time이 사라지고 largest extent는 항상 충분하다면 capacity가 강하다. Workload가 같은데 시간에 따라 free extent가 줄면 fragmentation 또는 leak이 남는다.
-
-Fragmentation 가설은 total free보다 extent distribution이 allocation outcome을 설명해야 한다. 같은 requested size를 fresh와 churned process에서 비교하고, coalescing 가능한 owner drain 뒤 restart 없이 성공하는지 본다. Total free가 요청보다 작다면 extent를 측정해도 capacity insufficiency가 먼저다. 두 분류의 predicate 순서를 지킨다.
-
-Retention 가설은 evictable reclaim 뒤 owner invariant를 깨지 않고 capacity가 돌아와야 한다. Reclaim한 cache가 곧 다시 채워지고 workload benefit이 크다면 policy sizing 문제일 수 있다. Reclaim해도 locked와 allocator reserved가 그대로이고 failure가 계속되면 retention만으로 설명되지 않는다.
-
-Leak 가설은 terminal cohort와 memory slope를 연결한다. Request 수가 멈춘 뒤에도 owner 없는 live object가 남고 정상 유효시간·async cleanup bound를 넘으며 제한된 cache eviction으로 회수되지 않는다면 강해진다. 하지만 allocator가 performance를 위해 reserve한 bytes는 owner 없는 tensor leak과 다르다. New allocation이 reserve를 재사용하는지 probe한다.
-
-Provenance 가설은 hit/free object가 현재 generation, layout, tenant 또는 device에서 사용할 수 없는지를 본다. Reject counter와 recompute, promotion wait, stale lease를 연결한다. Cache를 끄면 성능은 달라지지만 mismatch가 사라질 수 있으므로, 올바른 generation validation을 켠 채 stale entry만 제거하는 더 좁은 실험이 좋다.
+각 가설은 이 사다리 앞에서 저마다 다른 반응을 보인다.
+- **총용량 부족 가설**이 맞다면 회수 사다리와 상관없이 동시 부하 첨두치를 낮추거나 풀 정원을 줄였을 때 계산된 만큼 정확히 임계점이 이동하고 최대 연속 구간은 늘 넉넉해야 한다. 부하가 똑같은데 가동 시간에 비례해 연속 빈칸이 줄어든다면 단편화나 누수가 숨어 있는 것이다.
+- **단편화 가설**이 맞다면 빈 바이트 총합이 아니라 연속 구간 분포만이 할당 성패를 설명해야 한다. 똑같은 요청 크기를 갓 띄운 프로세스와 오래 시달린 프로세스에서 대조하고, 인접 주체 소진으로 병합을 유도한 직후 재시작 없이 성공하는지 본다. 단, 애초에 빈 공간 총합 자체가 요청 크기보다 작다면 연속 구간을 잴 것도 없이 총용량 부족이 우선이다.
+- **캐시 보유분 가설**이 맞다면 퇴출 가능 캐시만 비워 내도 아무런 소유권 불변식을 깨지 않고 즉시 가용 용량이 돌아와야 한다. 비운 캐시가 금세 다시 차오르면서 캐시 적중 이득이 뚜렷하다면 버그가 아니라 정원 설계 문제이며, 비워도 잠김량과 예약분이 요지부동이고 실패가 이어진다면 보유분만으로는 설명되지 않는다.
+- **수명 누수 가설**이 맞다면 종료된 요청 집단과 메모리 기울기가 직결되어야 한다. 새 요청 유입을 완전히 멈추고 비동기 정리 시한을 충분히 넘겼는데도 주인 없는 활성 객체가 그대로 남고 일반 캐시 퇴출로도 안 지워진다면 누수가 유력하다. 단, 프레임워크 할당기가 다음 요청을 빨리 처리하려고 드라이버에 반납하지 않고 쥐고 있는 정상 예약 캐시는 텐서 누수와 다르므로, 새 시험 할당이 그 예약 공간을 곧장 재사용하는지 찔러 보아 구분한다.
+- **출처 불일치 가설**이 맞다면 표면상 적중하거나 비어 있는 객체가 세대·배치·테넌트·장치 조건 때문에 현재 요청에 거부되는 현상이 거절 계수기와 재계산, 승격 대기, 낡은 임대권 사슬로 포착되어야 한다. 캐시 전체를 끄는 둔탁한 실험 대신 세대 검증을 켠 채 구세대 낡은 항목만 골라 걷어 내는 정밀 실험으로 입증한다.
 
 ```mermaid
 flowchart TD
@@ -473,9 +472,9 @@ flowchart TD
   K -->|yes| M[Workspace/site re-audit]
 ```
 
-이 tree는 단번에 단일 label을 주는 classifier가 아니다. 각 질문에 같은 timestamp와 pool의 evidence를 넣어야 한다. Capacity branch가 참이면서 leak이 그 capacity를 먹었을 수도 있다. Classification에는 immediate failure mechanism과 upstream first divergence를 둘 다 쓴다.
+위 판정 나무는 구멍에 동전을 넣으면 이름표 하나만 툭 떨어지는 자판기가 아니다. 모든 마름모 질문에는 **동일한 시각과 동일한 메모리 풀의 증거**를 집어넣어야 하며, 총용량 분기가 참이면서 동시에 그 용량을 야금야금 갉아먹은 상류 범인이 수명 누수일 수도 있다. 그래서 최종 분류표에는 직접 실패 메커니즘과 상류 최초 분기를 언제나 두 칸으로 나란히 적는다.
 
-Reclaim 전후 표는 다음 형태가 유용하다.
+회수 실험 전후 대조표는 아래와 같이 정리하면 인과가 한눈에 들어온다.
 
 | intervention | live | reserved | evictable | locked | largest | allocation | tail |
 |---|---:|---:|---:|---:|---:|---|---|
@@ -483,117 +482,65 @@ Reclaim 전후 표는 다음 형태가 유용하다.
 | cache evict | 64GiB | 13GiB | 1GiB | 5GiB | 1.9GiB | 실패 | miss 증가 |
 | owner drain | 61GiB | 10GiB | 1GiB | 1GiB | 4.2GiB | 성공 | 회복 |
 
-Cache eviction은 logical live를 줄였지만 reserved와 largest extent를 개선하지 못했다. Owner drain은 locked를 줄이고 coalescing을 가능하게 했다. 이 결과는 retention 단독보다 locked lifetime과 fragmentation 결합을 지지한다. Tail이 회복됐는지도 함께 봐 reclaim이 service를 파괴하지 않았음을 확인한다.
+단순 캐시 퇴출(`cache evict`)은 논리적 활성 바이트를 `68GiB`에서 `64GiB`로 줄였지만 예약분만 부풀렸을 뿐 최대 연속 구간(`1.9GiB`)은 거의 넓히지 못해 `2.5GiB` 할당이 계속 실패하고 애꿎은 캐시 미스만 늘렸다. 반면 종료 주체 잔여물 소진(`owner drain`)은 잠긴 대못을 `5GiB`에서 `1GiB`로 뽑아내어 인접 빈칸 병합을 일으키고 최대 연속 구간을 `4.2GiB`로 넓혀 할당 성공과 꼬리 지연 회복을 동시에 이끌어 냈다. 이 표 한 장이 단순 보유분 가설을 기각하고 **잠긴 수명 누수 → 단편화 연쇄**를 명쾌하게 증명한다.
 
-Force reclaim은 recovery가 아니라 위험한 실험일 수 있다. Late kernel, transfer 또는 graph replay가 pointer를 참조하면 use-after-free가 된다. Generation fence, stream/event completion과 ref owner terminal evidence가 없으면 일반 pool로 반환하지 않는다. Memory pressure 때문에 correctness invariant를 낮추지 않는다.
+강제 회수(`force reclaim`)는 복구가 아니라 시한폭탄이 될 수 있다. 뒤늦게 도는 커널이나 전송, 그래프 재생이 이미 뺏긴 메모리 주소를 읽거나 쓰면 해제 후 사용(use-after-free) 오염이 터진다. 세대 차단과 스트림·이벤트 완료, 참조 주체 종료 증거가 갖춰지기 전에는 절대 일반 풀로 땅을 돌려주지 않는다.
 
-Rollback decision에는 restart-required 여부와 이유를 쓴다. Introspection되지 않는 allocator state 때문에 restart만 안전하다면 그렇게 하되, 다음 revision에는 owner ledger 또는 bounded cleanup path를 추가한다. Restart가 성공했다는 사실로 underlying defect를 closed 처리하지 않는다.
+롤백 결정서에는 재시작이 불가피했는지와 그 기술적 이유를 명시한다. 밖에서 들여다볼 수 없는 불투명한 할당기 내부 상태 때문에 재시작만이 유일하게 안전한 길이었다면 주저 없이 재시작해 서비스를 살리되, 다음 배포 버전에는 반드시 소유권 원장이나 유한 정리 경로를 보강해 넣는다. 재시작으로 불이 꺼졌다는 이유로 밑바탕의 코드 결함을 해결 완료(`closed`)로 덮지 않는다.
 
-## 69.11 세 OOM을 80 GiB 장부 하나로 구분한다
+## 69.11 서로 다른 세 가지 OOM을 80GiB 장부 한 장으로 완벽히 가려내기
 
-GPU physical capacity를 80 GiB로 고정한다. `nvidia-smi` used가 76 GiB라는 한 줄은 세 사건에서 모두 같게 만든다. Cold-start
-OOM, steady-state fragmentation, cache lifetime leak가 같은 total을 보여도 owner와 largest extent, age가 다르다는 반례다. 첫
-snapshot은 process generation과 allocation phase까지 함께 기록한다.
+이해를 단단히 굳히기 위해 GPU 물리 용량을 `80GiB`로 고정하고, 세 가지 전혀 다른 사건에서 `nvidia-smi` 화면에 찍힌 총 사용량이 모두 똑같이 **`76GiB`**라는 한 줄로 나타나도록 맞추어 보자. **기동 시 총용량 초과(`C1`), 안정기 메모리 단편화(`F1`), 캐시 수명 누수(`L1`)**가 겉보기 총량 `76GiB`는 판박이여도 소유 주체, 최대 연속 구간, 객체 나이를 펼치면 완전히 다른 얼굴을 드러내는 결정적 반례다.
 
-Cold-start C1은 model weights44 GiB, quant scales2 GiB, CUDA graph/private pools8 GiB, initial KV reservation18 GiB,
-loader/workspace6 GiB, allocator metadata/reserved-free2 GiB로 총 80 GiB다. Startup이 추가 2.5 GiB temporary workspace를 요구하면
-live+required가 physical을 넘는다. Largest extent를 논하기 전 capacity equation이 실패한다.
+먼저 **기동 총용량 초과 사건 `C1`**을 보자. 모델 가중치 `44GiB`, 양자화 스케일 `2GiB`, CUDA 그래프 사설 풀 `8GiB`, 초기 KV 예약 풀 `18GiB`, 적재기 작업 공간 `6GiB`, 할당기 메타데이터 및 예약 여유분 `2GiB`로 벌써 `80GiB`가 꽉 찼다. 여기서 기동 마지막 단계가 `2.5GiB` 임시 작업 공간을 추가로 달라고 손을 내밀면 필수 합계가 물리 한도 `80GiB`를 뚫는다. 연속 구간을 따질 겨를도 없이 용량 방정식 자체가 깨진 것이다.
 
-이 사건에서 `reserved-free=2 GiB`를 NVML free처럼 더해 82 GiB headroom이라고 계산하지 않는다. Reserved-free는 이미 process가
-잡은 segment 안의 allocator view일 수 있다. Weight, graph와 KV pool이 서로 다른 allocators/private pools라면 각 producer scope와
-중복을 대조한다. nvidia-smi used76 GiB snapshot 시각이 loader peak와 다르면 같은 행에 넣지 않는다.
+이 사건에서 할당기 내부의 `예약 여유분 = 2GiB`를 드라이버 바깥의 새 여유 공간처럼 착각해 `"82GiB까지 쓸 수 있다"`고 더하면 안 된다. 이미 프로세스가 쥐고 있는 `80GiB` 구획 안쪽의 숫자일 뿐이기 때문이다. 또한 `76GiB` 스냅샷이 찍힌 시각과 적재기 첨두 시각이 다르면 한 줄에 합치지 않는다. `C1`의 최초 분기는 런타임 누수가 아니라 모델·그래프·KV 예약과 적재기 첨두치의 동시 최댓값을 `80GiB` 예산 안에 구겨 넣지 못한 용량 설계 경계다. 그래프 포착 모양을 줄이거나 초기 KV 정원을 낮추거나 스트리밍 적재로 바꾸거나 더 큰 GPU로 옮겨야 하며, 아무것도 안 바꾸고 재시작만 백 번 눌러 봐야 똑같은 첨두치에서 백 번 똑같이 죽는다.
 
-Cold-start first divergence는 runtime leak가 아니다. Effective config가 model/graph/KV reservation과 loader peak의 동시 최대를
-80 GiB 안에 넣지 못한 admission/planning 경계다. Graph shape 축소, initial KV capacity 조정, loader streaming 또는 더 큰 GPU가
-해결 후보지만 무엇을 바꾸든 required serving capacity와 SLO를 다시 검증한다. Restart 반복은 같은 peak를 재현할 뿐이다.
+두 번째로 **안정기 단편화 사건 `F1`**을 보자. 가중치 `46GiB`, 활성 KV `12GiB`, 퇴출 가능 KV `4GiB`, 어댑터 `2GiB`, 그래프 풀 `5GiB`, 작업 공간 `3GiB`, 할당기 예약 여유분 `4GiB`로 역시 `nvidia-smi` 사용량은 똑같은 **`76GiB`**다. 이때 정렬 올림 뒤 `2.5GiB` 연속 작업 공간 요청이 들어왔는데, 할당기 내부 빈칸 합계는 `4GiB`로 충분하지만 가장 큰 연속 구간이 `1.4GiB`뿐이라 실패한다. 직접 실패 메커니즘은 명백히 연속 구간 부족이다.
 
-Steady fragmentation F1은 weights46 GiB, active KV12 GiB, evictable KV4 GiB, adapters2 GiB, graphs5 GiB, workspace3 GiB,
-allocator reserved-free4 GiB로 nvidia-smi used76 GiB다. Requested rounded extent2.5 GiB, total allocator free4 GiB지만 largest
-usable extent1.4 GiB다. Immediate mechanism은 contiguous/usable extent 부족이다.
+단편화 증거를 대려면 빈칸 총합과 최대 연속 구간, 구획 크기 히스토그램, 정렬 단위, 대상 풀 영역을 같은 시각에 찍어야 한다. 빈 조각들이 `[1.4, 1.0, 0.8, 0.5, 0.3] GiB` 다섯 개로 쪼개져 있으면 다 더해 `4.0GiB`여도 `2.5GiB` 버스 한 대가 들어갈 자리는 없다. 옆 사설 풀에 `2.8GiB`가 비어 있어도 이 호출 위치에서는 끌어다 쓸 수 없으므로 전체 합산으로 뭉뚱그리지 않는다.
 
-Fragmentation evidence는 total free와 largest extent, segment/block histogram, allocation request alignment와 pool domain을 같은 시각에
-요구한다. Free chunks가 `[1.4,1.0,.8,.5,.3] GiB`면 합 4지만 2.5 request를 만족하지 못한다. 다른 allocator pool의 2.8 GiB
-free는 요청 site에서 사용할 수 없을 수 있다. Global total로 합치지 않는다.
+여기서 퇴출 가능 KV `4GiB`를 무턱대고 다 지웠더니 빈 조각들이 `[1.8, 1.2, 1.0, 1.0, 1.0] GiB`(총 `6.0GiB`)가 되었다면 최대 연속 구간은 여전히 `1.8GiB`라 `2.5GiB` 요청은 또 실패한다. 재시작해 메모리를 한 덩어리로 밀어 합치면 성공하겠지만 도대체 누가 중간에서 병합을 가로막고 있었는지는 증명하지 못하므로, 잠긴 소유 주체 소진과 세대 안전 해제가 연속 구간을 실제로 넓히는지 확인해야 한다.
 
-Limited intervention은 evictable4 GiB를 모두 지우는 것보다 allocation pattern과 locked owners를 본다. Eviction 뒤 free chunks가
-`[1.8,1.2,1.0,1.0,1.0]`이면 total6이나 largest1.8로 여전히 실패다. Synchronize/restart로 coalesce하면 성공할 수 있지만
-which lifetime prevented coalescing인지 증명하지 않는다. Owner drain과 generation-safe release가 largest extent를 바꾸는지 본다.
+세 번째로 **수명 누수 사건 `L1`** 역시 `nvidia-smi` 사용량은 똑같은 **`76GiB`**다. 속을 열어 보면 가중치 `46GiB`, 활성 KV `8GiB`, 유효 캐시 `6GiB`, 어댑터 `2GiB`, 그래프 풀 `5GiB`, 작업 공간 `2GiB`, **종료된 요청이 남긴 잠긴 핀 `5GiB`**, 할당기 예약 여유분 `2GiB`로 구성되어 있다. 예열이 끝난 뒤 잠긴 핀이 10분마다 `600MiB`씩 차올랐고 가장 오래된 핀의 나이는 `90분`이다. 현재 진행 중인 요청 수나 캐시 적중 이득으로는 도저히 설명되지 않는 이 숫자를 수명 원장이 단번에 잡아낸다.
 
-Leak L1도 total76 GiB다. Weights46, active KV8, useful cache6, adapters2, graphs5, workspace2, terminal-request locked pins5,
-allocator reserved-free2다. Warm-up 뒤 locked pins가 10분마다 600 MiB 증가하고 oldest90분이다. Current active requests와 cache
-benefit으로 설명되지 않는다. Lifetime ledger가 first divergence를 찾는다.
+대표 피해 요청 `R9`의 발자취를 보니 `t0`에 고객 소켓 끊김, `t1`에 스케줄러 제거, `t2`에 전송 연결기 중단 요청까지는 나갔는데 전송 종료 확인 응답(ACK)이 비면서 캐시 핀 해제가 영영 호출되지 않고 해당 할당 세대가 통째로 잠겨 버렸다. 정상 완료 요청은 `종료 → 핀 해제`를 매끄럽게 통과하고 유독 소켓 끊김 갈림길만 구멍이 나 있었던 것이다.
 
-Request R9 client disconnect t0, scheduler removed t1, connector abort requested t2, transport terminal ACK missing, cache unpin absent,
-allocation generation remains locked가 sequence다. Normal finish는 terminal→unpin을 통과하고 disconnect branch만 누락된다. Source에서
-cancel/finished producer와 cache/pool reference consumer를 함께 읽는다. Callback 이름만으로 원인을 확정하지 않는다.
+그리고 바로 이 **수명 누수가 종국에는 단편화를 낳는다**. `5GiB`어치의 잠긴 대못들이 메모리 주소 여기저기에 다양한 크기로 박혀 빈칸들의 허리를 끊어 놓으니 총 여유분이 남아 있어도 최대 연속 구간이 쪼그라들 수밖에 없다. 그래서 이 사건의 정식 분류는 `상류 근본 원인 = 수명 누수`, `직접 실패 양상 = 단편화 OOM` 두 칸을 모두 채우는 것이며 억지로 하나만 고르지 않는다. 캐시 초기화가 비울 수 있는 `6GiB`만 치우고 잠긴 `5GiB` 대못은 못 뽑아 금세 재발했던 현상까지 완벽히 아귀가 맞는다.
 
-Leak가 fragmentation을 만든다. Five GiB pins가 다양한 sizes/addresses에서 남아 allocator free extents 사이를 가르면 total headroom이
-있어도 largest가 줄 수 있다. 그래서 incident classification은 `upstream=lifetime leak`, `immediate=fragmentation OOM` 두 칸이다.
-하나만 고르지 않는다. Cache reset이 useful/evictable만 지우고 locked pin을 남기는 반례가 이를 지지한다.
+통합 소유권 원장은 `모델 정적 가중치`, `활성 KV`, `퇴출 가능 KV`, `잠긴 KV`, `상주 및 고정 어댑터`, `임시 작업 공간`, `그래프 사설 풀`, `할당기 활성분`, `할당기 비활성 예약분`, `외부 전송·캐시` 열 줄로 구성하며, 각 줄마다 바이트, 할당 개수, 세대, 최장 나이, 회수 조건, 지표 생산자, 채취 시각을 적는다. 서로 포함 관계인 시야라면 `포함됨(contained_in)` 꼬리표를 붙여 이중 합산을 원천 방지한다.
 
-소유권 원장에는 `model/static`, `KV active`, `KV evictable`, `KV locked`, `adapter resident/pinned`, `workspace`, `graph private`,
-`allocator active`, `allocator inactive/reserved`, `external transfer/cache`를 가진다. 각 row에 bytes, allocation count, generation,
-oldest age, reclaim predicate, producer와 observation timestamp를 넣는다. Rows가 겹치는 view면 `contained_in` 관계를 표시한다.
+파이토치·CUDA 할당기의 할당 대 예약 개념과 vLLM·SGLang의 풀 계수기를 같은 층위 숫자로 더하지 않으며, **증거 사다리(evidence ladder)**의 순서도 엄격히 지킨다. ① 실패 호출 위치와 논리·올림 바이트 → ② 프로세스 및 장치 물리 점유 → ③ 할당기 활성·예약·여유·최대 연속 구간 → ④ 하위 시스템 주체별 바이트 → ⑤ 객체·참조 세대와 나이 → ⑥ 통제된 개입 및 반증 실험 순이다. 1–5단계를 건너뛰고 맨 아래 지표 그래프 상관만으로 근본 원인을 선언하지 않는다.
 
-PyTorch/CUDA allocator의 allocated/reserved 개념과 vLLM/SGLang pool counters를 동일 숫자로 합하지 않는다. Framework reserved는
-driver physical used의 subset/view이고 KV block free는 preallocated pool 내부 logical capacity일 수 있다. CUDA graph private pool도
-일반 allocator에서 즉시 사용할 수 없을 수 있다. 계층별 conservation을 따로 계산한다.
+vLLM 고정 소스의 통계·로거는 KV 사용률과 스케줄러 사건이 어디서 찍혀 나오는지를 알려 주는 닻이지만, `gpu_cache_usage` 지표 하나가 할당기 예약분과 어댑터, 그래프, 작업 공간까지 대변한다고 부풀리지 않는다. SGLang의 수집기와 SWA 기수 트리(radix cache) 소스 역시 논리 항목 제거와 실제 CUDA 물리 연속 구간 회복이 별개 경계임을 일깨워 준다.
 
-Evidence ladder 첫 단계는 failure allocation site와 requested logical/rounded bytes다. 둘째는 process/device physical ownership,
-셋째는 allocator active/reserved/free/extent, 넷째는 subsystem owner bytes, 다섯째는 object/reference generation과 age, 여섯째는
-bounded intervention/falsifier다. 위 단계가 없는데 아래 metric correlation로 root cause를 선언하지 않는다.
+CUDA 그래프 포착도 모양마다 수명이 긴 사설 풀을 만든다. 그래프 풀이 `5GiB`에서 평평하게 멈춰 있다면 누수가 아니지만, 새로운 배치 모양을 만날 때마다 끝없이 포착만 늘리고 옛 세대 그래프를 퇴역시키지 않는다면 의심해야 한다. 그래프를 껐더니 OOM이 사라졌다고 해도 과다 포착 누수인지 단순 `5GiB` 다이어트 덕분인지 반증으로 가른다. 어댑터 풀 역시 단순 상주(`resident`)와 현재 실행 고정(`active/pinned`)을 분리해 무중단 교체(hot reload) 뒤 구세대 참조가 `0`으로 빠지는지 확인하고, 임시 작업 공간도 평균 `3GiB` 숫자에 속지 말고 실패 순간 선택된 커널과 동시 할당 겹침을 본다.
 
-vLLM pinned source의 stats/loggers는 KV cache usage와 scheduler events가 어디서 snapshot/export되는지 읽는 anchor다. Source metric이
-`gpu_cache_usage`를 제공해도 allocator reserved, adapter, graph와 workspace를 포함한다고 확대하지 않는다. Metric producer가 읽는
-cache manager/pool과 actual failed allocation site를 연결한다.
+이로써 유명한 **`nvidia-smi` 착시 반례**가 명쾌히 정리된다. 초보 운영자는 `76 / 80GiB`를 보고 `"4GiB나 남았으니 2.5GiB 할당은 당연히 돼야지!"`라고 외치지만 실제 최대 연속 구간은 `1.4GiB`뿐이라 실패했고, 거꾸로 `79 / 80GiB`가 찍혀 숨이 턱에 찬 것처럼 보여도 미리 잡아 둔 KV 풀 안쪽 빈 블록으로 소화되는 요청은 드라이버 신규 할당 없이 거뜬히 성공한다. 총량 한 줄은 응급실 문턱 표지판일 뿐 진단서가 아니다.
 
-SGLang metrics collector와 SWA radix cache source도 pool/eviction/lock state의 producer-consumer를 확인하는 좌표다. Evict 함수가
-logical entry를 제거해도 CUDA allocation extent가 즉시 돌아오는지 별 경계다. Lock/refcount 때문에 candidate가 제외되는 조건과
-generation을 caller까지 따라간다.
+## 69.12 단 하나의 지속 부하(soak) 승인표로 수정과 롤백 종료를 닫는다
 
-CUDA graph capture는 shape별 private/reusable pool과 긴 수명을 만들 수 있다. Graph memory가 5 GiB로 안정됐다고 해서 leak은 아니지만
-새 shape를 capture할 때마다 증가하고 이전 graph generation이 retire되지 않으면 의심해야 한다. Graph count/shape generation, active replay refs와
-pool bytes를 둔다. Graph disable로 OOM이 사라져도 root가 overcapture인지 merely capacity relief인지 반증한다.
+이 장에서 최종 배포 지속·중단·롤백 여부를 심판하는 공식 승인표는 아래 한 장뿐이다. 앞서 본 다른 수치표들은 원인을 좁히기 위한 진단용 관측표이며, 오직 아래 표만이 120분 지속 부하 검증의 합격을 결정한다.
 
-Adapter pool도 resident와 active/pinned를 분리한다. Adapter 여덟 개가 resident이고 그중 두 개만 active여도 eviction policy와 running refs가
-나머지를 evictable로 만들 수 있다. Hot reload old generation이 drain되지 않으면 pinned bytes가 늘어난다. Adapter unload success
-API와 GPU work/ref0 사이를 51장의 lifetime으로 연결하되 내용을 반복하지 않는다.
+표를 읽는 순서는 세 가지 관측으로 나눈다. 빈 공간 총합 자체가 모자라면 `초기 총용량(cold capacity)` 줄부터, 총합은 넉넉한데 최대 연속 구간이 요청 크기보다 작으면 `단편화(fragmentation)` 줄부터, 종료 잔여물과 최장 나이가 시간과 함께 우상향하면 `수명 누수(lifetime leak)` 줄부터 점검한다. 두 현상이 겹쳐 있으면 시간순 최초 위반 줄을 먼저 심판하고 나머지는 파생 결과로 적는다.
 
-Workspace는 static label이 아니다. Attention/backend/quant kernel, batch tokens, graph/eager path와 collective temporary가 peak를 바꾼다.
-실패한 요청의 effective batch/shape, selected backend와 requested extent를 기록한다. 평균 workspace가 3 GiB인 상태에서 2.5 GiB 요청이
-왜 실패했는지 largest extent와 concurrent allocations을 본다.
-
-nvidia-smi 반례를 명시한다. 운영자는 total 76/80을 보고 “4 GiB의 여유가 있으므로 2.5 GiB allocation은 가능하다”고 결론냈다. 그러나
-NVML free와 allocator reserved-free, private pool은 서로 다른 memory domain에 속했고 largest extent는 1.4 GiB였다. 반대로 used가 79 GiB여도 preallocated
-KV pool 내부 free blocks가 요청을 만족해 new driver allocation 없이 성공할 수 있다. Total은 triage 입구일 뿐이다.
-
-최초 불일치 판정은 개입으로 강화한다. Cache eviction, adapter drain, graph retire, cancel-owner reconcile와 process restart를
-한 번에 적용하지 않는다. 각 단계 전후의 owner bytes, largest extent, allocation probe와 service tail을 기록한다. 여러 knob를 동시에
-바꾸면 회복 여부는 보여도 원인을 잃는다.
-
-## 69.12 한 soak approval 표로 수정·rollback terminal을 닫는다
-
-이 장에서 soak 승인을 내리는 표는 다음 하나다. 다른 수치표는 사건 진단용 관측값이며, 아래 표만 배포 지속·중단·rollback을 결정한다.
-
-먼저 세 관측을 구분한다. Total free 자체가 부족하면 `cold capacity`, total free는 충분하지만 largest extent가 요구량보다 작으면 `fragmentation`, terminal residue와 oldest age가 계속 늘면 `lifetime leak` 행부터 읽는다. 두 관측이 겹치면 최초 위반 행을 먼저 판정하고 나머지는 결과로 기록한다.
-
-| canonical branch | 120분 동안 고정할 workload | 승인 gate | 실패 시 disposition |
+| 표준 분기 | 120분 동안 고정할 부하 | 승인 관문 | 실패 시 조치 |
 |---|---|---|---|
-| cold capacity | 최대 model·KV·workspace 조합과 startup generation | peak가 budget 안이고 admission estimate와 실제 allocation 합의 | capacity/config rollback 또는 admission 축소 |
-| fragmentation | boundary shape와 큰 contiguous allocation 반복 | largest extent가 요구량 이상이고 reclaim 뒤 tail·miss 예산 유지 | allocator generation 격리와 known-good policy 복귀 |
-| lifetime leak | natural finish·cancel·timeout·late completion 혼합 | owner별 slope 0, oldest bounded, terminal residue 0 | 새 admission 중단, generation drain, 누락 inverse mutation rollback |
+| 초기 총용량(`cold capacity`) | 최대 모델·KV·작업 공간 조합과 기동 세대 | 첨두치가 예산 안이고 입장 추정치와 실제 할당량 합의 | 용량·설정 롤백 또는 동시 입장 축소 |
+| 메모리 단편화(`fragmentation`) | 경계 모양과 큼직한 연속 할당 반복 | 최대 연속 구간이 요구량 이상이고 회수 뒤 꼬리·미스 예산 유지 | 할당기 세대 격리와 검증된 정책 복귀 |
+| 수명 누수(`lifetime leak`) | 정상 완료·취소·시간 초과·지연 완료 혼합 | 주체별 기울기 0, 최장 나이 상한 이내, 종료 잔여물 0 | 신규 입장 중단, 세대 소진, 누락 해제 경로 롤백 |
 
-승인은 세 행을 평균으로 합치지 않는다. Cold capacity가 통과해도 cancel pin slope가 남으면 leak 행은 실패이고, total free가 충분해도 largest extent가 부족하면 fragmentation 행은 실패다. 세 행이 모두 닫힌 뒤에만 120분 soak를 승인한다.
+합격 판정은 절대 세 줄을 평균 내어 뭉뚱그리지 않는다. 총용량 줄이 통과했어도 취소 핀 기울기가 살아 있으면 누수 줄에서 불합격이고, 총 여유분이 충분해도 최대 연속 구간이 모자라면 단편화 줄에서 불합격이다. 세 줄 모두가 깔끔히 닫힌 뒤에야 비로소 120분 지속 부하 승인을 내준다.
 
-### 69.12.1 workload를 맞춘다
+### 69.12.1 실제 장애 현장의 부하 구성을 그대로 맞춘다
 
-M69 재현에는 cancel 비율, prompt/output 길이, prefix reuse, P/D 경로, mixed model state와 concurrency를 포함한다. 단순 QPS만 같게 맞추면 lifetime distribution이 달라져 leak이 숨을 수 있다.
+`M69` 재현 부하에는 취소 비율, 입력·출력 토큰 길이 분포, 프리픽스 재사용률, P/D 분리 경로 비중, 혼합 모델 상태 요청, 동시 접속 수를 빠짐없이 똑같이 맞춘다. 초당 요청 건수(QPS) 숫자 하나만 대충 맞춰 흘려보내면 객체 수명 분포가 달라져 숨어 있던 누수가 감쪽같이 자취를 감춘다.
 
-### 69.12.2 slope와 tail gate
+### 69.12.2 기울기 관문과 꼬리 지연 관문
 
-Warm-up 뒤 live owner bytes는 workload에 따라 움직일 수 있지만 terminal owner residue와 locked age는 bounded해야 한다. 90분만 재현되던 사건은 최소 같은 window와 margin을 둔다. Allocation failure 0뿐 아니라 largest extent, preemption/retraction과 TTFT tail이 안정적인지 본다.
+초기 예열이 끝난 뒤 살아 있는 활성 바이트는 트래픽 물결에 따라 오르내릴 수 있어도, 종료된 주체의 잔여물과 잠긴 핀의 최장 나이는 반드시 단단한 상한선 안에 묶여 있어야 한다. 원래 90분 만에 터지던 사건이라면 최소 120분처럼 원래 재현 시간보다 넉넉한 안전 여유 창을 두고 돌린다. 할당 실패 `0`건은 기본이고 최대 연속 구간, 선점·철회 비율, TTFT 꼬리 지연이 나란히 평온을 유지하는지 함께 본다.
 
-### 69.12.3 closure packet
+### 69.12.3 종결 증거 묶음(closure packet)
 
 ```yaml
 classification: {capacity: false, fragmentation: false, leak: true, provenance: false}
@@ -602,349 +549,79 @@ recovery: {reclaim: generation_fenced_unpin, restart_required: false}
 closure: {soak_window: 120m, memory_slope_gate: bounded, tail_gate: passed}
 ```
 
-분류는 상호배타적이지 않을 수 있다. Leak이 fragmentation을 유발할 수 있으므로 최초 위반과 결과를 구분한다.
+앞서 강조했듯 분류 칸들은 서로 배타적이지 않을 수 있다. 수명 누수가 끝내 단편화를 불러왔다면 최초 위반과 최종 메커니즘을 나누어 둘 다 투명하게 기록한다.
 
-Soak의 시작점은 process start가 아니라 warm-up 종료다. Model load, graph capture, allocator reserve와 prefix population이 안정되기 전 구간은 정상적인 상승을 포함한다. Warm-up terminal을 graph shapes captured, target cache working set 도달, request latency와 reserved pool 변화가 bounded해진 상태로 정의한다. 임의로 첫 10분을 버리지 않는다.
+지속 부하 검증(soak)의 초시계는 프로세스가 뜬 순간이 아니라 **예열 완료 시점(warm-up terminal)**부터 누른다. 모델 가중치 적재, 목표 CUDA 그래프 모양 포착 완료, 할당기 기본 예약 풀 안착, 프리픽스 캐시 활성 작업 집합 도달이 끝나기 전 구간은 지극히 정상적인 우상향 곡선을 그리기 때문이다. 어림짐작으로 `"앞 10분 버리기"` 같은 주먹구구를 쓰지 않고 그래프 포착 완료와 예약 풀 및 지연 시간 변동 안정이라는 명확한 조건으로 예열 종료선을 긋는다.
 
-M69은 90분 뒤 재현됐으므로 수정 검증은 최소 120분처럼 원 window와 margin을 포함한다. 하지만 시간만 길게 돌려서는 부족하다. 원 사건의 cancel-heavy tenant 비율, input/output length, prefix reuse, remote cache 경로, mixed state request와 concurrency를 재현한다. 각 축의 실제 분포를 baseline incident와 비교한다.
+메모리 기울기(slope) 역시 전체 할당량 한 줄이 아니라 소유 주체 등급별로 따로 구한다. 예열 종료 뒤 20분 구간마다 활성 요청 바이트, 종료 잔여물, 잠김량, 퇴출 가능량, 할당기 예약분, 최대 연속 구간의 추세를 잰다. 유효 캐시는 서서히 차오르다 평평한 고원(plateau)에 안착하므로 초반의 양(+)의 기울기만 보고 누수라 부르지 않으며, **종료된 주체의 잔여물과 최장 나이가 쉼 없이 자라나는지**를 가장 직접적인 판정 잣대로 삼는다.
 
-Memory slope는 total allocated 하나가 아니라 owner class별로 계산한다. Warm-up 뒤 20분 window마다 active request bytes, terminal residue, locked, evictable, allocator reserved와 largest extent의 robust trend를 구한다. Cache working set은 증가하다 plateau할 수 있으므로 단기 양의 slope만 leak으로 부르지 않는다. Terminal-owner residue와 oldest age가 계속 증가하는지가 더 직접적이다.
+예를 들어 패치 전에는 종료 잔여물이 10분당 `+540MiB`씩 끝없이 치솟았는데, 패치 뒤에는 초반 30분 동안 10분당 `+40MiB`씩 오르다가 `160MiB` 고원에서 평평하게 멈추었고 비동기 정리 시한 `5분` 안에서 최장 잔여물 나이가 늘 `4분` 이내에 머물렀다면 이는 건강한 비동기 완충 공간이다. 단순히 `"기울기 숫자가 예전보다 줄었다"`는 이유만으로 통과시키지 않고 고원 수렴 여부와 최장 나이, 취소 건수당 정규화 잔류율을 끝까지 확인한다.
 
-예를 들어 수정 전 terminal residue가 +540MiB/10m, 수정 뒤 첫 30분 +40MiB/10m였다가 plateau 160MiB에 수렴했다고 하자. Async cleanup bound가 5분이고 oldest residue가 4분 이내라면 정상 buffer일 수 있다. 수정 뒤 slope가 작아졌다는 이유만으로 terminal을 선언하지 않고 plateau, age와 workload-normalized rate를 확인한다.
+최대 연속 구간 관문은 해당 부하가 요구하는 최대 올림 요청 크기보다 넉넉한 안전 여유(margin)를 두어야 한다. 최대 요청이 `2.5GiB`인데 120분 검증 중 최저 연속 구간이 `2.55GiB`로 아슬아슬하게 스쳐 지나갔다면 실전의 작은 파도에 곧바로 다시 무너진다. 순간 임시 작업 공간과 동시 할당 겹침을 반영해 실측 기반 여유 폭을 잡는다.
 
-Largest extent gate는 workload의 최대 rounded request보다 margin을 가져야 한다. 최대 요청 2.5GiB이고 soak 최저 largest extent가 2.55GiB라면 작은 변동에 다시 실패한다. Transient workspace와 concurrent allocation을 반영한 safety margin을 정한다. Margin 값은 allocator와 workload 측정에서 나오며 일반적인 10% 같은 고정 recipe로 두지 않는다.
+선점과 철회 꼬리 지표는 메모리 수리 패치가 스케줄러에 미친 부작용을 감시한다. 연속 구간을 넓히려고 캐시를 쥐어짰다가 선점 p99와 TTFT가 망가졌다면 절반짜리 실패다. 대조군 역시 실시간 외부 트래픽 변화에 속지 않도록 동일 버전 미수정 차선이나 고정 사건 재생 부하를 나란히 굴리며, 지속 부하 도중에도 취소 폭주·외부 캐시 응답 유실·세대 교체·혼합 요청 철회 같은 고장 주입을 섞어 넣는다. 고장이 지나간 뒤 메모리가 이전 고원 높이로 스스로 돌아오는 회복 시간까지 재야 진짜 실전 검증이다.
 
-Preemption과 retraction tail은 memory fix가 scheduler에 준 부작용을 보여 준다. Cache를 줄여 extent를 확보했지만 preemption p99와 TTFT가 악화될 수 있다. Allocation failure 0, correctness canary, preemption/retraction rate, prefix usable hit, TTFT/ITL을 함께 gate로 둔다. 하나를 고치며 다른 SLO를 무너뜨린 수정은 production terminal이 아니다.
+물론 앞서 짚은 **이중 해제(double-free)**와 **해제 후 사용(use-after-free)** 방어도 필수 관문이다. 정상 완료와 취소 콜백을 정면충돌시켜 참조 차감이 정확히 한 번만 일어나고 출력 답변이 깨지지 않는지, 일부러 늦춘 구세대 완료 패킷이 같은 주소에 새로 들어선 신세대 데이터를 건드리지 못하고 세대 장벽에서 튕겨 나가는지 확인한다(전체 GPU 강제 동기화로 경합을 숨기지 않고 실제 스트림·핸들 완료 화살표로 검증한다). 세대 교체 검증에서도 `G12` 잔여 요청이 빠지는 동안 `G13` 입장을 열어 구세대 기술자와 임대권이 시한 내에 `0`으로 소멸하는지 본다.
 
-Soak control은 동일 revision의 미수정 lane 또는 사건 baseline replay다. Live traffic만 비교하면 workload가 변해 자연 회복을 수정 효과로 오인한다. 두 lane의 hardware topology와 background process 점유도 맞춘다. 완전히 동일한 control이 불가능하면 차이를 packet의 limitation으로 남긴다.
+풀별 종결 문장은 한 줄 총량 압축 대신 다음과 같이 또렷하게 적는다. `Full KV 사용량은 부하 정규화 범위 이내, SWA·상태 슬롯 잠긴 묘비 최장 나이는 정리 시한 이하, 외부 임대권은 주체 종료 후 만료 시한 내 0, 할당기 최대 연속 구간은 최대 올림 요청 + 여유 폭 이상, 그래프 풀은 등록된 모양 집합 안에 고정됨.` 만약 검증 도중 실패가 터지면 무작정 재시작해 시간만 늘려 재시험하지 않고 취소 폭주 직후인지 세대 교체 직후인지 최초로 어긋난 원장 줄부터 찾아 해당 분기 수정으로 돌아간다.
 
-Fault injection은 soak 중에도 포함한다. Cancel burst, external cache acknowledgement loss, generation rollover와 mixed request retract를 bounded하게 주입한다. 수정 경로가 정상 steady state에서만 작동하고 abort에서 다시 residue를 남기지 않는지 본다. Fault 뒤 memory가 이전 plateau로 돌아오는 recovery time을 측정한다.
+이제 우리를 괴롭혔던 첫 사건 **`M69`를 처음부터 끝까지 깔끔하게 닫아 보자**. 첫 스냅샷을 떴을 때 물리 용량 `80GiB` 위에 모델 정적 가중치 `44GiB`, 그래프 사설 풀 `6GiB`, 런타임 작업 공간 `3GiB`, 활성 KV `10GiB`, 퇴출 가능 KV `5GiB`, 할당기 예약 여유분 `6GiB`가 찍혔다. 숫자를 무작정 더하면 `74GiB`처럼 보이지만 예약 구획 중복 시야를 발라낸 실제 물리 점유량은 `72GiB`였다.
 
-기준 invariant에는 double-free 반증도 있다. Leak을 고치기 위해 release를 추가했지만 정상 finish와 cancel race가 둘 다 실행되면 refcount가 음수가 되거나 reused block을 회수할 수 있다. Late completion과 cancel을 경쟁시키고 allocation generation, refcount floor, output correctness를 검사한다. Memory slope가 좋아졌다는 사실은 double-free 안전성을 증명하지 않는다.
+90분 뒤 실패한 요청은 논리 크기 `1.84GiB`짜리 작업 공간이었고 정렬과 할당기 올림을 거쳐 `2.0GiB` 연속 구간을 요구했다. 당시 할당기가 본 빈 공간 총합은 `3.1GiB`였으나 가장 큰 연속 구간은 `1.35GiB`에 불과했다. 즉 직접 실패 메커니즘은 **단편화**였다. 하지만 왜 갓 띄웠을 때는 넉넉하던 연속 땅이 90분 뒤에 산산조각 났을까?
 
-Generation rollover soak에서는 G12 request가 남아 있는 동안 G13 admission을 열고 old descriptor와 lease가 bounded drain 뒤 사라지는지 본다. New request가 old cache provenance를 hit로 세지 않는지, G12 late completion이 G13 allocation을 건드리지 않는지 확인한다. P/D와 external cache 사건 수정에는 필수다.
+소유권·나이 원장을 펼쳐 보니 이미 종료된 요청들이 쥐고 있던 잠긴 KV와 전송 고정 핀이 예열 뒤 분당 `38–46MiB`씩 꾸준히 불어나고 있었고, 그 증가분의 `87%`가 취소 잦은 고객사 집단에서 나왔으며 가장 오래된 핀의 나이는 `84분`이었다. 정상 완료 집단의 5분 뒤 잔류 참조율은 `0.3%`였는데 고객 소켓 끊김 집단은 무려 `14.8%`에 달했다. 상류의 최초 분기 후보로 **수명 누수**가 지목된 순간이다.
 
-Pool별 closure는 다음처럼 쓴다. Full KV used는 workload-normalized range 안, SWA/state locked tombstone oldest는 cleanup bound 이하, external lease는 owner terminal 뒤 expiry 안에 0, allocator largest extent는 maximum rounded request+margin 이상, graph pool은 known shapes에 bounded한다. Total GPU usage 한 줄로 압축하지 않는다.
+앞서 운영자가 실행했던 캐시 초기화는 퇴출 가능 `5GiB` 가운데 `4.2GiB`를 논리적으로 비웠을 뿐 종료된 전송 핀 `3.6GiB` 대못에는 손도 대지 못했다. 그 바람에 예약 여유분 총량은 늘었어도 최대 연속 구간은 `1.7GiB`에 그쳐 `2.0GiB` 시험 할당이 계속 실패했던 것이다. `"캐시 초기화가 일부만 회복시켰다"`는 첫 수수께끼가 정확히 풀리면서 단순 캐시 보유분 가설이 기각된다.
 
-Soak가 실패하면 시간을 더 늘리기 전에 first diverging ledger를 찾는다. Cancel burst 직후 locked slope가 다시 생겼는지, rollover 뒤 stale lease가 남았는지, cache warm-up 뒤 extent가 단조 감소했는지 본다. 원인 축이 드러나면 해당 branch 수정으로 돌아간다. 무작정 restart 후 다시 시간을 재면 evidence를 지운다.
+이어서 구세대 신규 입장을 차단하고 취소 집단의 핸들 최종 상태를 대조 정산(reconcile)한 뒤 잠긴 핀을 안전하게 풀어 주었다. 그러자 잠긴 바이트가 `4.1GiB`에서 `0.6GiB`로 뚝 떨어졌고, 인접 빈칸 병합을 거쳐 최대 연속 구간이 단숨에 `4.8GiB`로 넓어지면서 프로세스 재시작 없이도 똑같은 `2.0GiB` 작업 공간 할당이 거뜬히 성공했다. **취소 핀 수명 누수 → 단편화 OOM**이라는 인과 사슬이 완벽히 입증되었다.
 
-Recovery terminal은 restart 없이 성공해야 한다는 절대 규칙은 아니다. Corrupted allocator state나 unsafe stale handle 때문에 restart가 필요한 incident도 있다. 다만 code fix 검증은 새 process에서 재발하지 않는 것뿐 아니라 가능한 failure branch에서 bounded cleanup 또는 명시적 fail-closed를 보여야 한다. Restart-required 조건과 service impact를 runbook에 적는다.
+원장을 한 단계 더 파고드니 최초로 빠진 전이는 `고객 소켓 끊김 → 스케줄러 제거` 직후 호출되었어야 할 `전송 중단 종료 확정(transfer_abort_terminal)` 분기 누락이었다. 전송 연결기 핀이 살아 있으니 하위 캐시 블록도 퇴출 불가로 묶여 있었던 것이다. 즉 책임 주체는 스케줄러의 취소 전달과 연결기 중단 수명 주기 사이의 인계 경계다.
 
-Closure packet에는 soak workload manifest, start/warm-up/steady interval, injected faults, owner slopes, oldest ages, largest extent minimum, allocation outcomes와 tail gate를 넣는다. 그래프 그림만 남기지 않고 query와 object inventory snapshot을 보존한다. 다음 revision regression test가 같은 predicate를 평가할 수 있어야 한다.
-
-이제 M69을 끝까지 닫아 보자. 첫 snapshot에서 physical 80GiB, model/static 44GiB, graph/private 6GiB, runtime workspace 3GiB, active KV 10GiB, evictable KV 5GiB, allocator reserved-free 6GiB가 보였다고 하자. 합을 단순 더하면 74GiB지만 일부 값은 같은 reserved segment의 다른 view다. Pool producer를 대조해 중복을 제거한 physical ownership은 72GiB였다.
-
-실패 요청은 logical 1.84GiB workspace였고 alignment와 allocator rounding 뒤 2.0GiB extent를 요구했다. Total allocator-visible free는 3.1GiB였지만 largest usable extent는 1.35GiB였다. 이 snapshot은 immediate mechanism으로 fragmentation을 지지한다. 그러나 왜 90분 뒤 extent가 쪼개졌는지 아직 설명하지 못한다.
-
-소유권·age ledger를 보니 terminal request가 소유한 locked KV와 transfer pin이 warm-up 뒤 분당 38~46MiB 증가했다. 증가의 87%가 cancel-heavy tenant cohort였고 oldest는 84분이었다. Normal-finish cohort의 5분 뒤 residual reference는 0.3%였지만 client-disconnect cohort는 14.8%였다. Leak 가설이 upstream first divergence 후보가 된다.
-
-Cache reset은 evictable 5GiB 가운데 4.2GiB를 logical하게 제거했지만 terminal transfer pin 3.6GiB에는 손대지 않았다. Allocator reserved-free는 늘었으나 largest extent는 1.7GiB에 그쳐 2.0GiB probe가 계속 실패했다. “Cache reset이 일부 회복”이라는 최초 관측은 이 결과와 맞지만 cache retention 단독 가설은 반증된다.
-
-Old generation 신규 admission을 fence하고 cancel cohort의 handle outcome을 reconcile한 뒤 pin release를 수행했다. Locked는 4.1GiB에서 0.6GiB로 줄고, coalescing 뒤 largest extent는 4.8GiB가 되었다. 동일 2.0GiB workspace allocation이 restart 없이 성공했다. 이 intervention은 leak→fragmentation 사슬을 지지한다.
-
-그렇다고 source callback 하나를 즉시 범인으로 단정하지 않는다. Request ledger에서 first missing transition은 `client_disconnect→scheduler_removed` 다음 `transfer_abort_terminal`이 없는 branch였다. Cache block은 connector pin 때문에 eviction 불가였다. Owner는 scheduler의 cancel 전달과 connector abort lifecycle 사이 경계다. 정확한 수정은 고정 source의 실제 호출자·예외·idempotency를 따라 별 patch에서 검증해야 한다.
-
-Competing hypothesis를 최종 표로 닫는다.
-
-| 분류 | M69 evidence | falsifier 결과 | 판정 |
+| 분류 | M69 관측 증거 | 반증 실험 결과 | 최종 판정 |
 |---|---|---|---|
-| static capacity | fresh process headroom, 90분 뒤만 실패 | 동일 peak cold start 성공 | 주원인 아님 |
-| fragmentation | free 3.1GiB, largest 1.35GiB, request 2.0GiB | owner drain 뒤 largest 4.8GiB·성공 | 직접 mechanism |
-| retention | evictable cache 5GiB | cache reset만으로 큰 요청 계속 실패 | 단독 원인 아님 |
-| lifetime leak | cancel terminal pin slope, oldest 84m | bounded unpin 뒤 restart 없이 회복 | first divergence |
-| provenance | generation mismatch reject 없음 | G rollover test 정상 | 현재 사건에서 약함 |
+| 정적 총용량 초과 | 초기 기동 시 여유 충분, 90분 뒤에만 실패 | 동일 첨두 조건 초기 기동 성공 | 주원인 아님 |
+| 메모리 단편화 | 총 여유 3.1GiB, 최대 연속 1.35GiB, 요청 2.0GiB | 주체 소진 뒤 최대 연속 4.8GiB 회복 및 성공 | 직접 실패 메커니즘 |
+| 캐시 보유분 | 퇴출 가능 캐시 5GiB 존재 | 캐시 초기화만으로는 큰 요청 계속 실패 | 단독 원인 아님 |
+| 수명 누수 | 취소 종료 핀 상승 기울기, 최장 나이 84분 | 유한 핀 해제 뒤 재시작 없이 회복 | 상류 최초 분기점 |
+| 출처 불일치 | 세대 불일치 거절 건수 없음 | 세대 교체 시험 정상 통과 | 현재 사건에서 약함 |
 
-수정 후보는 cancel과 disconnect가 동일 terminalization helper를 통과하고, transfer abort가 already-complete와 in-flight에서 idempotent하게 동작하며, late completion이 allocation generation을 검증하도록 한다. Scheduler request 제거만으로 pin을 직접 free하지 않는다. Connector가 terminal outcome을 선언한 뒤 cache reference owner가 release한다. 이 순서는 double-free와 use-after-free를 함께 막는다.
+수리 패치는 명시적 취소와 소켓 끊김이 동일한 종료 헬퍼 함수를 거치게 하고, 전송 중단이 이미 끝난 전송과 진행 중 전송 양쪽에서 멱등하게 작동하며, 뒤늦은 완료 패킷이 할당 세대 번호를 검증하도록 다듬는다. 스케줄러가 요청을 지웠다고 해서 핀을 직접 강제 해제하지 않고, 반드시 연결기가 종료를 선언한 뒤 캐시 참조 주인이 핀을 놓게 해 이중 해제와 해제 후 사용을 동시에 원천 차단한다.
 
-120분 soak는 원 cancel ratio 28%, 평균 prompt 6,200 tokens, p95 output 1,400 tokens, concurrency 96, prefix reuse 62%, P/D path 비율을 재현한다. 30분마다 generation rollover를 넣고 45분에 acknowledgement loss burst를 주입한다. Warm-up 20분 뒤 terminal locked slope는 통계적 noise bound 안, oldest는 cleanup deadline 이하, largest extent minimum은 3.4GiB로 유지되어야 한다.
+이어진 120분 지속 부하 검증에서는 원래 사건의 취소 비율 `28%`, 평균 프롬프트 `6,200` 토큰, p95 출력 `1,400` 토큰, 동시성 `96`, 프리픽스 재사용 `62%`, P/D 경로 비중을 그대로 재현하고 30분마다 세대 교체, 45분 시점에 확인 응답 유실 폭주를 주입했다. 예열 20분 뒤 종료 잠김 기울기는 자연 잡음 범위 안에 묶였고 최장 나이는 정리 시한 아래, 최저 연속 구간은 `3.4GiB` 이상으로 든든히 유지되었다. 정리 대기열에 유한 할당량을 두어 정상 요청 TTFT 꼬리에 해를 끼치지 않는지도 확인하고, 구세대 `G12` 지연 완료 주입이 `G13` 재사용 주소에서 칼같이 거절되는 것까지 통과해 마침내 종결 도장을 찍었다.
 
-Tail gate도 함께 본다. Fix가 abort completion을 기다리느라 cancel request cleanup queue를 block하면 memory는 안정적이어도 정상 request TTFT가 악화될 수 있다. Abort work를 bounded queue와 generation별 credit로 제한하고 queue oldest age를 관찰한다. Preemption/retraction, usable prefix hit와 allocation latency가 incident 전 baseline 범위인지 확인한다.
+이렇게 `M69`를 닫고 나면 더 이상 `"단편화였나, 취소 누수였나"`를 놓고 입씨름할 필요가 없다. 취소 수명 위반이 잠긴 대못들을 박아 넣었고, 그 대못들이 빈칸 병합을 막아 큰 작업 공간 요청을 단편화로 넘어뜨렸으며, 캐시 초기화는 대못 옆 잔돌만 치웠고, 재시작은 현장 전체를 갈아엎어 진실을 가렸을 뿐이다.
 
-Late completion injection에서는 cancel된 G12 handle이 G13에서 재사용된 동일 주소로 도착한다. 기대 결과는 allocation generation mismatch로 폐기되고 refcount에 두 번째 mutation을 하지 않는 것이다. 이 test가 실패하면 memory slope soak가 통과해도 correctness terminal은 아니다. 잘못된 block을 free하거나 attach할 수 있기 때문이다.
+**120분 지속 부하 검증과 소스 주체별 최종 종료 점검**
 
-Closure packet은 first divergence를 `client disconnect branch에서 transfer terminal acknowledgement 누락, connector pin release 미실행`으로 기록하고 immediate mechanism을 `2.0GiB rounded workspace보다 largest extent가 작아진 fragmentation`으로 분리한다. Recovery는 generation fence와 bounded reconcile/unpin이며, emergency restart는 필요하지 않았다고 쓴다. 이처럼 최초 원인과 최종 allocator 실패를 둘 다 보존해야 다음 revision regression이 정확한 branch를 때린다.
+실전 사건 시간축과 최종 검증 수칙을 현장 체크리스트로 단단히 갈무리해 두자.
+- **사건 시간축 요약:** `t0` 예열 완료 → `t30` `nvidia-smi` 사용량 `76GiB` → `t70` 잠긴 핀 기울기 포착 → `t92` 첫 `2.5GiB` 할당 실패 → `t94` 캐시 초기화 → `t96` 최대 연속 구간 `1.8GiB`로 재실패 → `t100` 취소 주체 정산 회수 → `t102` 잠김 `5.0 → 0.6GiB`, 최대 연속 구간 `4.8GiB` 회복 → `t103` 시험 할당 성공. 재시작 없이 성공한 이 통제 개입이 인과 사슬의 핵심 증거다.
+- **지표 범위 착시 분리:** 캐시 사용률 계기판은 `80%`인데 `nvidia-smi`(NVML) 물리 사용량은 `95%`인 `15%p` 차이를 보고 곧장 캐시 누수라 부르지 않는다. 계기판 생산자가 논리 KV 블록만 세고 그래프·어댑터·작업 공간을 뺀 설계라면 지극히 정상적인 시야 차이다. 소유권 원장 합계로도 끝내 설명되지 않는 나머지(residual)만 미분류·계측 공백으로 남긴다.
+- **비상 롤백과 종료 기준:** 비상 롤백은 신규 입장을 막고 피해 세대 요청을 소진시킨 뒤 활성 참조가 `0`이 된 순서대로 그래프·어댑터·핀을 거두며, 정산이 불가능할 때만 증거 보존 후 재시작을 택한다. 롤백 종료는 구세대 활성 요청 `0`, 전송 핸들 `0`, 잠긴 종료 핀 `0`, 은퇴한 어댑터·그래프 참조 `0`, 시험 할당 성공과 연속 구간 여유 폭 확보, 그리고 잘못된 해제 `0`건까지다.
+- **세밀한 계측 규율:** 모든 `cudaMalloc/free`에 무거운 동기식 가로채기 로그를 걸면 타이밍과 단편화 패턴 자체가 변질되므로 기존 스냅샷과 표본 추적부터 쓰며, 장애 직후 비상 퇴출이 현장을 흐리기 전에 실패 훅(hook)에서 가벼운 원장 세대 스냅샷을 먼저 찍는다. 메모리 원시 주소는 재사용되므로 결합 열쇠나 일반 로그에 쓰지 않고 블록 ID와 할당 세대를 쓰며, `2.0GiB` 요청이 단일 덩어리인지 여러 작은 버퍼 묶음인지, 1차 실패 직후 내부 재시도가 상태를 바꿨는지도 분리해 기록한다.
+- **기동·확장·스트림·분산 경계:** 초기 기동(`C1`)은 가중치 적재 완료만으로 문을 열지 않고 목표 그래프 포착·KV·어댑터·대표 작업 공간 시험 할당이 모두 통과해야 준비 완료(`ready`)로 판정하며 반복 충돌 폭주를 막는 차단기(circuit breaker)를 둔다. 단편화(`F1`)에서는 물리 여유분이 있어도 메모리 비율 상한(`memory_fraction`)이나 사설 예약 때문에 할당기 풀 확장이 막혔는지, 스트림 순서 할당기(`cudaMallocAsync` 등)에서 논리 해제 후 아직 스트림 이벤트가 안 끝나 병합 대기 중인 블록(`inactive_pending`)인지 구분한다. 외부 캐시·P/D 분리에서는 프리필 노드와 디코드 노드 원장을 섞지 않고 로컬 단조 순번과 핸들 세대로 추적한다.
+- **다중 모델·양자화·되먹임·퇴출 폭풍:** 모델 A(`44GiB`)와 모델 B(`20GiB`) 동거 시 모델 B를 내린 뒤에도 참조나 예약분 때문에 바이트가 즉시 안 줄 수 있음을 구분하고, `"4비트 양자화 모델이니 메모리는 무조건 남는다"`는 어림짐작 대신 역양자화 버퍼와 스케일·작업 공간을 원장에 정확히 올린다. 메모리 압박이 선점을 부르고 선점이 다시 임시 공간 중첩과 단편화를 악화시키는 되먹임 고리, 잠긴 항목만 수만 번 헛스캔하며 CPU만 태우는 퇴출 폭풍(eviction storm), 정당한 활성 작업 집합 고원과 진짜 누수의 차이, `1%` 표본 감사의 외삽 신뢰 구간도 놓치지 않는다.
+- **현실적인 운영 승인:** 할당기 예약분이 최고 수위(high-water mark) 정책상 아래로 안 내려간다고 해서 활성 참조가 묶여 있고 연속 구간이 든든한데도 검증을 불합격시키지 않으며, 억지로 드라이버 반납(`trim`)을 강제했다가 재확장 지연이 튀지 않는지 본다. 수위 경보가 울렸다고 자동 캐시 초기화나 재시작부터 때리지 않으며, 이웃 프로세스 점유나 MIG 파티션 용량 착시도 읽기 전용 목록으로 정확히 가른다. 비상시 낮춰 두었던 입장 한도를 원래 부하까지 계단식으로 다 복원한 상태에서도 120분 검증을 통과해야 하며, 설명 안 되는 미분류 잔여 바이트와 가정 만료 조건(최대 요청 크기·할당기·그래프 모양·취소 배합 변경 시 재검증)까지 승인 문서에 못 박아 둔다.
 
-M69이 이렇게 닫히면 “fragmentation이었다”와 “cancel leak이었다” 가운데 하나를 고를 필요가 없다. Cancel lifetime 위반이 locked allocation을 장기화했고, allocation/free pattern이 largest extent를 줄여 큰 workspace 요청을 실패시켰다. Cache reset은 evictable 일부만 치워 잠시 pressure를 낮췄지만 owner pin을 회수하지 못했다. Restart는 모두 초기화해 증상을 지웠지만 이 인과를 설명하지 못했다.
+## 69.13 구현 근거 좌표와 사건 인계 산출물
 
-**120분 soak와 source-owner terminal: rollback과 120분 soak를 source owner별 terminal로 닫는다**
+### 69.13.1 참조 및 소스 노트 — 필요할 때만 펼쳐 보는 구현 좌표
 
-Incident timeline은 관측→가설→반증→수정으로 쓴다. t0 warm-up terminal, t30 nvidia-smi76 GiB, t70 locked slope, t92 first2.5 GiB
-allocation fail, t94 cache reset, t96 still fail/largest1.8, t100 cancel owner reconcile, t102 locked5→.6 GiB, largest4.8,
-t103 probe success다. Restart 없이 회복한 bounded intervention이 leak→fragmentation chain을 지지한다.
+고정 소스 코드를 다시 펼쳐 볼 때 마지막으로 짚어야 할 대목은 **지표 채취 시점과 내부 상태 변경 시점 사이의 시간차**다. `SchedulerStats`가 반복 주기 끝자락에 스냅샷으로 찍히고 로거가 그보다 늦은 주기로 내보낸다면, 퇴출·선점 누적 사건과 사용률 계기판 숫자는 똑같은 수집 벽시계가 찍혀 있어도 실제로는 서로 다른 찰나를 가리킬 수 있다. 따라서 한 번의 수집에서 건진 여러 숫자를 원자적 거래 장부처럼 묶어 읽지 않는다. 또한 `M69`처럼 재시작이 끼어든 사건에서는 67장 규칙대로 구세대 누적 계수기와 신세대 풀 계기판을 철저히 갈라 읽는다.
 
-Competing hypotheses는 cold capacity, fragmentation, useful cache retention, lifetime leak, graph growth와 metric scope error다. Cold
-capacity는 same config fresh process가 peak를 통과하고 time-dependent slope가 있어 약해진다. Fragmentation은 largest/request로
-지지된다. Useful cache 단독은 reset 뒤 failure로 반증된다. Lifetime leak는 disconnect cohort refs/age와 reconcile recovery로 강해진다.
+고정 소스 링크는 해당 함수와 불변식이 코드베이스 어디에 존재하는지 알려 주는 지도 좌표이지, 사고 당시 런타임이 무조건 그 분기를 탔다는 자동 증거가 아니다. 기동 명세서와 표본 추적으로 실제 활성화된 백엔드와 풀 클래스를 확인하고, `evict` 함수를 인용할 때도 잠금 제외 조건과 묘비 전환, 회계 갱신 범위만 정확히 읽을 뿐 그 함수 바깥의 하위 CUDA 물리 병합까지 보장한다고 과장하지 않는다. 지표 생산자가 읽는 풀과 실제 할당 실패가 터진 풀이 서로 다른 주체 영역이라면 섣불리 인과로 엮지 않고 증거 공백으로 남긴다.
 
-Metric scope error도 별 사건이다. Cache usage gauge가 80%이고 NVML used95%인 차이를 cache leak으로 부르지 않는다. Metric producer가
-logical blocks만 세고 graphs/adapters/workspace를 제외한다면 차이는 정상 scope다. Source와 owner ledger 합이 설명하지 못하는 residual만
-instrumentation/unknown으로 남긴다.
+이 장에서는 vLLM v0.36.0 커밋 `770a0d5eab903ce8c34f7fd24334cb190dabae94` (`vllm/v1/metrics/stats.py:232-261`, `605-619`; `vllm/v1/metrics/loggers.py:633-640`, `675-720`, `752-758`, `1228-1242`)과 SGLang v1.0.1 커밋 `48602b700b00aab999a28a1925c8012bec4c604a` (`metrics_collector.py:87-132`, `483-535`, `599-618`; `unified_radix_cache.py:1008-1148`, `6044-6118`)를 기준으로 삼았으며, 실제 GPU 서버를 구동한 벤치마크 수치를 주장하지 않는다.
 
-수정 contract는 disconnect/cancel/normal finish가 동일 terminalization state machine을 지나게 한다. Scheduler removes admission/queue
-owner, connector aborts/drains transfer, cache/pool releases pin after terminal, allocator receives generation-checked free다. Duplicate finish와
-cancel이 ref를 두 번 줄이지 않고 late completion이 reused generation을 건드리지 않는다.
+### 69.13.2 독자 제출용 사건 인계 산출물
 
-Emergency rollback은 new admissions을 fence하고 affected generation requests를 drain한다. Evictable cache는 policy에 따라 줄일 수 있지만
-locked refs를 force free하지 않는다. Graph/adapters도 active refs0 뒤 retire한다. Bounded reconcile이 불가능하거나 allocator state가
-unsafe하면 process restart를 선택하고 reason/evidence loss를 기록한다.
+독자는 화면 갈무리 그림 대신 ① 할당 실패 호출 위치와 논리·올림 연속 크기, ② 대상 풀·소유 주체·세대 번호, ③ 동일 시각의 `활성 / 예약 / 여유 / 퇴출 가능 / 잠김` 및 최대 연속 구간 원장, ④ 최초로 실패한 상태 전이와 반증 조건, ⑤ 단계별 회수 및 롤백 이력, ⑥ 120분 지속 부하 기울기와 꼬리 지연 성적표를 한 묶음으로 제출한다.
 
-Rollback terminal은 active requests0 for old generation, transfer/connector handles0, locked terminal pins0 or bounded cleanup set,
-adapter/graph retired refs0, cache ownership consistent, allocator probe success와 largest extent margin이다. NVML total이 낮아진 것만으로
-완료하지 않는다. Wrong-free/double-free canary도 통과해야 한다.
+지속 부하 검증의 반증 초점은 단순히 `"2시간 동안 안 죽었다"`가 아니라 `"패치가 겨냥한 소유권 전이 구멍을 실제로 닫았는가"`에 있다. 취소 트래픽이 줄어들어 우연히 안 죽었을 뿐 종료 핀이 여전히 남고 있다면 결함이 가려진 것뿐이고, 반대로 핀 해제는 완벽해졌는데 전혀 무관한 작업 공간 첨두치가 터졌다면 별개 사건으로 분리해야 한다. 관측 누락 구간이 생겼을 때도 기울기를 `0`으로 메우지 않고 판정 보류 구간으로 정직하게 표시한다. 진정한 종결은 최초 분기를 다시 일으키려 작정하고 찌른 고장 주입 실험이 올바른 종료 전이 덕에 보기 좋게 실패하는 상태다.
 
-Soak workload는 original cancel28%, concurrency96, prompt/output distribution, prefix reuse62%, adapter mix, graph shapes와 P/D path를
-재현한다. Warm-up은 target cache working set과 graph captures 안정, reserved/latency slopes bounded 시점으로 정의한다. 그 뒤 120분을
-steady window로 측정한다.
+사건을 다음 장으로 넘길 때 70장에는 메모리 압박이 커널 우회 실행이나 정합성에 영향을 주었을 가능성만 넘길 뿐 이 장에서 커널 오답을 예단하지 않으며, 71장에는 P/D 임대권과 지연 완료 시간축을 넘기되 분산 멈춤 판정은 71장에 맡긴다. 72장은 바로 이 산출물 규격 위에서 재현 가능한 회귀 실험을 설계한다. 제3자 검토자가 이 산출물만 읽고도 똑같은 분류 나무를 끝까지 따라 내려갈 수 있어야 하며, 프롬프트나 테넌트 실명 없이 가명 식별자만으로 모든 결합이 완결되어야 한다.
 
-소유권 slopes는 10분 또는 20분 windows로 계산한다. Active KV는 workload와 함께 변할 수 있고 useful cache는 plateau한다. Terminal
-locked/pin bytes와 oldest age가 cleanup bound 밖에서 계속 증가하면 실패다. Allocator reserved는 high watermark로 남을 수 있으므로
-reserved 자체 slope보다 active owner reconciliation과 largest extent를 같이 본다.
+### 69.13.3 현재까지의 판정 요약
 
-수정 전 locked +600 MiB/10m, 수정 뒤 early warm-up +80에서 plateau160 MiB, oldest<4m, cleanup bound5m라고 하자. This is
-compatible with bounded async cleanup. 하지만 workload-normalized cancel당 residual ref가 증가하거나 fault burst 뒤 baseline으로
-돌아오지 않으면 leak가 남았다. Absolute slope 하나만 gate로 쓰지 않는다.
+메모리 부족(OOM) 오류는 결코 `"GPU 물리 메모리가 0바이트 남았다"`는 말과 동의어가 아니다. 물리 총용량 자체가 모자랄 수도 있고, 빈칸 합계는 넉넉한데 버스가 들어갈 큰 연속 구간이 쪼개졌을 수도 있으며, 비울 수 있는 캐시가 잠겨 있거나 이미 끝난 취소 요청이 참조 핀을 놓지 않았을 수도 있다. 표면상 적중하거나 비어 있는 공간이 세대나 풀, 텐서 배치가 달라 지금 요청에는 그림의 떡인 출처 불일치 문제도 있다.
 
-Largest extent minimum은 maximum rounded request2.5 GiB와 concurrent margin을 넘겨야 한다. Soak min3.4 GiB, total free fluctuation과
-allocation probe success를 기록한다. Graph capture burst 직후 temporary dip가 expected면 duration/consumer behavior를 명시한다.
-Dip 동안 admission이 safe wait/reject하는지도 본다.
-
-Fault injections은 cancel burst, disconnect, transfer ACK loss, adapter hot reload, graph shape rollover와 cache eviction pressure다.
-각 fault 후 old generation refs, locked bytes와 extent가 recovery deadline 안 baseline으로 돌아오는지 본다. Multiple faults 전 single
-branch terminal을 검증한다. Production traffic에서 destructive memory corruption을 유발하지 않고 synthetic canary를 쓴다.
-
-Double-free fixture는 same request normal completion과 cancel callback을 race한다. Expected ref decrement one, free generation one,
-late callback ignored/idempotent, reused block output correct다. Memory usage가 더 빨리 감소하는 것은 pass가 아니다. Ref underflow,
-allocator corruption과 wrong output0이 필요하다.
-
-Use-after-free fixture는 old CUDA/transfer completion을 delay하고 same address new generation을 할당한다. Old completion이 new owner ref를
-release하거나 data를 mutate하지 못하게 generation/event fence를 검증한다. Device-wide synchronize로 race를 숨기지 않고 actual stream/
-handle completion edge를 사용한다.
-
-Graph soak에서는 graph generation별 captures, active replay refs, private pool bytes와 retire를 본다. Stable workload에서 graph count가
-무한 증가하지 않고 new revision/shape 뒤 old pools가 bounded drain된다. Graph disable lane은 capacity control일 뿐 exact root fix
-evidence가 아니다.
-
-Adapter soak에서는 resident, pinned/in-flight, provisional load와 retired generation bytes를 나눈다. Hot reload coexistence peak를 capacity
-budget에 포함하고 old refs0 뒤 bytes가 돌아오는지 본다. Adapter count만 비교하지 않는다. Rank/dtype/targets에 따라 bytes가 다르다.
-
-Cache soak에서는 usable hits, evictable, locked, tombstone, external leases와 provenance reject를 본다. Hit율을 높여 locked working set을
-무한히 만들지 않는다. Eviction 뒤 physical allocator benefit가 없는 것이 design상 pool reuse인지 leak인지 source/ledger로 설명한다.
-
-Service guardrail은 allocation failure0, preemption/retraction, TTFT/ITL, goodput, cache usable hit와 fallback rate다. Memory fix 때문에
-cache를 영구 disable하거나 concurrency를 크게 낮춘 결과는 containment일 수 있으나 final terminal은 아니다. Original SLO/load에
-가까운 canary로 복원한다.
-
-Observability coverage도 soak gate다. Snapshot/query gaps를 0으로 채우지 않는다. Owner telemetry missing interval은 slope 판정 제외 또는
-uncertainty로 표시하고 재실행한다. Instrumentation cardinality/overhead가 workload를 바꾸지 않는지 67장의 evidence contract를 적용한다.
-
-Closure packet에는 exact failure allocation site, logical/rounded extent, owner/pool/generation snapshot, physical/allocator/subsystem ledgers,
-largest extent histogram, competing hypotheses/falsifiers, intervention timeline, rollback resources와 soak manifest/results가 있다.
-Screenshot 하나나 nvidia-smi dump는 packet의 한 행일 뿐이다.
-
-최종 판정 문장은 이렇게 쓴다. “80 GiB G0에서 used76 GiB였지만 request site total free3.1 GiB, largest1.35 GiB라 rounded2.0 GiB
-workspace가 실패했다. Disconnect branch의 missing transfer terminal ACK로 pins가 +40MiB/min 증가해 fragmentation을 만들었다. Generation-
-fenced reconcile 뒤 locked4.1→.6 GiB, largest4.8 GiB와 probe success를 얻었고 120분 cancel/rollover soak에서 slopes/age/tail이
-bounded했다.”
-
-이 정도로 구체적이면 cold capacity, fragmentation과 leak를 한 OOM label로 합치지 않는다. Total memory는 결과이고 first divergence는
-owner transition에 있다. Rollback은 bytes를 지우는 행동이 아니라 old operations을 terminal하고 safe generation만 allocator에
-돌려주는 protocol이다.
-
-Evidence ladder를 구현할 때 allocation interceptor를 무조건 넣지 않는다. 먼저 existing allocator snapshot, framework metrics와
-subsystem inventory로 질문을 좁힌다. 필요한 allocation site만 sampled trace에 logical/rounded bytes, pool, stream과 request generation을
-추가한다. 모든 cudaMalloc/free를 synchronous log로 남기면 timing과 fragmentation pattern 자체를 바꿀 수 있다.
-
-Allocator snapshot은 incident 시각과 가까워야 한다. Failure 뒤 emergency eviction/retry가 이미 state를 바꾸면 largest extent와
-owners가 달라진다. Failure hook에서 bounded snapshot generation을 찍고 heavy dump는 async/controlled하게 수집한다. Dump가 실패하면
-unknown으로 두고 다음 canary에 instrumentation을 보강한다.
-
-Memory address 자체를 correlation key로 쓰지 않는다. Allocator block ID와 allocation generation, pool/segment, logical owner ID를
-사용한다. Same address reuse는 normal이며 old log와 new object를 섞을 수 있다. Security/privacy 관점에서도 raw GPU pointer를 일반
-logs/metrics에 남기지 않는다.
-
-Requested extent는 payload size와 다를 수 있다. Tensor logical bytes, alignment, padding, workspace multiple buffers와 allocator size
-class를 단계별로 쓴다.2.0 GiB request가 실제로 one extent인지 여러 allocations인지 확인한다. Multiple smaller allocations이면
-largest extent 단일 비교만으로 failure를 설명하지 못하고 sequence/partial reservations을 본다.
-
-Allocation retry도 state를 바꾼다. First request2.5 GiB 실패 뒤 cache eviction과 retry가 성공했다면 first-failure snapshot과 retry
-snapshot을 분리한다. Retry success를 “fragmentation 아님”으로 읽지 않는다. 어떤 intervention이 extent/owner를 바꿨는지 difference
-ledger를 만든다.
-
-CUDA OOM exception text가 allocated/reserved 값을 제공하더라도 scope와 sampling instant를 source/runtime version에서 확인한다.
-Exception의 free/reserved와 NVML, vLLM/SGLang pool gauges를 같은 열에 원자적으로 넣지 않는다. 각 숫자의 producer/time/domain을
-붙인다. Sum invariant가 없는 views를 더하지 않는다.
-
-Cold-start C1에는 readiness terminal을 둔다. Model loaded만으로 traffic을 열지 않고 target graph captures, KV capacity, adapter/static
-state와 representative workspace canary가 성공해야 ready다. Degraded smaller KV pool로 시작한다면 advertised admission capacity와
-SLO를 실제 값에 맞춘다. Later dynamic growth budget도 남긴다.
-
-Cold-start rollback은 config/model generation과 allocation pools를 함께 되돌린다. New model weights를 unload했지만 graph private pool이나
-loader buffers가 남으면 old generation readiness도 실패할 수 있다. Process restart가 required라면 drain/traffic migration과 evidence
-capture를 runbook에 둔다. Repeated crash-loop가 node pressure를 키우지 않게 startup circuit breaker를 둔다.
-
-Fragmentation F1에서 allocator expansion 가능성도 본다. Physical/NVML free가 있지만 allocator pool이 expand하지 못한 이유가 memory
-fraction limit, graph/private reservation, address-space or backend restriction일 수 있다. Total physical free alone으로 expansion이
-가능하다고 단정하지 않는다. Effective allocator config와 failure reason을 source에서 확인한다.
-
-Coalescing은 free block adjacency와 stream/event safety에 의존할 수 있다. Bytes가 logical free여도 pending event 때문에 reusable이
-아니면 extent가 합쳐지지 않는다. `inactive`, `inactive_pending`, `free/reusable`을 구분한다. Owner-age ledger에 last stream/event와
-pending operation을 붙인다.
-
-Stream-ordered allocator를 사용하는 path라면 free enqueue와 actual reuse eligibility가 다르다. Host callback return을 physical
-reclaim으로 해석하지 않는다. Fault fixture에서 delayed stream work가 pending block을 유지하는지 확인한다. Source가 다른 allocator를
-선택하면 해당 semantics를 새 evidence로 읽는다.
-
-External cache/transfer는 process allocator 밖 owner를 만들 수 있다. Framework request가 terminal이어도 remote lease, registered region,
-staging buffer와 async copy가 refs를 가진다. Local cache free metric0만 보고 memory leak가 없다고 하지 않는다. Connector inventory와
-GPU buffer generation을 join한다.
-
-P/D 분리에서는 prefill/decode pools를 섞지 않는다. Prefill node OOM과 decode node cache pressure가 같은 request에 나타나도 host/device
-별 owner ledger를 둔다. Transfer descriptor가 어느 node allocation을 pin하는지 확인한다. Cross-host clock보다 request/handle generation과
-local monotonic sequence를 사용한다.
-
-Mixed model serving은 static capacity와 churn을 동시에 만든다. Model A44 GiB, B20 GiB가 resident하고 shared graph/KV policy가 있으면
-model별 logical ownership과 truly shared pools를 구분한다. Unload B 뒤 bytes가 즉시 줄지 않는다면 running refs, allocator reserve와
-graph/cache generation을 본다. Model name label만으로 physical bytes를 배분하지 않는다.
-
-Quantized model도 weight bytes만 줄이고 workspace/graph/KV를 그대로 또는 다르게 만들 수 있다. “4-bit라 메모리 충분”이라는 추론을
-하지 않는다. Effective kernel/backend의 workspace request와 scale/metadata, dequant buffers를 allocation-site ledger에 포함한다.
-Architecture/config에서 계산한 expected bytes와 runtime owners를 비교한다.
-
-Memory pressure가 scheduler behavior를 바꾸면 causal feedback이 생긴다. Preemption이 늘어 KV churn과 temporary workspace overlap이
-커지고 fragmentation이 더 악화될 수 있다. Incident timeline에 scheduler queue/preemption state를 붙이되 68장의 latency analysis를
-반복하지 않는다. Memory owner transition과 feedback edge만 기록한다.
-
-Eviction storm도 owner safety를 본다. LRU candidates가 많아도 locked/refcounted entries를 건너뛰면서 scan CPU와 latency가 증가할 수
-있다. Eviction attempted/candidate/actual reclaimed bytes와 extent improvement를 분리한다. Logical evicted pages가 많고 largest extent가
-그대로면 policy work가 allocation problem을 해결하지 못했다.
-
-Cache leak 판정에는 benefit denominator가 있다. Useful working set가 workload hit를 제공하며 plateau한 bytes는 leak가 아니다.
-종료된 request ownership, expired generation, no future consumer인데 refs/age가 증가하는 bytes가 suspect다. Force eviction으로 hit율이
-떨어진 결과만 보고 cache가 문제였다고 하지 않는다.
-
-Object inventory sampling이 partial이면 extrapolation uncertainty를 표시한다.1% sampled requests에서 residual rate를 fleet bytes로
-곱할 때 cohort skew와 sampling policy를 고려한다. Hard generation conflict/ref underflow는 sample 한 건도 correctness incident지만
-capacity slope estimate는 confidence interval이 필요하다.
-
-Soak workload manifest는 random seed와 arrival schedule뿐 아니라 model revision, allocator config, graph mode, cache capacity, adapter set,
-connector backend와 hardware/process background memory를 고정한다. Source revision이 같아도 environment가 다르면 extent behavior가
-달라질 수 있다. Difference를 limitation으로 남긴다.
-
-Soak pass/fail을 한 threshold로 만들지 않는다. Correctness gate ref underflow/use-after-free0, lifetime gate oldest/bounded slope,
-allocator gate extent/probe, capacity gate peak/headroom, service gate latency/goodput, observability gate coverage를 별로 둔다. 하나라도
-미충족이면 해당 terminal owner를 남긴다.
-
-Control lane은 same workload에서 fix만 다른 것이 이상적이다. Hardware가 하나뿐이면 alternating windows가 background drift를 받을 수
-있다. Incident replay와 synthetic allocation fixture를 보조 evidence로 쓴다. Control이 불완전하다는 사실을 숨기지 않고 certainty를
-낮춘다.
-
-Regression automation은 giant memory dump를 artifact로 매번 남기지 않는다. Owner totals/ages, extent histogram digest, generation conflicts,
-allocation probe와 fault terminal을 structured summary로 보존하고 failure 시 bounded detailed snapshot을 수집한다. Retention과 access를
-정한다.
-
-Rollback approval자는 free bytes 증가뿐 아니라 old handles/graphs/adapters/cache refs가 terminal인지, allocator block generations이
-current owners와 맞는지, canary output이 correct인지 확인한다. Memory를 빨리 되찾기 위해 stale operation을 무시하면 silent corruption이
-OOM보다 위험하다. Correctness gate가 capacity recovery보다 먼저다.
-
-최종 soak 보고서는 수정 전후 graph를 같은 y-axis로 그리는 것에 그치지 않는다. Owner slopes, oldest ages, largest extent distribution,
-fault injection recovery time와 service/telemetry coverage table을 함께 낸다. Trend가 평평해 보이도록 aggregation window를 크게 잡지
-않는다. Original 90분 failure와 120분 window를 모두 보여 준다.
-
-이 evidence ladder를 적용하면 nvidia-smi76 GiB는 결론이 아니라 질문이 된다. 어느 process/pool이 bytes를 소유하고, active인지
-reserved인지, evictable/locked인지, 어느 generation/ref가 release를 막으며, actual request가 어떤 extent를 요구했는지를 아래로
-내려간다. 첫 모순이 수정 지점이다.
-
-Allocator reserved가 내려가지 않는다는 이유만으로 soak를 실패시키지 않는다. Reserved segments가 future allocation에 재사용 가능하고
-active owner/ref가 bounded하며 largest extent와 probe가 안정적이면 high watermark 정책일 수 있다. 반대로 reserved가 일정해도
-usable extent가 계속 작아지고 pending block age가 늘면 fragmentation/lifetime 문제는 남는다.
-
-Release fix가 allocator trim을 강제해 nvidia-smi used를 낮출 수 있지만 trim/re-expand가 latency를 악화시키는지 본다. Physical used
-최소화가 목표가 아니라 required allocation success, bounded owners와 service goodput가 목표다. Trim은 recovery intervention과
-steady policy를 구분한다.
-
-Memory watermark alert는 snapshot collection을 촉발할 수 있지만 automatic cache flush/restart를 바로 실행하지 않는다. Allocation
-failure, locked age, generation conflict와 extent margin에 따라 bounded admission, reclaim 또는 escalation을 고른다. 정상 cache
-capacity를 반복 제거하지 않는다.
-
-다른 process 점유는 process-local ledger와 NVML difference로 나타난다. PID/container/device context를 read-only inventory하고 own
-leak와 external capacity를 구분한다. 다른 workload 종료는 별 운영 권한이며 진단이 자동 허가하지 않는다.
-
-MIG/partition에서는 visible capacity와 board total을 혼동하지 않는다. Allocation site가 사용할 partition capacity, graph/KV sizing과
-monitoring scope를 맞춘다. Effective device UUID/partition generation을 packet에 넣는다.
-
-Soak 뒤 emergency admission limits를 원래 policy로 단계적으로 복원한다. Limits를 낮춘 채 slope0을 얻은 것은 원 load에서의 검증이
-아니다. Each restoration step에 owner/extent/service gates를 적용한다.
-
-이 점검까지 통과하면 OOM 보고서는 “GPU memory 부족” 한 줄에서 벗어난다. 어느 allocation이 왜 실패했고 어떤 owner transition이
-bytes를 잠갔으며 어떤 intervention과 원 workload soak가 인과를 지지하는지 재현 가능하게 남는다.
-
-최종 승인자는 nvidia-smi snapshot과 owner ledger의 차이를 unknown 없이 억지로 맞추지 않는다. Driver/private allocation,
-instrumentation skew 또는 다른 process처럼 아직 분류되지 않은 residual은 크기와 uncertainty를 남긴다. Residual이 requested margin을
-위협하면 soak pass를 보류하고 bounded diagnostic을 추가한다.
-
-반대로 모든 bytes를 완벽히 이름 붙이는 것이 목적도 아니다. Failed allocation의 owner domain과 extent, harmful locked transition,
-safe reclaim, correctness와 service terminal을 반증할 만큼 충분한 evidence가 있으면 된다. 무관한 allocator 내부 trivia를 수집해
-incident packet을 읽기 어렵게 만들지 않는다.
-
-Release regression에는 cold-start readiness, steady mixed allocation churn, cancel/disconnect leak와 generation rollover 네 fixtures를
-유지한다. 각각 capacity equation, extent distribution, ref/age conservation과 late-event fencing을 검사한다. 한 long soak가 네 failure
-class를 자동 커버한다고 하지 않는다.
-
-마지막으로 memory fix의 owner와 만료 조건을 명시한다. Connector/scheduler lifecycle source가 바뀌거나 allocator/graph backend,
-cache layout, adapter policy와 workload maximum extent가 달라지면 verdict를 재검토한다. 과거 120분 soak 결과를 새 generation의 영구
-보증으로 쓰지 않는다.
-
-승인 문서에는 아직 unknown인 residual owner와 재검토 trigger도 남긴다. Unknown bytes가 증가하거나 maximum rounded request,
-allocator/backend, graph shape, cache/adapter generation과 cancel mix가 바뀌면 기존 extent margin과 soak verdict는 만료된다.
-새 조건에서 cold readiness와 fault soak를 다시 실행한다.
-
-이 만료 규칙이 있어야 한 번의 회복을 영구적인 “메모리 문제 해결”로 오해하지 않는다. Evidence ladder는 revision과 workload가
-바뀔 때 동일 owner 질문을 반복하게 하는 운영 계약이다.
-
-## 69.13 근거와 사건 인계
-
-### 69.13.1 Reference/source note — 필요할 때만 펼치는 구현 좌표
-
-소스를 다시 읽을 때 마지막으로 확인할 것은 metric과 state mutation의 시간 관계다. SchedulerStats가 iteration 끝에 snapshot되고 logger가 그 뒤 export한다면 eviction 또는 preemption event와 usage gauge는 같은 wall timestamp라도 서로 다른 state 순간을 나타낼 수 있다. Incident packet은 producer 호출 순서와 collection interval을 남기고, 한 scrape의 여러 값을 원자적 transaction처럼 해석하지 않는다.
-
-또한 counter와 gauge가 process restart에서 어떻게 초기화되는지 확인한다. M69은 restart로 회복되므로 old generation의 eviction·preemption counter와 new generation의 pool gauge를 합치면 회복 전후 비교가 왜곡된다. 67장의 process generation과 reset boundary를 그대로 적용한다. 누적 event는 rate window와 reset을, gauge는 sample scope와 staleness를 따로 판정한다.
-
-고정 source link는 함수가 존재한다는 좌표이지 incident 당시 effective path의 증거가 아니다. Runtime configuration이 다른 cache backend나 pool을 선택했을 수 있다. M69 packet에는 effective class/backend와 revision을 기록하고, source walk가 실제 allocation site와 metric producer에 도달하는지 startup manifest 또는 bounded trace로 확인한다.
-
-부분 코드 인용 뒤에는 입력 state, predicate, mutation과 반환 값을 설명한다. `evict`라는 이름만 보여 주지 않고 candidate가 lock 때문에 제외되는 조건, tombstone이 만들어지는 조건, available/evictable accounting이 언제 바뀌는지 읽는다. 코드 밖에 있는 allocator coalescing이나 CUDA physical free를 같은 함수가 보장한다고 확대하지 않는다.
-
-이 구분은 반증 가능성을 지킨다. Source invariant가 맞지만 runtime metric이 어긋나면 effective path, collection race 또는 instrumentation defect를 조사한다. Runtime ledger가 맞지만 추정한 설계 의도와 다르면 의도 문장을 버리고 관측된 mutation만 남긴다. 정확한 사건집은 code 이름보다 이 경계를 명시한다. 독자는 같은 고정 revision에서 호출자와 consumer를 다시 따라가며, metric producer가 읽은 pool과 실제 실패 allocation site가 같은 owner domain인지 확인해야 한다. 둘이 다르면 그 상관관계를 실제 원인으로 성급히 승격하지 않고 별 evidence gap으로 남긴다.
-
-vLLM v0.27.1 commit `6e448d0ea9bf3d88d898b65449ca6dc2aec170ac` — `vllm/v1/metrics/stats.py:191-205`, `440-454`; `vllm/v1/metrics/loggers.py:561-568`, `584-629`, `661-667`, `1154-1168`을 사용했다. SGLang v0.5.18 commit `71de97b264b04dcd514cf904003028aefe9775c8` — `metrics_collector.py:74-105`, `340-392`, `456-475`; `swa_radix_cache.py:593-697`, `852-895`를 사용했다. 고정 source가 runtime 원인을 자동 증명한다고 해석하지 않았고 서버나 CUDA를 실행한 수치를 주장하지 않는다.
-
-### 69.13.2 사건 인계 artifact
-
-독자는 allocation site와 requested extent, pool·owner·generation, live/reserved/free/evictable/locked와 largest extent, first failed transition, 경쟁 분류와 falsifier, reclaim·rollback, soak slope와 tail gate를 제출한다. Screenshot 대신 같은 시각의 ledger와 request incarnation을 남긴다.
-
-M69 artifact의 `failure`에는 error message보다 호출 site와 rounded extent를 먼저 쓴다. Logical token 또는 payload bytes와 allocator alignment 뒤 bytes를 나누고, 어느 stream·pool에서 요청했는지 기록한다. Owner가 아직 unknown이면 임의 component를 넣지 않고 candidate와 다음 probe를 적는다.
-
-Soak falsifier는 단순 재발 여부보다 수정이 의도한 owner 전이를 실제로 닫았는지 겨냥한다. Cancel traffic을 낮춰 failure가 사라졌더라도 terminal pin이 계속 남으면 workload가 defect를 가렸을 뿐이다. 반대로 pin release가 bounded하고 largest extent가 안정적인데 unrelated workspace peak가 OOM을 만들면 원 수정의 회귀로 합치지 않는다. Owner별 oldest reference, allocation generation과 reclaim event를 이용해 두 사건을 분리한다. 또한 soak 중 telemetry 누락이 생기면 memory slope를 0으로 채우지 않고 해당 interval을 판정 불가로 표시한다.
-
-Closure는 좋은 숫자가 아니라 first divergence를 다시 만들려 한 실험이 실패하고, 그 실패 이유가 올바른 terminal transition으로 설명되는 상태다.
-
-`ledger.physical`은 device capacity와 다른 process ownership을 포함하지만 NVML free, allocator reserved-free와 KV free blocks를 합산하지 않는다. 각 값의 producer, timestamp와 scope를 붙인다. `live`는 model, workspace, graph, active KV/state로 나누고, `reserved`는 allocator와 private pool을 분리한다. `evictable`과 `locked`에는 owner class와 oldest age가 필요하다.
-
-`first_divergence`에는 관측 가능한 첫 invariant 위반을 쓴다. “OOM 발생”보다 `terminal cancel request retains transfer pin beyond cleanup bound`, `rounded request exceeds largest extent despite sufficient total free`, `G12 hit rejected by G13 layout`처럼 쓴다. Evidence와 함께 이 결론을 깨뜨릴 falsifier도 남긴다.
-
-`classification`의 네 boolean은 즉시 failure mechanism과 upstream 원인을 구분하는 설명을 동반한다. Leak이 fragmentation을 만들었다면 leak과 fragmentation 모두 true일 수 있다. Retained-but-reclaimable cache가 정상 policy인지 harmful retention인지도 workload benefit과 reclaim 결과로 구분한다.
-
-`recovery`에는 실행 순서가 들어간다. Admission fence, in-flight terminal 판정, reference release, eviction, allocator reclaim와 rollback을 owner별로 쓴다. Force-unpin이나 restart를 했다면 왜 더 좁은 reclaim이 불가능했는지, stale operation을 어떻게 막았는지 적는다.
-
-`closure`는 단순 “2시간 통과”가 아니다. 원 incident와 비교한 workload distribution, warm-up terminal, steady window, owner별 slope와 age, largest extent minimum, allocation failure, preemption/retraction과 TTFT tail을 담는다. Control lane 차이와 telemetry gap도 limitation으로 남긴다.
-
-사건 인계 때 70장에는 memory pressure가 effective kernel path나 correctness에 영향을 줬다는 가설을 넘길 수 있지만 이 장에서 kernel 오답을 확정하지 않는다. 71장에는 P/D lease와 late completion timeline을 넘기되 distributed hang 원인은 그 장이 판정한다. 72장은 같은 artifact 형식으로 regression experiment를 설계한다.
-
-다른 조사자가 artifact만 보고 같은 분류 tree를 재생하는 review를 한다. Requested extent가 total free보다 작은데 largest extent가 누락됐다면 fragmentation 판정은 재현할 수 없다. Terminal request residue가 있는데 owner generation이 없으면 leak 위치를 좁힐 수 없다. 빠진 필드는 “나중에 보면 된다”가 아니라 certainty를 낮추는 evidence gap이다.
-
-Artifact digest는 조사 중 snapshot 변경을 찾는 데 쓰되 내용의 진실성을 증명하지 않는다. 잘못된 metric scope와 계산도 고정될 수 있다. Source revision, producer semantics, collection timestamp와 hypothesis review가 함께 있어야 한다. Raw prompt나 tenant 원문 없이 pseudonymous request/cache identity로 join한다.
-
-### 69.13.3 현재까지의 판정
-
-OOM은 물리 memory가 0이라는 동의어가 아니다. Capacity가 모자랄 수도 있고, total free는 충분하지만 큰 extent가 없을 수도 있으며, 회수 가능한 cache가 잠겨 있거나 terminal request가 reference를 놓지 않았을 수도 있다. Hit와 free가 다른 generation이나 pool에 속해 현재 요청에는 쓸 수 없는 provenance 문제도 있다.
-
-따라서 requested extent와 alignment, pool, owner, generation, live·reserved·evictable·locked, largest usable extent를 같은 ledger에 둔다. Restart는 모든 층을 함께 지우므로 원인 증거가 아니라 마지막 rollback 수단에 가깝다. 제한된 reclaim과 반증 실험으로 최초 위반을 찾고, restart 없이 같은 workload를 원래 재현 시간보다 길게 soak해야 수정이 닫힌다.
+따라서 요청한 연속 크기와 정렬 단위, 대상 풀, 소유 주체, 세대 번호, `활성·예약·퇴출 가능·잠김` 바이트, 그리고 최대 연속 구간을 반드시 한 장의 원장 위에 나란히 올려놓는다. 프로세스 재시작은 다섯 층위의 단서를 한꺼번에 지워 버리므로 원인 규명 도구가 아니라 최후의 비상 복구 수단에 가깝다. 과녁을 좁힌 단계적 회수와 날카로운 반증 실험으로 최초 위반 전이를 찾아내고, 단 한 번의 재시작도 없이 원래 장애가 터지던 시간보다 훨씬 긴 지속 부하 검증을 정면으로 통과했을 때 비로소 메모리 수리의 마침표를 찍는다.

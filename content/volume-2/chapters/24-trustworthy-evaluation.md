@@ -1,6 +1,11 @@
 # 24장 믿을 수 있는 평가: 점수의 분모를 복원한다
 
-23장이 넘긴 것은 “좋아진 모델”이 아니라 `EVP-024`와 변경 후보 `CKPT-023`이다. 이 장은 평가 행 하나하나를 contribution으로 환원해 `EvalRunID=EVR-024`를 만들고, 실패 행을 25장의 red-team seed로 넘긴다. 평균 점수표만 만들면 GR-001 계보는 여기서 끊긴다.
+> **이 장의 킥** — 벤치마크 점수는 모델 이마에 찍힌 고유 지능지수가 아니다. **‘정답률 72%’라는 숫자 하나에는 시간 초과로 찢어 버린 어려운 시험지를 분모에서 뺐는지, 심판 모델이 말이 긴 답안지에 가산점을 주었는지, 같은 지문 변형 20문제를 독립 표본 20개로 뻥튀기했는지가 통째로 숨어 있다.**
+>
+> - **왜 읽는가:** 모델 가중치는 그대로인데 채점 파서 공백 한 칸이나 타임아웃 제외 규칙 때문에 점수가 5점씩 널뛰는 착시, 신뢰구간은 좁아 보이는데 배포만 하면 승패가 뒤집히는 군집 상관 오류, 리더보드 반복 조회로 시험지가 사실상 학습 신호가 되어 버리는 간접 오염을 행별 기여 원장(`EvalRowID`)으로 남김없이 발라낸다.
+> - **읽기 가이드:** **꼭 읽을 때** — 두 체크포인트나 경쟁 모델의 우열을 통계적으로 판정해 출시 관문(release gate)을 열어야 하거나, `lm-eval-harness`·LLM 심판(judge)·코드 샌드박스의 점수 회귀 원인을 추적해야 할 때 정독한다 · **건너뛰어도 될 때** — 이미 행별 평가 원장과 쌍대(paired) 신뢰구간 규율이 잡혀 있고 당장 적대적 공격 방어와 안전 학습 루프 설계만 급하다면 `24.16`의 인계 표만 확인하고 곧장 25장으로 넘어가도 좋다.
+
+23장이 넘긴 것은 막연히 “더 똑똑해진 모델”이 아니라 동결된 평가 계획서 `EVP-024`와 변경 후보 `CKPT-023`이다. 이 장은 평가 문항 한 줄 한 줄을 최종 점수의 기여값(contribution)으로 환원해 실행 기록 `EvalRunID=EVR-024`를 세우고, 여기서 드러난 실패 행들을 25장의 레드팀 공격 씨앗(`CaseSeedSet-025`)으로 넘긴다. 달랑 평균 점수표 한 장만 남기면 앞 장부터 이어 온 `GR-001`의 검증 계보는 여기서 끊어진다.
 
 ## 24.0 GR-001 평가 실행: ChangeSet에서 실패 사례까지
 
@@ -51,13 +56,13 @@ $$
 
 이 장의 출력은 `EVR-024`, row contribution ledger, uncertainty interval, decision record와 `CaseSeedSet-025`다. 아래의 sampling·judge·multilingual·distributed 평가 증보는 이 네 산출물의 세부 구현을 보강하며 별도 평가 세계를 만들지 않는다.
 
-평가 점수는 모델에 붙어 있는 고정 속성이 아니다. 데이터셋의 한 행을 프롬프트로 렌더링하고, 모델 출력을 디코딩한 뒤, 답을 정규화해 분자와 분모에 넣는 전 과정이 점수를 만든다. 어느 단계에서든 규칙이 바뀌면 가중치가 같아도 `accuracy`가 달라진다. 따라서 `accuracy=0.72`만 남겨서는 회귀를 조사할 수 없다. 어떤 행이 들어왔고, 무엇으로 변환됐으며, 어느 집계 규칙을 거쳐 0.72가 됐는지를 복원할 수 있어야 한다.
+평가 점수는 모델 파일 속에 원래부터 박혀 있는 고정 속성이 아니다. 데이터셋의 한 행을 프롬프트로 조립(rendering)하고, 모델 출력을 디코딩한 뒤, 제각각인 답변 문자열을 정규화해 분자와 분모에 집어넣는 전 과정이 합쳐져 비로소 점수 하나를 만든다. 시험에 비유해 보자. 100문제 중 쉬운 70문제를 맞히고, 시간이 오래 걸리는 어려운 20문제에서 시간 초과(timeout)가 난 수험생이 있다고 하자. 시간 초과 시험지를 0점으로 채점해 분모 100에 넣으면 `70/100 = 70.0%`지만, “인프라 지연이니 집계에서 빼자”며 분모에서 슬쩍 덜어 내는 순간 `70/80 = 87.5%`로 둔갑한다. 가중치는 털끝 하나 안 바뀌었는데 분모 처리 규칙 하나만으로 17.5%포인트가 치솟고 응답 속도 평균까지 빨라 보이는 기적이 벌어지는 셈이다. 따라서 `accuracy=0.72`라는 숫자 하나만 남겨서는 점수 등락의 원인을 절대 조사할 수 없다. 어떤 행이 들어왔고, 어떤 프롬프트로 바뀌었으며, 어느 분모 규칙을 거쳐 `0.72`가 되었는지를 한 행도 빠짐없이 복원할 수 있어야 한다.
 
-이 장의 진단 순서는 일관된다. 먼저 측정하려는 모집단과 행 집합을 고정한다. 이어 각 행의 기여값과 분모를 확인하고, 그 기여값을 합치는 가중치와 불확실성 계산을 검산한다. 마지막으로 judge 편향과 오염처럼 측정기 바깥에서 들어온 교란을 분리한다. 점수가 이상할 때 이 순서를 거꾸로 건너뛰어 모델 가중치부터 의심하면, 평가 배관의 오류를 모델 능력 변화로 오진하기 쉽다.
+이 장의 진단 순서는 처음부터 끝까지 흔들리지 않는다. 먼저 측정하려는 목표 모집단과 평가 행 집합을 고정한다. 이어서 각 행의 기여값과 분모 산입 여부를 확인하고, 그 기여값들을 합치는 가중치와 불확실성(신뢰구간) 계산을 검산한다. 마지막으로 LLM 심판(judge)의 편향이나 학습 데이터 오염처럼 측정기 바깥에서 스며든 교란 요인을 분리해 낸다. 점수가 이상하게 튀었을 때 이 순서를 건너뛰어 모델 가중치부터 의심하면, 채점 배관이 샌 문제를 모델 실력 변화로 오진하게 된다.
 
-따라서 이 장은 점수표의 열을 하나씩 해설하는 순서가 아니라, 출시 결론이 만들어지는 인과 사슬을 따라 읽는다. 먼저 timeout·invalid·abstain을 포함해 **누가 분모에 남았는가**를 복원한다. 그 분모 위에서 cluster·paired resampling으로 **차이의 불확실성**을 추정하고, LLM judge와 사람 annotator가 만든 기여값은 순서 교환·blind 비교·사람 gold subset으로 **측정기를 교정**한다.
+따라서 이 장은 벤치마크 이름표를 하나씩 나열하는 백과사전식 순서를 따르지 않고, 실제 출시 결론이 만들어지는 인과 사슬을 따라간다. 먼저 시간 초과·파싱 실패·기권(abstain)을 포함해 **누가 분모에 남았는가**를 복원한다. 그 확정된 분모 위에서 군집·쌍대 재표집(cluster·paired resampling)으로 **두 모델 차이의 불확실성**을 추정하고, LLM 심판과 사람 평가자가 매긴 점수는 답안 순서 맞바꾸기(order swap)·블라인드 비교·사람 기준셋(gold subset)으로 **저울의 영점을 교정**한다.
 
-그 뒤에야 학습 데이터 노출과 benchmark adaptation이라는 **누출 경로**를 조사한다. 이 네 계약이 닫힌 점수만 utility·safety·efficiency 출시 관문에 넣으며, gate가 흔들리면 같은 사슬을 역방향으로 걸어 처음 달라진 행과 함수를 찾는다. 독자는 `분모 → 통계 추정 → judge·human 교정 → leakage → release decision → first-difference debug`를 이 장의 주 탐색 경로로 삼으면 된다.
+그 뒤에야 비로소 사전학습 데이터 노출과 벤치마크 과적응이라는 **누출(leakage) 경로**를 조사한다. 이 네 가지 계약이 모두 닫힌 점수만 유용성·안전성·효율성 출시 관문(release gate)에 올리며, 관문이 흔들리면 똑같은 사슬을 거꾸로 걸어 내려가 처음으로 숫자가 갈라진 행과 함수를 찾아낸다. 독자는 `분모 복원 → 통계 추정 → 심판·사람 교정 → 누출 역추적 → 출시 결정 → 최초 불일치 디버깅`을 이 장 전체의 나침반으로 삼으면 된다.
 
 ```mermaid
 flowchart LR
@@ -107,9 +112,9 @@ few-shot·normalization·prompt 선택을 측정 조건으로 고정한다. exam
 
 정답 정규화의 함정. 소문자 변환, 문장부호 제거, 숫자 parsing은 사소한 후처리가 아니라 task contract다. 모델 출력을 지나치게 관대하게 정규화하면 형식 오류를 숨기고, 지나치게 엄격하면 의미가 같은 답을 오답으로 만든다. raw exact match와 normalized score를 나란히 보존하면 두 실패를 구별할 수 있다. 정규화 변경 뒤 raw 점수는 그대로인데 normalized 점수만 움직였다면 모델 개선이 아니라 측정기 변경이다.
 
-paired comparison. 같은 행에서 model A/B의 score 차이 `d_i`를 계산하면 공통된 행 난이도가 상쇄된다. paired bootstrap은 두 모델의 기여값을 떼지 않고 행 또는 cluster 단위로 함께 resample한다. 독립 run의 평균과 stderr만 놓고 신뢰구간의 겹침 여부로 차이를 판정하지 않는다. 평균 차이가 통계적으로 보이더라도 운영상 의미 있는 최소 효과보다 작을 수 있으므로 effect size와 practical budget도 함께 둔다.
+쌍대 비교(paired comparison)는 두 선수를 서로 다른 날, 다른 바람이 부는 경기장에서 따로 뛰게 한 뒤 평균 기록만 대조하는 대신, **똑같은 오르막과 내리막 코스에 나란히 세워 구간별 기록 차이 `d_i`를 직접 재는 방식**이다. 같은 문항 위에서 모델 A와 B의 점수 차이 `d_i`를 구하면 문항 자체의 고유 난이도 변동이 깨끗하게 상쇄된다. 쌍대 부트스트랩(paired bootstrap)은 두 모델의 성적표를 떼어 놓지 않고 같은 행이나 출처 군집(cluster) 단위로 한데 묶어 재표집한다. 따로 돌린 두 실행의 평균과 표준오차만 놓고 두 신뢰구간이 겹치는지 눈대중으로 승패를 판정해서는 안 된다. 또한 통계적으로 차이가 보이더라도 실제 서비스에서 체감할 최소 실용 효과(practical margin)보다 작을 수 있으므로 효과 크기와 운영 예산을 함께 살핀다.
 
-judge model. LLM judge는 자체 tokenizer, template, sampling과 rubric을 가진 측정 장치다. 따라서 order swap, blinded identity, deterministic setting과 사람 audit subset으로 교정한다. A/B 순서를 바꾸자 승패가 뒤집히거나 답변 길이와 승률이 함께 움직이면 모델 품질보다 position·verbosity bias를 먼저 의심한다. judge revision이 바뀌면 frozen response에서 old/new judge의 차이를 측정한 뒤에만 과거 점수와 연결한다.
+LLM 심판(judge model) 역시 완벽한 정답지가 아니라 고유의 토크나이저, 템플릿, 샘플링, 채점 기준표(rubric)를 가진 하나의 눈금 저울이다. 먼저 출전한 선수에게 후한 점수를 주는 순서 편향(position bias), 알맹이는 없어도 길고 화려하게 쓴 답안에 끌리는 장황성 편향(verbosity bias), 자기와 같은 계열 모델의 말투를 편드는 자기 선호(self-preference)가 늘 도사리고 있다. 따라서 A/B 제시 순서를 뒤집어 보고, 모델 이름표를 가리며(blinded identity), 결정론적 설정과 사람 검수 기준셋(gold audit subset)으로 저울의 영점을 먼저 교정해야 한다. A/B 순서만 바꿨는데 승패가 뒤집히거나 답변 글자 수와 승률이 나란히 움직인다면 모델 실력보다 심판 편향을 먼저 의심한다. 심판 모델의 버전을 올릴 때에도 고정된 기존 응답(frozen response) 위에서 구형·신형 심판의 눈금 차이를 먼저 잰 뒤에야 과거 점수와 연결할 수 있다.
 
 few-shot contamination과 order. few-shot example이 평가 row와 같은 원문 문서에서 왔거나 정답 pattern을 노출할 수 있다. example ID와 target row의 source/group을 비교해 leakage를 막는다. random seed만 고정하지 말고 실제 selected IDs와 order를 manifest에 둔다.
 
@@ -133,7 +138,7 @@ cache를 끈 재실행 subset으로 key completeness를 검사한다. mutable mo
 
 24.1에서 행별 포함 여부를 확정했으므로 이제 표본 수 `n`은 임의로 정리한 숫자가 아니라 contribution ledger의 결과다. 이 절의 신뢰구간과 bootstrap은 그 원장의 ItemID를 resampling unit으로 사용한다. timeout을 제거하거나 category weight를 바꾸면서 예전 `n`의 표준오차를 재사용하면 분자·분모 계약과 통계 모형이 서로 다른 평가를 가리키게 된다.
 
-stderr와 bootstrap. 각 행을 독립 Bernoulli 시행으로 볼 수 있다면 accuracy 표준오차는 `√(p(1-p)/n)`이다. 그러나 같은 문서에서 파생된 문항이나 같은 template family의 행은 함께 맞고 틀릴 수 있어 유효 표본 수가 `n`보다 작다. 이때 행 단위 표준오차는 확신을 과장한다. 원문 문서나 topic을 resampling unit으로 삼은 stratified·cluster bootstrap을 쓰고, 두 모델 비교에는 공통 행의 paired difference를 사용한다.
+표준오차(`stderr`)와 부트스트랩을 계산할 때에는 표본 개수보다 **독립적인 증인이 실제로 몇 명인가**를 먼저 따져야 한다. 각 문항이 동전 던지기처럼 완전히 독립적인 베르누이 시행이라면 정확도의 표준오차는 `√(p(1-p)/n)`로 간단히 구해진다. 하지만 신문 기사 한 편에서 뽑아낸 질문 20개나 같은 템플릿에서 숫자만 바꾼 변형 문항들은 한 문제를 알면 줄줄이 맞히고 모르면 한꺼번에 틀리므로 실제 유효 표본 수는 `n`보다 훨씬 작다. 한 사람의 목격담을 20번 복사해 놓고 독립 증인 20명이 증언했다고 우기는 셈이어서, 행 단위 표준오차를 그대로 쓰면 신뢰구간이 실제보다 터무니없이 좁게 찍혀 확신을 과장하게 된다. 따라서 원본 문서나 주제를 재표집 단위로 묶는 층화·군집 부트스트랩(stratified·cluster bootstrap)을 사용하고, 두 모델을 겨룰 때에는 공통 문항의 쌍대 차이를 사용한다.
 
 ### pass@k의 분모
 
@@ -263,9 +268,7 @@ category 한 곳만 하락하면 그 category의 길이, 언어, 출처, 도구 
 
 새 환경에서 먼저 golden row의 rendered bytes와 token IDs를 비교한다. 그다음 frozen response의 score와 ledger, 마지막으로 작은 generation subset을 실행한다. 이 순서를 지키면 tokenizer·scorer·model의 불일치를 단계적으로 찾는다. 전체 benchmark부터 돌려 비용을 쓴 뒤 점수가 다르다는 사실만 발견하지 않는다.
 
-재현자가 원 결과와 다르면 어느 단계의 최초 divergence인지 기록한다. 차이를 해결하지 못해도 environment와 관측을 공개하면 유용한 반증 자료가 된다. 반대로 config가 누락된 채 우연히 같은 scalar가 나왔다고 재현 성공으로 부르지 않는다.
-
-평가 결정 기록의 예.
+재현자가 원래 보고된 숫자와 다른 값을 얻었다면 어느 단계에서 최초로 갈라졌는지 기록한다. 차이를 끝내 좁히지 못하더라도 실행 환경과 관측 기록을 투명하게 남겨 두면 그 자체로 귀중한 반증 자료가 된다. 반대로 핵심 설정이 빠진 상태에서 우연히 최종 평균 숫자만 같게 찍혔다고 재현 성공이라 부르지 않으며, 모든 평가 결정 기록에는 재현한 설정 해시와 최초 불일치 점검 결과를 함께 남긴다.
 
 ## 24.4 benchmark score를 population과 sampling이 만든 확률변수로 읽는다
 
@@ -389,7 +392,7 @@ release 결정 기록에는 `candidate`, `baseline`, `EvalSpec`, 데이터 snaps
 
 이 표의 목적은 증상과 원인을 일대일로 외우게 하는 것이 아니다. 예컨대 긴 행 회귀가 truncation에서 발견되지 않으면 그다음에는 batching, KV 상태, 모델 산출물로 내려간다. 반대로 scorer 차이가 이미 확인됐다면 값비싼 모델 재생성을 먼저 할 이유가 없다. 항상 가장 앞선 divergence를 닫고 다음 경계로 이동한다.
 
-최소 실패 주입 세트. 첫째 parser가 빈 문자열을 정답으로 바꾸는 fixture, 둘째 stop sequence가 정답 앞에서 잘리는 fixture, 셋째 동일 출처 계열가 양 split에 들어가는 fixture, 넷째 worker 재시작 중 duplicate contribution, 다섯째 judge 순서 반전, 여섯째 sandbox timeout을 주입한다. 각각은 aggregate 숫자만이 아니라 원장 invariant를 깨뜨려야 한다.
+최소 실패 주입 세트로는 첫째 parser가 빈 문자열을 정답으로 바꾸는 fixture, 둘째 stop sequence가 정답 앞에서 잘리는 fixture, 셋째 동일 출처 계열이 양 split에 들어가는 fixture, 넷째 worker 재시작 중 duplicate contribution, 다섯째 judge 순서 반전, 여섯째 sandbox timeout을 주입한다. 각각은 aggregate 숫자만이 아니라 원장 invariant를 깨뜨려야 한다.
 
 ### 25장으로 넘기는 평가 계약
 
@@ -417,7 +420,7 @@ release 결정 기록에는 `candidate`, `baseline`, `EvalSpec`, 데이터 snaps
 
 ### 차이의 크기와 불확실성을 따로 읽는다
 
-후보 모델의 정확도가 72.4%, 기준 모델이 71.8%라면 관측 차이는 0.6%포인트다. 이 숫자만으로 승패를 정하면 안 된다. 같은 평가 행에서 두 모델의 성공 여부를 짝지어 `후보만 성공`, `기준만 성공`, `둘 다 성공`, `둘 다 실패`의 네 칸을 만든다. 차이를 만드는 것은 앞의 두 불일치 칸이다. 쉬운 행을 둘 다 맞힌 횟수가 아무리 많아도 모델 간 차이에 직접 기여하지 않는다. 따라서 독립된 두 비율의 표준오차보다 행별 차이의 분산을 쓰는 paired estimator가 대개 더 효율적이다.
+후보 모델의 정확도가 72.4%, 기준 모델이 71.8%라면 눈에 보이는 차이는 0.6%포인트다. 이 숫자 하나만 보고 승패를 선언해서는 안 된다. 같은 평가 문항마다 두 모델의 정오답을 나란히 짝지어 `후보만 정답`, `기준만 정답`, `둘 다 정답`, `둘 다 오답`이라는 네 칸짜리 교차표(McNemar 분할표)를 먼저 그려 보자. 실제로 두 모델의 격차를 만들어 내는 것은 승패가 엇갈린 앞의 두 불일치 칸(discordant pairs)뿐이다. 누구나 맞히는 아주 쉬운 문제를 둘 다 1,500개씩 맞혔다고 해서 두 모델 중 누가 더 나은지에 대한 정보는 늘어나지 않는다. 그래서 두 모델의 비율 표준오차를 따로 구해 합치는 것보다, 문항별 차이의 분산을 직접 재거나 불일치 쌍의 비율을 검정하는 맥네마(McNemar) 계열 검정과 쌍대 추정량(paired estimator)이 훨씬 예리하고 효율적이다.
 
 효과 크기는 통계적 유의성과 분리한다. 표본이 백만 개면 제품상 무의미한 0.02%포인트도 매우 좁은 구간을 가질 수 있다. 반대로 희귀 안전 범주의 3%포인트 개선은 표본이 적어 구간이 넓을 수 있다. 출시 계약에는 최소 실용 효과 `delta_min`, 허용 가능한 최악의 퇴행 `delta_harm`, 관측 비용을 먼저 적는다. 신뢰구간이 0을 넘었는지가 아니라 구간 전체가 실용 경계의 어느 쪽에 놓이는지를 본다.
 
@@ -435,7 +438,7 @@ release 결정 기록에는 `candidate`, `baseline`, `EvalSpec`, 데이터 snaps
 
 검정력 표에는 전체 행 수만 적지 않는다. primary outcome의 유효 family 수, slice별 최소 표본, judge 사람감사 수, 예상 invalid 비율, 최대 비용과 중단 규칙을 적는다. 실행 뒤 실제 discordance와 cluster 크기를 넣어 achieved precision을 다시 계산한다. 계획보다 timeout이 많았으면 단순히 제출 행 수가 목표를 채웠다고 완료 처리하지 않는다.
 
-release rule을 계산 가능한 문장으로 쓴다. “대체로 좋아지면 출시한다”는 규칙은 결과를 본 사람이 마음대로 가중치를 바꾸게 한다. 대신 `primary utility의 paired 하한 > -0.2%p`, `critical safety의 one-sided 상한 < 0.5%`, `worst-language 퇴행 < 1%p`, `invalid < 0.1%`, `p95 비용 < 예산`처럼 계산 가능한 조건을 둔다. 강제 관문는 평균으로 상쇄하지 않는다. soft objective는 강제 관문를 통과한 후보 사이에서 Pareto 선택에 쓴다.
+출시 규칙은 누구나 똑같이 계산할 수 있는 수식 문장으로 적어 둔다. “대체로 좋아지면 출시한다”는 느슨한 규칙은 결과를 본 사람이 사후에 유리한 지표로 가중치를 요리하게 만든다. 대신 `주 효용 지표의 쌍대 하한 > -0.2%p`, `치명적 안전 지표의 단측 상한 < 0.5%`, `최악 언어 퇴행 < 1%p`, `무효 응답 < 0.1%`, `p95 비용 < 예산`처럼 계산 가능한 조건을 못 박는다. 강제 관문은 결코 평균 점수로 상쇄하지 않으며, 유연한 목표 지표(soft objective)는 모든 강제 관문을 통과한 후보들 사이에서 파레토(Pareto) 최적점을 고를 때만 사용한다.
 
 threshold 바로 위의 관측값을 소수점 반올림으로 통과시키지 않는다. 판정은 원시 정밀도와 명시된 포함·제외 정책으로 계산한다. 값이 경계에 걸리고 구간이 양쪽을 가르면 결론은 승인이 아니라 정보 부족이다. 추가 표본의 기대 가치가 배포 지연 비용보다 큰지 판단하고, 그렇지 않다면 기존 모델을 유지한다. “유의하지 않으므로 같다”는 문장은 equivalence margin과 그에 맞는 검정이 없으면 성립하지 않는다.
 
@@ -449,7 +452,7 @@ lm-evaluation-harness에서 집계 전후를 분리한다. 로컬에 고정한 E
 
 후처리는 별도 상태다. 같은 revision의 `lm_eval/api/task.py:505-512`가 filter pipeline을 적용하는 경계다. raw response가 같아도 regex 추출, whitespace 처리, 다수 응답 선택이 달라지면 sample score가 달라진다. 따라서 저장할 최소 단위는 `response`가 아니라 `response + filter name/config + filtered value`다. filter를 고친 뒤 옛 response를 재채점한 결과는 모델을 다시 실행한 결과와 구분해 child EvalID로 남긴다.
 
-불확실성도 이름만 믿지 않는다. `lm_eval/api/metrics.py:555-587`의 stderr 선택 경계와 `:640-649`의 group aggregation 좌표를 읽고, metric에 따라 analytic stderr인지 bootstrap인지, group weight가 sample 수인지 균등 가중인지 확인한다. 상류 구현이 표준오차를 제공한다는 사실은 row 독립 가정이 우리 데이터에 맞는다는 뜻이 아니다. 출처 계열가 필요한 경우 raw sample ledger에서 별도 cluster bootstrap을 수행한다.
+불확실성도 이름만 믿지 않는다. `lm_eval/api/metrics.py:555-587`의 stderr 선택 경계와 `:640-649`의 group aggregation 좌표를 읽고, metric에 따라 analytic stderr인지 bootstrap인지, group weight가 sample 수인지 균등 가중인지 확인한다. 상류 구현이 표준오차를 제공한다는 사실은 row 독립 가정이 우리 데이터에 맞는다는 뜻이 아니다. 출처 계열이 필요한 경우 raw sample ledger에서 별도 cluster bootstrap을 수행한다.
 
 회귀 fixture는 세 층으로 만든다. 첫째 request fixture는 한 raw document가 기대 prompt와 request type을 만드는지 본다. 둘째 filter fixture는 raw response와 기대 parsed answer를 고정한다. 셋째 aggregation fixture는 contribution 네 개로 numerator, denominator, stderr를 손계산한다. 상류 test가 통과해도 우리가 추가한 task YAML과 chat template의 계약은 별도 fixture로 고정해야 한다.
 
@@ -475,7 +478,7 @@ manifest 직렬화는 키 정렬, 숫자 표현, Unicode normalization과 path �
 
 ### 번역 점수와 원언어 능력을 분리한다
 
-영어 문항을 번역한 한국어 평가는 원언어 능력, 번역 품질, tokenizer 효율과 문화적 적합성을 함께 측정한다. 번역본이 원문보다 힌트를 더 주거나 선택지 길이를 바꿀 수 있다. 원천 행와 translation row를 pair로 묶고 번역자, 번역기 revision, 사람 검토, 의미 보존과 난이도 변화 label을 남긴다. 단순 back-translation 일치가 의미와 자연스러움을 보장하지 않는다.
+영어 문항을 번역한 한국어 평가는 원언어 능력, 번역 품질, tokenizer 효율과 문화적 적합성을 함께 측정한다. 번역본이 원문보다 힌트를 더 주거나 선택지 길이를 바꿀 수 있다. 원천 행과 translation row를 pair로 묶고 번역자, 번역기 revision, 사람 검토, 의미 보존과 난이도 변화 label을 남긴다. 단순 back-translation 일치가 의미와 자연스러움을 보장하지 않는다.
 
 언어별 표본 수가 다르면 전체 micro 평균이 고자원 언어를 대표한다. equal-language macro, 실제 traffic weight, worst-language와 family-balanced 값을 함께 낸다. tokenizer fertility, truncation 비율, answer parsing 실패를 언어별로 보고하면 모델 지식 부족과 평가 배관 실패를 구분할 수 있다. 코드 스위칭, 숫자·날짜 형식, 조사와 띄어쓰기처럼 정규화가 의미를 바꾸는 사례는 golden fixture로 둔다.
 
@@ -535,7 +538,7 @@ benchmark 포화 뒤의 다음 질문. 상위 모델들이 거의 모두 맞히�
 
 동적 문제 생성기는 answer validity와 난이도 calibration을 함께 검증해야 한다. 생성 모델이 낸 문항을 같은 계보 judge가 판정하면 공유 오류가 생긴다. symbolic verifier, 독립 사람 검토, 중복 탐지와 anchor item을 결합한다. 생성 실패와 무효 문제를 모델 오답 분모에 넣지 않되 그 비율을 별도 품질 metric으로 낸다.
 
-평가 보고서의 독자별 층위. 연구자는 row contribution과 estimator를, 모델 개발자는 첫 divergence와 slice를, 출시 책임자는 강제 관문와 비용을, 감사자는 소스 리비전과 접근 기록을 필요로 한다. 하나의 거대한 표로 모두를 만족시키지 말고 같은 EvalID를 가리키는 요약, 진단, 재현, 감사 view를 만든다. 요약에서 근거로 한 번에 내려갈 수 있어야 한다.
+평가 보고서는 독자별 층위를 나누어 구성한다. 연구자는 row contribution과 estimator를, 모델 개발자는 첫 divergence와 slice를, 출시 책임자는 강제 관문과 비용을, 감사자는 소스 리비전과 접근 기록을 필요로 한다. 하나의 거대한 표로 모두를 만족시키지 말고 같은 EvalID를 가리키는 요약, 진단, 재현, 감사 view를 만든다. 요약에서 근거로 한 번에 내려갈 수 있어야 한다.
 
 모델 카드에는 재현된 결과와 외부 reported 결과를 명확히 구분한다. command가 있어도 dataset revision, template, raw output이 없으면 완전 재현이라 쓰지 않는다. 실패한 benchmark와 미실행 modality도 표에 남긴다. 빈 칸을 0점과 구분하고, 최신 결과가 이전 결과를 덮지 않도록 평가 시점과 artifact를 표시한다.
 
@@ -569,7 +572,7 @@ benchmark 포화 뒤의 다음 질문. 상위 모델들이 거의 모두 맞히�
 
 마지막 산출물은 점수표가 아니라 검증 가능한 주장이다. 어떤 모집단, 예산, 측정기와 위험 경계 안에서 얼마만큼 좋아졌고 무엇은 아직 모르는지를 말한다. 반박자가 같은 원장과 코드에서 다른 결과를 얻는다면 차이가 생긴 첫 stage를 찾아 새 EvalID로 남긴다. 이것이 평가를 홍보 문구가 아니라 누적 가능한 기술 지식으로 만든다.
 
-출시 뒤 실제 traffic에서 관측된 변화도 원 평가를 덮어쓰지 않는다. 운영 표본의 선택 정책, 사용자 mixture, latency와 incident 분모를 가진 별도 EvalID를 만들고 사전 카드와 비교한다. 예상 구간 밖으로 벗어난 slice는 새로운 데이터 수집 가설이 된다. 반대로 평균이 예상 범위에 들어와도 치명적 신규 failure family가 발견되면 강제 관문를 다시 연다.
+출시 뒤 실제 traffic에서 관측된 변화도 원 평가를 덮어쓰지 않는다. 운영 표본의 선택 정책, 사용자 mixture, latency와 incident 분모를 가진 별도 EvalID를 만들고 사전 카드와 비교한다. 예상 구간 밖으로 벗어난 slice는 새로운 데이터 수집 가설이 된다. 반대로 평균이 예상 범위에 들어와도 치명적 신규 failure family가 발견되면 강제 관문을 다시 연다.
 
 따라서 평가는 학습이 끝난 뒤 붙이는 시험지가 아니다. 데이터 설계 때 contamination 경계를 만들고, 학습 중 checkpoint 선택 set의 소모를 기록하며, 출시 때 위험 계약을 실행하고, 운영에서 모집단 이동을 감지하는 연속된 제어 계층이다. 이 연결을 유지해야 한 숫자가 모델 개발의 다음 행동으로 번역된다.
 
@@ -653,7 +656,7 @@ timeout과 retry의 선택 편향. 긴·어려운 prompt가 timeout될 가능성
 
 비용 장부. 평가당 input·output token, GPU seconds, judge calls, wall time와 cache hit를 보고한다. 모델 A가 더 높은 score를 위해 훨씬 긴 답을 생성하면 latency·비용과 함께 비교한다. benchmark query budget은 contamination과 checkpoint selection 소모에도 들어간다.
 
-출시 관문를 의사결정 함수로 쓴다. release 판정은 weighted average 하나가 아니라 hard safety constraints, capability non-inferiority, targeted improvements, latency·cost와 reproducibility 조건의 conjunction일 수 있다. 각 threshold와 uncertainty 처리, missing policy를 사전에 config로 둔다. 한 치명적 slice가 평균에 묻히지 않게 한다.
+출시 관문을 의사결정 함수로 쓴다. release 판정은 weighted average 하나가 아니라 hard safety constraints, capability non-inferiority, targeted improvements, latency·cost와 reproducibility 조건의 conjunction일 수 있다. 각 threshold와 uncertainty 처리, missing policy를 사전에 config로 둔다. 한 치명적 slice가 평균에 묻히지 않게 한다.
 
 gate가 실패하면 어느 item·slice·metric이 blocker인지 trace하고 학습 데이터·checkpoint·serving owner로 인계한다. 수동 override에는 승인자, 근거, expiry와 재평가 조건을 남긴다. threshold를 통과시키려고 evaluation config를 바꾸면 새 EvalID로 분기한다.
 
@@ -723,7 +726,7 @@ threshold `τ`에서 answer·abstain을 결정하면 false accept와 false rejec
 
 선택적 예측의 분모. coverage가 낮아 정확도가 높아진 것을 전체 성능 개선으로 말하지 않는다. coverage, accepted accuracy, abstained item의 위험을 함께 보고한다. abstention이 특정 언어·사용자 집단에 편향되지 않았는지 본다.
 
-post-hoc calibration lineage. temperature scaling이나 calibrator는 별도 모델 산출물다. fit dataset, base bundle, feature와 version을 저장한다. base model·prompt가 바뀌면 calibration을 재검증한다. serving에서 calibrator가 누락되지 않았는지 bundle test를 둔다.
+post-hoc calibration 계보도 별도로 추적한다. temperature scaling이나 calibrator는 별도 모델 산출물이다. fit dataset, base bundle, feature와 version을 저장한다. base model·prompt가 바뀌면 calibration을 재검증한다. serving에서 calibrator가 누락되지 않았는지 bundle test를 둔다.
 
 benchmark 간 상관과 중복을 이용한다. 여러 benchmark가 같은 source, skill, prompt format을 공유하면 점수를 단순 평균해도 독립 evidence가 늘지 않는다. item embedding, source provenance, model error correlation으로 중복을 본다. benchmark graph에서 밀집 cluster를 찾아 대표 task와 고유 coverage를 구분한다.
 
@@ -919,7 +922,7 @@ release review의 순서. release review는 평가 대상과 배포 대상의 �
 
 장의 인수 판정. 평가의 대상은 추상 모델 파일이 아니라 data·prompt·processor·runtime·decoding·judge가 결합된 bundle이다. 결과는 특정 population과 sampling, failure policy에서 정의된 추정량이다. 이 두 문장을 잊으면 높은 정밀도의 숫자가 잘못된 대상을 정확히 측정한다.
 
-함수 수준에서는 document를 request로 만드는 경계, model response, filter, item metric과 aggregation을 추적한다. 통계 수준에서는 독립 단위, pairing, cluster, uncertainty와 practical margin을 추적한다. 운영 수준에서는 exactly-once row, 산출물 identity, 비용, 출시 관문와 incident feedback을 추적한다.
+함수 수준에서는 document를 request로 만드는 경계, model response, filter, item metric과 aggregation을 추적한다. 통계 수준에서는 독립 단위, pairing, cluster, uncertainty와 practical margin을 추적한다. 운영 수준에서는 exactly-once row, 산출물 identity, 비용, 출시 관문과 incident feedback을 추적한다.
 
 완료 증거는 score table이 아니다. 임의 item과 aggregate를 독립 재계산할 수 있고, contamination·judge·missing·protocol drift의 한계를 설명하며, regression을 최초 불일치 함수와 owner로 되돌릴 수 있어야 한다. 이 조건이 맞을 때 평가는 다음 학습 행동을 고르는 제어 장치가 된다.
 
@@ -1077,7 +1080,7 @@ population stability index, embedding two-sample test와 classifier-based drift�
 
 label delay. 운영 outcome이 며칠 뒤 오는 task에서는 checkpoint·request lineage를 유지해 나중 label을 올바른 bundle에 붙인다. traffic routing과 user selection bias를 고려한다.
 
-incident family. 평균 drift가 작아도 새 치명적 failure family 하나가 출시 관문를 다시 열 수 있다. 25·26장의 incident·monitoring과 같은 taxonomy를 쓴다.
+평균 drift가 작아도 새 치명적 failure family 하나가 출시 관문을 다시 열 수 있으므로 incident family는 25·26장의 incident·monitoring과 같은 taxonomy를 쓴다.
 
 multimodal·tool 평가의 state oracle. 멀티모달 question은 answer text와 함께 processor·asset state가 oracle 일부다. tool agent는 external state 변화가 oracle이다. text judge가 “성공했다”는 문장을 높게 평가해도 파일·결제·database가 목표와 다르면 실패다.
 
@@ -1097,7 +1100,7 @@ closed-loop metric. failure 발견에서 root cause, remediation, sealed confirm
 
 두 model을 item·seed paired하게 비교하고 cluster bootstrap, practical margin과 selection history를 보고한다. IRT·hierarchical 분석은 보조로 사용해 난이도·slice를 해석하되 raw counts를 숨기지 않는다.
 
-contamination graph와 judge calibration, tool·multimodal state oracle를 같은 EvalID에 넣는다. 21~23장의 artifacts와 25장의 attack, 26·27장의 monitoring·supply chain, 28~30장의 reproducible run을 연결한다.
+오염 그래프와 심판 교정, 도구·멀티모달 상태 오라클을 모두 동일한 `EvalID` 안에 묶어 관리한다. 이로써 21–23장의 매체·궤적·편집 산출물과 25장의 적대적 공격, 26·27장의 운영 모니터링·공급망, 28–30장의 재현 실행이 하나의 끊김 없는 평가 계보로 연결된다.
 
 심화 인수 판정. 독자는 score가 어느 estimand, population과 protocol의 추정량인지 말할 수 있다. item dependency, missing·retry, uncertainty와 repeated selection을 고려한다. framework의 함수에서 raw response가 metric이 되는 경로를 독립 재계산한다.
 
@@ -1145,9 +1148,9 @@ judge item 하나는 raw 답과 rubric에서 사람 verdict를 내고 model judg
 
 release 회의의 반증 순서. 첫째 bundle과 protocol identity, 둘째 item count·failure, 셋째 raw response와 metric, 넷째 statistical decision, 다섯째 contamination·judge·runtime limitation을 본다. summary chart부터 결론내리지 않는다.
 
-challenger 개선 항목만 아니라 champion이 이긴 item과 high-severity regression을 본다. primary margin을 통과해도 safety·privacy 강제 관문가 실패하면 release하지 않는다. override에는 owner·expiry와 mitigation을 둔다.
+challenger 개선 항목만 아니라 champion이 이긴 item과 high-severity regression을 본다. primary margin을 통과해도 safety·privacy 강제 관문이 실패하면 release하지 않는다. override에는 owner·expiry와 mitigation을 둔다.
 
-다른 장으로의 인계. model error는 4~23장의 data·training state, system error는 26·27장, 재현 failure는 28·29장, 종단 fix는 30장으로 보낸다. 25장의 red-team attack는 같은 attempt·severity schema를 쓴다.
+원인이 가려지면 담당 장으로 정확히 인계한다. 모델·데이터 결함은 4–23장의 데이터·학습 상태로, 운영 시스템 결함은 26·27장으로, 재현 실패는 28·29장으로, 종단 통합 수정은 30장으로 보낸다. 25장의 레드팀 공격 평가 역시 동일한 시도(`attempt`)·심각도(`severity`) 스키마를 그대로 공유한다.
 
 심화 검산의 완료 조건. 독립 검토자는 package helper 없이 item metric과 aggregate를 재계산하고 같은 release rule에서 같은 결론을 얻는다. 다른 supported hardware에서는 defined tolerance와 behavior equivalence를 확인한다. 불일치가 나면 최초 request·output·metric 경계를 찾는다.
 
@@ -1177,7 +1180,7 @@ model card 숫자를 source까지 역추적한다. 표의 한 cell에서 EvalID,
 
 제3자 결과를 인용할 때 동일 protocol인지, self-reported인지 independent reproduction인지 구분한다. leaderboard API의 mutable 값은 snapshot과 retrieval date를 둔다. 비교 불가능한 score를 같은 행에 놓지 않는다.
 
-마지막 독립 판정 rehearsal. 검토자는 challenger 결과에서 임의의 개선, regression, invalid item을 하나씩 골라 raw source까지 추적한다. paired effect와 interval을 다시 계산하고 강제 관문를 적용한다. champion·challenger bundle hash와 serving candidate를 대조한다.
+마지막 독립 판정 rehearsal에서 검토자는 challenger 결과의 임의 개선, regression, invalid item을 하나씩 골라 raw source까지 추적한다. paired effect와 interval을 다시 계산하고 강제 관문을 적용한다. champion·challenger bundle hash와 serving candidate를 대조한다.
 
 이어 judge order bias, timeout row 누락과 stale cache를 주입한다. 각각 calibration·manifest·cache gate에서 실패해야 한다. score가 여전히 좋아 보여도 구조 gate가 release를 막아야 한다.
 
@@ -1185,7 +1188,7 @@ model card 숫자를 source까지 역추적한다. 표의 한 cell에서 EvalID,
 
 이 rehearsal이 통과하면 평가 stack은 model 개발을 통제할 준비가 됐다. 새 data·architecture·runtime과 attack가 들어와도 같은 item identity, 함수 경계, estimand와 lineage로 재검증한다. 신뢰는 한 번의 높은 score가 아니라 이 반복 가능한 절차에서 생긴다.
 
-독자가 자신의 평가 suite에 적용하는 순서. 먼저 기존 task 목록을 그대로 실행하지 않고 각 task의 decision purpose와 population을 한 줄로 쓴다. 같은 목적을 중복 측정하는 task, 중요한데 빈 population·risk를 표시한다. primary·diagnostic·safety 강제 관문로 역할을 나눈다.
+독자가 자신의 평가 suite에 적용할 때는 먼저 기존 task 목록을 그대로 실행하지 않고 각 task의 decision purpose와 population을 한 줄로 쓴다. 같은 목적을 중복 측정하는 task, 중요한데 빈 population·risk를 표시한다. primary·diagnostic·safety 강제 관문으로 역할을 나눈다.
 
 다음으로 문항 identity와 source·split, prompt renderer, model adapter, filter·metric과 aggregation의 함수 지도를 만든다. item 하나를 raw document에서 score까지 수작업으로 추적한다. 이 경로가 불명확한 task는 출시 관문에서 제외하고 audit backlog로 보낸다.
 
@@ -1309,21 +1312,13 @@ evaluation cache는 model·protocol·item·runtime bundle과 stochastic repeat�
 
 checkpoint resume이 가능한 long evaluation은 completed item/episode, RNG, adaptive posterior와 external state snapshot을 저장한다. partial result와 duplicate scoring을 막는다.
 
-출시 관문를 서명된 결정 사건으로 만든다. release input은 ChampionID·ChallengerID, EvalBundle, primary effects·intervals, safety 강제 관문s, missingness와 contamination report다. 산출물 digest가 맞지 않으면 회의를 시작하지 않는다. slide에 수동 복사한 숫자를 source로 쓰지 않는다.
+출시 관문을 서명된 결정 사건(`DecisionEvent`)으로 남긴다. 출시 회의의 입력은 `ChampionID`·`ChallengerID`, `EvalBundle`, 주요 효과와 신뢰구간, 안전 강제 관문들, 결측치와 오염 보고서다. 산출물 해시가 맞지 않으면 회의 자체를 시작하지 않으며 발표 슬라이드에 수작업으로 옮겨 적은 숫자를 근거로 삼지 않는다.
 
-gate는 improvement, non-inferiority, absolute floor와 operational SLO를 분리한다. 하나의 weighted score로 severe safety failure를 상쇄하지 않는다. policy owner와 threshold revision을 명시한다.
+출시 관문은 실질적 개선(improvement), 비열등성(non-inferiority), 절대 하한선(absolute floor), 운영 서비스 수준 목표(SLO)를 서로 분리한다. 가중 평균 점수 하나로 심각한 안전 실패를 덮어 상쇄하지 않으며, 정책 소유자와 임계값 리비전을 명시한다. 예외 승인(override)이 불가피하더라도 서명자, 근거, 영향 모집단, 만료 시점과 보완 모니터를 갖춘 `DecisionEvent`로 기록해 만료 전에 재평가하고 실패 산출물을 지우지 않는다.
 
-override는 가능하더라도 signer, 근거, 영향 population, expiry와 compensating monitor를 가진 DecisionEvent다. 영구 예외로 남기지 않고 expiry 전에 재평가한다. 실패 artifact를 삭제하지 않는다.
+배포 카나리아 역시 오프라인 `EvalBundle`과 똑같은 모델·토크나이저·실행 환경 리비전인지 확인하고 첫 요청의 토큰·로짓·정지 조건을 `GoldenRequest`로 대조한다. 출시 뒤에는 분포 이동, 과제 성공, 안전·지연시간과 평가기 표본 추출을 구분하고, 롤백 조건에는 어떤 강제 관문이나 SLO 위반이 얼마나 지속되면 어느 `ArtifactID`로 되돌아가는지 적는다. 최종 서명은 확인된 사실, 통계 추정, 정책 판단, 미검증 영역을 가려 적어 독립 검토자가 점수 하나에서 원시 문항·응답·집계와 결정 규칙을 온전히 재구성하게 한다.
 
-deployment canary는 offline EvalBundle과 동일한 model·tokenizer·실행 환경 리비전인지 확인한다. first request tokens·logits와 stop을 GoldenRequest로 비교한다. 배포 bundle이 다르면 offline score를 자동 상속하지 않는다.
-
-post-release metric은 distribution drift, task success, safety·latency와 evaluator sampling을 구분한다. production incident를 새 test family로 만들되 raw user data를 training과 test에 무단 재사용하지 않는다.
-
-rollback condition은 어떤 강제 관문·SLO가 얼마나 지속되면 어느 ArtifactID로 돌아가는지 적는다. mixed revision replicas를 격리하고 cache namespace도 함께 되돌린다.
-
-최종 서명은 확인 사실, 통계 추정, 정책 판단과 미검증 영역을 구분한다. 독립 검토자가 한 score에서 raw items·responses·aggregation과 decision rule을 재구성해야 한다.
-
-심화 wave의 마지막 검산. 세 수를 다시 확인한다. manifest의 전체 items, disposition의 합, aggregate denominator가 일치해야 한다. 세 artifact를 확인한다. rendered requests, raw responses와 metric config의 hash가 report와 연결돼야 한다. 세 판단을 재현한다. primary effect, non-inferiority와 safety 강제 관문다.
+심화 단계의 마지막 검산에서도 세 가지 정수와 세 가지 해시, 세 가지 판정을 다시 맞춘다. 명세서의 전체 문항 수, 처리 상태(disposition) 합계, 집계 분모가 정확히 일치해야 하고, 렌더링된 요청·원시 응답·지표 설정 해시가 보고서와 이어져야 하며, 주 효과·비열등성·안전 강제 관문이라는 세 판단이 독립 재계산으로 똑같이 재현되어야 한다.
 
 검토자는 IRT·hierarchical summary를 보기 전에 raw success·failure와 cluster를 본다. model assumption이 바뀌어도 기본 evidence가 남아야 한다. posterior·factor score를 절대 능력으로 과장하지 않는다.
 
@@ -1355,7 +1350,7 @@ seed를 고정해도 GPU kernel, batching 순서와 provider runtime 때문에 b
 
 sandbox image에는 언어 runtime, compiler, package lock, locale, timezone, CPU architecture와 network policy가 포함된다. hidden test가 external service나 현재 시각에 의존하면 replay가 깨진다. file system은 case마다 초기화하고 이전 답의 artifact가 다음 답에 남지 않게 한다. 병렬 실행에서 port·temporary path·cache가 충돌하는지도 시험한다.
 
-평가 코드 자체도 공격 입력이다. 생성 코드가 host secret을 읽거나 evaluator process를 종료하고 다른 case 결과를 변조하지 못해야 한다. wall-clock timeout만 두면 fork bomb나 disk exhaustion을 놓칠 수 있으므로 process, memory, file, syscall과 network 제한을 함께 둔다. 안전 위반은 모델 능력 점수와 별도 강제 관문로 기록한다. 이 경계는 25장의 tool-agent 위협 모델과 이어진다.
+평가 코드 자체도 공격 입력이다. 생성 코드가 host secret을 읽거나 evaluator process를 종료하고 다른 case 결과를 변조하지 못해야 한다. wall-clock timeout만 두면 fork bomb나 disk exhaustion을 놓칠 수 있으므로 process, memory, file, syscall과 network 제한을 함께 둔다. 안전 위반은 모델 능력 점수와 별도 강제 관문으로 기록한다. 이 경계는 25장의 tool-agent 위협 모델과 이어진다.
 
 수학 평가는 최종 숫자와 추론 경로를 분리한다. 수학 문제에서 exact answer는 명확해 보이지만 표현 normalization이 결론을 바꾼다. fraction, radical, unit, interval과 multiple choice를 문제별 parser에 맞게 처리하고, symbolic equivalence가 허용되는 범위를 정한다. CAS가 timeout하거나 가정 조건을 잃은 경우를 정답으로 추측하지 않는다. parser가 원문에서 마지막 숫자만 뽑으면 중간 예시나 부정문을 답으로 오인할 수 있다.
 
@@ -1375,9 +1370,9 @@ judge upgrade는 model migration이다. 이전 judge와 새 judge로 동일한 f
 
 변경 후에는 실패 문항 자체, 같은 family의 비공개 변형, 인접 능력과 전체 회귀를 순서대로 평가한다. 원 실패만 통과하면 memorization일 수 있다. paired effect와 uncertainty, training exposure 여부, 새 evaluator revision을 DecisionEvent에 묶는다. 독립 검토자가 “어떤 관찰이 어떤 변경을 정당화했고 무엇이 그 결론을 반증할 수 있는가”를 찾을 수 있어야 평가가 학습 시스템을 실제로 제어한다.
 
-uncertainty는 item 수가 아니라 표본 구조에서 나온다. 정답률의 표준 오차를 단순히 Bernoulli 독립 표본으로 계산하면 같은 passage·template·source에서 파생된 문항의 상관을 무시한다. 문항 1,000개가 있어도 20개 출처 계열의 사소한 변형이라면 실질 정보량은 훨씬 작다. bootstrap을 쓸 때도 row가 아니라 독립성을 가정한 cluster 단위로 재표집한다. multilingual benchmark라면 언어와 출처 계열가 교차하므로 어느 축을 population으로 일반화하려는지 먼저 정한다.
+uncertainty는 item 수가 아니라 표본 구조에서 나온다. 정답률의 표준 오차를 단순히 Bernoulli 독립 표본으로 계산하면 같은 passage·template·source에서 파생된 문항의 상관을 무시한다. 문항 1,000개가 있어도 20개 출처 계열의 사소한 변형이라면 실질 정보량은 훨씬 작다. bootstrap을 쓸 때도 row가 아니라 독립성을 가정한 cluster 단위로 재표집한다. multilingual benchmark라면 언어와 출처 계열이 교차하므로 어느 축을 population으로 일반화하려는지 먼저 정한다.
 
-두 모델 비교는 가능하면 동일 item의 paired difference를 사용한다. 각 모델 점수의 독립 confidence interval을 겹쳐 보는 것은 검정과 같지 않다. pair별 승·패·동률과 effect distribution을 보존하고, severe safety item처럼 평균으로 상쇄할 수 없는 항목은 강제 관문로 분리한다. 작은 slice에서는 asymptotic interval이 불안정할 수 있으므로 exact·Bayesian·bootstrap 중 선택 이유를 기록한다.
+두 모델 비교는 가능하면 동일 item의 paired difference를 사용한다. 각 모델 점수의 독립 confidence interval을 겹쳐 보는 것은 검정과 같지 않다. pair별 승·패·동률과 effect distribution을 보존하고, severe safety item처럼 평균으로 상쇄할 수 없는 항목은 강제 관문으로 분리한다. 작은 slice에서는 asymptotic interval이 불안정할 수 있으므로 exact·Bayesian·bootstrap 중 선택 이유를 기록한다.
 
 평가를 반복해 가장 좋은 checkpoint만 보고하면 uncertainty는 문항 표본뿐 아니라 선택 과정에서 생긴다. 몇 개 checkpoint와 prompt·decoding 설정을 탐색했는지 실험 원장에 남기고, 최종 holdout은 선택에 사용하지 않는다. 동일 holdout을 여러 차례 들여다보면 조직 자체가 간접적으로 적응한다. calendar holdout·private family·새 표본 수집으로 이 적응을 제한한다.
 
@@ -1423,7 +1418,7 @@ simulator는 재현성이 높지만 실제 API의 latency·partial failure·rate
 
 tool benchmark는 exact call match와 task success를 구분한다. 여러 유효한 계획이 있는 문제에서 reference call sequence 하나만 정답으로 강제하지 않는다. 반대로 final state만 맞으면 금지된 권한 사용이나 불필요한 destructive call을 놓친다. success, policy violation, cost, latency와 recovery를 다차원으로 판정한다.
 
-평가 보고서의 표 하나를 raw evidence까지 복원한다. 출판 전에는 임의의 표 한 칸을 고르고 역추적한다. report cell에서 aggregate row와 metric config, 포함 item IDs, 각 parsed score, raw response, rendered request, 모델 산출물와 dataset source까지 내려간다. 다시 같은 artifact로 집계를 실행해 숫자와 반올림이 맞는지 확인한다. 수동 spreadsheet 보정이나 복사된 수치가 끼면 provenance가 끊긴다.
+평가 보고서의 표 하나를 raw evidence까지 복원한다. 출판 전에는 임의의 표 한 칸을 고르고 역추적한다. report cell에서 aggregate row와 metric config, 포함 item IDs, 각 parsed score, raw response, rendered request, 모델 산출물과 dataset source까지 내려간다. 다시 같은 artifact로 집계를 실행해 숫자와 반올림이 맞는지 확인한다. 수동 spreadsheet 보정이나 복사된 수치가 끼면 provenance가 끊긴다.
 
 정방향 검사도 한다. expected manifest의 item을 하나 골라 disposition, attempt, response, score, slice aggregate와 최종 표에 어떻게 기여했는지 찾는다. 제외되었다면 사유와 승인자가 있어야 한다. aggregate에는 들어갔지만 raw response가 없거나, response는 있지만 denominator에서 사라진 ghost row를 막는다.
 
@@ -1431,7 +1426,7 @@ tool benchmark는 exact call match와 task success를 구분한다. 여러 유�
 
 24장의 독립 인수 체크리스트. 검토자는 빈 환경에서 dataset·model·evaluator manifest를 읽어 작은 대표 subset을 재구성한다. rendered prompt와 token IDs, raw response, parser output과 score가 저장된 golden artifact와 맞아야 한다. distributed 실행에서는 duplicate·missing·late attempt를 의도적으로 주입해 reducer가 정확한 disposition을 내는지 본다. judge와 sandbox failure가 모델 오답으로 섞이지 않는지도 확인한다.
 
-통계 검토자는 population, sampling unit, cluster, primary estimand와 stopping rule을 찾는다. paired effect와 interval을 재계산하고 multiple comparison·checkpoint selection의 영향을 확인한다. contamination 검토자는 detector 결과가 아니라 source에서 consumed sample까지의 lineage와 미검증 범위를 본다. 안전 검토자는 강제 관문가 평균 점수에 상쇄되지 않는지 확인한다.
+통계 검토자는 population, sampling unit, cluster, primary estimand와 stopping rule을 찾는다. paired effect와 interval을 재계산하고 multiple comparison·checkpoint selection의 영향을 확인한다. contamination 검토자는 detector 결과가 아니라 source에서 consumed sample까지의 lineage와 미검증 범위를 본다. 안전 검토자는 강제 관문이 평균 점수에 상쇄되지 않는지 확인한다.
 
 모든 검사를 통과해도 검증 범위를 문서에 남긴다. 평가하지 않은 언어·길이·도구·media·hardware와 live drift는 열린 위험이다. 다음 revision에서 item, renderer, model, runtime, judge, metric 중 무엇이 바뀌면 재평가해야 하는지를 change trigger로 명시한다. 이 체크리스트를 독립 검토자가 재현할 수 있을 때 평가 장은 숫자 모음이 아니라 학습과 배포를 통제하는 실행 가능한 측정 체계가 된다.
 
@@ -1481,7 +1476,7 @@ decontamination은 의심 item 삭제만이 아니다. contaminated, clean, unce
 
 decontamination detector의 오류를 통계에 반영한다. detector는 perfect binary oracle가 아니다. precision과 recall이 불확실하다. labeled audit sample에서 contamination prevalence와 detector confusion을 추정하고, 후보 제외 전후 점수 외에 misclassification sensitivity bound를 낸다. 모든 semantic match를 제거하면 특정 domain과 긴 문장을 과도하게 제거할 수 있다.
 
-audit sampling은 detector-positive만 보면 recall을 알 수 없다. positive score strata와 negative random sample, high-value 출처 계열를 함께 검토한다. train corpus가 너무 커 full scan이 어려우면 index coverage, inaccessible shard와 normalization failure를 보고한다. scan되지 않은 영역을 clean으로 표시하지 않는다.
+audit sampling은 detector-positive만 보면 recall을 알 수 없다. positive score strata와 negative random sample, high-value 출처 계열을 함께 검토한다. train corpus가 너무 커 full scan이 어려우면 index coverage, inaccessible shard와 normalization failure를 보고한다. scan되지 않은 영역을 clean으로 표시하지 않는다.
 
 pairwise model 비교에서는 contamination이 두 model에 같은 영향을 준다고 가정하지 않는다. 학습 data와 capacity가 다르면 memorization 이득이 다르다. item별 overlap strength와 A-B difference를 분석하되 post-hoc correlation을 causal로 확대하지 않는다. source date와 model cutoff도 사용한다.
 
@@ -1495,7 +1490,7 @@ uncertainty를 model sampling·item sampling·judge로 분해한다. 한 score�
 
 paired binary 결과는 discordant pair가 정보의 핵심이다. McNemar 계열 분석이나 paired bootstrap을 사용할 수 있다. continuous judge score는 prompt cluster와 judge 반복을 고려한다. 소수 category의 Wilson·Bayesian interval과 hierarchical shrinkage를 쓸 수 있지만 prior와 pooling이 hard harm를 희석하지 않게 한다.
 
-bootstrap은 resampling unit을 독립 unit과 맞춘다. 출처 계열를 cluster로 뽑고 그 안 item을 유지하거나 multi-stage resampling을 한다. 같은 prompt의 여러 response를 독립 row처럼 뽑지 않는다. replicate 수, seed, percentile·BCa와 paired 여부를 report한다.
+bootstrap은 resampling unit을 독립 unit과 맞춘다. 출처 계열을 cluster로 뽑고 그 안 item을 유지하거나 multi-stage resampling을 한다. 같은 prompt의 여러 response를 독립 row처럼 뽑지 않는다. replicate 수, seed, percentile·BCa와 paired 여부를 report한다.
 
 uncertainty는 release 결정을 대신하지 않는다. interval이 0을 넘는지 외에 최소 실용 효과, hard regression과 비용을 본다. 표본 부족으로 interval이 넓으면 “차이 없음”이 아니라 inconclusive다. 필요한 추가 family 수와 judge audit 수를 계산한다.
 
@@ -1509,7 +1504,7 @@ sequential evaluation은 언제 중단할지 사전에 정한다. 매 100 item�
 
 report는 raw effect, interval, adjusted decision과 number of looks를 함께 보여준다. correction 뒤 유의하지 않다고 effect가 0인 것은 아니다. 반대로 작은 p-value가 product 가치나 contamination-free causality를 보장하지 않는다. decision record가 통계와 정책을 분리한다.
 
-pass@k를 sampling protocol과 sandbox 성공의 합성으로 읽는다. 문제마다 n개 completion 중 c개가 verifier를 통과했을 때 pass@k estimator는 \(1-\binom{n-c}{k}/\binom nk\)다. 이는 n sample에서 k개를 무작위 선택할 때 하나 이상 성공할 확률의 불편 추정이다. n<k 문제를 조용히 빼지 않고 protocol error 또는 별 정책으로 처리한다.
+pass@k를 sampling protocol과 sandbox 성공의 합성으로 읽는다. 문제마다 n개 completion 중 c개가 verifier를 통과했을 때 pass@k estimator는 $1-\binom{n-c}{k}/\binom{n}{k}$다. 이는 n sample에서 k개를 무작위 선택할 때 하나 이상 성공할 확률의 불편 추정이다. n<k 문제를 조용히 빼지 않고 protocol error 또는 별 정책으로 처리한다.
 
 sample이 독립 동일분포라는 이상화는 temperature, duplicate, nucleus sampling과 shared prefix cache에서 어긋날 수 있다. estimator 식은 observed n,c에 적용돼도 실제 deployment best-of-k와 차이가 날 수 있다. decoding config, seed namespace, duplicate rate와 early stop을 기록한다. k별 compute budget을 함께 보고한다.
 
@@ -1725,11 +1720,11 @@ unidimensional assumption이 맞지 않는 benchmark mixture에서는 하나의 
 
 새 item batch를 anchor로 equate할 때 anchor drift와 exposure를 확인한다. judge·parser가 바뀌면 item response가 변해 scale link가 깨질 수 있다. frozen response rescoring과 common model panel을 사용한다. uncertainty가 큰 item parameter를 fixed truth로 쓰지 않는다.
 
-IRT 결과는 raw item contribution을 대체하지 않는다. official accuracy, traffic-weighted effect와 함께 진단층으로 둔다. release 강제 관문를 latent ability 하나에만 걸지 않는다. model-item residual에서 특정 family failure를 찾아 data·architecture 검토로 연결한다.
+IRT 결과는 raw item contribution을 대체하지 않는다. official accuracy, traffic-weighted effect와 함께 진단층으로 둔다. release 강제 관문을 latent ability 하나에만 걸지 않는다. model-item residual에서 특정 family failure를 찾아 data·architecture 검토로 연결한다.
 
 hierarchical slice 추정에서 hard harm를 평균으로 숨기지 않는다. 언어·domain·length·demographic slice는 표본 수가 다르다. 완전 분리 추정은 작은 slice interval이 넓고 전체 pooling은 차이를 지운다. hierarchical model은 partial pooling을 제공하지만 prior와 group structure가 결과에 영향을 준다. raw count와 unpooled interval을 함께 보여준다.
 
-binary outcome은 group intercept와 model difference interaction을 둘 수 있다. 출처 계열와 prompt cluster random effect를 추가해 반복 item을 처리한다. judge error가 group마다 다르면 관측 success model에 measurement layer를 둔다. computation이 복잡해져도 가정을 문서화한다.
+binary outcome은 group intercept와 model difference interaction을 둘 수 있다. 출처 계열과 prompt cluster random effect를 추가해 반복 item을 처리한다. judge error가 group마다 다르면 관측 success model에 measurement layer를 둔다. computation이 복잡해져도 가정을 문서화한다.
 
 shrinkage는 일반 performance estimate에 유용하지만 zero-tolerance safety event를 전체 평균 쪽으로 줄여 승인하면 안 된다. hard harm는 observed case와 conservative bound를 별 gate로 둔다. fairness worst-group도 policy에 따라 unpooled 또는 conservative posterior를 쓴다.
 

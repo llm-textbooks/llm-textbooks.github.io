@@ -1,6 +1,11 @@
 # 6장. packing·mixture·curriculum
 
-4장에서 정리한 문서 계보와 5장에서 확정한 토큰 열은 아직 학습 데이터가 아니다. 문서를 뽑고, 길이를 자르고, 여러 조각을 한 행에 채우고, 정답으로 인정할 위치를 고른 뒤, 그 손실이 실제 optimizer update에 반영되어야 비로소 “이 데이터를 학습했다”고 말할 수 있다. 이 장은 그 사이를 하나의 상태 전이로 잇는다.
+> **이 장의 킥** — 여러 짧은 문서를 한 줄에 빈틈없이 채워 담는 패킹(packing)은 단순한 빈칸 절약이 아니라 **문맥 경계와 손실 분모를 바꾸는 목적함수 변환**이며, 설정 파일에 적은 `웹 50% : 코드 50%` 비율은 문서 길이와 마스크 비율을 거치며 실제 학습 기울기 질량에서 완전히 다른 비율로 바뀐다.
+>
+> - **왜 읽는가:** 패킹을 켠 뒤 처리량(`tokens/s`)은 두 배 빨라졌는데 모델 성능이 떨어지는 문서 간 문맥 누수(leakage)와, 의도한 도메인 혼합 비율이 실제 학습에서 조용히 무너지는 현상을 잡아낸다.
+> - **읽기 가이드:** **꼭 읽을 때** — 시퀀스 패킹(`cu_seqlens`, segment mask), 다중 도메인 데이터 혼합(mixture), 또는 동적 커리큘럼 샘플러를 적용할 때 정독한다. · **건너뛰어도 될 때** — 패킹 없는 단일 도메인 데이터로 모델 내부 구조부터 살펴보고 싶다면 7장으로 바로 건너뛰어도 좋다.
+
+4장에서 출처를 정리한 문서와 5장에서 번호표로 바꾼 토큰열은 아직 창고에 쌓인 식재료일 뿐, 곧장 모델 입에 들어가는 한 끼 식사(학습 배치)가 아니다. 어느 재료를 어떤 비율로 꺼낼지 제비를 뽑고(mixture), 긴 재료는 먹기 좋게 자르고, 정해진 크기의 도시락통 한 줄에 여러 반찬을 빈틈없이 채워 담고(packing), 그중 실제로 채점할 칸만 골라낸 뒤 그 손실이 옵티마이저 업데이트에 반영되어야 비로소 “모델이 이 데이터를 먹고 배웠다”고 말할 수 있다. 이 장은 창고에서 식탁까지 이어지는 그 모든 손바뀜을 하나의 끊기지 않는 상태 전이로 연결한다.
 
 > `DocumentRevision → TokenSpan → DrawID → PackPlanID → PackedSampleID → LossMask → ContributionID → UpdateID`
 
@@ -63,9 +68,9 @@ $$\hat q_s={\sum_{b,t}m_{bt}\mathbf1[source(b,t)=s]\over\sum_{b,t}m_{bt}}.$$
 
 ### 6.1.1 문서 경계와 packing 손실
 
-packing은 여러 짧은 예제를 고정 길이 sequence에 넣어 padding을 줄인다. 이 설명만 들으면 빈칸을 없애는 무해한 최적화처럼 보인다. 실제로는 packer가 문서의 tail을 버릴지, 긴 문서를 겹쳐 자를지, 서로 다른 문서가 attention으로 연결될지까지 결정한다. 즉 packer는 메모리 배치기이면서 목적함수 컴파일러다.
+패킹(packing)은 길이가 제각각인 짧은 문서 여러 개를 고정 길이 시퀀스 한 줄에 차곡차곡 이어 담아 쓸데없는 빈칸(padding)을 줄이는 기법이다. 얼핏 들으면 남는 도시락 빈칸에 반찬을 알뜰하게 채워 GPU 낭비를 막는 순수한 속도 최적화처럼 보인다. 하지만 실제로는 반찬통 사이에 칸막이를 어떻게 치느냐에 따라 음식 맛이 완전히 달라지듯, 패커(packer)가 남는 꼬리 조각(tail)을 버릴지, 긴 문서를 겹쳐서 자를지, 그리고 나란히 담긴 서로 다른 문서끼리 어텐션으로 훔쳐보게 둘지까지 결정한다. 즉 패커는 단순한 메모리 테트리스 도구가 아니라 **학습 목적함수를 다시 쓰는 컴파일러**다.
 
-예를 들어 길이 `T=8`인 행에 길이 5인 A와 길이 3인 B를 넣으면 저장 공간은 완벽하게 찬다. 그러나 A의 마지막 token이 B의 첫 token을 예측하게 두면 독립된 두 문서를 학습한 것이 아니다. 반대로 경계 target만 가리고 B가 A를 계속 보게 두면, loss 표면에는 직접 드러나지 않는 문맥 누수가 남는다. “batch utilization 100%”는 corpus 보존이나 목적함수 보존을 증명하지 못한다.
+예를 들어 길이 `T=8`짜리 한 줄에 길이 5인 요리 기사와 길이 3인 파이썬 코드 조각을 나란히 담으면 빈칸은 0개가 되어 공간 활용률은 100%가 된다. 하지만 요리 기사의 마지막 단어가 곧바로 파이썬 코드의 첫 단어를 맞히도록 내버려 두면, 아무 상관 없는 두 문서를 억지로 한 문장처럼 외우게 만드는 셈이다. 그렇다고 그 경계 자리의 정답표만 `-100`으로 가리고 어텐션 칸막이를 세우지 않으면, 파이썬 코드를 읽는 동안 앞쪽 요리 기사의 단어들이 문맥 힌트로 스며드는 ‘문맥 누수(context leakage)’가 남는다. 결국 “배치 공간 활용률 100% 달성!”이라는 숫자 하나는 코퍼스가 빠짐없이 보존되었다는 증거도, 원래 의도한 독립 문서 학습이 지켜졌다는 증거도 되지 못한다.
 
 그래서 `PackedSampleID`는 token bytes의 checksum만 가져서는 부족하다. 각 출력 구간이 어느 `DocumentID`의 어느 token offset에서 왔는지, 절단과 overlap은 무엇이었는지, attention·position·label 정책 revision은 무엇인지 담은 segment map을 가져야 한다.
 
@@ -106,7 +111,7 @@ nanochat 공개 경로의 best-fit packing은 긴 document tail이나 결합되�
 
 ### 6.1.2 설정 가중치와 실제 gradient 질량
 
-설정 파일에 `web=0.5, code=0.3, math=0.2`라고 적혀 있어도 optimizer가 그 비율로 gradient를 받는 것은 아니다. 문서 길이가 다르고, source마다 reject·truncation 비율이 다르며, SFT라면 prompt mask 비율도 다르기 때문이다. 따라서 draw, accepted, emitted, supervised token은 서로 다른 분모로 세야 한다.
+설정 파일에 `web=0.5, code=0.3, math=0.2`라고 적었다고 해서 옵티마이저가 실제로 웹 50%, 코드 30%, 수학 20% 비중으로 기울기를 받는 것은 아니다. 과일 바구니에서 사과와 수박을 똑같이 한 개씩(50대 50으로) 꺼내더라도 수박 한 통의 무게가 사과 한 알보다 열 배 무거우면 실제 과육 무게는 수박이 90%를 차지하는 것과 똑같다. 도메인마다 문서 평균 길이가 제각각이고, 필터 탈락·길이 잘림(truncation) 비율이 다르며, 대화형 SFT에서는 채점에서 빠지는 질문(prompt mask) 길이 비율까지 다르기 때문이다. 따라서 ‘제비뽑기로 뽑은 문서 수(draw)’, ‘통과한 문서 수(accepted)’, ‘패커가 줄에 올린 토큰 수(emitted)’, ‘실제로 손실 계산에 들어간 정답 토큰 수(supervised)’는 각각 별개의 저울과 분모로 재야 한다.
 
 source `i`의 configured probability를 `q_i`, 뽑은 문서 수를 `D_i`, packer가 쓴 token 수를 `E_i`, loss mask를 통과한 target 수를 `N_i`라 하자. 문서 sampling 비율은 `D_i/ΣD`, token 처리 비율은 `E_i/ΣE`, 실제 목적함수에 가까운 비율은 `N_i/ΣN`이다. 여기에 sample/token weight가 있다면 최종 gradient 질량은 다시 달라진다. 이 단계들을 합쳐 “data mixture” 하나로 부르면 drift의 owner를 찾을 수 없다.
 
@@ -166,7 +171,7 @@ rank별 source counters는 sum한다. packed row 하나를 한 source로 세지 
 
 ### 6.1.3 curriculum의 feedback 상태
 
-curriculum은 “쉬운 것부터 어려운 것으로 간다”는 표어가 아니다. 관측한 신호를 이용해 다음 batch의 길이·domain·example 확률을 바꾸는 제어계다. 따라서 무엇을 관측했는지, 그 관측이 어느 model revision에서 나왔는지, 언제 sampling에 적용됐는지, 재개할 때 어떤 내부 상태를 복원하는지가 알고리즘의 일부다.
+커리큘럼 학습(curriculum learning)을 단순히 “쉬운 문제부터 어려운 문제 순서로 낸다”는 구호로만 이해하면 시스템 설계에서 중요한 상태를 놓친다. 실내 온도를 재어 보일러 세기를 조절하는 자동 온도 조절기처럼, **현재 모델에서 관측한 신호를 보고 다음 배치에 담을 문장 길이·도메인 비중·예제 선택 확률을 실시간으로 바꾸는 되먹임 제어계(feedback controller)**로 읽어야 정확하다. 따라서 무슨 지표를 온도계로 삼았는지, 그 측정값이 모델의 몇 번째 버전에서 나왔는지, 몇 스텝 뒤에 실제 샘플링 확률에 반영되었는지, 그리고 중간에 전원이 꺼졌다 켜졌을 때 조절기의 내부 눈금을 어떻게 복원하는지가 모두 알고리즘의 핵심 부품이 된다.
 
 DoReMi는 reference 대비 excess loss로 domain weight를 갱신하고, RegMix는 작은 proxy run에서 mixture와 성능 관계를 회귀한다. DSIR은 target/source n-gram density ratio로 corpus를 재표본화한다. RHO-Loss는 reducible loss가 큰 예를 고른다. Skill-It과 DoGE는 validation skill loss 또는 domain gradient alignment로 다음 window의 확률을 바꾼다. 이름을 한 표에 놓을 수는 있지만 같은 문제의 interchangeable option은 아니다. 차이는 score의 의미, online/offline 여부, importance correction과 mutable state다.
 

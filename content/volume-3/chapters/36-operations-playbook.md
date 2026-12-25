@@ -1,10 +1,15 @@
 # 36장. 에이전트 서비스 운영: 증상 대신 최초 계약 위반을 찾는다
 
-운영자는 “응답이 느리다”, “도구가 두 번 실행됐다”, “모델이 이상한 답을 냈다”라는 증상으로 출발한다. 하지만 AgentRun은 model call, memory read, retrieval, approval, tool attempt, receiver receipt, retry, exporter를 잇는 긴 실행이다. 최종 텍스트만 보고 원인을 찾으면 가장 눈에 띄는 component를 고치게 된다. 이 장의 playbook은 사건을 **최초로 깨진 계약**까지 거슬러 올라가는 방법이다.
+> **이 장의 킥** — 장애 경보가 울렸을 때 에이전트가 마지막에 뱉은 이상한 문장만 읽고 프롬프트를 고치려 들면 엉뚱한 부품을 건드리게 된다. 대화 원문 대신 일곱 개의 신분 좌표(`RunID`–`ReceiptID`)부터 고정해 영구 원장과 수신자 영수증을 거꾸로 짚어 올라가야, 겉보기 증상이 아니라 **최초로 깨진 계약**을 정확히 찾아낼 수 있다.
+>
+> - **왜 읽는가:** 새벽 당직 중에 응답 지연이나 중복 실행, 네트워크 단절이 터졌을 때 당황해 전체 서버 재시작(`restart all`)을 눌렀다가 현장 증거를 날리고 재시도 폭풍과 이중 결제를 부르는 2차 대형 사고를 막아 준다.
+> - **읽기 가이드:** **꼭 읽을 때** — 에이전트 서비스의 당직 대응 지침서(`runbook`), 10분 초동 조치(`triage`), 네트워크 단절 및 미확정(`Unknown`) 효과 수습 절차, 교대 근무 인수인계 양식을 세울 때 정독한다 · **건너뛰어도 될 때** — 운영 플레이북 체계가 이미 갖춰져 있고 지금까지 배운 모든 상태·권한·복구 계약을 직접 손으로 돌려 보는 골든 실습이 급하다면 [37장](./37-minimal-agentrun-golden-lab.md)으로 바로 넘어가도 좋다.
+
+현장의 장애 신고는 언제나 소박한 증상 문장으로 시작한다. “오늘따라 에이전트 대답이 너무 느려요”, “배포 알림 도구가 똑같은 글을 두 번 올렸어요”, “권한도 없는 문서 내용을 에이전트가 말했어요.” 하지만 하나의 에이전트 실행(`AgentRun`)은 모델 호출, 메모리 읽기, 문서 검색, 사람 승인, 도구 실행 시도, 수신자 영수증 확인, 재시도, 관측 전송이 긴 사슬처럼 엮인 프로그램이다. 화면에 찍힌 마지막 텍스트만 쳐다보며 원인을 찾으려 들면 가장 눈에 잘 띄는 프롬프트나 모델 온도 설정부터 뜯어고치는 헛수고를 하게 된다. 이 장의 운영 플레이북(`playbook`)은 겉으로 드러난 연기(증상)에 속지 않고 **가장 먼저 불이 붙은 최초의 계약 위반 지점**까지 질서 있게 거슬러 올라가는 실전 절차다.
 
 ## 36.1 먼저 문장을 멈추고 identity를 모은다
 
-장애 티켓이 들어오면 prompt 전문이나 모델 로그부터 복사하지 않는다. 민감 정보를 넓히고, 정작 재시도·fan-out·worker handoff를 잇는 key를 잃기 쉽다. 최소한 아래 좌표를 protected audit store에 보존한다.
+장애 티켓이 접수되었을 때 당직자가 가장 먼저 할 일은 사용자의 프롬프트 전문이나 길다란 모델 출력 로그를 메신저에 복사해 붙이는 것이 아니다. 그렇게 하면 민감 정보가 사방으로 퍼질 뿐 아니라, 정작 재시도와 병렬 분기(`fan-out`), 작업자 교대를 한 줄로 꿰어 주는 핵심 연결 열쇠를 놓치기 쉽다. 대화 문장을 읽기 전에 최소한 아래 일곱 개의 신분 좌표를 접근 통제된 감사 저장소에서 먼저 뽑아 고정한다.
 
 |필드|역할|없는 경우 생기는 착시|
 |---|---|---|
@@ -32,7 +37,7 @@ flowchart TD
  F --> A[bounded mitigation plus evidence]
 ```
 
-이 순서는 trace가 사라진 상황에서도 작동한다. telemetry는 sampling, queue overflow, redaction, exporter retry로 일부가 빠질 수 있다. 반면 receipt ledger와 policy decision은 안전 계약을 위해 별도로 durable해야 한다. 둘을 모두 잃었다면 시스템은 성공/실패를 꾸며내지 말고 `Unknown`으로 승격해 human reconciliation으로 넘겨야 한다.
+이 조사 순서는 모니터링 대시보드의 추적 그래프(`trace`)가 통째로 날아간 악조건 속에서도 흔들림 없이 작동한다. 32장에서 보았듯 관측 데이터는 표본 추출, 대기열 넘침, 가림 규칙, 전송 재시도 과정에서 일부가 빠질 수 있다. 반면 영수증 원장과 정책 판정 기록은 안전 계약을 지탱하기 위해 별도로 영구 저장(`durable`)되어 있어야 한다. 만약 최악의 재해로 영수증과 원장 두 곳 모두 기록을 잃었다면, 시스템과 운영자는 어림짐작으로 성공이나 실패 딱지를 지어내지 말고 정직하게 미확정(`Unknown`)으로 올려 사람의 수동 대조 절차로 넘겨야 한다.
 
 ## 36.2 증상별 첫 질문
 
@@ -45,11 +50,11 @@ flowchart TD
 |trace 단절|sampling/export failure인가, 실행 중단인가|ledger와 exporter health|trace 없음=실패|
 |queue 폭주|tenant별 arrival/service/cancel은|admission reason·queue age|전역 concurrency 상향|
 
-이 표는 어떤 component가 범인이라고 선언하지 않는다. p99가 올랐을 때 model latency가 평균적으로 정상이어도 fan-out loser가 cancel되지 않아 verifier queue를 막을 수 있다. 반대로 provider 429가 늘어도 local scheduler가 deadline 없는 재시도를 무한히 만들고 있을 수 있다. “rate limit”은 관측된 결과이지 원인 위치가 아니다.
+이 표는 미리 특정 부품을 범인으로 지목하는 표가 아니라 **헛다리 처방을 막는 질문표**다. 예를 들어 `p99` 지연이 치솟았을 때 모델 자체의 응답 속도는 평소처럼 멀쩡한데도, 취소 신호를 무시한 패배 분기(`fan-out loser`)들이 검증기 대기열을 꽉 막고 서 있을 수 있다. 반대로 외부 모델 공급자의 `429` 속도 제한 오류가 급증했더라도 진짜 발화점은 마감 시한도 없이 무한 재시도를 쏘아 대고 있는 우리 쪽 로컬 스케줄러 버그일 수 있다. ‘속도 제한에 걸렸다’는 메시지는 눈앞에 나타난 결과일 뿐 고장이 시작된 위치가 아니다.
 
 ## 36.3 SLI는 결과와 경계를 함께 측정한다
 
-에이전트의 성공률 하나는 너무 거칠다. final answer가 문자열 기준으로 통과해도 read scope가 틀렸거나 effect reconciliation이 남아 있을 수 있다. 최소한 다음 계열을 분리한다.
+“오늘 에이전트 작업 성공률 97%”라는 숫자 하나로는 운영 상태를 전혀 가늠할 수 없다. 최종 답변 텍스트가 그럴듯하게 나갔더라도 뒤편에서 허용 범위를 벗어난 문서를 읽었거나 미확정 외부 효과 대조가 산더미처럼 밀려 있을 수 있기 때문이다. 최소한 아래 일곱 갈래의 서비스 수준 지표(`SLI`)를 쪼개어 계측한다.
 
 |지표|분자/분모|왜 필요한가|주의|
 |---|---|---|---|
@@ -61,11 +66,11 @@ flowchart TD
 |unique evidence yield|admissible dedup evidence / branch|fan-out 낭비|candidate 수로 대체 금지|
 |telemetry loss|dropped/export-failed / created spans|관측 공백의 크기|effect 발생률 아님|
 
-Prometheus 문서는 label 조합이 time series를 곱셈으로 늘린다고 경고한다. 따라서 RunID, user ID, raw tool argument를 metric label에 넣지 않는다. 그런 값은 access-controlled trace/log 또는 audit store의 structured field로 보내고, metric에는 bounded reason enum, tenant tier 같은 제한된 cardinality만 쓴다. 관측을 늘리려다가 monitoring system 자체를 장애 원인으로 만들지 않는 것이 첫 번째 운영 원칙이다.
+프로메테우스 공식 문서는 라벨 종류들의 조합이 곱셈으로 시계열 개수를 폭증시킨다고 거듭 경고한다. 따라서 개별 `RunID`, 사용자 번호, 도구 호출 인자 원문을 시계열 지표 라벨에 절대 넣지 않는다. 그런 세밀한 값들은 권한이 통제된 추적·로그나 감사 원장의 구조화 필드로 보내고, 시계열 지표 라벨에는 사유 코드 열거형(`enum`)이나 고객사 등급처럼 개수가 엄격히 닫힌 값만 쓴다. **모니터링을 촘촘히 하려다 모니터링 서버 자체를 뻗게 만들어 장애의 주범으로 만들지 않는 것**이 운영의 제1원칙이다.
 
 ## 36.4 실습: incident packet을 만든다
 
-아래 명령은 가상의 API가 `/admin/runs/{run}`와 receiver query endpoint를 제공한다고 가정한다. 실제 endpoint 명칭과 인증 방식은 조직의 control plane 계약을 따라야 한다.
+장애 조사를 시작할 때 당직자가 증거를 한 묶음으로 떠내는 과정(`incident packet` 수집)을 따라가 보자. 아래 명령은 관리용 제어 평면이 `/admin/runs/{run}`과 수신자 영수증 조회 주소를 제공한다고 가정한 예시다. 실제 운영 환경에서는 사내 제어 평면의 주소와 관리자 인증 절차를 따른다.
 
 ```bash
 export RUN_ID='lab-run-20260901-001'
@@ -74,20 +79,24 @@ jq '{runId, stateRevision, policyRevision, attempts, logicalCalls}' run.json
 jq '.logicalCalls[] | {logicalCallId,idempotencyKey,disposition,receiptId}' run.json
 ```
 
-이 단계의 **expected oracle**은 “JSON이 나왔다”가 아니라 다음 조건이다. 한 logical call의 모든 attempt가 하나의 stable idempotency key로 이어져야 한다. terminal `Committed`에는 receiver-issued receipt가 있어야 한다. worker 종료와 network timeout은 receipt가 없으면 `Unknown` 또는 `PendingReconciliation`으로 남아야 한다. answer-support trace에는 tenant, policy revision, source revision이 있으나 secret 원문은 없어야 한다.
+이 단계의 **판정 기준(`oracle`)**은 단순히 화면에 JSON 파일이 출력되었다는 사실이 아니라 다음 네 가지 불변식이 지켜졌는지다.
+첫째, 하나의 논리 호출(`logicalCallId`)에 속한 모든 재시도가 변하지 않는 단 하나의 중복 방지 열쇠(`idempotencyKey`)로 이어져 있어야 한다.
+둘째, 최종 상태가 `Committed`인 건에는 반드시 수신자가 발급한 `receiptId`가 매달려 있어야 한다.
+셋째, 작업자 비정상 종료나 네트워크 시간 초과가 난 건에 영수증이 없다면 실패가 아닌 `Unknown` 또는 `PendingReconciliation`(대조 대기) 상태로 남아 있어야 한다.
+넷째, 답변 근거 기록에는 테넌트와 정책 버전, 원본 문서 버전은 들어 있되 비밀번호 원문은 절대 들어 있지 않아야 한다.
 
-receiver의 권위 있는 상태를 따로 조회한다.
+이어서 외부 수신자 쪽의 권위 있는 원본 상태를 별도로 직접 조회해 대조한다.
 
 ```bash
 export IDEMPOTENCY_KEY='lab-key-001'
 curl -fsS "http://127.0.0.1:8081/receipts/${IDEMPOTENCY_KEY}" | jq .
 ```
 
-`apply_count: 1`과 durable `receipt_id`가 있으면 local worker가 죽었어도 효과 자체는 commit된 것이다. 반대로 HTTP timeout만 있고 receiver query가 “unknown key”면 retry 가능 여부는 receiver 계약에 달려 있다. 이 경우에도 key를 바꾸어 새 effect로 보내기 전에 logical call의 대상과 business invariant를 다시 비교한다.
+수신자가 `apply_count: 1`과 영구 저장된 `receipt_id`를 돌려준다면, 설령 우리 쪽 작업자 파드가 응답을 받기 전에 죽었더라도 외부 효과 자체는 이미 성공적으로 확정된 것이다. 반대로 우리 쪽에는 HTTP 시간 초과만 찍혀 있고 수신자 조회 결과도 “처음 보는 열쇠(`unknown key`)”라고 나온다면, 재시도 가능 여부는 수신자 계약에 따라 결정한다. 이때도 성급히 새 열쇠를 발급해 별도 작업으로 쏘기 전에 원래 논리 호출의 대상과 업무 불변식을 다시 한번 대조한다.
 
 ### fault injection 1: exporter가 trace를 잃는다
 
-lab 환경에서 exporter endpoint를 잠시 막거나 queue limit을 작게 설정한다. 도구 실행과는 분리된 read-only run을 보낸 뒤, trace backend에는 span이 없더라도 audit ledger와 receiver 상태가 정상인지 비교한다.
+시험 환경에서 관측 수집기를 잠시 내리거나 전송 대기열 한도를 아주 작게 줄여 본다. 외부 부수 효과가 없는 안전한 읽기 전용 실행을 보낸 뒤, 추적 대시보드에는 스팬이 하나도 안 보이더라도 감사 원장과 수신자 상태는 흔들림 없이 정상 기록되는지 확인한다.
 
 ```bash
 kubectl -n agent-lab scale deploy/otel-collector --replicas=0
@@ -95,19 +104,19 @@ kubectl -n agent-lab scale deploy/otel-collector --replicas=0
 kubectl -n agent-lab scale deploy/otel-collector --replicas=1
 ```
 
-oracle은 exporter 복구 뒤 “빠졌던 span이 마술처럼 생겼다”가 아니다. collector down 동안의 telemetry loss counter와 `trace_missing=true` 같은 bounded disposition을 남기고, 효과의 진실값은 ledger에서 독립적으로 조회할 수 있어야 한다.
+이 훈련의 합격 기준은 수집기를 다시 켰을 때 “아까 빠졌던 스팬이 마법처럼 되살아났다”가 아니다. 수집기가 꺼져 있던 동안 관측 유실 카운터와 `trace_missing=true` 같은 정직한 누락 표식이 남고, 실행의 진짜 진실값은 영구 원장에서 아무 지장 없이 독립 조회할 수 있어야 합격이다.
 
 ### fault injection 2: stale approval
 
-승인 후 commit 전에 lab state revision을 하나 올린다. tool worker는 과거 approval을 재사용하지 말고 `stale_approval`으로 거절하거나 재승인을 요구해야 한다. 여기서 모델을 다시 호출해 같은 문장을 얻었다는 것은 oracle이 아니다. action digest, target, current state revision이 모두 다시 확인됐는지가 oracle이다.
+사람이 승인을 누른 직후 실제 반영 직전에 시험 환경의 상태 버전(`state revision`)을 1 올려 본다. 도구 작업자는 아까 받아 둔 옛 승인을 그대로 재사용하지 않고 `stale_approval`(시효 지난 승인)로 거절하거나 재승인을 요청해야 한다. 이때 언어 모델을 다시 불러 비슷한 허락 문장을 얻어 냈다는 것은 아무런 합격 근거가 되지 못한다. 작업 지문, 최종 대상, 현재 상태 버전 세 가지가 모두 결정론적으로 재확인되었는지가 유일한 기준이다.
 
 ### fault injection 3: queue가 deadline을 넘긴다
 
-tenant A의 work class에 느린 mock tool을 넣고, tenant B에는 짧은 read-only job을 넣는다. B의 deadline 초과를 worker CPU 사용률로만 설명하지 말고 admission timestamp, queue entry, claim, cancel, final reason을 차례로 읽는다. cancel된 job이 이미 receiver에 도달했을 가능성은 separate effect lookup이 없이는 제거되지 않는다.
+테넌트 A의 작업 부류에 아주 느린 모의 도구를 물려 두고, 테넌트 B에는 짧은 읽기 전용 작업을 보낸다. B가 겪은 마감 시한 초과를 단순히 작업자 CPU 사용률 그래프 하나로 얼버무리지 말고, 진입 시각 → 대기열 등록 → 작업자 배정 → 취소 → 최종 종료 사유를 시간순으로 읽어 낸다. 도중에 시간 초과로 취소된 작업이 이미 수신자에 닿았을 가능성 역시 별도의 영수증 조회 없이는 지울 수 없다.
 
 ### cleanup
 
-fault flag를 원래 값으로 되돌리고, test run과 disposable receipt를 purge하기 전에 필요한 audit export를 보관한다. cleanup은 진실을 지우는 절차가 아니라 다음 실험이 과거 상태에 오염되지 않게 하는 절차다.
+훈련이 끝나면 고장 주입 환경 변수를 원래대로 걷어 내고, 시험용 실행 기록과 일회용 영수증을 지우기 전에 사후 검증용 감사 내보내기 본을 먼저 챙겨 보관한다. 뒷정리(`cleanup`)는 실험의 진실을 인멸하는 작업이 아니라, 다음번 실험이 이전 실험의 찌꺼기에 오염되지 않게 시험관을 씻어 두는 절차다.
 
 ```bash
 kubectl -n agent-lab set env deploy/agent-api LAB_FAULT_MODE-
@@ -117,40 +126,46 @@ rm -f run.json
 
 ## 36.5 incident의 종료 기준
 
-장애를 “대시보드가 녹색”일 때 닫으면 같은 오류가 다음 deploy에서 재발한다. 종료 packet에는 최소한 다음이 있어야 한다.
+모니터링 대시보드 불빛이 다시 초록색으로 돌아왔다는 이유만으로 장애 티켓을 닫아 버리면, 똑같은 결함이 다음번 배포 날 어김없이 재발한다. 장애 종료 보고서(`closure packet`)에는 최소한 아래 여섯 항목이 채워져 있어야 문을 닫을 수 있다.
 
-- 사건 범위: 영향 받은 tenant, RunID 범위, 시작·종료 시각, 외부 효과 종류
-- 최초 위반: 어느 transition이 어떤 invariant를 만족하지 못했는가
-- 권위 있는 판정: receipt, policy decision, state revision 중 무엇이 verdict를 냈는가
-- 완화: admission cap, circuit breaker, rollback, human reconciliation 중 무엇을 언제 적용했는가
-- 검증: 같은 fault를 staging에서 재현했을 때 어떤 oracle이 통과했는가
-- 남은 비보장: telemetry gap, external receiver query 범위, migration 중 orphan 등
+- **사건 범위**: 영향을 받은 테넌트 목록, `RunID` 구간, 시작·종료 시각, 관여된 외부 효과의 종류
+- **최초 위반**: 정확히 어느 상태 전이가 어떤 안전 불변식을 처음으로 깨뜨렸는가
+- **권위 있는 판정**: 수신자 영수증, 정책 판정 기록, 상태 버전 가운데 무엇을 근거로 최종 진실을 확정했는가
+- **완화 조치**: 진입 상한 축소, 회로 차단기, 배포 롤백, 수동 영수증 대조 중 무엇을 몇 시 몇 분에 적용했는가
+- **재현 검증**: 똑같은 고장을 시험(`staging`) 환경에 주입했을 때 어떤 판정 기준이 통과해 방어를 증명했는가
+- **남은 비보장**: 관측 공백 구간, 외부 수신자의 조회 불가 범위, 마이그레이션 도중 남은 고아 작업 등 아직 남은 한계
 
 ## 36.6 운영 체크리스트
 
-- [ ] RunID·AttemptID·LogicalCallID·idempotency key를 같은 값으로 축약하지 않는가?
-- [ ] timeout/cancel/trace loss와 remote abort/commit을 구별하는가?
-- [ ] effect의 terminal verdict는 receiver receipt 또는 명시적 receiver query에서 오는가?
-- [ ] SLI가 queue·provider·policy·retrieval·effect reason을 분리하는가?
-- [ ] high-cardinality 또는 secret을 metric label로 보내지 않는가?
-- [ ] rollback 이전에 in-flight work의 state와 effect reconciliation plan을 기록하는가?
-- [ ] unknown을 failure rate에서 숨기지 않고 별도 운영 항목으로 다루는가?
+- [ ] `RunID`·`AttemptID`·`LogicalCallID`·`idempotency key` 네 식별자를 대충 하나의 값으로 줄여 쓰지 않는가?
+- [ ] 로컬 시간 초과·취소·추적 유실과 원격 수신자의 실제 중단·커밋을 엄격히 구별하는가?
+- [ ] 외부 효과의 최종 완료 판정이 언제나 수신자 영수증 또는 명시적인 수신자 상태 조회에서 나오는가?
+- [ ] 서비스 수준 지표(`SLI`)가 대기열·외부 공급자·보안 정책·검색·외부 효과 사유를 분리해 집계하는가?
+- [ ] 종류가 무한히 늘어나는 식별자나 비밀키를 시계열 지표 라벨로 내보내지 않는가?
+- [ ] 버전을 롤백하기 전에 지금 실행 중인 작업들의 상태와 영수증 대조 계획을 먼저 기록해 두는가?
+- [ ] 미확정(`Unknown`) 건수를 에러율을 낮춰 보이려고 숨기지 않고 별도의 핵심 운영 지표로 관리하는가?
 
 ## 36.7 이 playbook이 보장하지 않는 것
 
-이 절차가 model output의 사실성, receiver 밖의 부수 효과, compromised audit store, clock drift 없는 global ordering까지 보장하는 것은 아니다. trace sampling 비율을 높인다고 모든 사고가 보이는 것도 아니다. 운영의 목적은 모든 불확실성을 제거하는 데 있지 않다. 불확실한 상태를 성공이나 실패로 위장하지 않고 적절한 소유자에게 넘기는 데 있다.
+아무리 이 플레이북을 빈틈없이 따라가도 언어 모델이 말한 일반 상식의 사실 여부, 수신자 계약 바깥으로 번진 부수 효과, 해킹당해 변조된 감사 저장소, 물리 시계 오차 없는 완벽한 전 지구적 사건 순서까지 보장해 주지는 못한다. 추적 표본 추출 비율을 100%로 올린다고 해서 모든 논리적 사고가 눈에 보이는 것도 아니다. 에이전트 운영의 진짜 목적은 세상의 모든 불확실성을 0으로 없애는 데 있지 않다. **아직 모르는 불확실한 상태를 거짓 성공이나 성급한 실패로 화장하지 않고, 책임지고 수습할 수 있는 정확한 주인에게 넘겨주는 데** 있다.
 
 ### 교대 근무자를 위한 10분 triage
 
-긴 postmortem 전에도 적용할 수 있는 짧은 순서가 있다. 첫 2분에는 영향을 받은 tenant와 RunID 범위를 고정한다. 다음 3분에는 queue/admission reason과 현재 rollout revision을 본다. 이어서 effect가 있으면 receipt lookup을 먼저 하고, 없으면 policy/state revision과 candidate admission을 읽는다. 마지막 5분에는 완화를 시행하기 전에 `Unknown` 수가 늘어나는지, retry가 새 key를 만들고 있지 않은지, exporter loss가 단순 관측 공백인지 확인한다. 이 순서는 원인을 확정하는 절차가 아니라, 되돌리기 어려운 중복 실행과 무분별한 rollback을 막는 안전장치다.
+긴 사후 분석 회의를 열기 전, 새벽에 호출을 받은 당직자가 첫 10분 동안 밟아야 할 응급 분류(`triage`) 순서를 외워 두자.
+- **첫 2분**: 영향을 받은 테넌트와 `RunID` 범위를 고정한다.
+- **다음 3분**: 대기열·진입 거절 사유 분포와 방금 배포된 롤아웃 버전 변경이 있었는지 확인한다.
+- **이어지는 확인**: 외부 부수 효과가 걸린 작업이면 수신자 영수증 조회부터 먼저 돌리고, 읽기 작업이면 정책·상태 버전과 검색 후보 통과 기록을 읽는다.
+- **마지막 5분**: 성급히 완화 버튼을 누르기 전에 `Unknown` 건수가 불어나고 있는지, 자동 재시도가 실수로 새 열쇠를 찍어 내고 있지는 않은지, 관측 수집기 다운으로 인한 단순 화면 공백은 아닌지 점검한다.
 
-교대 인수인계에는 “조치 없음”도 기록한다. receiver가 응답하지 않아 Unknown을 유지하기로 했다면, 다음 담당자가 같은 key를 새 effect로 재전송하지 않도록 retry budget, 다음 lookup 시각, escalation owner를 남긴다. 운영에서 무언가를 하지 않은 이유는 결과가 아니라 권한의 경계에 관한 중요한 증거다.
+이 10분 절차는 근본 원인을 끝까지 다 밝혀내는 절차가 아니라, **되돌릴 수 없는 이중 결제와 무분별한 롤백이라는 2차 참사를 막는 응급 지혈대**다.
 
-incident record는 blame을 위한 문서가 아니다. 동일한 input과 fault에서 다음 교대자가 같은 oracle을 재검사할 수 있게 하는 재현 패키지다. 그래서 raw 대화 전문보다 identity tuple, revision, receipt, 거절 사유, 변경 시각이 먼저다.
+근무 교대 인수인계서에는 **“일부러 아무 조치도 하지 않음”** 역시 당당한 중요 결정으로 기록해야 한다. 예를 들어 외부 결제 서버가 점검 중이라 응답하지 않아 `Unknown` 상태를 그대로 보존하기로 결정했다면, 다음 교대 근무자가 답답한 마음에 새 열쇠로 재전송 버튼을 누르지 않도록 남은 재시도 예산, 다음 조회 예정 시각, 담당 책임자를 또렷이 적어 넘긴다. 위기 상황에서 무언가를 하지 않고 멈춰 선 이유는 나태함이 아니라 권한과 사실의 경계를 지킨 핵심 증거다.
+
+장애 기록지는 누군가를 문책하기 위한 반성문이 아니다. 똑같은 입력과 고장 조건이 주어졌을 때 다음 근무자도 똑같은 판정 기준을 다시 검증할 수 있게 해 주는 **재현 패키지**다. 그래서 장황한 대화 원문보다 신분 좌표 묶음, 버전 번호, 영수증, 거절 사유, 설정 변경 시각을 맨 앞줄에 적는다.
 
 ### cancel 경보의 네 줄 packet
 
-취소율이 급증했다고 곧바로 worker를 재시작하지 않는다. 취소 관측에는 네 가지 독립 channel이 있으므로, incident packet에도 네 줄을 분리해 넣는다.
+대시보드에서 취소율이 갑자기 치솟았다고 해서 덮어놓고 작업자 파드들을 재시작해서는 안 된다. 취소 관측에는 서로 독립된 네 개의 채널이 있으므로 장애 패킷에도 아래 네 줄을 반드시 분리해 채운다.
 
 |줄|필수 필드|판정|
 |---|---|---|
@@ -159,18 +174,20 @@ incident record는 blame을 위한 문서가 아니다. 동일한 input과 fault
 |telemetry|trace disposition, exporter/collector/scrape health|무엇이 보이지 않는가|
 |effect|logical key, receiver lookup, receipt ID|외부 변화가 있었는가|
 
-MCP timeout notification, A2A task `CANCELED`, OpenTelemetry span error, Prometheus scrape failure는 이 네 줄 중 서로 다른 줄에 적힌다. 하나의 줄이 누락됐다고 다른 줄을 추론하지 않는다. 특히 `CANCELED`와 `receipt_present`가 함께 보이면 rollback이 아니라 `committed_before_cancel` incident로 분류하고, 보상이 필요하면 새 logical call로 승인·receipt를 남긴다.
+MCP 시간 초과 취소 알림, A2A 작업 저장소의 `CANCELED` 상태, OpenTelemetry 스팬 에러, 프로메테우스 수집 실패는 이 네 줄 가운데 각기 다른 칸에 적히는 별개의 사실이다. 한 줄이 비어 있다고 해서 다른 줄의 값을 상상력으로 채워 넣지 않는다. 특히 제어 줄에는 `CANCELED`가 찍혔는데 효과 줄에는 `receipt_present`(영수증 있음)가 나란히 보인다면, 롤백 성공이 아니라 **취소 전 이미 확정됨(`committed_before_cancel`)** 사건으로 분류하고 보상이 필요할 경우 새로운 논리 호출을 기안해 별도 승인과 영수증을 남긴다.
 
 ## 36.8 partition·unknown effect 통합 incident playbook
 
-재현 실험의 사후조건은 [37장](37-minimal-agentrun-golden-lab.md), 조정 계층의 CAS·fencing은 [38장](38-multiagent-coordination-lab.md), 검색에서 effect까지의 admission은 [39장](39-retrieval-permission-effect-lab.md), 실행 가능한 회귀 테스트는 [40장](40-crash-recovery-deployment-lab.md)에서 이어진다.
+이 절의 통합 복구 절차에서 다루는 재현 실험 사후 조건은 [37장](37-minimal-agentrun-golden-lab.md)에서, 다중 에이전트 조율 계층의 조건부 갱신(`CAS`)과 울타리 검문은 [38장](38-multiagent-coordination-lab.md)에서, 검색부터 외부 효과까지의 관문 통과는 [39장](39-retrieval-permission-effect-lab.md)에서, 그리고 직접 돌려 보는 추락 복구 회귀 테스트는 [40장](40-crash-recovery-deployment-lab.md) 골든 실습에서 코드로 하나씩 이어진다.
 
 ### 0–5분: 쓰기를 더 만들지 않는다
 
-1. tenant와 effect 종류별로 admission을 제한한다.
-2. 자동 retry와 speculative fan-out을 bounded mode로 낮춘다.
-3. topology, peer health, consistency mode, expected policy generation을 캡처한다.
-4. telemetry가 비어도 “실행 없음”으로 결론 내리지 않는다.
+불이 났을 때 가장 먼저 가스 밸브부터 잠그듯, 장애 첫 5분은 새로운 불확실한 쓰기가 더 쌓이지 않게 지혈하는 시간이다.
+
+1. 영향권에 든 테넌트와 위험 외부 효과 부류의 신규 진입(`admission`)을 좁히거나 일시 보류한다.
+2. 자동 재시도와 병렬 추측 분기(`speculative fan-out`)를 최소 안전 모드로 낮춘다.
+3. 현재 네트워크 연결 구조, 복제 노드 생존 상태, 읽기 일관성 모드, 기대 정책 세대 번호를 스냅샷으로 떠 둔다.
+4. 관측 대시보드가 텅 비어 있어도 절대 “실행된 작업이 없었다”고 속단하지 않는다.
 
 ### 5–15분: 증거원을 세 갈래로 읽는다
 
@@ -180,9 +197,11 @@ MCP timeout notification, A2A task `CANCELED`, OpenTelemetry span error, Prometh
 | receiver postcondition/receipt | 외부 효과가 존재하나 | caller가 응답을 받았나 |
 | trace/metric/log | 경로와 시간은 어땠나 | effect의 최종 진실 |
 
-partition이 의심되면 단순 ping보다 peer별 동일 query를 지정 consistency로 실행한다. Qdrant의 [read result 해소 코드](https://github.com/qdrant/qdrant/blob/74f3e85b9473c62560006c043e13737ce6b48412/lib/collection/src/shards/replica_set/execute_read_operation.rs#L83-L108)처럼 mode에 따라 필요한 응답 수가 다르므로 status만 비교하지 않는다.
+네트워크 단절(`partition`)이 의심될 때는 단순 `ping` 신호만 날려 보지 말고, 각 복제 노드에 **일관성 옵션을 명시한 동일한 읽기 질의**를 보내 응답 차이를 비교한다. Qdrant의 [read result 해소 코드](https://github.com/qdrant/qdrant/blob/74f3e85b9473c62560006c043e13737ce6b48412/lib/collection/src/shards/replica_set/execute_read_operation.rs#L83-L108)에서 볼 수 있듯 요청한 일관성 수준에 따라 성공으로 인정하는 복제본 응답 개수가 다르므로, 단순히 HTTP 상태 코드가 200인지 500인지만 비교해서는 안 된다.
 
 ### 15분 이후: typed recovery
+
+지혈과 증거 수집이 끝난 15분 이후부터는 아래 결정 흐름도를 따라 정해진 유형별 복구(`typed recovery`)를 집행한다.
 
 ```mermaid
 flowchart TD
@@ -198,20 +217,22 @@ flowchart TD
 
 ### 복구 종료 조건
 
-- peer별 visible ID와 policy generation이 기대 snapshot으로 수렴했다.
-- old fencing token write가 실제로 거절된다.
-- unknown effect가 receiver 조회로 0건이거나 명시된 repair queue에 있다.
-- exporter가 회복됐으며 telemetry gap 자체가 incident artifact로 남았다.
-- queue depth와 retry rate가 steady-state budget 아래다.
-- RPO 손실량과 safe-reconciliation RTO를 숫자로 보고했다.
+아래 여섯 문장에 모두 체크 표시를 할 수 있어야 비로소 상황 종료를 선언한다.
+
+- 모든 복제 노드가 보여 주는 데이터 ID 집합과 정책 세대 번호가 기대 스냅샷 하나로 모였다(`수렴`).
+- 옛 울타리 토큰을 단 지연 쓰기가 수신자에서 실제로 거절됨을 확인했다.
+- 미확정(`unknown`) 외부 효과가 수신자 조회를 통해 0건으로 해소되었거나 담당자가 지정된 수습 대기열에 안전히 격리되었다.
+- 관측 전송기가 정상 회복되었으며, 장애 도중 비어 있던 관측 공백 구간 자체가 공식 장애 기록물로 보존되었다.
+- 대기열 깊이와 재시도 비율이 평시 안정 예산 아래로 내려왔다.
+- 실제 발생한 데이터 손실량(`RPO`)과 안전 대조까지 마친 복구 시간(`RTO`)을 정직한 숫자로 결산 보고했다.
 
 ### 되풀이를 막는 재현 패키지
 
-binary commit, 포트와 topology, shard/replication 설정, fault 시작·해제 시각, peer별 raw response, effect key, receipt, generation, cleanup 결과를 보존한다. process 종료 실험을 packet partition이라고 부르거나, 양방향 격리를 비대칭 손실이라고 부르지 않는다. fault 종류를 정직하게 적어야 다음 실행의 비교가 성립한다.
+사후 재현을 위해 당시 실행 바이너리 커밋 해시, 포트와 네트워크 지형도, 샤드·복제 설정, 고장 시작 및 해제 시각, 복제 노드별 원시 응답, 효과 열쇠, 영수증, 세대 번호, 뒷정리 결과를 한 상자에 묶어 보관한다. 프로세스가 죽은 장애를 패킷 단절이라고 부르거나 양방향 통신 격리를 한쪽 유실이라고 부정확하게 적지 않는다. 고장의 종류를 정확한 이름으로 불러야 다음번 회귀 실험과의 비교가 성립한다.
 
 ## 36.9 partition incident를 결정 트리로 다룬다
 
-partition 경보가 뜨면 먼저 control plane과 data plane을 나눈다. membership API가 실패해도 기존 replica read는 성공할 수 있고, health endpoint가 살아 있어도 strong update leader에 닿지 못할 수 있다. 다음 질문은 “cluster가 살아 있는가”가 아니라 “어떤 consistency·ordering·generation의 어떤 operation이 어느 peer에서 어떤 postcondition을 냈는가”다.
+복제 저장소에서 단절 경보가 울리면 가장 먼저 제어 평면(`control plane`)과 데이터 평면(`data plane`)을 분리해 읽는다. 클러스터 멤버십 관리 API가 먹통이어도 기존 복제 노드의 로컬 읽기는 멀쩡히 성공할 수 있고, 거꾸로 상태 확인(`/healthz`) 주소가 초록불이어도 강한 쓰기를 처리할 리더 노드에는 길이 끊겨 있을 수 있다. 따라서 당직자가 던져야 할 질문은 “클러스터가 살아 있는가?”라는 뭉뚱그린 물음이 아니라, **“어떤 일관성·순서·세대 조건을 건 어떤 연산이 어느 노드에서 어떤 사후 상태를 냈는가?”**여야 한다.
 
 ```mermaid
 flowchart TD
@@ -227,7 +248,7 @@ flowchart TD
   G --> C[복구 후 peer별 수렴 확인]
 ```
 
-Qdrant v1.19.0의 [read result 해소 경로](https://github.com/qdrant/qdrant/blob/74f3e85b9473c62560006c043e13737ce6b48412/lib/collection/src/shards/replica_set/execute_read_operation.rs#L83-L108)는 consistency에 따라 필요한 성공 수와 resolve 조건을 달리한다. 실제 격리 실험에서 factor-1 read와 `all` read가 다른 status를 낸 이유다. operator가 client 기본값을 모르면 같은 endpoint의 200/500 차이를 설명할 수 없다.
+앞서 인용한 Qdrant v1.19.0의 [read result 해소 경로](https://github.com/qdrant/qdrant/blob/74f3e85b9473c62560006c043e13737ce6b48412/lib/collection/src/shards/replica_set/execute_read_operation.rs#L83-L108) 코드를 보면 읽기 일관성 옵션에 따라 요구하는 성공 응답 수와 병합 조건이 달라진다. 실제 세 노드 격리 실험에서 1개 응답만 보는 읽기(`factor-1`)는 200 성공을 내고 전원 확인 읽기(`all`)는 500 실패를 낸 까닭이 바로 이 코드에 있다. 운영자가 클라이언트 SDK의 기본 일관성 옵션이 무엇인지 모르고 있으면 똑같은 주소에서 왜 어떤 호출은 성공하고 어떤 호출은 실패하는지 영영 설명할 수 없다.
 
 ### 첫 10분에 캡처할 packet
 
@@ -240,9 +261,11 @@ Qdrant v1.19.0의 [read result 해소 경로](https://github.com/qdrant/qdrant/b
 | capacity | queue depth, retry, fan-out residue | recovery storm 방지 |
 | telemetry | created/exported/dropped counts | 관측 공백 정량화 |
 
-raw payload에 secret이 있으면 allowlist로 redaction하되 digest와 길이, 제거 이유를 남긴다. redacted null을 데이터 부재로 읽지 않는다.
+원시 본문에 비밀키가 섞여 있다면 허용 목록 방식으로 가려내되 본문 해시 지문과 바이트 길이, 가림 사유를 함께 남긴다. 보안 가림으로 비워진 칸(`redacted null`)을 원래부터 데이터가 없었던 것으로 오독하지 않도록 표시하기 위해서다.
 
 ### 명령보다 postcondition을 먼저 쓴다
+
+당직 지침서에는 터미널 명령어 줄보다 각 단계가 달성해야 할 **사후 상태(`postcondition`)**를 먼저 적는다.
 
 ```text
 freeze: 새 irreversible effect admission 중단
@@ -254,7 +277,7 @@ verify: visible IDs·generation·receipt·queue residue 비교
 resume: 작은 cohort부터 admission 재개
 ```
 
-`restart all`이 이 절차를 대신할 수는 없다. leader 배치와 memory 상태를 바꿔 증거를 지우고 retry storm을 만들 수 있다. restart가 필요하면 한 번에 하나씩, before/after manifest와 unknown-effect 수를 기록한다.
+다급한 마음에 모든 파드를 한꺼번에 내렸다 올리는 `restart all`은 이 일곱 단계를 절대 대신할 수 없다. 무작정 전체 재시작을 누르면 리더 노드 배치가 뒤바뀌고 메모리에 있던 단서가 날아가 현장 증거가 인멸될 뿐 아니라, 밀려 있던 요청들이 한꺼번에 깨어나 재시도 폭풍을 일으킨다. 재시작이 꼭 필요하다면 한 대씩 차례대로 돌리되, 재시작 전후의 상태 명세서와 `unknown` 효과 건수 변화를 일일이 기록하며 나아간다.
 
 ### RPO/RTO 결산표
 
@@ -266,30 +289,30 @@ resume: 작은 cohort부터 admission 재개
 | data converge | peer generation/IDs 일치 | stale replica 0 |
 | effect reconcile | unknown receipt 판정 | repair queue 소유자 확정 |
 
-RPO는 lost event, missing receipt, stale generation에서 각각 건수로 낸다. telemetry gap은 effect RPO와 별도다. RTO도 포트 readiness가 아니라 위 표의 여러 시점으로 보고한다.
+손실량(`RPO`)은 유실된 내부 이벤트, 확인 못 한 영수증, 뒤처진 정책 세대 세 갈래에서 각각 정확한 건수로 결산한다. 관측 로그 공백은 실제 효과 손실과 섞지 않는다. 복구 시간(`RTO`) 역시 단순히 서버 포트가 열린 시각 하나가 아니라 위 표의 다섯 이정표 시각으로 나누어 보고한다.
 
 ### 재발 방지 검토
 
-- client가 consistency를 body가 아닌 올바른 query option으로 전달했는가?
-- leader가 격리된 경우와 follower가 격리된 경우를 각각 시험했는가?
-- process outage와 packet partition runbook이 분리돼 있는가?
-- native tenant filter에 expected generation이 함께 들어가는가?
-- post-filter 전에 금지 payload가 노출되지 않는가?
-- retry controller가 stable effect key와 receiver lookup을 쓰는가?
-- exporter down 중에도 incident verdict를 durable ledger로 낼 수 있는가?
-- recovery convergence 뒤 fault rule과 child process가 모두 제거됐는가?
+- 클라이언트가 일관성 옵션을 본문(`body`)의 엉뚱한 칸이 아니라 정확한 쿼리 파라미터로 전달했는가?
+- 리더 노드가 고립된 경우와 팔로워 노드가 고립된 경우를 각각 나누어 시험했는가?
+- 단순 프로세스 다운 지침서와 네트워크 패킷 단절 지침서가 명확히 분리되어 있는가?
+- 저장소의 원천 테넌트 필터에 기대 정책 세대 번호가 함께 들어가 있는가?
+- 사후 필터 앞단에서 열람 금지 본문이 메모리로 새어 나오지 않는가?
+- 재시도 제어기가 고정된 효과 열쇠와 수신자 사전 조회를 반드시 거치는가?
+- 관측 전송기가 죽어 있는 동안에도 영구 원장만으로 장애 판정을 내릴 수 있는가?
+- 복구 수렴을 확인한 뒤 시험용 차단 규칙과 자식 프로세스가 남김없이 제거되었는가?
 
-좋은 runbook은 명령을 모아 두는 문서가 아니라, 추론의 순서를 고정하는 문서다. 사람이 바뀌어도 같은 증거에서 같은 `Committed`, `Rejected`, `Unknown` 판정을 내게 만드는 것이 목표다.
+훌륭한 운영 지침서(`runbook`)는 복사해 붙여 넣을 셸 명령어 모음집이 아니라 **당직자의 추론 순서를 흔들리지 않게 붙잡아 주는 나침반**이다. 새벽 3시에 누가 깨어나 앉더라도 똑같은 증거를 보고 똑같은 `Committed`, `Rejected`, `Unknown` 판정을 내리게 만드는 것이 목표다.
 
 ### 교대 시 handoff packet
 
-교대자는 “아직 조사 중”이라는 문장보다 현재 generation, 격리된 peer, 중단한 admission class, unknown effect key 수, 다음 안전한 command와 금지 command를 받아야 한다. 각 판단에는 timestamp가 아니라 근거 artifact와 owner를 붙인다. receiver 조회가 완료되지 않았다면 성공률 그래프가 회복돼도 incident를 닫지 않는다.
+교대 근무자에게 “아직 원인 조사 중입니다”라는 막연한 한마디만 넘겨주어서는 안 된다. 현재 고정된 정책 세대 번호, 격리된 복제 노드 목록, 잠시 막아 둔 진입 부류, 남아 있는 `unknown` 효과 열쇠 개수, 그리고 **다음에 실행해도 안전한 명령어와 절대 치면 안 되는 금지 명령어**를 한 장의 패킷으로 넘겨야 한다. 모든 판단 옆에는 시각뿐 아니라 근거 파일 위치와 결정 책임자를 붙인다. 수신자 영수증 조회가 다 끝나지 않았다면 대시보드의 성공률 그래프가 평소 수준으로 회복되었더라도 절대 장애 상황을 종료하지 않는다.
 
-복구 중 임시 완화책에는 expiry를 둔다. consistency를 낮춘 read, fan-out cap 축소, 특정 tenant read-only 전환, exporter sampling 변경이 영구 설정으로 굳지 않게 owner와 자동 만료 시각을 기록한다. 만료 때 상태가 안전하지 않으면 조용히 연장하지 말고 다시 승인한다.
+장애 수습 도중 급히 걸어 둔 임시 완화 조치에는 반드시 **자동 만료 시한(`expiry`)**을 달아 둔다. 일관성 기준을 낮춘 임시 읽기, 병렬 분기 상한 축소, 특정 고객사의 읽기 전용 전환, 관측 추출 비율 변경이 장애가 끝난 뒤에도 아무도 모르게 영구 설정으로 굳어 버리지 않도록 담당자와 만료 시각을 못 박는다. 만료 시각이 돌아왔을 때 아직 시스템이 완전히 안전하지 않다면 조용히 자동 연장하지 말고 정식으로 상황을 재검토해 다시 승인받는다.
 
-사후 회고는 “network 문제”에서 멈추지 않는다. 왜 generation 없는 query가 허용됐는지, 왜 retry가 receiver lookup보다 먼저였는지, 왜 dashboard 공백이 effect absence로 읽혔는지를 control gap으로 바꿔 regression trial에 추가한다.
+사후 회고 회의 역시 “일시적인 네트워크 불안정 때문이었습니다”라는 한 줄로 끝내지 않는다. 애초에 왜 세대 번호 없는 검색 질의가 통과되었는지, 왜 영수증 조회보다 재시도가 먼저 발사되었는지, 왜 대시보드 공백을 아무 일도 없었다는 뜻으로 읽었는지를 구체적인 통제 구멍(`control gap`)으로 바꾸어 자동 회귀 테스트 스위트에 새 시험 문제로 추가한다.
 
-incident commander와 effect owner도 분리할 수 있다. commander는 containment와 communication을 조정하지만 결제·배포 같은 업무 효과의 재실행 권한을 자동으로 얻지 않는다. 재실행 승인에는 현재 policy, action digest, receiver postcondition이 다시 필요하다. status page에 쓰는 사용자 문장도 `지연`, `거절`, `결과 확인 중`을 구분해 아직 모르는 효과를 실패나 성공으로 단정하지 않는다.
+대형 장애 현장에서는 전체 상황을 지휘하는 장애 사령관(`incident commander`)과 개별 업무 효과의 책임자(`effect owner`)를 분리하는 것도 좋은 원칙이다. 사령관은 피해 확산 차단과 대내외 소통을 총괄하지만, 고객 결제나 운영 배포 같은 고위험 외부 효과를 임의로 재실행할 권한까지 자동으로 갖지는 않는다. 재실행 승인에는 언제나 최신 정책 버전, 작업 지문, 수신자 사후 상태 확인이 다시 필요하다. 고객 공지용 상태 페이지(`status page`)에 올리는 문구 역시 `처리 지연`, `안전 거절`, `최종 결과 확인 중`을 정직하게 구분해 적어, 아직 확인 중인 미확정 작업을 섣불리 실패나 성공으로 단정해 혼란을 키우지 않는다.
 
 ## 원전 바로가기
 

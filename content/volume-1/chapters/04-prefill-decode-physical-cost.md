@@ -1,10 +1,15 @@
 # 4장. prefill과 decode는 같은 forward인데 왜 다른가
 
-한 모델에 prompt 2,048 token을 한꺼번에 넣는 일과, 이미 2,048 token을 읽은 요청의 다음 token 하나를 만드는 일은 같은 weight와 같은 transformer layer를 지난다. 그래서 둘을 같은 forward의 크기 차이로만 생각하기 쉽다. 수학적 연산 종류는 겹치지만 GPU에 나타나는 문제의 모양은 크게 다르다.
+> **이 장의 킥** — 프리필과 디코드는 똑같은 가중치와 똑같은 트랜스포머 수식을 통과하지만, 프리필은 한 번 읽은 가중치를 수백·수천 토큰에 재사용하는 큼직한 행렬곱이 되는 반면 디코드는 글자 하나를 쓰려고 거대한 가중치와 누적된 과거 KV 메모리를 매번 처음부터 다시 퍼 올리는 메모리 운반 작업이 된다.
+>
+> - **왜 읽는가:** “새 GPU로 바꿨는데 프리필만 빨라지고 디코드는 그대로예요”나 “문맥이 8K를 넘자 갑자기 지연이 뛰어요” 같은 현상을 막연한 추측 없이 FLOP·바이트 손계산과 루프라인(roofline) 기준선으로 단번에 가려내게 해 준다.
+> - **읽기 가이드:** **꼭 읽을 때** — 배치 크기·문맥 길이·양자화·텐서 병렬화가 GPU 연산과 HBM 대역폭 중 어디에 걸리는지 직접 계산하고 프로파일러 조사 순서를 세우고 싶을 때 · **건너뛰어도 될 때** — 루프라인과 행렬곱·KV 대역폭 계산에 이미 익숙하고 토크나이저·템플릿 입력 경계부터 코드로 추적하고 싶다면 5장 또는 6장으로 이동해도 좋다.
 
-prefill에는 token 축으로 넓은 병렬성이 있다. projection과 MLP가 큰 GEMM이 되고 tensor core를 채우기 쉽다. attention은 긴 query와 key를 함께 다뤄 계산량과 workspace가 커진다. decode는 request 하나당 새 query가 보통 한 token뿐이다. 작은 projection이 model weight를 반복해 읽고, attention은 지금까지 축적한 KV를 매 step 훑는다. 여러 요청을 묶지 않으면 연산 장치를 채우기 어렵고 memory bandwidth와 launch 비용이 두드러진다.
+한 모델에 질문 프롬프트 2,048개 토큰을 한꺼번에 넣는 일과, 이미 2,048개 토큰을 읽은 요청에서 그다음 토큰 딱 하나를 이어 쓰는 일은 똑같은 가중치(weight)와 똑같은 트랜스포머 층(layer)을 통과한다. 그래서 얼핏 보면 둘을 그저 “같은 계산의 크기 차이”로만 여기기 쉽다. 하지만 수학 공식의 생김새가 겹칠지라도 실제 GPU 위에서 벌어지는 물리적 작업의 모양은 완전히 딴판이다.
 
-이 장에서는 “prefill은 compute-bound, decode는 memory-bound”라는 구호를 외우지 않는다. 어떤 tensor의 어떤 byte와 FLOP을 세어 그 판단에 도달하는지, batch와 context 길이가 바뀌면 경계가 어떻게 이동하는지 손으로 계산한다. 마지막에는 profiler counter 하나로 결론내리지 않고 service shape→operator→kernel→사용자 지연을 잇는 진단 순서를 만든다.
+도서관 서가에서 무거운 백과사전 전집(모델 가중치)을 꺼내 확인하는 장면을 떠올려 보자. **프리필(prefill)**은 질문 2,048줄을 한꺼번에 들고 가서 백과사전 한 권을 펼칠 때마다 2,048줄을 동시에 대조하는 일과 같다. 토큰 축으로 한꺼번에 병렬 처리할 거리가 넓게 펼쳐져 있으므로, 선형 변환(projection)과 MLP 연산이 큼직한 행렬-행렬 곱셈(**GEMM**, General Matrix-Matrix Multiplication)이 되어 GPU의 고속 연산 장치(tensor core)를 빈틈없이 채우기 쉽다. 대신 어텐션(attention)은 긴 질문과 열쇠를 한꺼번에 대조하느라 계산량과 임시 작업 공간(workspace)이 크게 불어난다. 반대로 **디코드(decode)**는 요청 하나당 새로 들어온 질문이 보통 토큰 딱 1개뿐이다. 글자 하나를 더 쓰려고 무거운 백과사전 전집을 매번 처음부터 다시 꺼내 읽고, 지금까지 공책에 적어 둔 과거 문맥(**KV cache**)까지 매 스텝 처음부터 훑어봐야 한다. 여러 요청을 한 묶음으로 모으지 않으면 연산 코어들은 일거리가 모자라 놀게 되고, 메모리에서 데이터를 실어 나르는 통로 대역폭(memory bandwidth)과 커널 출발 준비 비용(launch overhead)이 전체 속도의 발목을 잡는다.
+
+이 장에서는 “프리필은 계산 병목(compute-bound)이고, 디코드는 메모리 병목(memory-bound)이다”라는 짧은 구호를 무작정 외우지 않는다. 어떤 텐서의 몇 바이트(byte)와 몇 번의 부동소수점 연산(**FLOP**)을 세어 보고 그런 판단에 이르는지, 그리고 묶음 크기(batch)와 문맥 길이(context length)가 바뀌면 병목의 경계선이 어떻게 움직이는지 직접 손으로 계산해 본다. 마지막에는 프로파일러 숫자 하나만 보고 성급히 결론 내리지 않도록 ‘서비스 입력 모양 → 연산자 → GPU 커널 → 사용자 체감 지연’을 차례대로 잇는 진단 순서를 세운다.
 
 ```mermaid
 flowchart LR
@@ -60,7 +65,7 @@ decode 64 request는 query token 64일 수 있지만 speculative verification에
 
 입력 `[T,H]`에 weight `[H,O]`를 곱하면 출력은 `[T,O]`다. multiply-add를 2 FLOP으로 세면 대략 `2THO` FLOP이다. weight byte는 dtype 원소 크기를 `s`라 할 때 최소 `HOs`이고, 입력과 출력 traffic이 더해진다.
 
-아주 단순한 예로 `H=4096`, `O=4096`, BF16 weight 2byte를 쓰자. weight 하나는 약 32MiB다. `T=1` decode 요청 하나는 약 33.6MFLOP을 위해 32MiB weight를 읽는다. cache와 fusion을 무시한 낮은 산술강도다. `T=1024` prefill은 같은 weight를 tile 안에서 여러 token에 재사용해 약 34.4GFLOP을 수행한다. weight byte만 분모로 보면 산술강도가 크게 오른다.
+아주 단순한 예로 `H=4096`, `O=4096`, BF16 가중치(원소당 2 byte)를 넣어 보자. 가중치 행렬 하나만 약 32MiB다. 토큰 하나만 계산하는 `T=1` 디코드 요청은 고작 약 3,360만 번의 연산(33.6MFLOP)을 수행하려고 32MiB짜리 무거운 가중치를 통째로 읽어 온다. 메모리에서 1바이트를 힘들게 실어 왔을 때 그 데이터로 수행하는 연산 횟수를 **산술강도(arithmetic/operational intensity, FLOP/byte)**라고 부르는데, 캐시와 연산 합치기(fusion)를 제외하면 이 경우는 1바이트당 연산이 약 1번뿐인 아주 낮은 산술강도다. 반면 `T=1024` 프리필은 한 번 읽어 온 가중치 조각(tile)을 1,024개 토큰에 골고루 재사용해 약 344억 번의 연산(34.4GFLOP)을 해치운다. 가중치 바이트만 분모로 놓아도 산술강도가 수백 배로 껑충 뛰는 셈이다.
 
 실제 layer에는 QKV와 output projection, MLP gate·up·down weight가 있고 tensor parallel shard, quantized packing과 cache hierarchy가 개입한다. weight가 모든 token마다 HBM에서 정확히 한 번씩 읽힌다는 뜻도 아니다. 이 계산의 목적은 decode batch가 작을 때 큰 weight를 적은 연산에 쓰는 구조와, token M축을 키울 때 재사용 기회가 생기는 이유를 보여 주는 데 있다.
 
@@ -84,13 +89,13 @@ quantized W4 weight는 ideal weight byte를 BF16의 1/4로 줄이지만 scales, 
 
 ### GEMM과 GEMV라는 이름보다 실제 M과 tile을 본다
 
-decode Q=1을 흔히 GEMV라고 부르지만 serving batch B가 있으면 projection M은 active token rows의 합이 된다. B=1과 B=64는 같은 decode phase라도 kernel 선택과 weight reuse가 다르다. speculative verification이 여러 token을 한 번에 검사하면 request 하나도 M>1이 될 수 있다.
+토큰 하나(`Q=1`)를 계산하는 디코드를 흔히 행렬과 한 줄짜리 벡터의 곱셈이라는 뜻에서 **GEMV(General Matrix-Vector Multiplication)**라고 부르지만, 실제 서빙 서버에서 여러 요청 `B`개를 묶어 실행하면 선형 변환의 행 개수 `M`은 현재 활성화된 토큰 행들의 합이 된다. 따라서 혼자 도는 `B=1`과 64개를 묶은 `B=64`는 똑같이 디코드 단계라 부르더라도 내부에서 선택되는 커널과 가중치 재사용 효율이 완전히 달라진다. 추측 디코딩(speculative decoding)의 검증 단계처럼 한 요청이 여러 후보 토큰을 한꺼번에 검사할 때도 요청 하나가 `M>1`을 만든다.
 
-dispatch가 M threshold로 GEMV family와 GEMM family를 나눈다면 threshold 양쪽 M을 fixture로 둔다. M=15,16,17에서 selected symbol, grid/tile, padding과 duration을 본다. phase label `decode`가 dispatch key라고 추정하지 않는다. dtype, quant format, K/N alignment와 GPU SM도 specialization을 바꾼다.
+만약 커널 분배기(dispatcher)가 `M`의 특정 경계값을 기준으로 GEMV 계열 커널과 GEMM 계열 커널을 갈라 태운다면, 실험에서는 그 경계 바로 양옆의 `M` 값(예: `M=15, 16, 17`)을 나란히 넣어 비교한다. 실제로 선택된 커널 심벌, 격자·타일(grid/tile) 크기, 빈칸 채우기(padding), 실행 시간을 직접 확인해야지, 단순히 단계 이름이 `decode`라고 해서 무조건 GEMV 커널이 돌았을 것이라 추측해서는 안 된다. 데이터 타입(dtype), 양자화 형식, 행렬 가로·세로(`K/N`) 정렬 배수, GPU의 스트리밍 멀티프로세서(SM) 세대 역시 커널 선택을 바꾼다.
 
-작은 M에서는 grid CTA 수가 SM 수보다 적어 GPU 전체 병렬 work가 부족할 수 있다. 한 active SM의 occupancy가 높아도 나머지 SM이 idle일 수 있다. block thread를 늘리는 것과 independent CTA/rows를 늘리는 것은 다르다. batch/fusion이 병렬성을 늘리지만 scheduler wait와 latency를 지불할 수 있다.
+`M`이 너무 작을 때는 GPU에 일을 나누어 주는 스레드 블록 묶음(**CTA**, Cooperative Thread Array) 개수가 GPU 안의 작업장(SM) 총개수보다 적어져, 일부 SM만 바쁘고 나머지 SM은 일거리가 없어 놀기도 한다. 이때 바쁜 SM 한 곳의 점유율(occupancy)이 높다고 해서 GPU 전체가 잘 쓰이고 있는 것은 아니다. 한 작업장 안의 일꾼(thread) 수를 늘리는 것과 독립적으로 일할 작업장 묶음(CTA/행) 수를 늘리는 것은 다른 문제다. 배치를 키우거나 연산을 합치면(fusion) 병렬 일거리는 늘어나지만, 그 대가로 스케줄러 대기 시간과 사용자 응답 지연을 치를 수 있다.
 
-큰 M prefill은 tile을 잘 채우지만 K/N tail과 TP shard가 alignment를 깨뜨릴 수 있다. global shape가 정렬돼도 rank-local K/N이 kernel tile과 다를 수 있다. padding FLOP와 output unpad를 useful/executed work 장부에 넣는다.
+반대로 `M`이 큼직한 프리필은 타일을 알차게 채우기 좋지만, 행렬 끝자투리(`K/N` tail)나 텐서 병렬화(TP)로 쪼갠 조각 크기가 타일 배수와 딱 떨어지지 않을 수 있다. 전체 모델 크기가 깔끔한 배수여도 각 GPU(rank)가 맡은 조각 크기가 커널 타일과 어긋나면 빈칸을 덧대어(padding) 계산한 뒤 다시 잘라 내야 하므로, 이 덧댄 연산량까지 실제 실행 장부에 함께 기록한다.
 
 ## 4.3 attention은 query 길이와 KV 길이를 따로 봐야 한다
 
@@ -110,9 +115,9 @@ decode context가 두 배가 되면 이 KV read 하한도 두 배가 된다. 같
 
 ### KV logical byte에서 HBM traffic으로 내려가는 세 단계
 
-N=8192 fixture의 32 MiB/layer는 logical K/V payload다. kernel lane이 요청한 byte는 layout, GQA mapping, page traversal와 tail에 따라 달라진다. memory transaction sector가 합쳐지지 않으면 requested보다 더 많은 cache-line/sector traffic이 발생한다. L2 hit이면 모든 logical byte가 HBM에 도달하지 않는다.
+문맥 길이 `N=8192` 예시에서 구한 층당 32 MiB라는 숫자는 순수하게 계산에 필요한 논리적 K·V 데이터 크기(logical payload)다. 실제 GPU 커널의 각 스레드(lane)가 메모리에 요청하는 바이트 수는 텐서 배치 순서(layout), GQA 헤드 연결 방식, 페이지 순회 경로, 끝자투리 처리에 따라 달라진다. 만약 인접한 스레드들이 나란히 붙은 주소를 한꺼번에 읽는 **메모리 병합(coalescing)**이 잘 이뤄지지 않으면, 실제로 필요한 데이터보다 더 넓은 메모리 구역(sector/cache-line)을 통째로 퍼 올리는 초과 읽기(over-fetch)가 발생한다. 반대로 자주 쓰는 데이터가 칩 내부의 고속 임시 저장소인 L2 캐시에 남아 적중(hit)하면, 논리적 바이트 전부가 바깥의 주 메모리(**HBM**)까지 내려가지 않고 L2 선에서 해결된다.
 
-따라서 `logical useful→lane requested→L1/L2 sectors→DRAM bytes`를 나눈다. profiler의 DRAM byte가 logical 식보다 작다고 counter가 틀린 것은 아니다. cache reuse가 있을 수 있다. 반대로 크면 repeated load, poor coalescing, metadata/scale, spill과 output traffic을 본다.
+따라서 메모리 이동량을 따질 때는 `순수 논리 데이터 → 스레드가 요청한 양 → L1/L2 캐시 구역 이동량 → 실제 HBM(DRAM) 왕복 바이트`의 네 층위를 구분해야 한다. 프로파일러에 찍힌 DRAM 바이트가 손으로 계산한 논리 데이터보다 작다고 해서 측정기가 고장 난 것이 아니다. 캐시 재사용 덕분일 수 있기 때문이다. 반대로 논리 계산보다 훨씬 많이 읽혔다면 같은 데이터를 여러 번 다시 읽었거나, 주소 정렬이 흩어져 병합에 실패했거나, 메타데이터·스케일·임시 저장(spill) 비용이 덧붙었는지 차례로 살펴본다.
 
 paged KV에서는 logical sequence가 여러 physical block에 있다. page table load와 block boundary, last partial page가 추가된다. block size를 키우면 metadata가 줄 수 있지만 internal fragmentation과 copy/sharing granularity가 바뀐다. byte 하나만 최적화하지 않는다.
 
@@ -120,17 +125,17 @@ FP8 KV는 payload를 줄일 수 있지만 scale tensor와 dequantization, suppor
 
 ## 4.4 roofline은 peak FLOP 표가 아니라 FLOP/byte 질문이다
 
-roofline의 첫 직관은 산술강도 `I=FLOP/byte`와 장치의 compute 대 memory bandwidth 비율을 비교하는 것이다. peak compute를 `P`, sustainable bandwidth를 `BW`라고 하면 단순한 성능 상한은 다음 두 값 중 작은 쪽이다.
+**루프라인(roofline, 지붕선) 모델**의 핵심 직관은 아주 간단하다. 공장에서 물건을 만들 때 ‘컨베이어 벨트가 재료를 실어 나르는 속도’와 ‘조립 기계가 부품을 조립하는 속도’ 중 더 느린 쪽이 하루 생산량을 결정하듯, GPU에서도 작업의 산술강도 `I = FLOP/byte`(1바이트당 연산 수)를 장치의 최고 연산 능력 대비 메모리 대역폭 비율과 견주어 보는 것이다. 장치의 최고 연산 속도를 `P`, 실제로 지속 가능한 메모리 대역폭을 `BW`라고 하면, 어떤 연산이 도달할 수 있는 성능 상한선은 다음 두 지붕 가운데 더 낮은 쪽에 걸린다.
 
 \[ \mathrm{attainable\ FLOP/s}\le \min(P, I\times BW) \]
 
-산술강도가 낮으면 peak tensor-core FLOP가 아무리 커도 memory roof에 먼저 닿을 수 있다. prefill의 큰 GEMM은 weight와 tile을 여러 token에 재사용해 `I`를 높일 기회가 있다. 작은 decode는 weight와 KV byte에 비해 연산이 적어 bandwidth roof에 묶이기 쉽다.
+그래프로 그리면 왼쪽은 메모리 대역폭이 발목을 잡는 비스듬한 경사면 지붕(`I × BW`)이고, 오른쪽은 연산 코어 최고 속도가 한계가 되는 평평한 수평 지붕(`P`)이라서 실제 집 지붕 모양(roofline)처럼 보인다. 산술강도 `I`가 낮으면 GPU의 텐서 코어 최고 성능 `P`가 아무리 화려해도 비스듬한 메모리 지붕에 먼저 머리가 닿는다. 프리필의 큼직한 GEMM은 한 번 읽어 온 가중치와 타일을 여러 토큰에 알차게 재사용해 `I`를 오른쪽으로 밀어 올릴 기회가 크다. 반면 작은 디코드는 읽어 오는 가중치와 KV 바이트에 비해 실제 곱셈·덧셈 횟수가 너무 적어 왼쪽의 대역폭 경사면에 묶이기 쉽다.
 
-그러나 이 식으로 kernel의 실제 시간을 계산했다고 말하면 안 된다. 어떤 byte를 HBM traffic으로 셀지, L2 hit가 얼마나 되는지, quantized weight를 어떻게 unpack하는지, occupancy와 instruction mix가 어떤지 빠져 있다. roofline은 병목 후보를 좁히는 모델이지 profiler의 대체물이 아니다.
+그러나 이 공식 하나로 커널의 실제 실행 시간까지 다 구했다고 말하면 곤란하다. 어디까지를 HBM 왕복 바이트로 셀지, L2 캐시 적중률이 얼마인지, 양자화된 가중치를 푸는(unpack) 비용이 얼마인지, 작업장 점유율과 명령어 구성이 어떠한지는 이 단순한 지붕선에 빠져 있기 때문이다. 루프라인은 어느 병목부터 의심할지 후보를 좁혀 주는 나침반이지 실제 프로파일러 관측을 대신하는 도구가 아니다.
 
 ### 숫자로 보는 ridge point
 
-가상의 GPU가 BF16 연산 300TFLOP/s와 HBM 3TB/s를 지속할 수 있다고 하자. compute와 memory roof가 만나는 산술강도는 `300/3=100 FLOP/byte`다. 어떤 operator가 실제 HBM 기준 20 FLOP/byte라면 memory roof 상한은 약 60TFLOP/s다. peak 300을 기준으로 “20%밖에 못 쓴다”고 kernel을 실패로 판정하면 틀릴 수 있다.
+경사면 지붕과 평평한 지붕이 만나는 모서리 지점을 **리지 포인트(ridge point, 능선 지점)**라고 부른다. 예를 들어 어떤 가상의 GPU가 BF16 연산을 초당 300조 번(300TFLOP/s) 처리하고 HBM 메모리를 초당 3테라바이트(3TB/s) 속도로 읽고 쓸 수 있다고 해 보자. 두 지붕이 만나는 능선 지점의 산술강도는 `300 / 3 = 100 FLOP/byte`다. 즉 메모리에서 1바이트를 가져올 때마다 최소 100번 이상의 연산을 해야 비로소 연산 코어를 100%까지 몰아붙일 자격이 생긴다는 뜻이다. 만약 어떤 연산자의 실제 HBM 기준 산술강도가 20 FLOP/byte뿐이라면, 메모리 지붕이 허락하는 물리적 상한선은 `20 × 3 = 60TFLOP/s`다. 이때 카탈로그 최고 사양인 300TFLOP/s만 보고 “최고 성능의 20%밖에 못 쓰니 형편없는 커널이다”라고 판정하면 완전히 번지수를 잘못 짚은 셈이다. 이미 메모리 대역폭은 한계치까지 꽉 채워 쓰고 있기 때문이다.
 
 반대로 200 FLOP/byte인 큰 GEMM은 compute roof에 닿을 가능성이 생긴다. 가능성이라는 표현이 중요하다. 작은 tile, 낮은 occupancy, collective 대기와 launch gap 때문에 compute peak에 훨씬 못 미칠 수 있다. profiler에서는 같은 shape의 achieved FLOP, DRAM byte, cache hit, active warp와 duration을 함께 본다.
 
@@ -387,9 +392,9 @@ Systems에서 device 구간을 고른 뒤 Compute에서 achieved bandwidth, tens
 
 Transformers의 전통 generation loop에서는 첫 forward 여부가 `_prefill` 상태와 cache 준비로 갈리고, 이후 step은 마지막 token 중심으로 입력을 줄인다. 고정 v5.15.1의 [`GenerationMixin._sample`](https://github.com/huggingface/transformers/blob/550d7b3834670483a4df436541272c055dc364bf/src/transformers/generation/utils.py#L2783-L2973)은 입력 준비, model forward, logits 처리와 cache update가 반복되는 좌표다. 이는 online multi-request scheduler 전체가 아니라 한 generation 호출의 phase 전환을 보여 준다.
 
-vLLM에서는 scheduler가 이번 step의 query token 수를 요청별로 정하고 runner가 packed input과 attention metadata를 만든다. 고정 v0.27.1의 [`Scheduler.schedule`](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/v1/core/sched/scheduler.py#L439)은 token budget과 KV admission을 읽는 입구다. schedule 함수가 CUDA kernel을 직접 고르는 것은 아니다. schedule output이 runner와 backend selector로 내려가 physical shape가 된다.
+vLLM에서는 scheduler가 이번 step의 query token 수를 요청별로 정하고 runner가 packed input과 attention metadata를 만든다. 고정 v0.36.0의 [`Scheduler.schedule`](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/v1/core/sched/scheduler.py#L802)은 token budget과 KV admission을 읽는 입구다. schedule 함수가 CUDA kernel을 직접 고르는 것은 아니다. schedule output이 runner와 backend selector로 내려가 physical shape가 된다.
 
-SGLang의 오래 사는 loop는 고정 v0.5.18의 [`Scheduler.event_loop_normal`](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/managers/scheduler.py#L1719)에서 볼 수 있고, 새 prefill batch 계획은 [`get_new_batch_prefill`](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/managers/scheduler.py#L3157)로 내려간다. 현재 running decode와 새 prefill을 어떤 batch로 만드는지 상태를 따라야 한다.
+SGLang의 오래 사는 loop는 고정 v1.0.1의 [`Scheduler.event_loop_normal`](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/managers/scheduler.py#L2453)에서 볼 수 있고, 새 prefill batch 계획은 [`get_new_batch_prefill`](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/managers/scheduler.py#L5214)로 내려간다. 현재 running decode와 새 prefill을 어떤 batch로 만드는지 상태를 따라야 한다.
 
 llama.cpp는 slot의 prompt processing과 generation을 shared decode loop의 batch로 모은다. server task/slot 수명과 ggml graph의 fused attention 선택을 분리해 읽는다. slot phase가 다르다는 사실과 CUDA op가 반드시 별도 symbol이라는 주장은 같지 않다. 고정 좌표는 [`server_slot`](https://github.com/ggml-org/llama.cpp/blob/bb4caa7540188872173c44d161602d9271386413/tools/server/server-context.cpp#L196)에서 시작한다.
 
@@ -567,13 +572,13 @@ Batch 128이면 projection intensity의 이상값은 128 FLOP/byte가 되어 가
 
 ## 4.12 네 구현에서 이 계산이 실제 operator가 되는 좌표
 
-vLLM의 Llama layer에서는 [`LlamaAttention.forward`](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/model_executor/models/llama.py#L221-L231)가 packed `hidden_states`를 `qkv_proj`에 넣고 Q·K·V를 나눈 뒤 attention과 `o_proj`를 호출한다.
+vLLM의 Llama layer에서는 [`LlamaAttention.forward`](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/model_executor/models/llama.py#L225-L235)가 packed `hidden_states`를 `qkv_proj`에 넣고 Q·K·V를 나눈 뒤 attention과 `o_proj`를 호출한다.
 
-[`LlamaMLP.forward`](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/model_executor/models/llama.py#L115-L120)는 merged gate/up projection, activation, down projection 순서다. 여기서 `hidden_states.shape[0]`이 위 계산의 물리적 M 후보다. API의 request count나 scheduler의 sequence count를 그대로 M으로 쓰지 않고 runner가 pack한 실제 row를 확인해야 한다.
+[`LlamaMLP.forward`](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/model_executor/models/llama.py#L117-L121)는 merged gate/up projection, activation, down projection 순서다. 여기서 `hidden_states.shape[0]`이 위 계산의 물리적 M 후보다. API의 request count나 scheduler의 sequence count를 그대로 M으로 쓰지 않고 runner가 pack한 실제 row를 확인해야 한다.
 
-SGLang 고정 revision도 수학은 같지만 분기와 owner가 다르다. [`LlamaAttention.forward`](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/models/llama.py#L240-L264)는 QKV projection 뒤 position, forward batch를 attention layer에 넘기고 output projection으로 나온다.
+SGLang 고정 revision도 수학은 같지만 분기와 owner가 다르다. [`LlamaAttention.forward`](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/models/llama.py#L272-L296)는 QKV projection 뒤 position, forward batch를 attention layer에 넘기고 output projection으로 나온다.
 
-MLP는 [`LlamaMLP.forward`](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/models/llama.py#L111-L121)에서 merged gate/up과 down을 호출한다. 같은 `M=32`라도 `forward_batch`의 mode, sequence length와 KV metadata가 prefill인지 decode인지 결정한다. Phase 이름을 linear kernel selector의 직접 입력이라고 추정하지 않는다.
+MLP는 [`LlamaMLP.forward`](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/models/llama.py#L143-L151)에서 merged gate/up과 down을 호출한다. 같은 `M=32`라도 `forward_batch`의 mode, sequence length와 KV metadata가 prefill인지 decode인지 결정한다. Phase 이름을 linear kernel selector의 직접 입력이라고 추정하지 않는다.
 
 Transformers의 reference path는 packed continuous batch와 다른 shape를 보여 주는 대조군이다. [`LlamaAttention.forward`](https://github.com/huggingface/transformers/blob/550d7b3834670483a4df436541272c055dc364bf/src/transformers/models/llama/modeling_llama.py#L243-L277)는 hidden shape를 보존해 Q·K·V projection 뒤 head 차원으로 view·transpose하고 attention interface를 부른다.
 
@@ -700,7 +705,7 @@ Unknown을 닫는 순서도 비용순으로 정한다. 먼저 기존 scheduler t
 
 이 문장에는 workload, shape, 물리 가설, 관측과 기각한 해법이 모두 있다. model 이름이나 GPU utilization만으로 내린 결론보다 재현 가능하다. 이후 장의 모든 “왜” 설명도 이 정도의 인과 밀도를 목표로 한다.
 
-최종 수정 기록은 “prefill을 최적화했다”나 “GEMV가 빨라졌다”로 끝내지 않는다. 예를 들어 `Q=512,Npast=4096` bucket에서 projection byte와 launch gap 가운데 무엇을 줄였고, 동일한 output·KV 불변식 아래 TTFT가 얼마나 움직였으며 mixed decode ITL과 peak memory guardrail을 통과했는지 쓴다. decode도 `M=8~32,N=8192`에서 weight traffic, KV traffic, host gap과 batch wait 중 어느 항이 바뀌었는지 기록해야 재현할 수 있다.
+최종 수정 기록은 “prefill을 최적화했다”나 “GEMV가 빨라졌다”로 끝내지 않는다. 예를 들어 `Q=512,Npast=4096` bucket에서 projection byte와 launch gap 가운데 무엇을 줄였고, 동일한 output·KV 불변식 아래 TTFT가 얼마나 움직였으며 mixed decode ITL과 peak memory guardrail을 통과했는지 쓴다. decode도 `M=8–32,N=8192`에서 weight traffic, KV traffic, host gap과 batch wait 중 어느 항이 바뀌었는지 기록해야 재현할 수 있다.
 
 승인할 때는 세 비교를 순서대로 닫는다. 먼저 model revision, TP rank, Q/M/N, head 수와 dtype/layout이 같아 동일 workload인지 확인한다. 다음으로 executed FLOP, logical·requested·DRAM byte, launch·collective와 peak lifetime이 가설대로 움직였는지 본다. 마지막으로 TTFT·ITL·strict goodput과 correctness가 제품 guardrail을 통과했는지 확인한다. 첫 비교가 다르면 실험 대상이 달라진 것이고, 둘째가 어긋나면 dispatch·padding·cache 또는 측정 범위를 다시 찾으며, 앞의 두 비교가 맞는데 사용자 결과만 다르면 scheduler wait와 output path 같은 layer 바깥 owner를 본다.
 

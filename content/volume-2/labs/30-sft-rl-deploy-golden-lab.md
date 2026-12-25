@@ -1,5 +1,10 @@
 # Lab 30. SFT→RL→배포 종합
 
+> **이 장의 킥** — SFT, 선호도·강화학습, 어댑터 병합, 양자화, API 서빙이 각각 자기 단위 테스트를 통과했더라도 이음매 하나에서 토크나이저 버전이나 종료 토큰(stop token), 부모 가중치 지문(digest)이 어긋나면 배포된 모델은 전혀 다른 행동을 한다. 처음부터 끝까지 하나의 계보 그래프(DAG)로 묶어 각 관문에서 불량 산출물이 다음 단계로 넘어가지 못하게 막고, 언제든 직전 정상본으로 되돌릴 롤백 스모크 시험까지 마쳐야 출시 준비가 끝난다.
+>
+> - **왜 읽는가:** 훈련 때 쓴 채팅 템플릿과 API 서버의 렌더러가 공백 한 줄 달라서 서빙 응답이 무너지는 사고, 엉뚱한 부모 체크포인트에 어댑터를 병합해 조용히 품질이 깨지는 실수, 롤백 명령만 문서에 적어 두고 실제 롤백 가중치가 적재되는지 확인하지 않은 채 트래픽을 여는 위험을 종단간 계약으로 닫아 준다.
+> - **읽기 가이드:** **꼭 읽을 때** — 파인튜닝부터 정렬·양자화·서빙 배포·카나리 롤백까지 이어지는 전체 릴리스 파이프라인을 최종 점검할 때 · **건너뛰어도 될 때** — 개별 단계의 세부 검증이 먼저 필요하다면 SFT·병합은 [Golden Lab 18](18-sft-adapter-golden-lab.md), 보상 보정은 [Golden Lab 19](19-reward-calibration-disagreement-lab.md), 온라인 RL 버전 관리는 [Golden Lab 20](20-online-rl-policy-version-lab.md)부터 차례로 밟고 돌아와도 좋다.
+
 ## artifact 계보
 
 ### 입력
@@ -56,7 +61,7 @@ quantization은 calibration dataset·observer, weight/activation 방식, bit wid
 
 ### serving parity
 
-offline과 API renderer에 같은 UTF-8 prompt를 넣는다. rendered bytes→token IDs→first logits→greedy tokens 순서로 최초 divergence를 찾는다. sampling parity는 RNG backend가 같을 때만 추가한다.
+오프라인 학습 환경과 실제 API 서빙 렌더러에 똑같은 UTF-8 프롬프트를 넣는다. 최종 생성된 문장만 뭉뚱그려 비교하지 않고 `렌더링된 바이트 → 토큰 ID 열 → 첫 스텝 로짓 → 탐욕적(greedy) 생성 토큰` 순서로 대조해 어디서 처음으로 두 경로가 갈라지는지 찾는다. 무작위 샘플링 비교는 난수 생성기(RNG) 백엔드가 동일할 때만 덧붙인다.
 
 API request body와 server의 parsed request, template option, truncation/padding, stop handling, adapter/model mapping, quantization/kernel option을 로그에 고정한다. streaming은 partial UTF-8, stop token과 stop string, usage count, finish reason을 검사한다. batch 순서와 동시성을 바꾸어 다른 request의 token/KV가 섞이지 않는 permutation test를 한다.
 

@@ -1,6 +1,11 @@
 # 실습: SourceRow에서 committed UpdateID까지 한 원장으로 검산하기
 
-이 실습은 모델을 학습하지 않는다. 여섯 개 문자열과 순수 산술만으로 데이터 선택부터 fresh-process resume까지의 identity를 검산한다. 목적은 loss 값을 잘 맞히는 것이 아니라, 장애가 났을 때 어느 ID와 분모부터 비교해야 하는지 몸에 익히는 것이다.
+> **이 장의 킥** — 원문 문자열 여섯 개가 정규화·중복 제거·패킹·분산 합산을 거쳐 체크포인트에 저장되고 새 프로세스에서 이어 달리기까지, 모든 단계의 신원(ID)과 손실 분모를 하나의 장부로 묶어 두면 장애가 터졌을 때 거대한 모델을 다시 돌리지 않고도 어느 이음매가 처음 어긋났는지 즉시 짚어낼 수 있다.
+>
+> - **왜 읽는가:** 여러 문서를 한 줄로 이어 붙일 때(packing) 앞 문서 끝이 뒷 문서 첫 글자를 맞히게 내버려 두는 경계 오염, GPU마다 유효 토큰 수가 다른데 로컬 평균을 다시 평균내어 기울기가 왜곡되는 분모 오류, 옵티마이저 반영과 데이터 커서 저장 시점이 어긋나 재시작 뒤 같은 배치를 두 번 학습하거나 빼먹는 사고를 막아 준다.
+> - **읽기 가이드:** **꼭 읽을 때** — 데이터 전처리부터 체크포인트 재개(resume)까지의 상태 일관성과 분모 회계를 처음 설계하거나 감사할 때 · **건너뛰어도 될 때** — 단일 배치의 세로 계보는 이미 명확하고 여러 데이터 원천의 혼합 비율이 실제 손실 질량으로 바뀌는 가로 회계가 궁금하다면 [mixture 실현 질량 실습](06-mixture-realized-mass-lab.md)으로 넘어가도 좋다.
+
+이 실습은 신경망 모델을 직접 학습하지 않는다. 여섯 개의 짧은 문자열과 사칙연산만으로 데이터 선택부터 새 프로세스 재개(fresh-process resume)까지의 신원 사슬을 끝까지 검산한다. 목적은 손실 숫자를 그럴듯하게 맞히는 데 있지 않고, 장애가 났을 때 어느 ID와 어느 분모부터 대조해야 하는지 손에 익히는 데 있다.
 
 ## 실습 계약
 
@@ -23,7 +28,7 @@ dedup_key = sha256(normalized.encode()).hexdigest()
 
 tokenizer는 교육용 `fixture-utf8-byte-v1`이다. UTF-8 byte에 3을 더하고 EOS 2를 붙인다. production tokenizer를 흉내 내기 위한 것이 아니라 token ID를 누구나 독립 계산하게 만들기 위한 선택이다. revision digest가 row와 checkpoint 양쪽에 들어가므로 규칙을 바꾸고 예전 ID를 재사용할 수 없다.
 
-survivor는 `row-a,row-b,row-d,row-e`이고 둘씩 pack한다. 각 segment의 첫 token은 이전 segment가 예측해서는 안 되므로 valid-target mask가 0이다. 나머지 byte와 EOS는 1이다.
+중복 제거를 통과한 생존 행은 `row-a,row-b,row-d,row-e` 넷이고, 이를 둘씩 한 상자에 이어 붙인다(pack). 이때 뒤에 붙은 문서의 첫 토큰은 앞 문서와 아무 관련이 없는 새 글의 시작이므로, 앞 문서 마지막 토큰(EOS)이 이를 맞히려고 애쓰면 안 된다. 그래서 각 조각(segment)의 첫 토큰 위치는 정답 마스크(valid-target mask)를 0으로 꺼 두고 나머지 글자와 EOS만 1로 켠다.
 
 ```text
 pack-0: row-a [100,101,2] mask [0,1,1]
@@ -32,11 +37,11 @@ pack-1: row-d [198,172,2] mask [0,1,1]
         row-e [123,124,2] mask [0,1,1]  denominator=4
 ```
 
-segment ID 없이 token만 이어 붙이면 `row-b`의 첫 token을 `row-a`의 EOS가 예측하는 cross-example target이 생긴다. labels 개수가 같더라도 mask 위치가 다르면 다른 objective다.
+문서 경계 표시(segment ID) 없이 토큰만 줄줄이 이어 붙이면 `row-a`의 마침표(EOS)가 엉뚱하게 `row-b`의 첫 글자를 예측하라는 가짜 문제(cross-example target)가 만들어진다. 전체 정답 개수가 우연히 같더라도 마스크가 켜진 자리가 다르면 모델은 전혀 다른 문제를 풀게 된다.
 
 ## rank와 accumulation 분모를 합친다
 
-rank 0은 `pack-0`, rank 1은 `pack-1`을 소유하고 두 microbatch는 `accum-0`에 속한다. 교육용 numerator는 valid 위치 token ID의 합이다. rank별 값은 `208/4`, `300/4`다. local mean 둘의 평균을 일반식으로 가정하지 말고 numerator와 denominator를 먼저 합친다.
+GPU 두 장에 해당하는 rank 0은 `pack-0`을, rank 1은 `pack-1`을 맡고 두 마이크로배치는 하나의 누적 창(`accum-0`)에 묶인다. 손계산하기 쉽게 분자(numerator)를 '유효 마스크가 켜진 자리의 토큰 ID 합'으로 정의하자. 그러면 rank별 분자/분모는 각각 `208/4`와 `300/4`다. 반마다 인원수가 다를 때 반 평균들을 그냥 더해서 반 개수로 나누면 전체 평균이 틀리듯, 각 rank의 로컬 평균을 먼저 내지 말고 반드시 **전체 분자 합을 전체 분모 합으로 한 번에 나눈다.**
 
 \[
 N=208+300=508,\qquad D=4+4=8,\qquad g=N/D=63.5.

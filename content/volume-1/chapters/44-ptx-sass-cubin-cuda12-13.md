@@ -1,8 +1,13 @@
 # 44장. PTX·SASS·cubin과 CUDA 12.x/13.x: “CUDA 버전이 안 맞는다”를 해체하는 법
 
-서버 process는 정상적으로 떴다. model weight도 GPU에 올라갔고 health check도 통과했다. 그런데 첫 실제 요청이 특정 attention backend에 도달하자 `no kernel image is available for execution on the device`가 나왔다. 같은 container는 이전 GPU에서 잘 돌았다. 담당자는 “CUDA 12 wheel을 CUDA 13 GPU에 올려서”라고 설명했다. 하지만 GPU에는 CUDA 12나 13이라는 label이 붙어 있지 않다. wheel을 만든 toolkit, wheel이 싣고 온 GPU code image, host driver, device compute capability와 framework dispatcher가 서로 다른 판정을 내린다.
+> **이 장의 킥** — GPU 하드웨어에는 'CUDA 12용'이나 'CUDA 13용'이라는 이름표가 붙어 있지 않다. 커널 실행 성패는 패키지 파일명이 아니라 그 안에 담긴 실제 기계어(`cubin`/SASS), 가상 중간 설계도(PTX), 호스트 드라이버의 즉석 번역(JIT) 능력, 그리고 장치의 연산 세대(`sm_*`) 네 톱니가 맞물려 결정된다.
+>
+> - **왜 읽는가:** 서버도 멀쩡히 뜨고 헬스체크까지 통과했는데 첫 실전 요청이 들어오는 순간 `no kernel image is available for execution on the device`를 뿜으며 죽거나, 몰래 느린 백엔드로 빠져 성능이 반 토막 나는 배포 사고를 단번에 해부한다.
+> - **읽기 가이드:** **꼭 읽을 때** — 새 세대 GPU(Hopper·Blackwell) 도입이나 CUDA 12.x/13.x 휠 교체, FlashInfer·Triton JIT 캐시 폭풍을 점검할 때 · **건너뛰어도 될 때** — 빌드와 바이너리 배포 환경이 이미 고정되어 있고 곧장 FlashAttention의 온라인 소프트맥스 수학·커널 구조로 들어가고 싶다면 45장으로 넘어가도 된다.
 
-이 장의 목표는 오류 문자열을 외우는 것이 아니다. build option이나 environment가 어떤 version source를 읽고, 어떤 predicate로 target을 고르고, 그 결과 어떤 artifact를 만들며, loader·driver가 어느 image를 선택하고, 실패가 어디서 관측되는지를 한 줄로 잇는다. 입문 독자는 44.1~44.4절에서 PTX·cubin·fat binary와 compatibility fixture를 먼저 읽는다. 배포·소스 독자는 44.5~44.7절에서 vLLM·SGLang·FlashInfer·llama.cpp의 실제 gate와 여섯 장애를 따라간다.
+서버 프로세스는 아무 문제 없이 깨끗하게 올라왔다. 모델 가중치도 GPU 메모리에 다 적재됐고 `/health` 상태 확인까지 통과했다. 그런데 첫 번째 실제 사용자 요청이 특정 어텐션 백엔드에 닿는 순간 `no kernel image is available for execution on the device`라는 치명적 오류가 터졌다. 똑같은 컨테이너 이미지가 이전 세대 GPU에서는 아무 탈 없이 잘 돌던 터라, 담당자는 "CUDA 12용 휠(wheel)을 CUDA 13 GPU에 올려서 그렇다"고 보고했다. 하지만 세상의 어떤 GPU 칩 위에도 'CUDA 12 전용'이나 'CUDA 13 전용'이라는 스티커는 붙어 있지 않다. 패키지를 구워 낸 빌드 툴킷, 패키지 상자 안에 실려 온 GPU 코드 목록, 호스트에 깔린 드라이버, 장비의 연산 능력(compute capability), 그리고 프레임워크의 런타임 분기문(dispatcher)이 각자 서로 다른 관문을 심사하고 있을 뿐이다.
+
+이 장의 목표는 오류 메시지를 외우는 것이 아니다. 빌드 옵션이나 환경 변수가 어느 버전 출처를 읽고, 어떤 조건문으로 타깃 아키텍처를 고르며, 그 결과 어떤 바이너리 부품을 만들어 패키지에 싣고, 실행 시점에 로더와 드라이버가 어느 이미지를 골라 띄우는지 한 줄의 인과 사슬로 잇는 것이다. 입문 독자는 `44.1`–`44.4`절에서 PTX·`cubin`·팻 바이너리(fat binary)와 호환성 판정표부터 읽으면 된다. 배포·소스 독자는 `44.5`–`44.7`절에서 vLLM·SGLang·FlashInfer·llama.cpp의 실제 빌드 게이트와 여섯 가지 장애를 따라가면 된다.
 
 ## 44.1 서버는 떴는데 첫 요청에서 kernel image가 없었다
 
@@ -17,6 +22,12 @@
 이 장에서는 실제 GPU나 compiler를 실행하지 않는다. 고정 official archive와 source, 보존된 distribution inventory로 판정 절차를 만든다. binary 내부를 추출할 도구가 없었던 표본은 filename이나 member count를 code-object 목록으로 과장하지 않는다. 확인하지 못한 것은 미확정으로 남긴다.
 
 ## 44.2 source에서 wheel까지: 여덟 층을 정확히 나눈다
+
+처음 보면 `PTX`, `SASS`, `cubin`, `fatbin`, `.so`, `wheel` 같은 용어가 한꺼번에 쏟아져 헷갈리기 쉽지만, 가구 공장의 제작·배송 단계에 비유하면 역할이 한눈에 정리된다.
+- **PTX(가상 중간 설계도)**: 특정 GPU 모델에 못 박지 않고, 현장에 설치된 드라이버(통역사)가 새 기계에 맞춰 즉석 조립(JIT 컴파일)할 수 있도록 만든 공용 조립 설계도다.
+- **`cubin`과 SASS(완제품 기계어 부품과 해독문)**: 특정 GPU 세대(`sm_90` 등)에서 즉시 돌아가도록 `ptxas`가 구워 낸 실제 기계어 바이너리 파일이 `cubin`이고, 그 안의 기계어 명령어를 사람이 읽을 수 있는 기호로 풀어 적은 디스어셈블리 텍스트가 `SASS`다.
+- **fatbinary(만능 공구함)**: 하나의 프로그램이 여러 세대 GPU에서 돌 수 있도록 `sm_80`용 부품(`cubin`), `sm_90`용 부품(`cubin`), 미래 세대 대비용 설계도(`PTX`)를 한 통에 모아 담은 컨테이너다.
+- **호스트 `.so`와 파이썬 `wheel`(택배 상자)**: CPU 로더가 여는 공유 라이브러리(`.so`) 안에 만능 공구함(`.nv_fatbin`)이 내장되거나 별도 파일로 동봉되고, 파이썬 코드와 이 바이너리들을 묶어 배포하는 ZIP 택배 상자가 `wheel`이다. 상자 겉면에 `cu129`라고 적혀 있다고 해서 상자 안에 모든 최신 GPU용 완제품 부품이 다 들어 있다는 보장은 없다.
 
 ### 44.2.1 CUDA source와 PTX virtual target
 
@@ -40,7 +51,7 @@ fat binary는 container이고 cubin·PTX는 그 안의 image 종류다. `.nv_fat
 
 Python wheel은 `.py`, metadata, host `.so`, sidecar cubin, JIT source·manifest와 dependency 선언을 운반하는 ZIP 계열 distribution이다. fatbin과 wheel을 같은 것으로 부를 수 없다. wheel 하나에 GPU code가 embedded된 `.so`가 있을 수도, 별도 cubin 수만 개가 있을 수도, core package에는 code가 없고 extra package가 binary를 제공할 수도 있다.
 
-wheel tag와 filename의 `cu129`, `cu130`은 중요한 package identity지만 내부 code image inventory의 대체물이 아니다. CUDA toolkit minor label, bundled `libcudart.so` major, target SM list와 PTX fallback을 각각 확인한다. package manager가 올바른 wheel을 설치했다는 사실과 driver가 실행 가능한 image를 찾았다는 사실 사이에는 여러 단계가 남는다.
+wheel tag와 filename의 `cu129`, `cu132`는 중요한 package identity지만 내부 code image inventory의 대체물이 아니다. CUDA toolkit minor label, bundled `libcudart.so` major, target SM list와 PTX fallback을 각각 확인한다. package manager가 올바른 wheel을 설치했다는 사실과 driver가 실행 가능한 image를 찾았다는 사실 사이에는 여러 단계가 남는다.
 
 ### 44.2.5 driver selection과 JIT
 
@@ -147,7 +158,7 @@ compatibility record에는 build toolkit/nvcc, bundled cudart major, host driver
 
 이 네 행에 CUDA 13 toolkit을 host에 설치해도 prebuilt wheel의 `NEEDED`와 embedded image는 바뀌지 않는다. source JIT path가 호출될 때만 current compiler가 새 artifact를 만들 수 있다. 따라서 toolkit 설치 전후 비교에서 어느 kernel이 AOT이고 어느 kernel이 JIT인지 먼저 분류한다.
 
-이제 wheel 자체를 cu130 variant로 바꿨다고 하자. host `.so`가 `libcudart.so.13`을 필요로 하고 embedded target도 새로 build됐을 수 있다. 그러나 “있을 수 있다”에서 멈춘다. wheel 내부 inventory와 build manifest를 확인해야 한다. package mapping이 cu130이라는 사실만으로 `sm_100f`, `sm_120a` 또는 특정 PTX가 들어 있다고 채우지 않는다.
+이제 wheel 자체를 `cu132` variant로 바꿨다고 하자. host `.so`가 `libcudart.so.13`을 필요로 하고 embedded target도 새로 build됐을 수 있다. 그러나 “있을 수 있다”에서 멈춘다. wheel 내부 inventory와 build manifest를 확인해야 한다. package mapping이 `cu132`라는 사실만으로 `sm_100f`, `sm_120a` 또는 특정 PTX가 들어 있다고 채우지 않는다.
 
 forward-compat package를 환경 C에 넣는 경우도 별도 행이다. compat user-mode libraries가 공식 지원 matrix에서 host kernel driver와 조합될 수 있는지, application이 요구하는 feature를 지원하는지 본다. `/usr/local/cuda` symlink를 compat path로 바꾸는 것과 같은 임의 조치는 계약이 아니다. loader가 실제 어느 library를 선택했는지 기록한다.
 
@@ -167,7 +178,7 @@ PTX virtual target도 feature floor를 가진다. `compute_90` PTX가 새 device
 
 ### 44.5.1 vLLM의 nvcc version source
 
-vLLM build의 첫 version source는 `CUDA_HOME/bin/nvcc -V` 출력이다. `get_nvcc_cuda_version()`은 output에서 `release` token을 찾고 그 뒤 version을 파싱한다. 이 값은 host driver나 `torch.version.cuda`가 아니다. source extension을 현재 build 환경의 compiler로 만들 때 사용하는 toolkit version이다. [vLLM v0.27.1 — `setup.py:1008-1015` — `get_nvcc_cuda_version`](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/setup.py#L1008-L1015)
+vLLM build의 첫 version source는 `CUDA_HOME/bin/nvcc -V` 출력이다. `get_nvcc_cuda_version()`은 output에서 `release` token을 찾고 그 뒤 version을 파싱한다. 이 값은 host driver나 `torch.version.cuda`가 아니다. source extension을 현재 build 환경의 compiler로 만들 때 사용하는 toolkit version이다. [vLLM v0.36.0 — `setup.py:1343-1350` — `get_nvcc_cuda_version`](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/setup.py#L1343-L1350)
 
 첫 연쇄를 완성하면 이렇다.
 
@@ -184,13 +195,13 @@ CUDA_HOME
 
 `CUDA_HOME`을 바꿨지만 이미 받은 prebuilt wheel을 재설치하지 않았다면 embedded artifact는 바뀌지 않는다. 이 environment는 source build 경로의 입력이지 설치된 `.so`를 변환하는 runtime option이 아니다. 반대로 source build에서는 PyTorch의 `CUDA_HOME` resolution과 실제 path를 확인해야 다른 system nvcc를 잘못 읽지 않는다.
 
-vLLM setup은 hosted wheel variant를 CUDA major로 정규화한다. CUDA major 12는 `cu129`, major 13은 `cu130`에 대응시키는 source가 있다. 이것은 호스팅 distribution 이름을 고르는 policy다. CUDA 12.8 local compiler를 썼다고 무조건 `cu128` wheel이 존재한다고 가정하지 않는다. [vLLM v0.27.1 — `setup.py:523-556` — hosted CUDA wheel version mapping](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/setup.py#L523-L556)
+vLLM setup은 hosted wheel variant를 CUDA major로 정규화한다. `v0.36.0`의 `detect_system_cuda_variant`는 CUDA major 12를 `cu129`, major 13을 `cu132`에 대응시킨다. 이것은 호스팅 distribution 이름을 고르는 policy다. CUDA 12.8 local compiler를 썼다고 무조건 `cu128` wheel이 존재한다고 가정하지 않는다. [vLLM v0.36.0 — `setup.py:604-645` — hosted CUDA wheel version mapping](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/setup.py#L604-L645)
 
 두 번째 연쇄는 package selection이다.
 
 ```text
 requested/observed CUDA major
-→ supported mapping {12:cu129, 13:cu130}
+→ supported mapping {12:cu129, 13:cu132}
 → distribution URL/name
 → downloaded wheel member set
 → host .so dependencies와 embedded/sidecar GPU images
@@ -202,7 +213,7 @@ mapping까지만 읽고 wheel 내부 `sm_*` target을 추정하지 않는다. pa
 
 ### 44.5.2 vLLM extension gate: FA3와 FlashMLA
 
-setup source는 FA3 build를 CUDA 12.3 이상으로 gate하고 FlashMLA를 CUDA 12.9 이상으로 gate한다. predicate가 참이면 extension build 목록에 들어갈 수 있다는 뜻이다. build dependency, architecture target과 compile 성공이 더 필요하다. predicate가 거짓이면 해당 source extension이 wheel에 없을 가능성이 강하지만 runtime fallback이 무엇인지는 별도 dispatcher가 정한다. [vLLM v0.27.1 — `setup.py:1125-1165` — optional CUDA extension gates](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/setup.py#L1125-L1165)
+setup source는 FA3 build를 CUDA 12.3 이상으로 gate하고 FlashMLA를 CUDA 12.9 이상으로 gate한다. predicate가 참이면 extension build 목록에 들어갈 수 있다는 뜻이다. build dependency, architecture target과 compile 성공이 더 필요하다. predicate가 거짓이면 해당 source extension이 wheel에 없을 가능성이 강하지만 runtime fallback이 무엇인지는 별도 dispatcher가 정한다. [vLLM v0.36.0 — `setup.py:1570-1612` — optional CUDA extension gates](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/setup.py#L1570-L1612)
 
 FA3 연쇄는 다음과 같다.
 
@@ -216,7 +227,7 @@ nvcc release from CUDA_HOME
 → FA3 dispatch or explicit unavailable reason
 ```
 
-runtime interface는 import 성공과 device capability를 또 검사한다. extension이 build됐어도 device가 9.x가 아니면 FA3를 거부한다. [vLLM v0.27.1 — `vllm/vllm_flash_attn/flash_attn_interface.py:20-70` — import와 device gate](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/vllm_flash_attn/flash_attn_interface.py#L20-L70)
+runtime interface는 import 성공과 device capability를 또 검사한다. extension이 build됐어도 device가 9.x가 아니면 FA3를 거부한다. [vLLM v0.36.0 — `vllm/vllm_flash_attn/flash_attn_interface.py:20-70` — import와 device gate](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/vllm_flash_attn/flash_attn_interface.py#L20-L70)
 
 이 연쇄에서 `torch.version.cuda`가 들어오는 다른 dependency gate도 있다. PyTorch wheel이 어느 CUDA major로 build됐는지를 나타내는 값과 current nvcc, driver를 구분한다. torch cu12 build 위에 CUDA 13 nvcc를 억지로 결합하면 host headers/library와 extension ABI·dependency가 예상과 달라질 수 있다. 하나의 `CUDA_VERSION` log로 세 값을 덮지 않는다.
 
@@ -227,7 +238,7 @@ SGLang AOT CMake는 `CUDA_VERSION`을 비교해 default feature와 gencode를 �
 역할별 고정 좌표와 판정 범위는 다음과 같다.
 
 - CUDA 12.8 이상 또는 force option에서는 NVFP4 define을 넣는다.
-- [SGLang v0.5.18 — `python/sglang/kernels/aot/CMakeLists.txt:108-177` — FA3 default와 option](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/kernels/aot/CMakeLists.txt#L108-L177) [SGLang v0.5.18 — `python/sglang/kernels/aot/CMakeLists.txt:242-252` — FA3/NVFP4 inclusion](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/kernels/aot/CMakeLists.txt#L242-L252)
+- [SGLang v1.0.1 — `python/sglang/kernels/aot/CMakeLists.txt:95-164` — FA3 default와 option](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/kernels/aot/CMakeLists.txt#L95-L164) [SGLang v1.0.1 — `python/sglang/kernels/aot/CMakeLists.txt:227-237` — FA3/NVFP4 inclusion](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/kernels/aot/CMakeLists.txt#L227-L237)
 
 세 번째 연쇄는 NVFP4다.
 
@@ -245,7 +256,7 @@ force option은 compiler·device가 실제 instruction과 target을 지원하지
 
 ### 44.5.4 SM100 family target 표기의 version gate
 
-SGLang CMake는 CUDA 12.9 이상에서 `compute_100f, sm_100f`를 사용하고, 더 이른 지원 경로에서는 `sm_100a`를 둔다. source 주석은 family-specific `f` target이 CUDA 12.9+에서 가능하고 SM100 family를 포괄하는 의도를 밝힌다. CUDA 12.8 이상에는 `compute_120a, sm_120a`도 추가한다. [SGLang v0.5.18 — `python/sglang/kernels/aot/CMakeLists.txt:208-223` — SM100/SM120 gencode](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/kernels/aot/CMakeLists.txt#L208-L223)
+SGLang CMake는 CUDA 12.9 이상에서 `compute_100f, sm_100f`를 사용하고, 더 이른 지원 경로에서는 `sm_100a`를 둔다. source 주석은 family-specific `f` target이 CUDA 12.9+에서 가능하고 SM100 family를 포괄하는 의도를 밝힌다. CUDA 12.8 이상에는 `compute_120a, sm_120a`도 추가한다. [SGLang v1.0.1 — `python/sglang/kernels/aot/CMakeLists.txt:193-208` — SM100/SM120 gencode](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/kernels/aot/CMakeLists.txt#L193-L208)
 
 여기서 `a`, `f`, plain target을 문자열 장식처럼 치환하지 않는다. compiler version이 target syntax를 이해하는지, architecture-specific/family-specific compatibility가 공식 계약상 어디까지인지 확인한다. cu129 wheel이 CUDA 12.8 nvcc를 찾아 JIT하면 `sm_120f` target을 거부할 수 있어 JIT arch resolver가 실제 nvcc를 기준으로 fallback을 정하는 source도 있다. package label과 current compiler가 다를 수 있다는 실제 사례다.
 
@@ -261,7 +272,7 @@ FA3가 build되지 않거나 device gate에서 거부되면 다른 attention bac
 
 SGLang JIT architecture resolver의 주석은 구체적인 혼합 환경을 다룬다. cu129 wheel을 설치했어도 current toolkit이 CUDA 12.8이면 `sm_120f`를 선택할 경우 nvcc 12.8이 target을 거부한다.
 
-그래서 wheel label이 아니라 tvm-ffi와 같은 방식으로 실제 nvcc를 찾고 version에 따라 family-specific `f` 또는 architecture-specific `a` target을 고른다. [SGLang v0.5.18 — `python/sglang/kernels/jit/utils/arch.py:35-88` — current nvcc 기반 architecture resolution](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/kernels/jit/utils/arch.py#L35-L88)
+그래서 wheel label이 아니라 tvm-ffi와 같은 방식으로 실제 nvcc를 찾고 version에 따라 family-specific `f` 또는 architecture-specific `a` target을 고른다. [SGLang v1.0.1 — `python/sglang/kernels/jit/utils/arch.py:46-101` — current nvcc 기반 architecture resolution](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/kernels/jit/utils/arch.py#L46-L101)
 
 이 연쇄는 AOT와 JIT가 같은 package 안에서 다른 target policy를 가질 수 있음을 보여 준다.
 
@@ -280,7 +291,7 @@ wheel variant만 cache key에 넣으면 CUDA 12.8과 12.9 compiler가 만든 obj
 
 FA 2CTA workaround는 또 다른 version source를 보여 준다. environment `FA_DISABLE_2CTA`와 codegen regression 설명이 있고 CUDA major에 따라 path를 제한한다.
 
-이 runtime/JIT source가 `torch.version.cuda`를 읽는다면 current system nvcc를 업그레이드해도 torch build major는 바뀌지 않는다. option이 downstream kernel generation predicate를 어떻게 바꾸는지 확인해야 한다. [SGLang v0.5.18 — `python/sglang/kernels/ops/attention/flash_attn/cute/utils.py:55-80` — 2CTA disable과 CUDA-major gate](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/kernels/ops/attention/flash_attn/cute/utils.py#L55-L80)
+이 runtime/JIT source가 `torch.version.cuda`를 읽는다면 current system nvcc를 업그레이드해도 torch build major는 바뀌지 않는다. option이 downstream kernel generation predicate를 어떻게 바꾸는지 확인해야 한다. [SGLang v1.0.1 — `python/sglang/kernels/ops/attention/flash_attn/cute/utils.py:54-79` — 2CTA disable과 CUDA-major gate](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/kernels/ops/attention/flash_attn/cute/utils.py#L54-L79)
 
 이 option을 켜면 unsupported toolchain error를 피할 수 있어도 2CTA algorithm·resource behavior가 달라진다. 성공 관측은 compile error 소멸뿐 아니라 selected specialization, output과 performance다. CUDA 13에서 workaround가 불필요해졌다는 주장도 source predicate와 artifact A/B 없이 단정하지 않는다.
 
@@ -320,7 +331,7 @@ published cubin이 없으면 JIT path는 architecture list, toolkit/compiler, te
 
 Blackwell과 CUDA 13 조합에서 system `ptxas` path를 Triton에 주입하는 predicate는 compiler tool selection의 사례다. package의 CUDA extra, `torch.version.cuda`, current system toolkit과 target device를 구분해야 한다. system ptxas를 바꿨다고 published cubin이 바뀌지는 않으며 JIT 경로에만 영향을 줄 수 있다.
 
-보존된 cu129/cu130 JIT cache 표본에서 `.nv_fatbin`과 각각 `libcudart.so.12`, `libcudart.so.13` dependency가 관찰됐다면 host runtime family 차이의 증거로 쓸 수 있다. 그러나 `cuobjdump`/`nvdisasm`가 없어 internal target inventory를 확인하지 못했다면 filename token으로 `sm_*` 목록을 만들지 않는다. binary audit의 미확정 칸을 그대로 남긴다.
+보존된 `cu129`/`cu132` JIT cache 표본에서 `.nv_fatbin`과 각각 `libcudart.so.12`, `libcudart.so.13` dependency가 관찰됐다면 host runtime family 차이의 증거로 쓸 수 있다. 그러나 `cuobjdump`/`nvdisasm`가 없어 internal target inventory를 확인하지 못했다면 filename token으로 `sm_*` 목록을 만들지 않는다. binary audit의 미확정 칸을 그대로 남긴다.
 
 **같은 JIT 여정이 storm으로 갈라지는 조건.**
 
@@ -441,7 +452,7 @@ native image 가설은 GPU를 숨긴 상태에서도 import가 같은 symbol에�
 
 새 CUDA 13 package로 올린 뒤 오류는 없었지만 attention latency가 늘었다. log에는 generic backend만 보였고 팀은 새 compiler가 느려졌다고 추측했다. 실제로는 기대한 FA backend가 import 또는 device capability predicate에서 거부돼 fallback이 선택됐다.
 
-first divergence ledger는 option→version source부터 시작했다. source build가 아니라 hosted wheel을 설치했고 package mapping은 cu130이었다. 하지만 FA extension extra가 설치되지 않았거나 해당 device가 runtime capability gate 범위 밖이었다. CUDA 13이라는 package label은 backend selection predicate를 참으로 만들지 않았다.
+first divergence ledger는 option→version source부터 시작했다. source build가 아니라 hosted wheel을 설치했고 package mapping은 `cu132`였다. 하지만 FA extension extra가 설치되지 않았거나 해당 device가 runtime capability gate 범위 밖이었다. CUDA 13이라는 package label은 backend selection predicate를 참으로 만들지 않았다.
 
 compiler regression 가설은 selected kernel symbol이 이전과 다르고 expected backend가 한 번도 launch되지 않았다는 사실로 기각됐다. performance A/B는 같은 algorithm/kernel이 아니었다. 먼저 unavailable reason을 해결하거나 fallback을 명시적 baseline으로 다시 정의해야 toolkit compiler 비교가 가능하다.
 
@@ -467,7 +478,7 @@ build host를 CUDA 13으로 바꾼 뒤 오히려 optional extension이 wheel에�
 
 extension별 predicate가 읽는 version source가 달랐다. setup의 FA/FlashMLA gate는 `CUDA_HOME` nvcc를 읽었지만 dependency/exclusion logic 일부는 PyTorch build variant를 읽었다. CMake compiler와 linked torch CUDA libraries가 혼합돼 extension이 안전하게 제외되거나 configure 단계에서 실패했다. `CUDA_VERSION=13` 한 줄로는 이 모순이 보이지 않았다.
 
-“minimum version bug” 가설은 nvcc predicate 자체는 참이고 다른 dependency branch에서 제외된 source trace로 기각됐다. 수정은 supported build matrix의 PyTorch CUDA variant와 hosted toolkit을 맞추고, package mapping이 기대한 cu130 artifact를 사용하도록 하는 것이었다. source build를 원하면 compiler, torch, linked runtime과 target list를 manifest로 고정했다.
+“minimum version bug” 가설은 nvcc predicate 자체는 참이고 다른 dependency branch에서 제외된 source trace로 기각됐다. 수정은 supported build matrix의 PyTorch CUDA variant와 hosted toolkit을 맞추고, package mapping이 기대한 `cu132` artifact를 사용하도록 하는 것이었다. source build를 원하면 compiler, torch, linked runtime과 target list를 manifest로 고정했다.
 
 종료 조건은 wheel build success가 아니다. expected extension member/symbol, host `NEEDED`, target image/PTX inventory, import와 runtime backend 선택까지 닫는다. CUDA 13 compiler가 source를 받아들였다는 사실만으로 CUDA 13 distribution이 완성됐다고 하지 않는다.
 
@@ -507,7 +518,7 @@ request cancellation도 artifact build를 자동 취소하지 않을 수 있다.
 
 **build manifest를 한 행씩 검증한다.**
 
-release manifest의 한 행은 package 하나가 아니라 backend artifact 하나를 나타내야 한다. 예를 들어 `vLLM FA3, cu130, sm90, bf16, head-dim 128` 같은 행에 source commit, build toolkit/nvcc, PyTorch CUDA variant, target flags, output member/digest, host `NEEDED`, runtime device predicate와 fallback을 둔다.
+release manifest의 한 행은 package 하나가 아니라 backend artifact 하나를 나타내야 한다. 예를 들어 `vLLM FA3, cu132, sm90, bf16, head-dim 128` 같은 행에 source commit, build toolkit/nvcc, PyTorch CUDA variant, target flags, output member/digest, host `NEEDED`, runtime device predicate와 fallback을 둔다.
 
 첫 검증은 version source다. setup function이 `CUDA_HOME` nvcc를 읽는데 manifest가 `torch.version.cuda`만 기록했다면 build predicate를 재현할 수 없다. SGLang CMake `CUDA_VERSION`과 runtime `torch.version.cuda` major도 다른 열이다. FlashInfer system ptxas patch는 JIT compiler path 열에 들어간다.
 
@@ -583,7 +594,7 @@ release acceptance는 네 묶음의 증거로 닫는다. 첫 묶음은 공급 ar
 
 회귀 fixture는 장애에서 발견한 first divergence를 그대로 보존한다. no-image 사건의 긴 split key, unsupported PTX 사건의 cold JIT, undefined symbol 사건의 resolved library path, fallback 사건의 rejection reason, JIT storm 사건의 restart cache hit, mixed CUDA 사건의 nvcc·torch version source를 각각 release gate에 넣는다. 일반 smoke test를 늘리는 것보다 재발 조건을 정확히 고정한다.
 
-마지막 승인 문장은 이렇게 쓴다. “cu130 bundle X는 driver 580+의 SM90 pool에서 production key 98%를 native로, 2%를 validated JIT로 처리하며 fallback 0이다. cold JIT artifact는 persistent namespace Y에 checksum Z로 publish되고 restart hit가 검증됐다. SM100 pool은 backend Q가 device gate에서 reject되므로 traffic 대상이 아니다.” 이 문장에는 version 숫자보다 실제 선택 경로가 많다. 그래서 다음 release diff에서도 다시 계산할 수 있다.
+마지막 승인 문장은 이렇게 쓴다. “`cu132` bundle X는 driver 580+의 SM90 pool에서 production key 98%를 native로, 2%를 validated JIT로 처리하며 fallback 0이다. cold JIT artifact는 persistent namespace Y에 checksum Z로 publish되고 restart hit가 검증됐다. SM100 pool은 backend Q가 device gate에서 reject되므로 traffic 대상이 아니다.” 이 문장에는 version 숫자보다 실제 선택 경로가 많다. 그래서 다음 release diff에서도 다시 계산할 수 있다.
 
 승인 뒤에도 fleet 구성이 바뀌면 coverage를 다시 계산한다. 같은 image를 새 GPU node pool에 배치하는 것은 단순한 horizontal scaling이 아니다. device SM이 달라져 native/PTX/JIT 후보와 dispatcher가 변한다. driver rollout도 PTX JIT compiler와 user-mode library를 바꿀 수 있다. 따라서 node image·driver·GPU SKU 변경은 application release가 없어도 artifact-compatibility canary를 거친다. 배포 도구가 container digest만 비교해 unchanged라고 판단하지 않게 한다.
 
@@ -597,7 +608,7 @@ CUDA 12.x와 13.x 비교도 한 숫자로 끝나지 않는다. build nvcc/toolki
 
 vLLM·SGLang·FlashInfer·llama.cpp source는 지원이 연쇄라는 사실을 보여 줬다. version source를 읽는 build predicate, emitted target, package placement, import·device gate와 runtime offload가 모두 이어져야 한다. 어느 한 칸만 보고 “지원”이라고 쓰면 startup 성공 뒤 첫 shape 실패나 silent fallback을 놓친다.
 
-가장 실용적인 문장은 “CUDA mismatch”가 아니다. “cu130 wheel의 generic backend는 load됐지만 SM X용 split specialization에 native image와 PTX가 없었고, context threshold에서 처음 그 symbol을 선택해 no-image가 발생했다”처럼 first divergence를 적는다. 이 문장이 수정과 회귀 fixture를 직접 가리킨다.
+가장 실용적인 문장은 “CUDA mismatch”가 아니다. “`cu132` wheel의 generic backend는 load됐지만 SM X용 split specialization에 native image와 PTX가 없었고, context threshold에서 처음 그 symbol을 선택해 no-image가 발생했다”처럼 first divergence를 적는다. 이 문장이 수정과 회귀 fixture를 직접 가리킨다.
 
 다음 장에서는 올바른 binary가 선택됐다는 전제 위에서 FlashAttention과 FlashInfer가 실제 attention tile과 online softmax를 어떻게 구성하는지 본다. 44장이 ‘어떤 code가 GPU에 도달했는가’를 닫았다면 45장은 ‘그 code가 어떤 algorithm과 memory schedule을 실행하는가’를 닫는다.
 
@@ -962,8 +973,8 @@ rollback에서는 SM90을 verified W1/H1 row로, SM100은 traffic drain 또는 v
 - [NVIDIA CUDA C++ Programming Guide 12.9.1 — application compatibility](https://docs.nvidia.com/cuda/archive/12.9.1/cuda-c-programming-guide/index.html#application-compatibility)
 - [NVIDIA CUDA Compatibility 13.0.2 — minor-version compatibility](https://docs.nvidia.com/cuda/archive/13.0.2/cuda-compatibility/index.html#minor-version-compatibility)
 - [NVIDIA CUDA Compatibility 13.0.2 — forward compatibility](https://docs.nvidia.com/cuda/archive/13.0.2/cuda-compatibility/index.html#forward-compatibility)
-- [vLLM v0.27.1 — CUDA version source and package mapping](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/setup.py#L1008-L1015)
-- [SGLang v0.5.18 — AOT CUDA architecture and version gates](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/kernels/aot/CMakeLists.txt#L108-L177)
+- [vLLM v0.36.0 — CUDA version source and package mapping](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/setup.py#L1343-L1350)
+- [SGLang v1.0.1 — AOT CUDA architecture and version gates](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/kernels/aot/CMakeLists.txt#L95-L164)
 - [FlashInfer v0.6.17 — explicit AOT architecture requirement](https://github.com/flashinfer-ai/flashinfer/blob/a0a6b019b9b27d49d209f85d028a1ae5a9b347d7/flashinfer/aot.py#L825-L875)
 - [llama.cpp v0.2.0 — real·virtual CUDA target inventory](https://github.com/ggml-org/llama.cpp/blob/bb4caa7540188872173c44d161602d9271386413/ggml/src/ggml-cuda/CMakeLists.txt#L1-L58)
 

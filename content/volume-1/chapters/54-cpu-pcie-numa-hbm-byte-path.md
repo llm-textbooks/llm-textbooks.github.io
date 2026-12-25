@@ -1,12 +1,19 @@
 # 54장. CPU page에서 PCIe를 지나 GPU HBM까지: 한 byte의 소유권
 
-모델 shard를 CPU에서 읽은 뒤 `cudaMemcpyAsync`를 호출했다고 하자. 이 한 줄 사이에는 host virtual page, NUMA placement, page lock, DMA address, IOMMU, PCIe root와 switch, GPU copy engine, destination allocation과 stream event가 있다. 복사가 끝난 뒤에도 “L2를 지나 HBM에 저장됐다”는 단순한 파이프 그림만으로 kernel의 첫 load를 설명할 수 없다. 이 장은 8 GiB staging buffer 하나의 주소와 소유권을 끝까지 놓치지 않는다.
+> **이 장의 킥** — `cudaMemcpyAsync`라는 함수 이름 뒤에 `Async`가 붙어 있다고 저절로 복사와 연산이 겹쳐 실행되는 것이 아니며, **데이터가 어느 CPU 소켓(NUMA)에 놓였는지, 물리 페이지가 잠겼는지(`pinned`), 어느 PCIe 스위치 다리를 건너 복사 엔진 큐에 들어갔는지, 그리고 완료 이벤트(`CUDA event`)로 소유권을 언제 넘겼는지**가 모두 맞물려야 진짜 비동기 파이프라인이 돌아간다.
+>
+> - **왜 읽는가:** 모델 적재나 CPU KV 캐시 오프로드 복원에서 스트림을 분명히 나눴는데도 커널과 복사가 일렬로 줄 서서 느려지거나, 더블 버퍼링을 켰다가 전송 중인 버퍼를 덮어써 데이터가 조용히 깨지는 원인을 물리 경로와 수명 원장으로 정확히 잡아낼 수 있다.
+> - **읽기 가이드:** **꼭 읽을 때** — 대용량 가중치 고속 적재, CPU-GPU 계층형 캐시 전송, 멀티 GPU 서버의 NUMA·PCIe 대역폭 병목과 비동기 스트림 겹침을 최적화하거나 디버깅할 때 · **건너뛰어도 될 때** — 단일 노드 PCIe 경로보다 멀티 GPU 병렬화(TP·PP·DP·EP)의 텐서 분할과 집합 통신 의미가 급하다면 55장으로 바로 넘어가도 좋다.
+
+모델 샤드 파일을 CPU 메모리로 읽어들인 뒤 `cudaMemcpyAsync` 한 줄을 호출했다고 해 보자. 코드 위에서는 딱 한 줄이지만, 실제로는 CPU에서 GPU로 바이트가 순간이동하는 것이 아니라 여러 검문소와 다리를 건너는 장거리 화물 운송이 시작된다. 호스트의 가상 메모리 페이지가 실제로 어느 CPU 소켓(NUMA 노드)의 D램에 자리 잡았는지, 운송 도중 운영체제가 그 페이지를 다른 곳으로 치우지 못하도록 바닥에 단단히 고정(`page-locked / pinned`)했는지, 장치 전용 버스 주소(DMA·IOMMU)로 어떻게 번역됐는지, PCIe 루트 컴플렉스와 스위치 다리를 옆 GPU 트럭과 나눠 쓰고 있지는 않은지, 그리고 GPU 복사 엔진(copy engine)이 하역을 마친 뒤 완료 신호(`stream event`)를 올려야만 다음 계산 커널이 안전하게 상자를 열 수 있는지까지 아홉 단계의 소유권 인계가 숨어 있다.
+
+이 장은 8 GiB짜리 스테이징 버퍼 하나를 화물 추적기처럼 끝까지 따라가며, CPU 페이지에서 GPU HBM에 이르기까지 단 한 바이트의 주소와 소유권도 놓치지 않는 법을 다룬다.
 
 ## 54.1 COPY-54: async copy가 겹치지 않은 사건부터 조사한다
 
-이 장의 등뼈는 API 목록이 아니라 COPY-54 시간선이다. source buffer의 NUMA placement, pageable/pinned/registered 상태, DMA mapping, PCIe 공유 경로, copy engine queue, ready event, destination consumer를 차례로 확인한다. 각 절은 이 시간선에서 최초로 기대와 실제가 갈린 한 칸을 설명한다.
+이 장의 등뼈는 CUDA API 사전이 아니라 `COPY-54`라 부르는 실제 전송 시간선이다. 원본 버퍼의 NUMA 위치, 일반 페이지(`pageable`)인지 고정 페이지(`pinned`/`registered`)인지 여부, DMA 매핑, PCIe 공유 경로, 복사 엔진 대기열, 완료 이벤트, 최종 소비자 커널까지 시간순으로 나란히 세우고 기대와 실제가 처음으로 어긋난 한 칸을 찾아낸다.
 
-사건은 model reload 시간 증가로 시작한다. worker는 8 GiB safetensors shard를 host buffer에 읽고 256 MiB chunk 32개로 GPU에 보낸다. copy stream과 compute stream을 나눴고 API 이름도 asynchronous다. 그런데 profiler timeline에서 kernel은 copy가 끝난 뒤에만 시작한다. H2D throughput도 장비 기대치보다 낮다. 운영자는 PCIe link 불량, pageable memory, 잘못된 stream dependency를 동시에 의심한다.
+사건은 모델 재적재 시간이 예상보다 훌쩍 늘어나면서 시작됐다. 워커 프로세스는 8 GiB짜리 `safetensors` 샤드를 호스트 버퍼로 읽어들인 뒤 256 MiB 조각 32개로 나누어 GPU에 올린다. 개발자는 복사용 스트림과 연산용 스트림을 깔끔하게 분리했고 함수도 분명 비동기(`Async`) 버전을 호출했다. 그런데 프로파일러 타임라인을 열어 보니 변환 커널은 앞선 복사가 완전히 끝난 뒤에야 하나씩 출발했고, 호스트-디바이스(H2D) 전송 속도조차 장비 스펙보다 한참 낮았다. 현장에서는 PCIe 슬롯 불량, 고정되지 않은 메모리(`pageable memory`), 잘못된 스트림 동기화 세 가지 의심이 한꺼번에 쏟아졌다.
 
 API 호출 이름만으로 어느 가설도 선택하지 않는다. 첫 원장은 다음과 같다.
 

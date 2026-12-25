@@ -1,20 +1,28 @@
 # 37장. free처럼 보이는 block은 언제 다시 쓸 수 있는가: allocation·reference·eviction·rollback
 
-새 요청 T가 KV blocks 세 개를 요구한다. pool에는 “free”라고 표시된 blocks가 세 개 보인다. allocator는 이를 T에게 주었지만 직후 다른 요청의 output이 깨진다. 하나는 prefix cache에 남아 있던 eviction candidate였고, 하나는 reference count가 잘못 0이 되었으며, 하나는 abort된 요청의 GPU write가 아직 끝나지 않은 delayed resource였다. 숫자는 셋 모두 free였지만 재사용 자격은 달랐다.
+> **이 장의 킥** — 메모리 풀 현황판에 똑같이 '비어 있음(free)'으로 보이는 블록이라도 당장 덮어써도 되는 순수 빈칸, 옛 프리픽스를 품은 축출 대기 칸, 아직 취소된 커널이 값을 쓰고 있는 지연 반납 칸은 재사용 자격이 완전히 다르다.
+>
+> - **왜 읽는가:** 요청 취소나 할당 중간 실패가 반복될 때 슬그머니 잠금(pin/lock)이 새어 가용 메모리가 말라붙거나, 아직 옆 요청이 읽고 있는 공유 블록을 성급히 밀어내 답변이 깨지는 수명 주기 사고를 막아 준다.
+> - **읽기 가이드:** **꼭 읽을 때** — `예약 → 소유권 확정 → 공개` 3단계 할당 거래와 참조 횟수·기수 트리 잠금·역순 롤백 규칙을 코드 수준에서 감사할 때 · **건너뛰어도 될 때** — GPU 안의 블록 수명보다 CPU RAM까지 엮어 용량을 넓히는 오프로드 손익분기가 급하다면 38장으로 바로 가도 된다.
 
-이 장의 중심 질문은 “메모리가 얼마나 필요한가”가 아니다. allocation이 어떤 owner를 만들고, reference·lock·pin이 무엇을 보호하며, 0이 된 resource가 언제 eviction candidate가 되고, policy가 무엇을 희생시키며, 중간 실패가 어떤 mutation을 되돌려야 하는가다. 33장의 byte 계산, 34장의 주소 translation, 35장의 prefix hash는 전제로 두고 수명 상태만 따른다.
+새 요청 `T`가 KV 블록 세 칸을 달라고 요청했다. 마침 메모리 풀 현황판에도 "비어 있음(free)" 표시가 켜진 블록이 딱 세 칸 보인다. 할당자가 반갑게 이 세 칸을 `T`에게 내주었는데, 그 직후 멀쩡히 돌아가던 다른 요청들의 답변이 깨지기 시작한다! 알고 보니 첫 번째 칸은 프리픽스 캐시 색인표가 아직 가리키고 있던 축출 대기 후보(eviction candidate)였고, 두 번째 칸은 참조 횟수(reference count)가 실수로 일찍 0이 되어 아직 옆 요청이 읽고 있던 칸이었으며, 세 번째 칸은 방금 취소된 요청의 GPU 쓰기 커널이 아직 안에서 값을 적고 있던 지연 반납 자원(delayed resource)이었다. 현황판 숫자로는 셋 다 똑같은 'free'였지만, **지금 당장 새 주인에게 내주어도 되는 자격**은 완전히 달랐던 것이다.
 
-고정 source는 vLLM `6e448d0ea9bf3d88d898b65449ca6dc2aec170ac`, SGLang `71de97b264b04dcd514cf904003028aefe9775c8`, Transformers `550d7b3834670483a4df436541272c055dc364bf`, llama.cpp `bb4caa7540188872173c44d161602d9271386413`이다. 네 구현은 block pool, radix lock, initialized cache, cell metadata라는 서로 다른 owner model을 쓰므로 field 이름을 억지로 맞추지 않는다.
+따라서 이 장의 핵심 질문은 "메모리가 몇 바이트 필요한가"가 아니다. 할당(allocation)이 어떤 소유권을 새로 만들고, 참조 횟수(`refcount`)·잠금(`lock`)·고정 핀(`pin`)이 각각 무엇을 보호하며, 사용 중이던 자원이 0이 되었을 때 언제 비로소 축출 후보가 되고, 공간이 부족할 때 정책이 누구를 희생시키며, 도중에 실패했을 때 어떤 상태 변경을 역순으로 되감아야(rollback) 하는가를 추적한다. 33장의 바이트 계산, 34장의 주소 번역, 35장의 프리픽스 해시는 이미 알고 있는 전제로 두고, 여기서는 오직 **블록의 수명 상태 전이**만 끝까지 따라간다.
+
+고정 소스는 vLLM `770a0d5eab903ce8c34f7fd24334cb190dabae94`, SGLang `48602b700b00aab999a28a1925c8012bec4c604a`, Transformers `550d7b3834670483a4df436541272c055dc364bf`, llama.cpp `bb4caa7540188872173c44d161602d9271386413`이다. 네 구현은 블록 풀, 기수 트리 잠금(radix lock), 초기화 완료 캐시(initialized cache), 셀 메타데이터라는 서로 다른 소유권 모델을 쓰므로 필드 이름을 억지로 하나로 뭉뚱그리지 않는다.
 
 ## 37.1 여덟 resources가 있는데 T는 왜 기다리는가
 
 ### 37.1.1 fixture의 owner를 먼저 적는다
 
-물리 resources가 B0–B7 여덟 개라고 하자. cached free candidates C0,C1,C2가 B0–B2를 가리킨다. 실행 중 R은 shared prefix B3과 private tail B4를 갖고, S도 B3을 공유하며 B5를 갖는다. B6,B7은 content identity가 없는 uninitialized free다. B3 refcount는 2, B4와 B5는 1이다.
+물리 보관함 `B0`–`B7` 여덟 칸이 놓인 작은 장면을 먼저 그려 보자.
+- `B0`–`B2` 세 칸은 지금 당장 읽는 손님은 없지만(`refcount = 0`), 다음 손님이 재사용할 수 있도록 과거 프리픽스 내용물과 색인표(`C0, C1, C2`)를 그대로 간직한 **캐시 대기 칸(cached free candidates)**이다.
+- `B3`–`B5` 세 칸은 현재 대화 중인 요청들의 자리다. 실행 중인 `R`은 공용 앞머리 `B3`과 전용 꼬리 `B4`를 쓰고 있고, `S` 역시 공용 `B3`을 함께 읽으면서 자기 전용 꼬리 `B5`를 쓰고 있다. 따라서 `B3`의 참조 횟수는 `2`, `B4`와 `B5`는 각각 `1`이다.
+- `B6`, `B7` 두 칸은 아무런 내용물 정체성도 없는 **순수 빈칸(uninitialized free)**이다.
 
-T가 세 blocks를 요구하면 B6,B7 두 개는 즉시 allocation할 수 있다. 세 번째는 cached candidates 가운데 eviction eligible한 하나를 policy로 선택해야 한다. B0–B2가 ref 0이고 in-flight writer나 external pin이 없다면 content metadata를 evict하고 physical block을 T generation으로 전환할 수 있다. R/S의 B3–B5는 live owner가 있으므로 후보가 아니다.
+이제 새 요청 `T`가 세 칸을 요구하면 순수 빈칸인 `B6`, `B7` 두 칸은 아무 부담 없이 즉시 내줄 수 있다. 부족한 마지막 한 칸은 캐시 대기 칸(`B0`–`B2`) 가운데 지금 당장 비워도 안전한 후보 하나를 골라야 한다. `B0`–`B2`의 참조 횟수가 0이고 아직 끝나지 않은 GPU 쓰기 작업이나 외부 전송 핀(pin)도 걸려 있지 않다면, 그 칸의 옛 캐시 색인표를 떼어 내고(evict) 물리 블록을 `T`의 새 세대로 전환할 수 있다. 반면 `R`과 `S`가 한창 붙들고 있는 `B3`–`B5`는 살아 있는 주인이 있으므로 어떤 정책도 건드려서는 안 된다.
 
-여기서 cached free라는 말은 물리 bytes가 비어 있다는 뜻이 아니다. prefix content가 남아 있고 lookup index가 이를 가리키지만 active request reference가 0이라 새 allocation 압력에서 희생될 수 있다는 뜻이다. eviction 전까지 새 matching request가 다시 touch해 active로 만들 수 있다. free queue membership과 content identity가 공존한다.
+여기서 **캐시 대기 칸(cached free)**이라는 말은 물리 메모리가 0으로 지워져 텅 비었다는 뜻이 결코 아니다. 안에 계산된 K/V 내용물도 살아 있고 해시 색인표도 여전히 그 칸을 가리키고 있지만, 현재 붙들고 있는 활성 요청이 0명이라 **메모리가 부족해지면 언제든 새 요청에게 자리를 양보할 수 있는 상태**라는 뜻이다. 누군가 덮어쓰기 전에 똑같은 앞머리를 가진 요청이 먼저 도착하면, 다시 참조 횟수를 올려(`touch`) 즉시 현역으로 복귀할 수도 있다. 즉 '빈칸 대기열(free queue) 소속'과 '유효한 캐시 내용물 보유'가 한 블록 안에서 동시에 공존하는 것이다.
 
 ### 37.1.2 refcount 0은 정책 결정 전의 자격이다
 
@@ -34,9 +42,12 @@ cache block을 도서관 책에 비유하면 refcount는 대출자 수, eviction
 
 ### 37.2.1 reserve, claim, publish를 나눈다
 
-T allocation을 세 단계로 나눈다. reserve는 후보 resources가 충분한지 확인하고 B6,B7과 victim B1을 확보한다. claim은 old cached identity를 제거하고 T generation과 ref owner를 설치한다. publish는 T request table과 runner metadata에 `[6,7,1]`을 공개한다. publish 뒤에는 kernel이 이 IDs를 읽을 수 있다.
+식당에서 손님에게 테이블을 내줄 때 '빈 테이블 수 확인하기', '이전 손님 명패 치우고 새 손님 이름 올리기', '웨이터에게 테이블 번호 알려 주어 음식 서빙 시작하기'가 서로 다른 단계인 것처럼, `T`의 블록 할당도 세 단계로 쪼개어 읽어야 안전하다.
+1. **예약(reserve)**: 쓸 수 있는 자원이 충분한지 확인하고 순수 빈칸 `B6, B7`과 희생 후보 `B1`을 찜해 둔다.
+2. **소유권 확정(claim)**: `B1`에 붙어 있던 옛 캐시 이름표를 떼어 내고 `T`의 새 세대 번호와 참조 소유권을 설치한다.
+3. **공개(publish)**: `T`의 요청 블록 테이블과 실행기(runner) 메타데이터에 `[6, 7, 1]`을 정식으로 등록한다. 이 공개 단계를 지나면 GPU 커널이 언제든 이 블록 번호들을 읽고 쓸 수 있다.
 
-reserve 실패는 외부 state를 바꾸지 않거나 임시 selection을 놓아야 한다. claim 뒤 publish 실패는 ref, table, cached metadata의 native rollback 규칙을 따른다. kernel submit 뒤 실패는 단순 rollback할 수 없고 completion fence 뒤 cleanup해야 한다. allocation 성공 return 하나로 이 세 경계를 가리지 않는다.
+만약 첫 단계인 `reserve`에서 자리가 모자라 실패했다면 외부 상태를 아무것도 건드리지 않거나 임시로 찜해 둔 목록만 내려놓으면 된다. 둘째 단계인 `claim`을 마친 뒤 `publish` 직전에 실패했다면 이미 올린 참조 횟수, 테이블, 캐시 메타데이터를 구현의 롤백 규칙에 맞춰 역순으로 되돌려야 한다. 반면 `publish`를 지나 이미 GPU 커널까지 제출된 뒤에 오류가 터졌다면 단순 롤백으로 블록을 즉시 빈칸에 돌려보내서는 절대 안 되며, 반드시 GPU 작업 완료 울타리(completion fence)를 확인한 뒤에 정리(cleanup)해야 한다. 할당 함수가 반환하는 성공·실패 값 하나만 보고 이 세 가지 실패 경계를 뭉뚱그리면 안 된다.
 
 multi-group KV에서는 group별 resources가 모두 필요하다. group A가 세 blocks를 얻고 group B가 두 개 뒤 실패하면 A만 publish할 수 없다. 이번 transaction이 새로 얻은 A/B resources를 역순 해제하고 touch/ref mutation을 되돌린다. 다른 request가 원래 가진 shared refs까지 감소시키지 않는다.
 
@@ -50,7 +61,7 @@ watermark와 reservation policy는 물리 free가 있어도 admission을 거절�
 
 prefix lookup가 B0 hit를 찾은 뒤 allocation 단계에서 이를 touch해야 eviction queue에서 제거하고 ref를 올린다. lookup과 touch 사이 victim selection가 B0을 가져가면 stale hit가 된다. content hash equality만으로 physical lifetime을 보장하지 않는다.
 
-vLLM single-type manager는 computed blocks가 free queue의 eviction candidate일 수 있음을 고려해 필요한 new blocks 수에서 evictable hit blocks를 계산하고, allocation commit에서 computed blocks를 touch한다. [allocation eligibility와 touch](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/v1/core/single_type_kv_cache_manager.py#L200-L286)를 함께 읽어야 hit와 owner 전환을 볼 수 있다.
+vLLM single-type manager는 computed blocks가 free queue의 eviction candidate일 수 있음을 고려해 필요한 new blocks 수에서 evictable hit blocks를 계산하고, allocation commit에서 computed blocks를 touch한다. [allocation eligibility와 touch](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/v1/core/single_type_kv_cache_manager.py#L362-L451)를 함께 읽어야 hit와 owner 전환을 볼 수 있다.
 
 touch가 너무 이르면 뒤 allocation 실패 때 ref/pin을 rollback해야 한다. 너무 늦으면 victim selection와 경쟁한다. transaction ledger에는 touched existing blocks와 newly allocated blocks를 따로 기록한다. rollback은 new blocks free와 existing touch decrement를 각각 수행한다.
 
@@ -96,15 +107,15 @@ refcount는 request 수와 반드시 같지 않다. 한 request가 group·sessio
 
 SGLang radix tree는 matched node만 살아 있으면 되는 것이 아니다. compressed path와 ancestor 구조가 lookup mapping을 지탱한다. request가 node를 사용할 때 lock reference가 ancestor eviction eligibility와 evictable size accounting에 영향을 준다. unlock은 finish/abort 또는 prefix owner handoff에서 일어난다.
 
-SWA radix variant는 `full_lock_ref`와 `swa_lock_ref`를 따로 두며 SWA lock이 있으면 full lock도 있어야 해 `full_lock_ref >= swa_lock_ref` 불변식을 둔다. [dual lock fields](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/mem_cache/swa_radix_cache.py#L60-L104)는 cache policy가 하나의 refcount로 충분하지 않은 사례다.
+`UnifiedTreeCore` 기반의 통합 하이브리드 트리는 구성 요소 종류(`ComponentType`: `FULL`, `SWA`, `MAMBA`)마다 `node.component_data[ct].lock_ref`와 `host_lock_ref`를 따로 두며, 하위 구성 요소 잠금이 걸려 있으면 전체 접두사 잠금도 함께 유지되어야 하므로 `full_lock >= component_lock` 불변식을 검증한다. [`UnifiedTreeCore` 구성 요소별 잠금 불변식](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/mem_cache/unified_cache/unified_tree_core.py#L3510-L3530)은 cache policy가 단일 refcount 숫자 하나로 충분하지 않은 대표 사례다.
 
 lock leak은 tree path가 eviction되지 않아 token pool shortage로 나타난다. physical allocation count만 보면 radix node Python object 문제처럼 보이지만 node value가 KV locations를 pin한다. 반대로 unlock이 빠르면 request attention 중 value locations가 eviction/reuse된다. node lock history와 token pool generation을 연결한다.
 
-실제 radix [`inc_lock_ref()`와 `dec_lock_ref()`](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/mem_cache/radix_cache.py#L622-L657)는 target에서 root 방향으로 path를 걸으며 lock transition가 evictable size에 미치는 delta를 반환한다. 단순히 target node counter 하나만 올렸다 내리는 구조가 아니다. fixture의 B3 prefix가 node N value라면 N과 ancestor path의 첫 0→1 transition이 candidate capacity를 줄인다.
+실제 radix [`inc_lock_ref()`와 `dec_lock_ref()`](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/mem_cache/radix_cache.py#L672-L707)는 target에서 root 방향으로 path를 걸으며 lock transition가 evictable size에 미치는 delta를 반환한다. 단순히 target node counter 하나만 올렸다 내리는 구조가 아니다. fixture의 B3 prefix가 node N value라면 N과 ancestor path의 첫 0→1 transition이 candidate capacity를 줄인다.
 
 R이 N을 lock한 뒤 S가 같은 N을 lock하면 counters는 더 늘지만 evictable→locked transition는 이미 R에서 일어났다. S finish decrement가 2→1일 때 evictable size가 회복되면 안 된다. R finish로 1→0이 될 때 path가 다시 eligible해진다. request count마다 value length를 더하고 빼면 metric가 실제 selector와 갈라진다.
 
-`cache_finished_req()`와 `cache_unfinished_req()`는 request prefix node handoff와 lock release/acquisition가 만나는 경계다. [finished/unfinished cache mutation](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/mem_cache/radix_cache.py#L458-L567)에서 inserted/matched prefix, request token mapping, last node ref가 어떻게 바뀌는지 본다. T abort rollback는 이 handoff 중 어느 lock이 새로 생겼는지 알아야 한다.
+[`mem_cache/common.py`의 `checkpoint_kv_cache`와 `release_kv_cache`](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/mem_cache/common.py#L284-L458) 및 하위 트리 갱신([`RadixCache` prefix insert·lock 인계](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/mem_cache/radix_cache.py#L536-L625))는 request prefix node handoff와 lock release/acquisition가 만나는 경계다. inserted/matched prefix, request token mapping, last node ref가 어떻게 바뀌는지 본다. T abort rollback는 이 handoff 중 어느 lock이 새로 생겼는지 알아야 한다.
 
 ### 37.3.3 pin과 in-flight fence는 refcount 0 뒤에도 남는다
 
@@ -116,7 +127,7 @@ abort cleanup은 logical ref를 놓고 delayed list에 block generation과 last 
 
 ### 37.4.1 vLLM free queue는 eviction order도 가진다
 
-vLLM `BlockPool` free queue는 unowned blocks뿐 아니라 caching이 켜졌을 때 eviction candidates를 순서 있게 보관한다. 새 block을 가져올 때 cached metadata가 남은 candidate라면 `_maybe_evict_cached_block()`가 hash maps와 events를 정리한다. [eviction·touch·ordered free](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/v1/core/block_pool.py#L641-L763)는 free와 cache eviction이 다른 mutation임을 보여 준다.
+vLLM `BlockPool` free queue는 unowned blocks뿐 아니라 caching이 켜졌을 때 eviction candidates를 순서 있게 보관한다. 새 block을 가져올 때 cached metadata가 남은 candidate라면 `_maybe_evict_cached_block()`가 hash maps와 events를 정리한다. [eviction·touch·ordered free](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/v1/core/block_pool.py#L784-L906)는 free와 cache eviction이 다른 mutation임을 보여 준다.
 
 `touch()`는 ref 0 block을 free list에서 제거하고 ref를 증가시킨다. `free_blocks()`는 ordered iterable을 eviction priority에 맞춰 queue에 되돌린다. request blocks를 reverse order로 free해 tail이 먼저 eviction되도록 하는 manager 정책은 shared prefix 앞부분을 오래 남기는 효과가 있다. 이 효과를 모든 cache policy의 보편 법칙으로 확대하지 않는다.
 
@@ -138,9 +149,9 @@ explicit `evict_blocks()`는 cached hash metadata를 제거하지만 refcount가
 
 SGLang radix eviction은 lock ref가 0이고 policy list에 eligible한 leaf/node를 골라 value KV indices를 free하고 tree를 정리한다. locked node를 LRU가 오래됐다는 이유로 제거하지 않는다. root도 특별히 non-evictable하다. policy parser는 지원 문자열을 validation하고 strategy를 선택한다.
 
-[`RadixCache.evict()`](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/mem_cache/radix_cache.py#L592-L621)는 `EvictParams`가 요구한 token 수를 향해 policy-selected nodes를 처리한다. fixture T가 one block shortage라도 node value length가 더 크면 eviction result는 요구량을 넘을 수 있다. callback 또는 pool free와 node removal ordering을 읽고, returned count를 exact requested allocation와 동일시하지 않는다.
+[`RadixCache.evict()`](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/mem_cache/radix_cache.py#L642-L670)는 `EvictParams`가 요구한 token 수를 향해 policy-selected nodes를 처리한다. fixture T가 one block shortage라도 node value length가 더 크면 eviction result는 요구량을 넘을 수 있다. callback 또는 pool free와 node removal ordering을 읽고, returned count를 exact requested allocation와 동일시하지 않는다.
 
-SWA dual path의 [`inc_lock_ref()`/`dec_lock_ref()`](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/mem_cache/swa_radix_cache.py#L700-L783)는 full과 SWA lock kinds, UUID/path 조건에 따라 두 counters와 lists를 갱신한다. generic radix의 단일 delta 계산을 그대로 적용하지 않는다. B3이 full prefix owner인지 sliding-window owner인지가 inverse mutation를 바꾼다.
+`UnifiedTreeCore`의 구성 요소별 [`inc_lock_ref()`/`dec_lock_ref()`](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/mem_cache/unified_cache/unified_tree_core.py#L842-L1000)는 `FULL`·`SWA`·`MAMBA` 구성 요소 종류와 경로 조건에 따라 각 `component_data[ct].lock_ref`와 퇴거 후보 목록을 갱신한다. 단일 풀 `RadixCache`의 단일 delta 계산을 그대로 적용하지 않는다. B3이 full prefix owner인지 sliding-window owner인지가 inverse mutation를 바꾼다.
 
 SWA/full dual lists에서는 같은 node가 두 visibility/lifetime 조건을 가질 수 있다. full tokens eviction와 sliding-window tokens eviction의 counts가 다를 수 있고 tombstone leaf cleanup이 뒤따른다. 한 `evicted_tokens` 수로 tree node removal과 두 pool 회수를 모두 단정하지 않는다.
 
@@ -452,17 +463,17 @@ abort와 preemption 순서를 뒤집어도 결과가 같아야 한다. abort가 
 
 ### 37.9.4 source walk: allocator와 완료 소비자를 한 쌍으로 읽는다
 
-vLLM을 읽을 때 `BlockPool`의 ordered free queue만 보면 절반이다. [`touch`, `free_blocks`, cached eviction 경계](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/v1/core/block_pool.py#L641-L763)에서 block이 queue에서 빠지고 ref가 늘며, ref가 0일 때 어떤 순서로 돌아오는지 먼저 고정한다.
+vLLM을 읽을 때 `BlockPool`의 ordered free queue만 보면 절반이다. [`touch`, `free_blocks`, cached eviction 경계](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/v1/core/block_pool.py#L784-L906)에서 block이 queue에서 빠지고 ref가 늘며, ref가 0일 때 어떤 순서로 돌아오는지 먼저 고정한다.
 
-이어 [`KVCacheManager.free`와 finished request 정리 경계](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/v1/core/kv_cache_manager.py#L256-L286)를 따라 request block table 소유권이 pool로 언제 넘어가는지 확인한다.
+이어 [`KVCacheManager.free`와 finished request 정리 경계](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/v1/core/kv_cache_manager.py#L350-L370)를 따라 request block table 소유권이 pool로 언제 넘어가는지 확인한다.
 
 여기서 중요한 독해법은 구현에 없는 CUDA event field를 있다고 쓰지 않는 것이다. pin한 source가 증명하는 것은 allocator/ref/free transaction와 scheduler cleanup 경계다. 실제 backend가 synchronous ownership contract를 두는지, runner가 별도 completion fence를 두는지는 호출자와 worker 경로에서 추가로 확인해야 한다. allocator가 block을 free한다고 해서 그 함수 자체가 모든 kernel completion을 기다린다고 추론하지 않는다.
 
 vLLM fixture에서는 네 질문을 코드 옆에 적는다. free 대상 iterable에 같은 block이 두 번 들어올 수 있는가. ref 0 block만 ordered free queue에 넣는가. cached hash 제거와 physical allocation은 어떤 순서인가. request finished/aborted transition가 worker가 소비할 metadata frontier보다 앞설 때 누가 old work를 drain하는가. 각 답의 source owner가 다르면 handoff contract를 연결한다.
 
-SGLang에서는 token/KV location allocator와 radix ownership을 함께 본다. [`RadixCache`의 finished·unfinished request mutation](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/mem_cache/radix_cache.py#L458-L567)은 request token mapping과 last node lock이 cache owner로 넘어가는 장면을 보여 준다.
+SGLang에서는 token/KV location allocator와 radix ownership을 함께 본다. [`RadixCache`의 finished·unfinished request mutation](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/mem_cache/radix_cache.py#L536-L625)은 request token mapping과 last node lock이 cache owner로 넘어가는 장면을 보여 준다.
 
-[`inc_lock_ref`·`dec_lock_ref`](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/mem_cache/radix_cache.py#L622-L657)는 node path가 eviction eligible해지는 조건을 제공한다.
+[`inc_lock_ref`·`dec_lock_ref`](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/mem_cache/radix_cache.py#L672-L707)는 node path가 eviction eligible해지는 조건을 제공한다.
 
 retraction을 읽을 때는 “메모리 부족으로 요청을 뺐다”에서 멈추지 않는다. request-to-token slots, token-to-KV locations, radix prefix lock, scheduler batch membership 가운데 어느 owner를 즉시 반환하고 어느 state를 resume용으로 남기는지 적는다. abort가 뒤따르면 동일 location range를 다시 free하지 않는 guard가 어디 있는지 본다. allocator의 integer indices만 로그에 남는다면 allocation generation을 관측용으로라도 붙여 ABA를 재현 가능하게 만든다.
 

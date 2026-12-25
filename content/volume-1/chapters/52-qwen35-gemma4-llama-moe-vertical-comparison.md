@@ -1,8 +1,17 @@
 # 52장. 같은 토큰, 다른 상태: Llama·Qwen3.5·Gemma4·MoE 수직 비교
 
-모델 이름을 아는 것과 모델을 서빙할 수 있는 것은 다르다. 새 architecture의 config를 읽고도 모든 layer를 “attention 뒤 MLP”로만 그리면 cache 용량, rollback, graph capture와 backend 선택에서 잘못된 가정을 하게 된다. 이 장은 제품 사양을 나열하지 않는다. prompt 8 token인 두 요청이 prefill을 마치고 세 번 decode되는 동안 layer 하나가 무엇을 읽고 무엇을 쓰는지 같은 원장으로 비교한다.
+> **이 장의 킥** — 네 모델 모두 층 사이를 오가는 토큰 벡터 모양(`[token, H]`)은 똑같아 보이지만, 층이 뒤에 남기는 기억 장부는 **한 줄씩 끝없이 길어지는 공책(Llama full KV), 최근 몇 칸만 보는 작은 창문과 고정 크기 요약 칠판(Qwen3.5 conv·recurrent state), 앞선 동종 층의 공책을 빌려 읽는 교대 창문(Gemma4 sliding·shared KV), 매 스텝 토큰을 전문가 작업대로 나눴다 합치는 일회용 분류표(MoE route)**로 완전히 다르다.
+>
+> - **왜 읽는가:** 모든 모델을 “어텐션 뒤 MLP + 페이지형 KV 캐시”라는 단일 공식으로 어림잡았다가 하이브리드·공유 KV·MoE 모델을 올리는 순간 캐시 용량 계산, 스페큘레이티브 롤백, 프리픽스 재사용, CUDA Graph 캡처가 줄줄이 깨지는 이유를 한 장의 비교 원장으로 정리할 수 있다.
+> - **읽기 가이드:** **꼭 읽을 때** — Llama 외에 Qwen3.5 같은 하이브리드(Gated DeltaNet) 모델, Gemma4 같은 슬라이딩·공유 KV 모델, 각종 MoE 모델을 서빙 엔진에 통합하거나 용량·상태 오염 버그를 분석할 때 · **건너뛰어도 될 때** — 아키텍처별 상태 구조는 이미 파악했고 런타임 커널 선택과 폴백 규칙이 급하다면 53장으로 바로 넘어가도 좋다.
 
-설명용 좌표는 `H=16, Nq=4, Nkv=2, D=4`다. 실제 release의 크기를 섞지 않는다. Llama fixture는 모든 layer가 full attention과 dense MLP를 쓴다. Qwen3.5 fixture는 네 layer 가운데 세 layer가 Gated DeltaNet, 한 layer가 full attention이다. Gemma4 fixture는 sliding과 full attention을 번갈아 두며 같은 attention type의 이전 layer를 shared KV source로 가리킬 수 있게 한다. MoE fixture는 expert 네 개와 top-k 2를 쓴다. 네 모델 모두 residual row의 shape는 `[token,16]`이지만 persistent state와 실행 경로는 같지 않다.
+모델 이름을 들어 본 것과 그 모델을 사고 없이 서빙할 수 있는 것은 전혀 다른 문제다. 새로운 아키텍처의 `config.json`을 읽고도 머릿속으로 모든 층을 여전히 “평범한 어텐션 뒤에 평범한 MLP가 붙은 블록”으로만 그리면, 메모리 용량 예약부터 스페큘레이티브 롤백, CUDA Graph 캡처, 백엔드 선택까지 모든 곳에서 헛다리를 짚게 된다.
+
+네 가지 기록 방식을 나란히 떠올려 보자. **Llama** 같은 표준 모델은 대화가 길어질수록 공책에 한 줄씩 계속 이어 적는 전체 기록장(`full KV`)을 쓴다. 반면 **Qwen3.5**의 하이브리드(Gated DeltaNet) 층은 직전 몇 글자만 기억하는 작은 슬라이딩 창문(`convolution state`)과, 지금까지 읽은 수천 토큰의 핵심을 일정한 크기의 행렬 칠판 하나에 계속 덧칠해 요약하는 상태(`recurrent state`)를 함께 들고 간다—문맥이 1,000배 길어져도 칠판 크기는 그대로지만, 한 번 칠판이 잘못 덧칠되면 그 뒤 모든 토큰이 틀어진다. **Gemma4**는 최근 구간만 보는 창문 층(sliding)과 전체를 다 보는 층(full)을 번갈아 쌓으면서, 뒤에 오는 층이 앞에 있는 같은 종류 층의 기록장을 새로 쓰지 않고 그대로 빌려 읽기도 한다(`shared KV`). 여기에 **MoE** 층은 영구 기억장 대신, 매 토큰이 지나갈 때마다 어느 전문가 작업대로 보낼지 분류했다가 원래 자리로 되돌리는 동적 라우팅 장부를 만든다.
+
+이 장은 거창한 제품 홍보 사양을 나열하는 대신 아주 작은 동일 실험대 위에서 네 모델을 수직으로 해부한다. 프롬프트 8토큰짜리 요청 두 개가 프리필을 마치고 세 번 디코드되는 동안, 각 층이 무엇을 읽고 무엇을 남기며 롤백할 때 무엇을 되감아야 하는지 똑같은 원장 위에서 나란히 대조한다.
+
+설명용 기준 치수는 `H=16, Nq=4, Nkv=2, D=4`로 단순하게 고정하고 실제 상용 모델 크기를 섞지 않는다. Llama 예제는 네 층 모두 전체 어텐션과 밀집 MLP를 쓰고, Qwen3.5 예제는 네 층 중 세 층이 Gated DeltaNet, 한 층이 전체 어텐션이다. Gemma4 예제는 슬라이딩 어텐션과 전체 어텐션을 번갈아 두며 앞선 같은 종류 층을 공유 KV 원본(source)으로 가리키게 하고, MoE 예제는 전문가 네 개 중 상위 두 개(`top-k=2`)를 고른다. 네 모델 모두 층과 층 사이를 흐르는 잔차 행렬 모양은 `[token, 16]`으로 똑같지만, 그 뒤에서 살아 움직이는 상태의 수명과 실행 경로는 완전히 다르다.
 
 ## 52.1 모델 이름을 보기 전에 세 layer를 손으로 계산한다
 
@@ -58,7 +67,7 @@ top-k weight를 정규화하는 policy라면 선택된 두 값 사이에서 다�
 
 첫 경계는 router logits다. logits dtype, bias, jitter 또는 normalization이 달라지면 selected expert가 바뀐다. 두 번째는 top-k selection과 weight다. tie-breaking과 expert ID order가 deterministic한지 본다. 세 번째는 dispatch다. 선택 쌍 네 개를 expert별로 sort하고 alignment를 위해 padding할 수 있다. 네 번째는 expert GEMM이다. local expert weight가 올바른 global expert에 대응해야 한다. 다섯 번째는 combine scatter다. expert output을 original row와 top-k weight에 맞춰 더한다.
 
-vLLM의 [`Mixtral router·FusedMoE와 decoder`](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/model_executor/models/mixtral.py#L69-L290)는 작은 canonical route를 읽기 좋은 고정 좌표다. Mixtral에서 확인한 argument와 mapping을 Qwen3.5 또는 Gemma4 MoE의 binary ABI로 복사하지 않는다. expert weight 이름, shared expert, normalization, grouping, routed scaling과 quantization scheme이 달라질 수 있다. 공통인 것은 route→dispatch→expert compute→combine이라는 semantic ledger다.
+vLLM의 [`Mixtral router·FusedMoE와 decoder`](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/model_executor/models/mixtral.py#L71-L284)는 작은 canonical route를 읽기 좋은 고정 좌표다. Mixtral에서 확인한 argument와 mapping을 Qwen3.5 또는 Gemma4 MoE의 binary ABI로 복사하지 않는다. expert weight 이름, shared expert, normalization, grouping, routed scaling과 quantization scheme이 달라질 수 있다. 공통인 것은 route→dispatch→expert compute→combine이라는 semantic ledger다.
 
 ### expert constant로 permutation을 검증한다
 
@@ -150,7 +159,7 @@ rollback 손계산도 한다. speculative width가 3이고 한 token만 accept�
 
 GDN conv/recurrent는 generation 9만 남기고 10·11 update를 되돌리거나 generation 8에서 accepted token 하나를 재실행한다. shared KV consumer는 source rollback 결과를 따르되 captured generation을 갱신한다. MoE route temporary는 rejected step 결과를 버리지만 accepted token의 residual과 다음 router input은 generation 9여야 한다.
 
-재계산 전략은 state별로 비용이 다르다. KV tail 두 row는 projection을 다시 수행해 복원할 수 있다. recurrent generation 8 snapshot이 없으면 prefix 0~8 전체를 scan해야 할 수 있다. ring buffer의 old payload를 잃었다면 window 크기만큼 재계산하면 될 수 있다. 비용 정책은 이 차이를 이용하지만 correctness는 항상 같은 accepted prefix state를 복원해야 한다. “rollback이 비싸다”는 이유로 stale state를 계속 쓰는 선택지는 없다.
+재계산 전략은 state별로 비용이 다르다. KV tail 두 row는 projection을 다시 수행해 복원할 수 있다. recurrent generation 8 snapshot이 없으면 prefix 0–8 전체를 scan해야 할 수 있다. ring buffer의 old payload를 잃었다면 window 크기만큼 재계산하면 될 수 있다. 비용 정책은 이 차이를 이용하지만 correctness는 항상 같은 accepted prefix state를 복원해야 한다. “rollback이 비싸다”는 이유로 stale state를 계속 쓰는 선택지는 없다.
 
 ### state metric은 세 byte를 분리한다
 
@@ -646,7 +655,7 @@ prompt 길이 8, batch 2라면 normalized hidden은 `[16,16]`으로 펼칠 수 �
 
 ### prefill에서 쓰고 decode에서 읽는 것
 
-prefill layer는 여덟 position의 K/V를 만들고 causal mask 아래 attention을 계산한다. cache write가 성공하면 committed frontier는 8이다. 첫 decode는 position 8의 Q/K/V를 만들고 과거 0~7과 새 position 8을 읽는다. commit을 attention 이전에 표시하는지 이후에 표시하는지는 implementation과 speculative policy에 달렸지만, 실패나 reject 때 어느 범위를 되감는지는 명시되어야 한다.
+prefill layer는 여덟 position의 K/V를 만들고 causal mask 아래 attention을 계산한다. cache write가 성공하면 committed frontier는 8이다. 첫 decode는 position 8의 Q/K/V를 만들고 과거 0–7과 새 position 8을 읽는다. commit을 attention 이전에 표시하는지 이후에 표시하는지는 implementation과 speculative policy에 달렸지만, 실패나 reject 때 어느 범위를 되감는지는 명시되어야 한다.
 
 BF16이고 batch 하나만 생각하면 layer별 K/V logical byte는 `2 × 8 × Nkv × D × 2`다. fixture에서는 `2×8×2×4×2=256 bytes`다. 첫 decode 뒤 288 bytes, 세 step 뒤 352 bytes다. allocator의 page padding과 metadata는 별도다. 이 식은 full attention KV에만 적용한다. 뒤에서 convolution state나 recurrent matrix에 token length를 그대로 곱하지 않는다.
 
@@ -654,11 +663,11 @@ Llama dense MLP는 각 token row를 같은 weight에 통과시킨다. scheduler 
 
 ### serving implementation에서 확인할 경계
 
-vLLM v0.27.1의 [`LlamaAttention`부터 model과 loader까지](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/model_executor/models/llama.py#L122-L441)를 읽을 때 class 이름보다 네 경계를 본다. config에서 local Q/KV head를 계산하는 지점, packed QKV weight가 rank-local destination에 들어가는 지점, attention layer가 cache config와 backend를 결합하는 지점, loaded parameter coverage를 닫는 지점이다. Transformers의 separate projection과 vLLM의 packed projection은 물리 표현이 달라도 동일한 logical head ledger를 보존해야 한다.
+vLLM v0.36.0의 [`LlamaAttention`부터 model과 loader까지](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/model_executor/models/llama.py#L124-L455)를 읽을 때 class 이름보다 네 경계를 본다. config에서 local Q/KV head를 계산하는 지점, packed QKV weight가 rank-local destination에 들어가는 지점, attention layer가 cache config와 backend를 결합하는 지점, loaded parameter coverage를 닫는 지점이다. Transformers의 separate projection과 vLLM의 packed projection은 물리 표현이 달라도 동일한 logical head ledger를 보존해야 한다.
 
 backend에는 Q pointer만 가는 것이 아니다. K/V cache address, block table 또는 sequence length, position·mask 정보와 head layout이 함께 간다. optimized kernel이 없다면 eager reference로 의미를 보존할 수 있어야 한다. fallback은 느릴 수 있지만 silent하게 MHA로 head를 복제하거나 cache를 생략해서는 안 된다.
 
-Llama에서 prefix reuse는 full attention KV prefix가 model revision, adapter와 position 의미까지 같을 때 가능하다. block 단위 reference count와 copy-on-write는 33~37장의 책임이다. 여기서는 reuse 대상이 layer별 K/V라는 점만 고정한다. preemption이 GPU KV를 버리거나 CPU로 옮기면 재개 전에 같은 logical frontier를 복원해야 한다.
+Llama에서 prefix reuse는 full attention KV prefix가 model revision, adapter와 position 의미까지 같을 때 가능하다. block 단위 reference count와 copy-on-write는 33–37장의 책임이다. 여기서는 reuse 대상이 layer별 K/V라는 점만 고정한다. preemption이 GPU KV를 버리거나 CPU로 옮기면 재개 전에 같은 logical frontier를 복원해야 한다.
 
 ### 기준 원장의 불변식
 
@@ -702,7 +711,7 @@ prefix reuse도 Llama와 다르다. full attention layer의 KV block을 공유�
 
 ### vLLM vertical에서 확인할 support boundary
 
-vLLM의 [`Qwen3_5DecoderLayer와 model/load path`](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/model_executor/models/qwen3_5.py#L118-L286)를 읽을 때 등록된 class만 확인하지 않는다. layer type이 실제 attention 또는 GDN object를 만드는지, runner가 두 state spec을 allocate하는지, prefill과 decode metadata가 specialized backend에 전달되는지, load path가 projection 이름과 packed layout을 맞추는지 본다.
+vLLM의 [`Qwen3_5DecoderLayer와 model/load path`](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/model_executor/models/qwen3_5.py#L122-L300)를 읽을 때 등록된 class만 확인하지 않는다. layer type이 실제 attention 또는 GDN object를 만드는지, runner가 두 state spec을 allocate하는지, prefill과 decode metadata가 specialized backend에 전달되는지, load path가 projection 이름과 packed layout을 맞추는지 본다.
 
 optimized GDN backend가 특정 dtype, head dimension, chunk size만 지원할 수 있다. 조건을 벗어나면 의미가 같은 eager 경로로 가거나 명시적으로 거부해야 한다. 일반 attention backend에 Q/K/V 모양으로 억지 변환하는 것은 fallback이 아니다. graph capture도 recurrent state 주소와 mutation order가 안정적일 때만 가능하다. decode batch bucket이 같아도 각 request의 state pointer table이 달라진다.
 
@@ -734,17 +743,17 @@ logical attention 범위가 window 4라고 physical storage가 반드시 네 tok
 
 두 방식을 benchmark 이름으로 추측하지 않는다. cache spec의 capacity, writer의 slot mapping, reader의 key range와 mask를 함께 본다. speculative token이 window 경계를 넘었다가 reject되면 덮어쓴 old slot을 복원할 수 있는지도 확인한다. accepted frontier만 되돌려서는 이미 overwrite된 payload가 돌아오지 않는다.
 
-fixture에서 BF16 full K/V는 position 0~8에 대해 request당 `2×9×2×4×2=288 bytes`다. sliding logical live set 네 token은 128 bytes다. shared KV가 두 consumer의 별도 allocation을 제거하면 physical byte는 줄지만 consumer metadata와 source lifetime은 남는다. scheduler capacity 식은 layer count에 일률적인 288을 곱하지 않고 layer별 state spec과 unique source allocation을 합해야 한다.
+fixture에서 BF16 full K/V는 position 0–8에 대해 request당 `2×9×2×4×2=288 bytes`다. sliding logical live set 네 token은 128 bytes다. shared KV가 두 consumer의 별도 allocation을 제거하면 physical byte는 줄지만 consumer metadata와 source lifetime은 남는다. scheduler capacity 식은 layer count에 일률적인 288을 곱하지 않고 layer별 state spec과 unique source allocation을 합해야 한다.
 
 ### vLLM Gemma4 vertical과 expert layer
 
-vLLM의 [`Gemma4 attention·MoE·decoder`](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/model_executor/models/gemma4.py#L224-L798)는 attention뿐 아니라 layer type에 따른 dense/expert 경계를 함께 보여 준다. 읽는 순서는 config-derived layer plan, attention object와 KV sharing, MLP 또는 MoE object, forward branch, load mapping이다. Transformers에 있는 field 이름을 vLLM이 같은 방식으로 소비한다고 가정하지 않는다.
+vLLM의 [`Gemma4 attention·MoE·decoder`](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/model_executor/models/gemma4.py#L311-L942)는 attention뿐 아니라 layer type에 따른 dense/expert 경계를 함께 보여 준다. 읽는 순서는 config-derived layer plan, attention object와 KV sharing, MLP 또는 MoE object, forward branch, load mapping이다. Transformers에 있는 field 이름을 vLLM이 같은 방식으로 소비한다고 가정하지 않는다.
 
 backend gate는 full과 sliding 각각에 대해 판정한다. full attention을 지원하는 kernel이 sliding mask나 shared source ABI를 지원하지 않을 수 있다. 일부 layer만 fallback하면 한 batch 안에서 kernel family가 교대한다. graph capture는 layer sequence와 workspace 주소를 포함해야 하며 “Gemma4 graph” 하나로 뭉뚱그릴 수 없다.
 
 ### wrong window와 wrong source 사건
 
-K position마다 값 `100×layer+position`을 넣는 sentinel을 쓴다. layer 0 sliding source의 positions 5~8과 layer 1 full source의 0~8을 구별한다. layer 2가 source 1을 읽으면 score에 100대 값 대신 200대 값이 나타난다. source는 맞지만 mask가 full이면 positions 0~4의 sentinel 기여가 생긴다. 두 오류를 한 attention output 차이로 묶지 않는다.
+K position마다 값 `100×layer+position`을 넣는 sentinel을 쓴다. layer 0 sliding source의 positions 5–8과 layer 1 full source의 0–8을 구별한다. layer 2가 source 1을 읽으면 score에 100대 값 대신 200대 값이 나타난다. source는 맞지만 mask가 full이면 positions 0–4의 sentinel 기여가 생긴다. 두 오류를 한 attention output 차이로 묶지 않는다.
 
 비교 순서는 layer plan, source layer ID, physical slot→logical position, allowed key set, backend output이다. source ID에서 다르면 mask kernel을 조사하지 않는다. source와 range가 맞고 output만 다르면 backend stride·scale을 본다. 수정 뒤에는 window보다 짧은 prompt, 정확히 window, window+1, shared source가 교대 type을 건너뛰는 경우를 fixture로 남긴다.
 

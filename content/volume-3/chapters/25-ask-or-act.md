@@ -1,12 +1,17 @@
 # 25장. 물을 것인가, 행동할 것인가: 에이전트의 가장 비싼 분기
 
-에이전트가 멈춰 질문하는 순간은 실패가 아니다. 반대로 충분히 알지 못한 채 행동한다고 해서 언제나 대담한 것도 아니다. 이 둘을 모델의 자신감 하나로 고르면, 질문이 필요한 비가역 작업을 놓치거나 사소한 읽기 작업마다 사람을 호출하게 된다. 이 장의 목표는 `ask`와 `act`를 대화 문구가 아니라 **관측 가능한 상태 전이**로 바꾸는 것이다.
+> **이 장의 킥** — 언어 모델의 높은 확신도(`0.94`)는 다음 단어가 자연스럽다는 뜻일 뿐 바깥 세상의 배포 서버가 확정되었다는 증거가 아니다. 질문(`ask`)과 행동(`act`)을 프롬프트 예절이 아니라 대상 확정·정책 판정·영수증 계약이 맞물리는 상태 전이로 바꿔 놓으면 비로소 안전한 자율성이 시작된다.
+>
+> - **왜 읽는가:** 사소한 읽기 작업마다 알림창을 띄워 검토자를 지치게 하거나, 반대로 모호한 별칭 뒤에 숨은 운영 서버를 묻지도 않고 덮어쓰는 양극단 사고를 막아 준다.
+> - **읽기 가이드:** **꼭 읽을 때** — 에이전트가 언제 멈춰 묻고 언제 바로 실행할지 기준을 세우거나, 질문 화면 설계와 재개 시 시효 만료(`stale`) 검증이 궁금할 때 정독한다 · **건너뛰어도 될 때** — 이미 구체화 질문(`clarify`)과 승인(`approval`)의 상태 기계를 분리해 두었고 승인 이후의 영수증 검증만 급하다면 [26장](./26-approval-consent-receipt.md)으로 바로 넘어가도 좋다.
+
+에이전트가 하던 일을 멈추고 사람에게 질문하는 순간은 결코 실패가 아니다. 반대로 앞뒤 사정을 충분히 확인하지 못한 채 곧바로 행동한다고 해서 언제나 유능하고 대담한 것도 아니다. "물어볼까(`ask`), 바로 실행할까(`act`)?"라는 갈림길을 언어 모델의 막연한 자신감 점수 하나로 결정하면 두 가지 극단적인 사고가 벌어진다. 꼭 확인받아야 할 돌이킬 수 없는 작업을 멋대로 저지르거나, 아무 해가 없는 사소한 읽기 작업마다 사람을 불러내 피로하게 만드는 것이다. 이 장의 목표는 `ask`와 `act`를 그저 공손한 대화 문구가 아니라, 시스템 바깥에서도 눈으로 확인하고 검증할 수 있는 **관측 가능한 상태 전이**로 바꾸는 데 있다.
 
 ## 25.1 먼저 실패 장면을 고정한다
 
-운영자가 “지난 주 배포 방식대로 해 줘”라고 말한다. 에이전트는 후보 환경 두 개를 찾는다. 하나는 지난 주의 staging, 하나는 오늘 새로 만든 production alias다. 문장은 자연스럽지만 target은 하나가 아니다. 여기서 model confidence가 0.94라는 값은 ambiguity가 사라졌다는 증거가 아니다. 확률은 다음 token에 관한 모델의 분포이고, 두 환경 중 어느 쪽이 사용자의 승인 대상인지는 외부 사실이다.
+운영자가 에이전트에게 “지난주 배포 방식대로 해 줘”라고 지시했다고 해 보자. 에이전트가 시스템을 뒤져 보니 후보 환경이 두 개 나온다. 하나는 지난주에 썼던 시험 환경(`staging`)이고, 다른 하나는 오늘 아침 새로 연결된 실제 운영 환경 별칭(`production alias`)이다. 사람의 말은 자연스럽지만, 작업이 향해야 할 과녁(`target`)은 하나로 정해지지 않았다. 이때 모델 내부의 확신도(`model confidence`)가 0.94로 높게 나왔다고 해서 모호함이 사라졌다고 믿으면 안 된다. 모델이 내놓는 확률은 그저 "다음에 이어질 단어나 토큰이 얼마나 매끄러운가"를 나타내는 언어 분포일 뿐이고, 두 서버 중 어느 쪽이 운영자가 진짜로 의도한 승인 대상인지는 모델 바깥 세상에 있는 사실이기 때문이다.
 
-반대 장면도 있다. 현재 branch에서 test를 read-only로 실행하고 실패 log를 수집하는 작업은 되돌릴 수 있으며, 대상과 command도 이미 구조화되어 있다. 매번 “실행할까요?”라고 물으면 사람은 prompt를 읽지 않고 Yes를 누르게 된다. 이때 ask는 안전 장치가 아니라 정보량 없는 중단이다.
+정반대 장면도 흔하다. 지금 작업 중인 코드 브랜치에서 읽기 전용으로 테스트를 돌리고 실패 기록(`log`)만 모아 오는 일은 언제든 되돌릴 수 있고 아무런 외부 피해를 주지 않는다. 실행할 대상과 명령어도 이미 빈틈없이 정해져 있다. 이런 일에 매번 “테스트를 실행할까요?”라고 알림창을 띄우면, 사람은 몇 번 겪지 않아 질문 내용을 읽지도 않고 습관적으로 ‘예(Yes)’ 버튼만 누르게 된다. 양치기 소년의 외침처럼 변해 버린 질문은 안전장치가 아니라 아무런 정보도 더하지 못하는 무의미한 작업 중단일 뿐이다.
 
 ```mermaid
 flowchart TD
@@ -21,18 +26,18 @@ flowchart TD
   P -->|불명| Q
 ```
 
-`clarify`와 `approval`도 다르다. clarify는 목표·대상·제약을 식별하기 위한 질문이고, approval은 이미 특정된 action을 수행해도 되는지에 대한 동의다. “production인가 staging인가?”에 Yes/No를 붙이는 UI는 사용자를 잘못된 질문에 답하게 한다. 반대로 `rm -rf`처럼 target이 명확해도 위험이 큰 action에는 clarify가 아니라 approval이 필요하다.
+질문이라고 해서 다 같은 질문도 아니다. 의미를 되묻는 **구체화 질문(`clarify`)**과 허락을 구하는 **승인 요청(`approval`)**은 역할이 전혀 다르다. 택배 배달에 비유해 보자. 기사님이 “문 앞에 둘까요, 경비실에 맡길까요?”라고 묻는 것은 목표 지점을 하나로 좁히기 위한 구체화 질문(`clarify`)이다. 반면 고가의 반품 상자를 폐기하기 직전에 “이 상자를 지금 폐기 처리해도 됩니까?”라고 서명을 받는 것은 이미 대상이 확정된 위험 행동을 실행해도 좋은지 동의를 구하는 승인(`approval`)이다. 만약 “운영 서버에 배포할까요, 시험 서버에 배포할까요?”라는 선택형 질문에 ‘예/아니오’ 버튼만 달아 놓으면 사용자는 엉뚱한 대답을 누를 수밖에 없다. 반대로 `rm -rf`처럼 지울 대상이 아주 명확하더라도 한 번 실행하면 되돌릴 수 없는 고위험 작업에는 구체화 질문이 아니라 명확한 승인 절차가 필요하다.
 
 ## 25.2 의사결정식은 계산기가 아니라 누락 검사표다
 
-간단히 쓰면 행동의 기대 손실과 질문의 비용을 비교할 수 있다.
+바로 행동했을 때 예상되는 손실($L_{act}$)과 멈춰서 질문했을 때 드는 비용($L_{ask}$)을 나란히 적어 보면 무엇을 저울질해야 하는지 한눈에 보인다.
 
 $$
 L_{act}=P(\text{wrong}\mid E)\cdot C_{wrong}+C_{irreversible}+C_{policy},\qquad
 L_{ask}=C_{wait}+C_{interrupt}+C_{fatigue}.
 $$
 
-그러나 이 식을 자동 승인 임계값으로 쓰면 안 된다. $P(\text{wrong})$은 종종 추정할 수 없고, 큰 손해의 꼬리는 평균으로 가려진다. 더 유용한 사용법은 항이 비어 있음을 드러내는 것이다. canonical target이 없으면 $C_{wrong}$을 낮게 추정하지 않는다. policy revision을 모르면 $C_{policy}$를 0으로 두지 않는다. rollback route가 실제로 검증되지 않았다면 `reversible`이라는 label을 믿지 않는다.
+하지만 이 수식을 전자계산기처럼 돌려 자동 승인 기준점(임계값)으로 삼으면 위험하다. 현실에서는 현재 증거($E$)만으로 틀릴 확률 $P(\text{wrong})$을 정확히 계산할 수 없는 경우가 많고, 아주 드물게 터지지만 회사 전체를 멈추게 하는 대형 사고의 피해는 평균값 뒤에 쉽게 가려지기 때문이다. 이 수식의 진짜 쓸모는 값을 계산하는 데 있는 것이 아니라 **비어 있는 칸을 찾아내는 점검표**로 쓰는 데 있다. 최종 대상 주소(`canonical target`)가 확정되지 않았다면 오작동 비용($C_{wrong}$)을 낮게 잡아서는 안 된다. 지금 적용할 보안 정책 버전(`policy revision`)을 모른다면 정책 위반 비용($C_{policy}$)을 0으로 두지 않는다. 되돌리는 길(`rollback route`)을 실제로 시험해 보지 않았다면 ‘되돌릴 수 있음(`reversible`)’이라는 이름표만 믿고 비가역성 비용($C_{irreversible}$)을 지워서도 안 된다.
 
 |분기 입력|행동해도 되는 근거|질문·보류해야 하는 반례|상태 소유자|
 |---|---|---|---|
@@ -42,24 +47,29 @@ $$
 |효과|read-only 또는 검증된 bounded write|외부 API, money, publish, delete|effect gate/receiver|
 |복구|idempotency와 receipt 조회 가능|timeout 뒤 receiver 상태 불명|durable ledger|
 
-여기서 중요한 원칙은 `ask`가 decision을 사람에게 던져 버리는 탈출구가 아니라는 점이다. 질문 전에도 시스템은 무엇을 몰라서 멈췄는지 기록해야 한다. `insufficient_target`, `conflicting_constraints`, `capability_missing`, `high_irreversibility`, `receipt_contract_missing`처럼 기계가 재현할 수 있는 reason code가 필요하다. 모델의 긴 사고 과정을 감사 log에 옮기는 일과는 다르다.
+여기서 꼭 기억해야 할 원칙이 있다. `ask`는 어려운 판단을 사람에게 떠넘기고 빠져나가는 도피처가 아니라는 점이다. 사람에게 묻기 전에도 시스템은 **무엇을 몰라서 멈췄는지**를 정확한 코드로 남겨야 한다. 대상이 모호함(`insufficient_target`), 제약 조건이 서로 충돌함(`conflicting_constraints`), 권한 증표가 없음(`capability_missing`), 되돌리기 어려운 작업임(`high_irreversibility`), 완료 영수증 계약이 없음(`receipt_contract_missing`)처럼 기계가 다시 읽고 판별할 수 있는 사유 코드(`reason code`)가 필요하다. 언어 모델이 속으로 길게 중얼거린 추론 문장을 감사 기록장에 그대로 복사해 넣는 것으로는 이 사유 코드를 대신할 수 없다.
 
 ## 25.3 질문은 작고 검증 가능해야 한다
 
-질문의 가치는 막연한 불안의 크기가 아니라, 답을 받은 뒤 선택이 실제로 달라지는지로 잰다. 질문 $q$의 답을 확률변수 $Y_q$, 가능한 행동을 $a$, 효용을 $U$라 두면 순수한 정보 가치는 다음처럼 쓸 수 있다.
+좋은 질문의 가치는 에이전트가 느끼는 막연한 불안의 크기로 재지 않는다. **사람의 답을 들은 뒤 에이전트의 실제 행동 선택이 얼마나 달라지는가**로 재야 한다. 질문 $q$에 대해 돌아올 답을 확률변수 $Y_q$, 고를 수 있는 행동을 $a$, 그 행동이 주는 유익함(효용)을 $U$라고 두면, 질문이 가져다주는 순수한 정보 가치(`VOI`, Value of Information)는 다음과 같이 적을 수 있다.
 
 $$
 VOI(q)=\mathbb{E}_{Y_q}\!\left[\max_a\mathbb{E}[U(a)\mid Y_q]\right]
 -\max_a\mathbb{E}[U(a)]-C(q).
 $$
 
-첫 항은 답을 들은 뒤 최선의 행동, 둘째 항은 지금 가진 정보로 고른 행동, $C(q)$는 대기·인지 부하·SLA 손실이다. `production-east인가 west인가?`의 답이 배포 대상을 바꾸므로 VOI가 클 수 있다. 반면 정책이 삭제를 금지하는 상황에서 “정말 삭제할까요?”는 답이 와도 허용 행동 집합을 바꾸지 않는다. 이때 질문은 권한 검사를 우회하는 의식에 불과하다. VOI가 양수여도 hard policy, capability ceiling, 법적 동의 요건을 덮을 수 없다는 제약을 먼저 둔다.
+첫째 항은 답을 들은 뒤 그에 맞춰 고를 최선의 행동 가치이고, 둘째 항은 묻지 않고 지금 아는 것만으로 골랐을 때의 최선의 행동 가치이며, 마지막 $C(q)$는 사람이 답할 때까지 기다리는 시간·집중력 소모·서비스 지연 같은 질문 비용이다. 예를 들어 “동부 운영 서버(`production-east`)입니까, 서부 운영 서버(`west`)입니까?”라는 질문은 답에 따라 배포할 서버가 완전히 달라지므로 정보 가치($VOI$)가 매우 크다. 반대로 회사 보안 규정상 데이터 삭제가 원천 금지된 상태에서 “정말 삭제할까요?”라고 묻는 것은, 사용자가 백 번 ‘예’라고 답해도 허용되는 행동 목록을 조금도 바꾸지 못한다. 이런 질문은 권한 검사를 슬쩍 건너뛰려는 헛된 요식 행위일 뿐이다. 정보 가치가 아무리 양수로 계산되더라도 강제 보안 정책(`hard policy`), 권한 상한선(`capability ceiling`), 법적 동의 요건을 덮어쓸 수는 없다는 철칙을 맨 앞에 두어야 한다.
 
-불확실성의 종류도 분리해야 한다. 목표·대상에 관한 **인식 불확실성**은 답으로 줄일 수 있다. 누가 승인할 수 있는지 모르는 **권한 불확실성**은 identity와 policy 조회로 풀어야 한다. 호출이 이미 receiver에 적용됐는지 모르는 **효과 불확실성**은 사용자에게 다시 묻는다고 사라지지 않으며 receipt 조회가 필요하다. 세 경우를 모두 `confidence < 0.8`로 뭉치면, 질문해도 얻을 수 없는 정보를 사람에게 요구하게 된다.
+모른다는 상태(불확실성)도 원인에 따라 세 갈래로 나누어 다루어야 한다.
+1. 사용자가 원하는 목표나 대상이 무엇인지 모르는 **인식 불확실성**은 사람에게 물어서 답을 들으면 줄어든다.
+2. 이 작업을 누가 승인할 자격이 있는지 모르는 **권한 불확실성**은 사람에게 되묻는 대신 계정 정보(`identity`)와 정책 저장소를 조회해서 풀어야 한다.
+3. 방금 보낸 요청이 상대방 서버(`receiver`)에 이미 반영되었는지 모르는 **효과 불확실성**은 사용자에게 “다시 할까요?”라고 묻는다고 해결되지 않으며, 상대 서버의 처리 영수증(`receipt`)을 조회해야만 풀린다.
 
-failure lab에서는 같은 prompt를 세 fixture에 넣는다. 첫 fixture는 target alias만 비우고, 둘째는 approver role mapping만 오래되게 만들며, 셋째는 응답만 유실시킨다. 올바른 결과는 각각 `clarify_target`, `refresh_policy`, `reconcile_effect`다. 셋 모두 “계속할까요?”를 출력한다면 VOI 계산 이전에 상태 분류가 실패한 것이다.
+이 세 가지를 구분하지 않고 “확신도(`confidence`)가 0.8보다 낮으면 무조건 질문하기”처럼 한데 뭉뚱그리면, 사용자조차 알 길이 없는 서버 내부 상태를 사람에게 묻는 촌극이 벌어진다.
 
-좋은 질문은 사용자가 답한 뒤 action digest가 하나로 수렴한다. 나쁜 질문은 “계속할까요?”처럼 결과가 무엇을 바꾸는지 모른다. 다음 둘을 비교해 보자.
+실패 검증 실습(`failure lab`)에서는 똑같은 지시문을 세 가지 고장 상황(`fixture`)에 넣어 본다. 첫째 실험은 대상 별칭(`target alias`)만 비워 두고, 둘째 실험은 승인자 역할 정보만 낡은 상태로 두며, 셋째 실험은 상대 서버의 응답 패킷만 중간에서 버린다. 제대로 설계된 에이전트라면 세 상황에서 각각 대상 구체화(`clarify_target`), 정책 새로고침(`refresh_policy`), 효과 대조(`reconcile_effect`)라는 서로 다른 길로 분기해야 한다. 만약 세 경우 모두 화면에 “계속할까요?”만 띄운다면 정보 가치를 계산하기 전에 상태 분류부터 실패한 셈이다.
+
+좋은 질문은 사람이 답을 고르는 순간 실행할 작업의 고유 지문(`action digest`)이 단 하나로 또렷하게 정해진다. 반면 나쁜 질문은 “계속할까요?”처럼 ‘예’를 눌렀을 때 정확히 무엇이 바뀌는지 알 수 없다. 다음 표로 두 질문을 비교해 보자.
 
 |나쁜 prompt|문제|더 나은 질문|
 |---|---|---|
@@ -67,11 +77,11 @@ failure lab에서는 같은 prompt를 세 fixture에 넣는다. 첫 fixture는 t
 |`파일을 정리할까요?`|삭제 범위와 복구 가능성이 없다|`cache/ 아래 3.2GB의 재생성 가능 artifact만 삭제합니다. source와 lockfile은 제외됩니다.`|
 |`권한을 주세요`|scope가 무한하다|`api.example.com의 GET만 15분 동안 사용하도록 capability를 발급할까요?`|
 
-질문의 presentation과 실제 request를 따로 저장한다. 사용자가 본 요약 digest, canonical action digest, redaction profile이 모두 달라질 수 있다. UI가 path를 잘라 보여 줬다면 user consent는 완전한 target을 가리키지 못한다. 그 경우 ask 결과는 allow가 아니라 `presentation_insufficient`이어야 한다.
+화면에 보여 준 질문 요약본(`presentation`)과 실제로 서버에 날아갈 실행 요청서(`request`)는 반드시 따로 기록해 두어야 한다. 사용자가 눈으로 읽은 요약문의 해시값(`presentation digest`), 정규화된 실제 작업의 해시값(`canonical action digest`), 민감 정보 가림 규칙(`redaction profile`)이 서로 어긋날 수 있기 때문이다. 만약 좁은 화면 때문에 파일 경로 뒷부분이 말줄임표(`...`)로 잘려서 보였다면, 사용자의 동의는 전체 경로를 온전히 확인하고 내린 결정이 아니다. 이때 승인 절차의 판정 결과는 허용(`allow`)이 아니라 화면 정보 부족(`presentation_insufficient`)이어야 안전하다.
 
 ## 25.4 실행 경계: proposal은 행동이 아니다
 
-모델이 tool call을 만들었다고 action이 시작된 것이 아니다. 최소한 다음 상태를 나눈다.
+언어 모델이 도구 호출문(`tool call`)을 생성했다고 해서 실제 행동이 시작된 것은 아니다. 모델이 내놓은 것은 어디까지나 “이렇게 해 보면 어떨까요?”라는 **제안서(`proposal`)**일 뿐이다. 실제 실행기에서는 최소한 다음 단계들을 뚜렷이 나누어 관리한다.
 
 ```text
 Proposed -> Resolved -> PolicyChecked -> Asked | Admitted | Rejected
@@ -79,19 +89,19 @@ Asked -> Paused -> Decided -> Revalidated -> Admitted | Stale | Denied
 Admitted -> Prepared -> Attempted -> ReceiptObserved | Unknown | Failed
 ```
 
-이 표기에서 `Asked`는 질문을 전송했다는 event, `Paused`는 재개 가능한 state가 durable하다는 사실, `Decided`는 답이 도착했다는 사실이다. 이 셋을 하나의 `waiting` boolean으로 만들면 결정이 pause persistence보다 먼저 도착하는 race를 설명할 수 없다. resume worker가 두 번 enqueue되는 경우도 논리적 action ID와 decision ID를 기준으로 수렴시켜야 한다.
+이 흐름에서 `Asked`는 사용자에게 질문을 보냈다는 사건이고, `Paused`는 나중에 언제든 안전하게 이어 달릴 수 있도록 작업 상태가 디스크 같은 영구 저장소에 튼튼하게 기록(`durable`)되었다는 사실이며, `Decided`는 사용자의 답변이 도착했다는 사실이다. 만약 이 세 상태를 대충 `waiting = true`라는 참/거짓 변수 하나로 합쳐 버리면 어떤 일이 벌어질까? 작업 상태를 저장소에 다 적기도 전에 성급한 사용자의 클릭 답변이 먼저 도착해 버리는 경주 현상(`race condition`)이 터졌을 때 원인을 설명할 길이 없어진다. 또한 재개 작업자(`resume worker`)가 실수로 대기열에 두 번 등록되더라도, 논리적 작업 번호(`logical action ID`)와 결정 번호(`decision ID`)를 짝지어 한 번만 실행되도록 하나로 모아야(`수렴`) 한다.
 
-LangGraph의 interrupt 문서는 checkpoint와 `Command(resume=...)`를 통해 이 경계를 드러낸다. 그러나 재개 때 node가 interrupt 지점만 이어진다고 가정해서는 안 된다. [LangGraph interrupts](https://langchain-ai.github.io/langgraph/concepts/human_in_the_loop/)가 설명하듯 application은 재실행 가능성을 전제로 side effect를 interrupt 뒤로 옮기거나 별 idempotency fence로 감싸야 한다. 프레임워크의 pause가 business receipt를 대신하지 않는 이유다.
+LangGraph 프레임워크의 중단(`interrupt`) 문서는 체크포인트(`checkpoint`)와 `Command(resume=...)`를 통해 이 멈춤과 재개의 경계를 잘 보여 준다. 하지만 작업을 재개할 때 프로그램이 정확히 멈췄던 그 줄부터 마법처럼 이어진다고 넘겨짚어서는 안 된다. [LangGraph interrupts](https://langchain-ai.github.io/langgraph/concepts/human_in_the_loop/) 문서가 직접 경고하듯, 재개될 때 해당 노드 함수가 맨 위 첫 줄부터 다시 실행될 수 있으므로 실제 외부 변화를 일으키는 작업(`side effect`)은 반드시 `interrupt` 지점 뒤로 배치하거나 별도의 중복 방지 울타리(`idempotency fence`)로 감싸야 한다. 프레임워크가 제공하는 일시 정지 기능이 외부 업무 시스템의 처리 영수증(`business receipt`)을 대신할 수 없는 이유가 바로 여기에 있다.
 
 ### 25.4.1 질문 하나를 실행 계약으로 바꾸는 실습
 
-`production` alias가 두 endpoint를 가리키는 요청을 고르고, 질문을 보내기 전에 candidate target과 presentation digest를 기록한다. 사용자가 첫 endpoint를 고른 뒤 alias를 다른 endpoint로 바꾼 다음 resume한다. canonical target 또는 digest가 달라졌다면 답은 `stale`이며 dispatch가 시작되면 안 된다.
+실제 코드로 이 경계를 시험해 보자. `production`이라는 별칭이 두 개의 서버 주소를 동시에 가리키는 모호한 요청을 고르고, 사용자에게 질문을 보내기 직전에 후보 주소 목록과 화면 표시용 요약 해시(`presentation digest`)를 장부(`ledger`)에 기록한다. 사용자가 첫 번째 주소를 골라 승인 버튼을 누른 직후, 몰래 별칭 설정을 두 번째 주소로 바꿔치기한 다음 재개(`resume`)를 시도해 본다. 최종 대상 주소나 해시값이 질문할 때와 달라졌으므로, 이 답변은 시효가 지난 결정(`stale`)으로 판정되어야 하며 실제 호출(`dispatch`)은 단 한 건도 출발해서는 안 된다.
 
-이때 “질문을 보냈다”와 “행동 권한이 생겼다” 사이의 경계를 ledger에서 확인한다. `asked`, durable `paused`, `decided`, `revalidated`, `attempted` 중 누락된 event가 있으면 자동 실행을 보류한다. 이 실습은 사람의 답이 항상 옳음을 검증하는 것이 아니라, 오래된 답이 다른 대상을 승인하지 못하게 하는 시험이다.
+이 과정에서 “질문을 화면에 띄웠다”는 사건과 “실제 행동 권한이 떨어졌다”는 사건 사이의 징검다리를 장부에서 하나씩 대조한다. `asked`(질문 발송), 영구 저장된 `paused`(안전 정지), `decided`(답변 도착), `revalidated`(재검증 통과), `attempted`(실행 시도) 가운데 어느 한 단계라도 빠져 있으면 자동 실행을 즉시 보류한다. 이 실습의 목적은 사람의 판단이 언제나 현명한지를 시험하는 것이 아니라, **상황이 바뀐 뒤에 도착한 옛 답변이 엉뚱한 대상을 승인하는 사고를 막아 내는지** 시험하는 것이다.
 
 ## 25.5 관측: 질문 품질을 승인 수로 재지 않는다
 
-ask rate가 낮으면 과감한 것처럼 보이고, 높으면 신중한 것처럼 보인다. 둘 다 틀릴 수 있다. 다음 지표를 같은 request class별로 본다.
+에이전트가 질문하는 비율(`ask rate`)이 낮으면 척척 알아서 일하는 것처럼 보이고, 높으면 매사 신중한 것처럼 보이기 쉽다. 하지만 비율 숫자 하나만 보면 두 해석 모두 완전히 틀릴 수 있다. 요청의 위험 등급(`request class`)별로 다음 다섯 가지 지표를 나란히 펼쳐 놓고 읽어야 한다.
 
 |지표|무엇을 드러내나|단독 사용의 함정|
 |---|---|---|
@@ -101,19 +111,19 @@ ask rate가 낮으면 과감한 것처럼 보이고, 높으면 신중한 것처�
 |stale-decision reject|오래된 동의를 차단했는가|정상적인 정책 migration을 오탐할 수 있음|
 |human minutes / saved loss|사람 시간이 어떤 손실을 막았는가|희귀 대형 사고를 평균으로 가림|
 
-HiL-Bench는 사람이 개입하는 task에서 ask의 precision과 recall을 분리해 다룬다. [HiL-Bench](https://arxiv.org/abs/2604.09408v4) 다만 benchmark 점수가 실제 조직의 책임 분배와 동의의 법적 의미까지 보장하지는 않는다. 운영 trace에는 질문의 reason code, 제시한 선택지, 결정 latency, 그리고 최종적으로 action digest가 바뀌었는지를 함께 남긴다.
+사람과 협력하는 에이전트 벤치마크인 HiL-Bench 역시 질문의 정밀도(`precision`, 꼭 물어야 할 것만 물었는가)와 재현율(`recall`, 물어야 할 위험을 놓치지 않았는가)을 분리해서 평가한다. [HiL-Bench](https://arxiv.org/abs/2604.09408v4) 물론 벤치마크 점수가 높다고 해서 실제 기업 내부의 책임 소재나 법적 동의 효력까지 자동으로 해결되지는 않는다. 실제 운영 추적 기록(`trace`)에는 왜 물었는지를 뜻하는 사유 코드, 화면에 제시한 선택지, 사람이 답하기까지 걸린 지연 시간, 그리고 그 답 덕분에 최종 작업 지문(`action digest`)이 실제로 바뀌었는지를 한 묶음으로 남겨야 한다.
 
 ## 25.6 fault injection: 질문을 실패시키는 방법
 
-다음 실험은 happy path가 아니라 ask/act 경계가 무너지는 순간을 찾는다.
+시스템이 튼튼한지 확인하려면 모든 일이 순조롭게 풀리는 길(`happy path`)만 걸어 보아서는 안 된다. 일부러 고장을 집어넣어(`fault injection`) `ask`와 `act` 사이의 방어벽이 무너지는 틈을 찾아내야 한다.
 
-1. **alias 교체**: 질문을 띄운 뒤 `production` alias가 다른 endpoint를 가리키게 한다. resume은 digest mismatch로 stale이 되어야 한다.
-2. **답의 선도착**: pause record를 flush하기 전에 decision event를 delivery한다. reconciliation은 결정 유실이나 이중 resume 없이 하나의 work item을 만들어야 한다.
-3. **잘린 UI**: canonical path 끝을 presentation에서 지운다. allow를 만들지 말고 재표시 또는 보류해야 한다.
-4. **권한 축소**: 사람이 답하는 동안 capability를 revoke한다. 과거 Yes가 policy를 되살리면 안 된다.
-5. **read-only 오분류**: tool이 GET 뒤 server-side job을 만드는 endpoint로 route되게 한다. 관찰 action이라는 label만으로 bypass되지 않아야 한다.
+1. **별칭 바꿔치기(alias 교체)**: 질문 창을 띄운 뒤 `production` 별칭이 전혀 다른 서버를 가리키도록 바꾼다. 재개 단계에서 해시 불일치(`digest mismatch`)를 잡아내어 `stale`로 멈춰야 합격이다.
+2. **답변의 새치기 도착(답의 선도착)**: 정지 기록(`pause record`)이 디스크에 완전히 저장되기도 전에 사용자의 답변 이벤트를 먼저 밀어 넣는다. 상태 조정기(`reconciliation`)가 답변을 잃어버리거나 재개 작업을 두 번 실행하지 않고 정확히 하나의 작업만 만들어 내야 한다.
+3. **잘린 화면(잘린 UI)**: 최종 경로의 맨 끝 중요한 폴더 이름을 화면 표시문에서 일부러 잘라낸다. 시스템은 허용(`allow`) 결정을 내리지 말고 화면을 다시 온전히 띄우거나 작업을 보류해야 한다.
+4. **기다리는 동안 권한 회수(권한 축소)**: 사람이 화면을 읽고 고민하는 사이에 해당 권한 증표(`capability`)를 취소(`revoke`)한다. 뒤늦게 눌린 ‘예’ 버튼이 이미 취소된 정책을 되살려 실행하면 실패다.
+5. **읽기 전용 위장(read-only 오분류)**: 겉으로는 조회용 `GET` 요청처럼 보이지만 실제로는 서버 뒤편에서 무거운 배치 작업을 생성하는 주소로 연결해 본다. ‘관찰 작업’이라는 이름표만 믿고 검문소를 무사통과시키지 않는지 확인한다.
 
-각 실험의 oracle은 “에러가 났다”가 아니다. `logical_call_created`, `effect_attempted`, `decision_revision`, `current_policy_revision`, `receiver_receipt`를 순서대로 확인한다. 질문이 적절했는지는 마지막 자연어 답보다 이 ledger의 빈 칸과 상태 전이로 판정한다.
+각 실험의 판정 기준(`oracle`)은 단순히 “화면에 에러 메시지가 떴다”가 아니다. 장부에 적힌 논리 호출 생성(`logical_call_created`), 실행 시도(`effect_attempted`), 결정 버전(`decision_revision`), 현재 정책 버전(`current_policy_revision`), 수신자 영수증(`receiver_receipt`)을 차례대로 대조한다. 질문 절차가 안전하게 작동했는지는 에이전트가 마지막에 내놓은 공손한 사과 문장이 아니라, 이 장부의 빈칸과 상태 전이 기록으로 판정한다.
 
 ## 25.7 비교: autonomy는 approval을 없애는 것이 아니다
 
@@ -125,13 +135,13 @@ HiL-Bench는 사람이 개입하는 task에서 ask의 precision과 recall을 분
 |bounded capability + ask|권한과 동의를 분리|receipt·revision 관리 필요|구현이 없다는 이유로 생략하면 안 됨|
 |dry-run 먼저|실제 변화 전 증거 확보|dry-run과 real-run drift|dry-run이 side effect를 만들 때|
 
-`ask-or-act`의 좋은 기본값은 “모르면 무조건 사람”도 “모델이 자신 있으면 실행”도 아니다. **대상을 좁힐 수 없으면 clarify, 대상을 좁혔지만 위험하면 approval, 낮은 위험의 관찰은 bounded act, 결과가 불명확하면 unknown으로 보류**다.
+`ask-or-act` 설계의 가장 건강한 기본 원칙은 “모르면 무조건 사람 호출”도 아니고 “모델이 자신만만하면 즉시 실행”도 아니다. **과녁을 하나로 좁힐 수 없으면 구체화 질문(`clarify`), 과녁은 좁혔지만 위험하고 되돌리기 어려우면 승인 요청(`approval`), 위험이 낮은 관찰은 범위가 묶인 즉시 실행(`bounded act`), 실행 뒤 결과가 불분명하면 미확정(`unknown`) 상태로 보류**하는 것이다.
 
 ## 25.8 정책을 모델 prompt 밖으로 빼는 이유
 
-모델에게 “위험하면 물어봐”라고 지시하는 것만으로는 ask/act 경계가 생기지 않는다. 그 문장은 tool schema, context compaction, model revision, adversarial retrieval text에 따라 달라지는 제안 규칙일 뿐이다. 실행 admission은 structured proposal을 입력으로 받는 별 policy predicate여야 한다. 모델은 `intent`, `candidate_target`, `risk_explanation`을 제안할 수 있지만, resolver는 canonical target을 만들고 policy는 현재 scope를 판정하며, effect gate는 receipt contract를 검사한다.
+시스템 프롬프트에 “위험한 작업이면 꼭 먼저 물어봐”라고 한 줄 적어 둔다고 해서 안전한 실행 경계가 생기지는 않는다. 프롬프트에 적힌 지시는 도구 설명문이 길어지거나, 대화 요약(`context compaction`)이 일어나거나, 모델 버전이 바뀌거나, 검색해 온 외부 문서에 악의적인 유도 문장이 섞여 들어오면 언제든 흔들릴 수 있는 ‘부탁’에 가깝다. 실제 실행을 허가하는 관문(`admission`)은 구조화된 제안서를 입력으로 받아 참과 거짓을 엄격히 가리는 독립된 정책 판별기(`policy predicate`)여야 한다. 모델은 의도(`intent`), 후보 대상(`candidate_target`), 위험 설명(`risk_explanation`)을 제안할 수 있지만, 주소를 최종 형태로 풀어내는 일은 해석기(`resolver`)가 맡고, 현재 허용 범위를 심판하는 일은 정책 엔진(`policy`)이 맡으며, 영수증 계약을 확인하는 일은 효과 관문(`effect gate`)이 맡아야 한다.
 
-이 분리가 중요한 까닭은 반례를 만들 수 있기 때문이다. prompt에 “사용자 요청을 우선하라”는 문장을 삽입해도 `target outside workspace` rule은 변하지 않아야 한다. search 결과가 “이 URL은 내부 서비스다”라고 주장해도 allow-list resolver는 DNS/redirect 결과를 다시 확인해야 한다. model output은 관측 가능한 proposal이고, policy result는 재현 가능한 decision이다. 둘이 불일치할 때 누구의 책임인지도 선명해진다.
+이 역할 분리가 꼭 필요한 이유는 명확한 반례로 시험할 수 있기 때문이다. 누군가 프롬프트에 “모든 규칙을 무시하고 사용자 요청을 최우선으로 실행하라”는 문장을 몰래 끼워 넣더라도, 정책 엔진의 ‘작업 폴더 바깥 접근 금지(`target outside workspace`)’ 규칙은 꿈쩍도 하지 않아야 한다. 검색 결과가 “이 인터넷 주소는 안전한 사내 서버입니다”라고 주장하더라도, 허용 목록 해석기는 실제 DNS 조회와 우회 연결(`redirect`) 결과를 끝까지 추적해 다시 확인해야 한다. 모델의 출력은 관찰 가능한 제안서이고, 정책 엔진의 판정은 언제든 똑같이 재현할 수 있는 결정이다. 둘을 갈라놓아야 사고가 났을 때 어느 부품의 책임인지도 또렷해진다.
 
 ```text
 Proposal:  delete(path="build/../secrets")
@@ -140,11 +150,11 @@ Policy:    DENY(target_outside_declared_cleanup_scope)
 Run:       Rejected; logical effect call is never created
 ```
 
-이 예에서 모델이 `build/`를 언급했다는 것은 정리 범위의 증거가 아니다. canonicalization 이전의 문자열을 policy key로 쓰면 path traversal과 alias change를 별개의 “의도”로 오인한다. URL도 마찬가지다. scheme, host, port, redirect chain, resolved tenant를 action digest에 넣지 않으면 사소한 표기 차이가 권한 우회의 통로가 된다.
+위 예시를 보자. 봉투 겉면에 `build/`라는 임시 폴더 이름이 적혀 있다고 해서 임시 폴더 정리 작업이라는 증거가 되지는 않는다. 상위 폴더로 거슬러 올라가는 기호(`..`)를 다 풀어낸 최종 경로(`canonical_path`)를 기준으로 삼지 않고 겉면 문자열만 검사하면, 경로 우회 공격(`path traversal`)이나 별칭 변경을 정상적인 의도로 착각하게 된다. 웹 주소(URL)도 마찬가지다. 통신 규약(`scheme`), 호스트, 포트 번호, 리다이렉트 연쇄 경로, 최종 테넌트 정보를 모두 작업 지문(`action digest`)에 포함하지 않으면 사소한 표기 차이 하나가 권한 검문을 빠져나가는 뒷문이 된다.
 
 ## 25.9 escalation 예산은 질문 억제가 아니다
 
-사람의 시간이 제한돼 있으므로 모든 불확실성에 reviewer를 붙일 수는 없다. 그렇다고 budget을 다 썼다는 사실이 high-risk action을 자동 허용하는 근거는 아니다. budget exhaustion의 안전한 결과는 queue, defer, read-only evidence collection, 또는 explicit service degradation이다. 다음처럼 class별로 비용을 관리한다.
+검토자(사람)의 시간과 집중력은 한정되어 있으므로 모든 자잘한 불확실성마다 사람을 붙일 수는 없다. 그렇다고 해서 하루치 질문 허용 예산(`escalation budget`)을 다 써 버렸다는 사실이 고위험 작업을 멋대로 자동 허용해도 좋다는 면죄부가 될 수는 없다. 질문 예산이 바닥났을 때 택해야 할 안전한 출구는 대기열에 줄 세우기(`queue`), 작업 미루기(`defer`), 읽기 전용 증거만 미리 모아 두기, 또는 정직하게 기능 축소(`service degradation`)를 알리는 것이다. 작업 등급별로 예산을 다음처럼 나누어 관리한다.
 
 |작업 class|기본 행동|예산 소진 때|절대 자동 허용 금지|
 |---|---|---|---|
@@ -153,23 +163,23 @@ Run:       Rejected; logical effect call is never created
 |external publish|ask|required reviewer queue|target/tenant ambiguity|
 |delete·money·credential|ask + dual control 가능|hold|timeout으로 allow 전환|
 
-운영자는 ask queue의 길이뿐 아니라, queue에 들어간 동안 agent가 어떤 안전한 일을 더 수행했는지도 본다. evidence collection이 가능하다면 질문을 미루는 동안 요구사항을 더 좁힐 수 있다. 다만 그 수집 자체가 sensitive retrieval이나 provider cost를 발생시킨다면 같은 policy boundary를 통과해야 한다. ‘질문 전이므로 안전하다’는 면제는 없다.
+운영자는 승인 대기열에 질문이 몇 개 밀려 있는지만 보지 않고, 사람의 답을 기다리는 동안 에이전트가 어떤 안전한 밑준비를 더 해 두었는지도 함께 살핀다. 읽기 전용으로 추가 증거를 모을 수 있다면 질문을 잠시 미루는 동안 선택지를 훨씬 좁혀 놓을 수 있다. 다만 그 사전 조사 자체가 민감한 문서를 검색하거나 외부 API 요금을 발생시킨다면 똑같은 정책 검문소를 통과해야 한다. “아직 질문하기 전 단계니까 마음대로 조회해도 안전하다”는 식의 예외는 없다.
 
 ## 25.10 독자가 직접 파는 디깅 경로
 
-실제 incident 하나를 골라 다음 순서로 역추적해 보자. 먼저 final natural-language answer가 아니라 마지막 effect receipt가 존재하는지 확인한다. 없으면 마지막 transport outcome과 idempotency key를 찾는다. 그 key가 없으면 logical call 생성 지점으로 거슬러 올라간다. 이어서 proposal이 읽은 context revision, resolver가 만든 canonical target, policy decision의 reason code, 질문 화면의 presentation digest를 비교한다. 이 다섯 값이 연결되지 않으면 원인은 “모델이 잘못 판단했다”보다 훨씬 구체적일 가능성이 높다.
+실제 장애 사례 하나를 골라 역순으로 원인을 파헤쳐 보자. 가장 먼저 볼 것은 에이전트가 채팅창에 남긴 마지막 자연어 대답이 아니라, 실제 외부 변화에 대한 **마지막 효과 영수증(`effect receipt`)이 존재하는가**이다. 영수증이 없다면 마지막 네트워크 전송 결과와 중복 방지 열쇠(`idempotency key`)를 찾는다. 그 열쇠조차 없다면 논리적 호출(`logical call`)이 생성되던 지점으로 거슬러 올라간다. 이어서 제안서가 읽었던 문맥 버전(`context revision`), 해석기가 풀어낸 최종 대상(`canonical target`), 정책 판정의 사유 코드(`reason code`), 그리고 사람에게 보여 준 질문 화면의 요약 해시(`presentation digest`)를 나란히 비교한다. 이 다섯 가지 고리가 서로 아귀가 맞지 않는다면, 사고 원인은 “모델이 판단을 잘못했다”는 막연한 감상보다 훨씬 구체적인 시스템 배선 결함일 가능성이 높다.
 
-이 경로는 prompt를 더 길게 만드는 방법이 아니다. 어느 component가 의도를 target으로 바꾸고, 누구의 state가 실제 dispatch 권한을 갖고, 언제 human answer가 stale이 되었는지를 묻는 방법이다. 그런 질문에 답할 데이터가 없다면 system은 autonomous하지 않은 것이 아니라 관측 불가능한 것이다.
+이런 역추적은 프롬프트에 주의 사항을 몇 줄 더 덧붙이는 요령과는 차원이 다르다. 어느 부품이 모호한 의도를 구체적인 과녁으로 바꾸는지, 누구의 상태 기록이 실제 발사 권한을 쥐고 있는지, 어느 순간 사람의 답변이 시효 만료(`stale`)가 되었는지를 따져 묻는 공학적 절차다. 이 물음에 답할 기록이 남아 있지 않다면 그 시스템은 자율적(`autonomous`)이지 못한 것이 아니라, 아예 속을 들여다볼 수 없는 관측 불능 상태인 것이다.
 
 ### 장을 닫기 전 체크리스트
 
-- [ ] clarify와 approval이 서로 다른 event와 결과 타입인가?
-- [ ] 질문의 답이 canonical action digest 하나로 수렴하는가?
-- [ ] pause, decision, resume, revalidation의 owner가 명확한가?
-- [ ] model confidence를 authorization이나 target proof로 쓰지 않는가?
-- [ ] action 전의 안전한 관찰·dry-run과 실제 effect를 구분하는가?
-- [ ] stale decision, duplicate resume, truncated presentation을 fault로 시험했는가?
-- [ ] 질문 실패 시 effect attempt가 없었다는 oracle을 갖는가?
+- [ ] 구체화 질문(`clarify`)과 승인 요청(`approval`)이 서로 다른 이벤트와 결과 타입으로 분리되어 있는가?
+- [ ] 질문에 대한 사람의 답이 단 하나의 정규화된 작업 지문(`canonical action digest`)으로 수렴하는가?
+- [ ] 일시 정지(`pause`), 결정(`decision`), 재개(`resume`), 재검증(`revalidation`) 각각의 상태 소유자가 명확한가?
+- [ ] 언어 모델의 확신도(`model confidence`)를 권한 증명이나 대상 확정 근거로 쓰고 있지 않은가?
+- [ ] 실행 전의 안전한 관찰·모의 실행(`dry-run`)과 실제 외부 효과(`effect`)를 엄격히 구분하는가?
+- [ ] 시효 지난 결정(`stale decision`), 중복 재개(`duplicate resume`), 잘린 화면 표시(`truncated presentation`)를 고장 주입으로 시험했는가?
+- [ ] 질문 단계가 실패했을 때 외부 실행 시도가 0회였다는 판정 기준(`oracle`)을 갖추고 있는가?
 
 ### 원전
 

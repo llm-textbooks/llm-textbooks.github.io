@@ -1,8 +1,13 @@
 # 42장. cache line·sector·coalescing과 정렬: 주소를 세지 않으면 보이지 않는 낭비
 
-“cache line을 맞추면 빨라집니다.” 성능 회의에서 자주 듣는 말이지만, 이 문장만으로는 무엇을 고쳐야 하는지 알 수 없다. CPU queue object가 같은 cache line을 다투는 문제일 수도 있고, GPU warp의 lane들이 여러 32-byte 구간에 흩어진 문제일 수도 있다. KV cache의 software page가 잘게 나뉜 문제나, quantized weight row가 vector load 경계를 어긴 문제일 수도 있다. 네 현상은 모두 ‘cache’와 ‘정렬’이라는 말을 쓰지만 주소를 소비하는 주체와 수명주기가 다르다.
+> **이 장의 킥** — 메모리 병합(coalescing)은 추상적인 '정렬 구호'가 아니라, 한 워프의 32명이 동시에 요청한 바이트 주소가 32바이트짜리 셔틀버스(섹터) 몇 대에 빈자리 없이 나란히 올라타는가를 세는 산술이다.
+>
+> - **왜 읽는가:** '캐시 라인에 맞추자'며 KV 페이지 크기를 무작정 키우거나 행마다 패딩을 덧댔다가, 트랜잭션은 그대로인 채 메모리 수용량만 깎아 먹어 축출과 OOM을 부르는 역효과를 막아 준다.
+> - **읽기 가이드:** **꼭 읽을 때** — 워프 32레인의 주소 간격·벡터 폭(`int4`)·자투리 마스크(tail mask)로 섹터 수를 직접 세고 `sectors/request` 지표 상승의 진범을 가려낼 때 · **건너뛰어도 될 때** — 주소 정렬보다 비동기 스트림·이벤트·CUDA Graph에서 '언제 메모리를 읽어도 안전한지' 시간 순서를 먼저 잡아야 한다면 43장으로 넘어가도 된다.
 
-이 장은 모호한 용어 대신 한 가지 습관을 익힌다. lane마다 실제 byte address를 적고, 참여 lane이 요청한 byte 범위를 합친 뒤, 어떤 transaction 구간을 덮는지 센다. 그다음 source의 alignment predicate, vector width와 tail mask가 이 주소 집합을 어떻게 바꾸는지 읽는다. 입문 독자는 42.1~42.4절에서 손계산을 끝내면 된다. 소스·CUDA 경로 독자는 42.5~42.6절에서 다섯 구현을 따라간다. 운영자는 42.7절의 여섯 사건에서 증상과 강한 증거를 연결한다.
+“cache line을 맞추면 빨라집니다.” 성능 회의에서 자주 듣는 말이지만, 이 문장만으로는 무엇을 고쳐야 하는지 알 수 없다. CPU 대기열 객체가 같은 캐시 라인을 다투는 거짓 공유(false sharing) 문제일 수도 있고, GPU 워프의 32개 레인이 여러 32바이트 섹터 구간에 뿔뿔이 흩어진 문제일 수도 있다. KV 캐시의 소프트웨어 페이지가 잘게 나뉜 문제나, 양자화된 가중치 행이 벡터 읽기(`int4`) 정렬 경계를 어긴 문제일 수도 있다. 네 현상은 모두 '캐시'와 '정렬'이라는 단어를 쓰지만 주소를 소비하는 주체와 수명 주기가 완전히 다르다.
+
+이 장은 모호한 용어 대신 확실한 손계산 습관 하나를 익힌다. **워프의 각 레인(lane)마다 실제 바이트 주소를 적고, 참여한 레인들이 요청한 바이트 범위를 합친 뒤, 32바이트짜리 트랜잭션 구간을 몇 개나 덮는지 직접 세는 것**이다. 그다음 소스 코드의 정렬 조건(alignment predicate), 벡터 폭, 자투리 마스크(tail mask)가 이 주소 집합을 어떻게 바꾸는지 읽는다. 입문 독자는 `42.1`–`42.4`절에서 손계산을 끝내면 충분하다. 소스·CUDA 경로 독자는 `42.5`–`42.6`절에서 다섯 구현을 따라가고, 운영자는 `42.7`절의 여섯 사건에서 증상과 결정적 증거를 연결하면 된다.
 
 ## 42.1 page size를 키웠는데 메모리 traffic이 늘어난 사건
 
@@ -20,17 +25,19 @@
 
 ## 42.2 32개 lane의 address example에서 line·sector transaction을 센다
 
-가장 단순한 fixture부터 시작한다. warp lane `i`가 `float x[i]`를 읽고, `float`는 4 byte라고 하자. base address를 `B`라 하면 lane 주소는 다음과 같다.
+32명의 승객(워프의 32개 레인)이 각자 4바이트짜리 짐(`float`) 하나씩을 챙겨 32바이트 정원인 셔틀버스(섹터)에 나눠 타는 장면을 떠올려 보자. 32명이 번호 순서대로 빈틈없이 나란히 서서 타면 총 128바이트이므로 32바이트 버스 딱 **4대**에 빈자리 하나 없이 100% 꽉 채워 출발할 수 있다. 이것이 이상적인 메모리 병합(coalescing)이다.
+
+가장 단순한 수식으로 적어 보자. 워프 레인 `i`가 `float x[i]`를 읽고 `float`는 4바이트다. 시작 주소 `B`에서 각 레인의 주소는 다음과 같다.
 
 ```text
 addr(i) = B + 4*i,  i = 0..31
 ```
 
-각 lane은 `[addr(i), addr(i)+3]`의 네 byte를 요청한다. `B mod 32 = 0`이면 전체 요청은 `B`부터 `B+127`까지다. 32-byte 구간은 `[B,B+31]`, `[B+32,B+63]`, `[B+64,B+95]`, `[B+96,B+127]` 네 개다. useful byte도 128이고 덮은 구간 byte도 128이므로 이 단순 모델의 이용률은 100%다.
+각 레인은 `[addr(i), addr(i)+3]` 네 바이트를 요청한다. 시작 주소가 32바이트 정류장 경계에 딱 맞으면(`B mod 32 = 0`) 전체 요청 구간은 `B`부터 `B+127`까지다. 덮이는 32바이트 구간은 `[B,B+31]`, `[B+32,B+63]`, `[B+64,B+95]`, `[B+96,B+127]` 네 개뿐이다. 실제로 쓸 유효 바이트(useful bytes)도 128바이트이고 버스가 실어 나른 구간 바이트도 128바이트이므로 이 교육 모델의 전송 이용률은 100%다.
 
 ### 42.2.1 base를 4 byte 밀면 왜 다섯 구간이 되는가
 
-이제 첫 lane이 `B+4`에서 시작한다고 하자. 요청 범위는 `B+4`부터 `B+131`이다. 앞의 4 byte를 쓰지 않지만 첫 32-byte 구간을 건드리고, 마지막 네 byte 때문에 `[B+128,B+159]` 구간도 필요하다. 총 다섯 구간, 160 byte를 덮어 useful 128 byte를 얻는다. 단순 이용률은 80%다.
+이제 줄 맨 앞사람(레인 0)이 정류장 경계에서 딱 한 칸(4바이트) 옆으로 밀린 `B+4`에서 시작한다고 해 보자. 전체 요청 범위는 `B+4`부터 `B+131`이 된다. 맨 앞의 4바이트는 쓰지도 않으면서 첫 번째 버스(`[B,B+31]`)를 불러야 하고, 맨 끝사람이 걸친 마지막 4바이트 때문에 다섯 번째 버스(`[B+128,B+159]`)까지 한 대 더 불러야 한다! 결국 똑같은 유효 데이터 128바이트를 얻으려고 총 **다섯 구간(160바이트)**을 건드리게 되어 단순 이용률이 `128 / 160 = 80%`로 떨어진다.
 
 이 계산에서 중요한 것은 allocation base 자체만이 아니다. `cudaMalloc`이 충분히 큰 정렬을 보장해도 row `r`의 시작은 `base + r*row_stride`다. `row_stride mod 32 != 0`이면 첫 row는 맞지만 다음 row는 밀린다. subview가 base에 element offset을 더해 시작하면 역시 alignment가 바뀐다. “allocator가 256-byte aligned이므로 모든 row가 aligned”라는 결론은 틀리다.
 
@@ -87,7 +94,7 @@ source/destination dtype이 다르면 element count 기반 vector가 같은 byte
 stride, block table과 specialization predicate를 대입해 physical address 식을 만든다. full, tail, misaligned-but-
 supported 세 fixture를 고른다.
 
-두 번째로 lane 0~31의 byte interval을 쓴다. lane-local width와 natural alignment를 확인하고 false predicate인
+두 번째로 lane 0–31의 byte interval을 쓴다. lane-local width와 natural alignment를 확인하고 false predicate인
 lane을 제거한다. interval 합집합과 교차하는 32-byte sector index를 센다. useful byte, covered sector byte,
 instruction 수와 lane participation을 따로 둔다. stride scatter는 span이 아니라 실제 touched sectors를 센다.
 여기까지는 CUDA 공식 coalescing 계약을 적용한 예측이다.
@@ -123,12 +130,12 @@ warps가 줄면 byte 감소가 stall로 이어지지 않을 수 있다. pointer 
 memory-level parallelism이 제한된다. counter 하나가 아니라 causal chain을 본다.
 
 vLLM cache-write source 산책에서는 slot→block/page offset, source/destination strides, NHD/HND predicate,
-vector helper와 tail을 잇는다. [vLLM cache row와 path](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/csrc/libtorch_stable/cache_kernels.cu#L330-L400)
+vector helper와 tail을 잇는다. [vLLM cache row와 path](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/csrc/cache_kernels.cu#L351-L421)
 source row와 destination row의 alignment class가 다르면 helper가 어떤 fallback을 택하는지 확인한다. cache
 write 개선이 다음 attention layout에 transpose/copy를 추가하지 않는지도 본다.
 
 SGLang MLA source에서는 `kv_loc`과 stride가 row base를 만들고 dimension offset과 mask가 붙는다.
-[SGLang verify MLA addresses](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/kernels/ops/attention/verify_mla.py#L116-L205)
+[SGLang verify MLA addresses](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/kernels/ops/attention/verify_mla.py#L132-L245)
 innermost dimension이 연속이어도 lane/program mapping이 여러 `kv_loc`을 동시에 읽으면 scatter될 수 있다.
 split tail과 program shape를 복원한다.
 
@@ -137,7 +144,7 @@ FlashInfer에서는 `sizeof(Vec)×32 == head bytes` static assertion이 compile-
 FlashAttention에서는 virtual→physical page와 partial clamp가 row를 바꾼다. [FlashAttention paged row](https://github.com/vllm-project/flash-attention/blob/caaa4eb59845388a20b1f435ecaafb4bd9517ad8/csrc/flash_attn/src/utils.h#L302-L356)
 
 Marlin에서는 16-byte async-copy helper와 predicated tail, packed layout을 잇는다.
-[Marlin async copy](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/csrc/libtorch_stable/quantization/marlin/marlin.cuh#L54-L166)
+[Marlin async copy](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/csrc/quantization/marlin/marlin.cuh#L51-L142)
 transaction 이득과 repack/padding artifact byte, shared stage와 occupancy를 함께 기록한다. `aligned`라는 이름을
 global pointer alignment로 번역하지 않는다.
 
@@ -158,18 +165,18 @@ tail correctness, OOB mask와 output parity를 확인하고 resource occupancy�
 한 번 더 실제 32-lane 주소표를 작성해 보자. page base `P=0x100000`, token stride 2,048 byte, head stride
 256 byte, lane width 8 byte인 NHD/HND-compatible row를 가정한다. token 3, head 2의 row base는
 `P + 3×2048 + 2×256 = 0x101A00`이다. 이 주소는 32-byte 경계에 맞는다. lane 0은 `0x101A00..07`,
-lane 1은 `08..0F`, lane 2는 `10..17`, lane 3은 `18..1F`를 읽어 첫 sector를 채운다. lane 4~7이 둘째,
-8~11이 셋째로 이어져 lane 28~31이 여덟째 sector를 채운다.
+lane 1은 `08..0F`, lane 2는 `10..17`, lane 3은 `18..1F`를 읽어 첫 sector를 채운다. lane 4–7이 둘째,
+8–11이 셋째로 이어져 lane 28–31이 여덟째 sector를 채운다.
 
-subview header 때문에 base가 8 byte 밀리면 row는 `0x101A08`이다. lane 0~2가 첫 sector의 offset 8~31을,
-lane 3~6이 다음 sector를 채운다. lane 31의 끝은 원래 256-byte interval을 넘어 ninth sector에 닿는다.
+subview header 때문에 base가 8 byte 밀리면 row는 `0x101A08`이다. lane 0–2가 첫 sector의 offset 8–31을,
+lane 3–6이 다음 sector를 채운다. lane 31의 끝은 원래 256-byte interval을 넘어 ninth sector에 닿는다.
 주소식으로 expected 9 sectors를 얻는다. 하지만 compiler가 lane당 두 개 4-byte load로 쪼갰다면 memory
 instruction은 둘이고 각 instruction 주소 집합을 따로 세야 한다. 합계 touched sector가 같아도 request
 counter와 instruction count는 달라진다.
 
-이번에는 page table이 lane mapping에 끼는 gather를 보자. lane 0~15는 physical page 7의 같은 dimension,
-lane 16~31은 page 93을 가리킨다고 하자. 각 half-warp 안 주소가 연속 4-byte라도 두 page base가 멀리 떨어져
-최소 두 주소 군을 만든다. 각 군이 64 byte라 alignment에 따라 두 또는 세 sector, 전체 네~여섯 sector다.
+이번에는 page table이 lane mapping에 끼는 gather를 보자. lane 0–15는 physical page 7의 같은 dimension,
+lane 16–31은 page 93을 가리킨다고 하자. 각 half-warp 안 주소가 연속 4-byte라도 두 page base가 멀리 떨어져
+최소 두 주소 군을 만든다. 각 군이 64 byte라 alignment에 따라 두 또는 세 sector, 전체 네–여섯 sector다.
 logical token이 연속이라는 사실은 physical page가 연속임을 보장하지 않는다. source block-table lookup을
 lane별로 대입해야 한다.
 
@@ -255,8 +262,8 @@ eviction/offload amplification, long-scoreboard와 ITL p99다. sector counter가
 rollback하지 않지만 correctness나 capacity terminal이 깨지면 즉시 중단한다. optimization metric과 product
 guardrail의 우선순위를 명확히 한다.
 
-최종 회고 문장은 “alignment를 맞췄다”가 아니라 다음처럼 쓴다. “lane 0~31의 8-byte intervals가 row base
-mod32=8에서 sectors 0~8을 덮었고, aligned layout에서 0~7로 줄었다. artifact는 같은 vector load를 유지했고
+최종 회고 문장은 “alignment를 맞췄다”가 아니라 다음처럼 쓴다. “lane 0–31의 8-byte intervals가 row base
+mod32=8에서 sectors 0–8을 덮었고, aligned layout에서 0–7로 줄었다. artifact는 같은 vector load를 유지했고
 L2 hit는 같았으며 requested sectors와 long scoreboard, duration이 예상 방향으로 내려갔다. padding byte와
 resident capacity 변화가 없고 production ITL/goodput이 회복됐다.” 반대 결과라면 같은 인과 열에서 처음
 어긋난 지점을 찾는다.
@@ -343,7 +350,7 @@ row stride다. 출력은 touched sector set, useful/covered byte와 alignment cl
 kernel의 lane mapping을 발명하게 해서는 안 된다. source에서 복원한 mapping을 사람이 입력하고 결과를
 fixture로 검산한다. broadcast, overlapping intervals와 predicated lane도 처리해야 한다.
 
-worksheet의 unit test는 A~H fixture다. contiguous scalar 4 sectors, +4 offset 5, stride2 8, contiguous
+worksheet의 unit test는 A–H fixture다. contiguous scalar 4 sectors, +4 offset 5, stride2 8, contiguous
 16-byte vector 16, stride64 vector 32, aligned 10-lane tail 2, offset28 tail 3, broadcast unique sector 1을
 기대한다. fp16 row 128 aligned8/misaligned9, row120 aligned와 offset8 모두8도 넣는다. 이 결과가 틀리면
 production 주소 분석 전에 계산 도구부터 고친다.
@@ -391,7 +398,7 @@ CUDA Best Practices Guide는 global memory load/store를 warp thread의 접근�
 
 ### 42.3.3 software KV block: token state의 allocation과 identity 단위
 
-KV block은 token 범위의 K/V state를 할당하고 block table로 찾고 reference count와 generation을 관리하는 software 단위다. page size 16 token은 hardware가 16 token을 한 transaction으로 읽는다는 뜻이 아니다. 한 token의 KV row만 해도 layer, KV head, head dimension, dtype에 따라 수백~수천 byte다. 여러 warp와 여러 instruction이 나눠 읽는다.
+KV block은 token 범위의 K/V state를 할당하고 block table로 찾고 reference count와 generation을 관리하는 software 단위다. page size 16 token은 hardware가 16 token을 한 transaction으로 읽는다는 뜻이 아니다. 한 token의 KV row만 해도 layer, KV head, head dimension, dtype에 따라 수백–수천 byte다. 여러 warp와 여러 instruction이 나눠 읽는다.
 
 software page 크기는 간접적으로 transaction에 영향을 줄 수 있다. page boundary가 attention tile 가운데 오면 다음 physical block-table entry를 읽고 base를 바꿔야 한다. partial last page에서는 참여 row와 mask가 달라진다. page stride가 vector natural alignment의 배수를 보존하는지도 중요하다. 그러나 이 영향은 `page_size → cache line 일치`가 아니라 `page_size → address equation과 specialization predicate → lane address 집합`의 사슬로 증명한다.
 
@@ -410,7 +417,7 @@ addr(page, token, head, d)
  = base + (page*16384 + token*1024 + head*128 + d)*2
 ```
 
-한 head row는 `128×2=256` byte다. lane마다 fp16 4개, 즉 8 byte vector를 읽고 lane 0~31이 `d=4*i..4*i+3`을 맡으면 256 byte를 연속으로 덮는다. base와 row 시작이 32-byte aligned라면 여덟 32-byte 구간이다. lane마다 vector가 자연 정렬되어야 하고 row stride 256 byte가 다음 head의 정렬을 보존한다.
+한 head row는 `128×2=256` byte다. lane마다 fp16 4개, 즉 8 byte vector를 읽고 lane 0–31이 `d=4*i..4*i+3`을 맡으면 256 byte를 연속으로 덮는다. base와 row 시작이 32-byte aligned라면 여덟 32-byte 구간이다. lane마다 vector가 자연 정렬되어야 하고 row stride 256 byte가 다음 head의 정렬을 보존한다.
 
 ### 42.4.1 NHD fast path가 보는 연속성
 
@@ -428,7 +435,7 @@ HND layout을 `[head, token, d]`로 두면 head stride가 page 안의 `16×128=2
 
 logical token 15와 16은 연속이지만 page size 16이면 서로 다른 physical block에 있을 수 있다. token 16의 address는 이전 page base에 token stride를 더하는 대신 block table에서 다음 physical page id를 읽고 `page_stride`를 곱한다. 두 physical page가 device allocation에서 이웃일 필요는 없다.
 
-attention tile이 token 8~23을 읽으면 가운데 page boundary가 있다. loader는 첫 page의 row를 읽고 다음 block-table entry로 base를 바꾼다. warp memory instruction 하나가 boundary 양쪽을 무조건 합친다고 가정하지 않는다. kernel은 tile을 page별로 나누거나 gather layout을 만들 수 있다. 이때 page size는 block-table lookup과 boundary branch 수를 바꾸지만, 각 page 내부 row의 정렬은 `page_stride mod vector_alignment`가 결정한다.
+attention tile이 token 8–23을 읽으면 가운데 page boundary가 있다. loader는 첫 page의 row를 읽고 다음 block-table entry로 base를 바꾼다. warp memory instruction 하나가 boundary 양쪽을 무조건 합친다고 가정하지 않는다. kernel은 tile을 page별로 나누거나 gather layout을 만들 수 있다. 이때 page size는 block-table lookup과 boundary branch 수를 바꾸지만, 각 page 내부 row의 정렬은 `page_stride mod vector_alignment`가 결정한다.
 
 ### 42.4.4 page size를 키우는 손익은 두 ledger로 센다
 
@@ -442,7 +449,7 @@ page size를 16에서 32 token으로 키우면 page stride는 두 배가 된다.
 
 ### 42.5.1 vLLM reshape-and-cache: slot에서 NHD/HND 분기로
 
-vLLM cache kernel은 먼저 `slot_idx / block_size`로 physical block index를, `slot_idx % block_size`로 page 안 offset을 구한다. source row는 `key + token_idx*key_stride`, destination row는 `key_cache + block_idx*block_stride + block_offset*page_stride`다. 이 네 stride가 42.4절 주소식의 실제 입력이다. [vLLM v0.27.1 — `csrc/libtorch_stable/cache_kernels.cu:330-345` — slot과 row base](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/csrc/libtorch_stable/cache_kernels.cu#L330-L345)
+vLLM cache kernel은 먼저 `slot_idx / block_size`로 physical block index를, `slot_idx % block_size`로 page 안 offset을 구한다. source row는 `key + token_idx*key_stride`, destination row는 `key_cache + block_idx*block_stride + block_offset*page_stride`다. 이 네 stride가 42.4절 주소식의 실제 입력이다. [vLLM v0.36.0 — `csrc/cache_kernels.cu:351-366` — slot과 row base](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/csrc/cache_kernels.cu#L351-L366)
 
 그다음 `head_stride == head_size`인지 검사한다. 참이면 head들이 연속인 NHD로 보고 `num_heads*head_size` 전체를 alignment-aware vector helper로 복사한다. source dtype이 2 byte면 `VEC_SIZE=8`, 그 밖에는 4를 고른다. 여기서 8은 warp transaction 수가 아니라 lane/helper가 다루는 element vector 폭이다. base와 destination offset이 필요한 natural alignment를 만족하는지 helper 내부 분기가 따로 결정한다.
 
@@ -453,7 +460,7 @@ vLLM cache kernel은 먼저 `slot_idx / block_size`로 physical block index를, 
 - warp마다 head를 선택하고 `head*head_stride`로 destination base를 옮긴 뒤 32개 lane이 head-local `head_size`를 복사한다.
 - source에서는 head가 연속이어도 destination layout이 HND일 수 있다.
 - per-head scale이면 scale address `head*kv_scale_stride`도 더해진다.
-- [vLLM v0.27.1 — `csrc/libtorch_stable/cache_kernels.cu:346-400` — NHD fast path와 HND/per-head path](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/csrc/libtorch_stable/cache_kernels.cu#L346-L400)
+- [vLLM v0.36.0 — `csrc/cache_kernels.cu:367-421` — NHD fast path와 HND/per-head path](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/csrc/cache_kernels.cu#L367-L421)
 
 독자는 이 분기에서 세 주소 집합을 적는다. NHD data row, HND head-local row, per-head scale다. NHD는 큰 연속 copy에 유리할 수 있지만 thread block의 마지막 vector tail이 생긴다. HND는 warp별 row가 작아 head dimension이 32×vector 폭보다 작으면 inactive lane이 늘 수 있다. scale load는 data byte에 비해 작아도 dependent instruction과 cache miss를 만들 수 있다. “NHD가 무조건 빠르다”가 아니라 선택 backend와 다음 attention read layout까지 보아야 한다.
 
@@ -461,7 +468,7 @@ vLLM cache kernel은 먼저 `slot_idx / block_size`로 physical block index를, 
 - kernel 인자에 source key/value stride, block/head/dimension/page stride가 들어가고, block index와 page offset, current head·dimension으로 pointer를 만든다.
 - quantized cache 경로에서는 scale cache도 block·slot·head stride를 가진다.
 - launcher는 실제 tensor의 `.stride()`를 넘기므로 contiguous라는 추정 대신 runtime tensor layout 계약을 읽을 수 있다.
-- [vLLM v0.27.1 — `vllm/v1/attention/ops/triton_reshape_and_cache_flash.py:190-265` — quantized KV pointer와 mask](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/v1/attention/ops/triton_reshape_and_cache_flash.py#L190-L265)
+- [vLLM v0.36.0 — `vllm/v1/attention/ops/triton_reshape_and_cache_flash.py:204-279` — quantized KV pointer와 mask](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/v1/attention/ops/triton_reshape_and_cache_flash.py#L204-L279)
 
 Triton의 `tl.multiple_of` 같은 표현을 발견해도 그것이 runtime assert인지 compiler hint인지 구분한다. hint가 틀린 input에 대한 validation은 caller가 보장할 수 있다. source note에는 어느 shape·stride predicate가 그 보장을 만드는지 연결해야 한다. hint가 있으므로 모든 pointer가 aligned라고 쓰면 caller validation 변화나 subview offset을 놓친다.
 
@@ -469,7 +476,7 @@ Triton의 `tl.multiple_of` 같은 표현을 발견해도 그것이 runtime asser
 
 SGLang의 MLA verification attention 경로에서는 `kv_loc`이 logical token을 physical KV buffer row로 바꾼다. K base는 `kv_loc * stride_buf_kbs`, V도 자신의 row stride를 곱한다. 그 뒤 dimension offset을 더해 load한다.
 
-한 token row 안의 dimension은 연속일 수 있지만, warp 또는 program instance가 여러 `kv_loc`을 동시에 다룰 때 row base는 block table 결과에 따라 흩어진다. [SGLang v0.5.18 — `python/sglang/kernels/ops/attention/verify_mla.py:116-205` — KV location과 K/V load](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/kernels/ops/attention/verify_mla.py#L116-L205)
+한 token row 안의 dimension은 연속일 수 있지만, warp 또는 program instance가 여러 `kv_loc`을 동시에 다룰 때 row base는 block table 결과에 따라 흩어진다. [SGLang v1.0.1 — `python/sglang/kernels/ops/attention/verify_mla.py:132-245` — KV location과 K/V load](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/kernels/ops/attention/verify_mla.py#L132-L245)
 
 이 코드는 “innermost dimension stride가 1이면 coalesced”라는 가설의 반례다. 한 row를 lane들이 나눠 읽는 instruction은 효율적일 수 있지만, program mapping이 lane마다 다른 `kv_loc`과 같은 dimension을 읽게 하면 row stride만큼 scatter된다. 정확한 판정에는 Triton program id와 offset tensor shape를 복원해야 한다. pointer 수식의 마지막 `+ offs_d`만 보고 결론내리지 않는다.
 
@@ -479,7 +486,7 @@ HiCache transfer 경로는 다른 종류의 predicate를 보여 준다. one-laye
 
 - 이는 해당 JIT template이 처리할 element row size 조건이다.
 - lane mapping과 pointer base alignment는 kernel 내부에서 따로 확인해야 한다.
-- [SGLang v0.5.18 — `python/sglang/kernels/ops/kvcache/hicache.py:68-89` — JIT 지원 predicate](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/kernels/ops/kvcache/hicache.py#L68-L89) [SGLang v0.5.18 — `python/sglang/kernels/ops/kvcache/hicache.py:127-198` — one/all-layer launcher](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/kernels/ops/kvcache/hicache.py#L127-L198)
+- [SGLang v1.0.1 — `python/sglang/kernels/ops/kvcache/hicache.py:193-214` — JIT 지원 predicate](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/kernels/ops/kvcache/hicache.py#L193-L214) [SGLang v1.0.1 — `python/sglang/kernels/ops/kvcache/hicache.py:252-329` — one/all-layer launcher](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/kernels/ops/kvcache/hicache.py#L252-L329)
 
 HiCache에서 source와 destination stride가 다르면 같은 logical element가 다른 row offset을 가진다. all-layer path의 pointer array는 layer별 base도 바꾼다. 총 transfer byte가 같아도 각 layer row가 vector alignment를 보존하는지, index가 연속 page를 가리키는지에 따라 memory request가 달라진다. CPU↔GPU transfer latency와 GPU kernel global-load efficiency도 구분한다. 이 kernel이 device에서 gather/scatter를 수행하는 부분과 PCIe DMA 자체는 같은 transaction 계약이 아니다.
 
@@ -518,12 +525,12 @@ filename이나 specialization 이름의 `blocksize-aligned`도 pointer alignment
 
 Marlin helper는 4, 8, 16-byte global→shared copy와 predicated variant를 제공한다. 지원 architecture에서는 `cp.async`를 사용하고, fallback에서는 대응 integer pointer load/store로 구현한다. 16-byte helper는 `int4` pointer를 사용한다.
 
-따라서 source·shared destination의 natural alignment와 tail predicate가 중요하다. [vLLM v0.27.1 — `csrc/libtorch_stable/quantization/marlin/marlin.cuh:54-166` — async-copy helper와 commit/wait](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/csrc/libtorch_stable/quantization/marlin/marlin.cuh#L54-L166)
+따라서 source·shared destination의 natural alignment와 tail predicate가 중요하다. [vLLM v0.36.0 — `csrc/quantization/marlin/marlin.cuh:51-142` — async-copy helper와 commit/wait](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/csrc/quantization/marlin/marlin.cuh#L51-L142)
 
 - GPTQ repack kernel은 permutation과 packed weight tile을 shared stage로 가져온다.
 - `int4` pointer로 permutation/weight chunk를 읽고, 유효 tile인지 predicate를 적용하며, copy group을 commit하고 이후 stage에서 wait한다.
 - offline repacking은 quantized bit를 줄이는 것뿐 아니라 runtime lane이 규칙적인 tile을 읽도록 배열을 바꾼다.
-- [vLLM v0.27.1 — `csrc/libtorch_stable/quantization/marlin/gptq_marlin_repack.cu:61-115` — packed tile load](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/csrc/libtorch_stable/quantization/marlin/gptq_marlin_repack.cu#L61-L115)
+- [vLLM v0.36.0 — `csrc/quantization/marlin/gptq_marlin_repack.cu:37-77` — packed tile load](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/csrc/quantization/marlin/gptq_marlin_repack.cu#L37-L77)
 
 K나 N이 tile multiple이 아니면 padding과 predicate가 필요하다. padding은 runtime address를 규칙적으로 만들지만 model artifact와 workspace byte를 늘린다. 마지막 tile은 일부 quantized value만 useful한데 16-byte vector 또는 shared stage를 예약할 수 있다. transaction 감소만 보면 이득이지만 repack startup, padded resident weight, shared memory와 occupancy를 합치면 end-to-end가 악화될 수 있다.
 
@@ -533,7 +540,7 @@ K나 N이 tile multiple이 아니면 padding과 predicate가 필요하다. paddi
 
 다섯 구현에 공통으로 적용할 질문은 여섯 개다. 첫째, logical `(request, token, head, d)`를 physical base로 바꾸는 indirection은 무엇인가. 둘째, row·head·page stride는 byte로 얼마인가. 셋째, warp lane은 token/head/d 중 어느 축을 나눠 맡는가. 넷째, lane 하나의 instruction/vector width는 얼마인가. 다섯째, base와 모든 row offset이 natural alignment를 보존하는가. 여섯째, full tile에서 벗어난 tail은 mask, clamp, scalar fallback 중 무엇으로 처리되는가.
 
-답을 얻으면 `vectorized=true` 같은 label 대신 구체적인 예측을 쓸 수 있다. “lane 0~31이 같은 physical page의 연속 8-byte chunk를 읽어 256 byte를 덮고, row base는 32-byte 정렬을 보존한다.” 또는 “lane별 `kv_loc`이 서로 다른 row를 가리켜 각 vector는 정렬됐지만 warp 주소는 scatter된다.” 이 문장이어야 profiler counter가 예상과 다를 때 어느 입력을 다시 볼지 알 수 있다.
+답을 얻으면 `vectorized=true` 같은 label 대신 구체적인 예측을 쓸 수 있다. “lane 0–31이 같은 physical page의 연속 8-byte chunk를 읽어 256 byte를 덮고, row base는 32-byte 정렬을 보존한다.” 또는 “lane별 `kv_loc`이 서로 다른 row를 가리켜 각 vector는 정렬됐지만 warp 주소는 scatter된다.” 이 문장이어야 profiler counter가 예상과 다를 때 어느 입력을 다시 볼지 알 수 있다.
 
 ## 42.7 여섯 장애에서 주소 가설을 반증하는 법
 
@@ -589,7 +596,7 @@ misaligned copy fixture에서 base를 4 byte 밀었다. 손계산은 다섯 32-b
 
 ### 42.7.5 사건 5: tail shape에서만 오답과 crash가 났다
 
-정규 sequence length와 head dimension에서는 안정적이지만 마지막 partial page가 1~7 token일 때 드물게 illegal memory access 또는 logits divergence가 났다. 성능 최적화 과정에서 scalar tail을 vector load와 clamp로 합친 뒤 시작된 문제였다. 첫 가설은 misaligned vector가 단지 느려진다는 것이었다.
+정규 sequence length와 head dimension에서는 안정적이지만 마지막 partial page가 1–7 token일 때 드물게 illegal memory access 또는 logits divergence가 났다. 성능 최적화 과정에서 scalar tail을 vector load와 clamp로 합친 뒤 시작된 문제였다. 첫 가설은 misaligned vector가 단지 느려진다는 것이었다.
 
 CUDA Programming Guide의 size/alignment 계약은 1, 2, 4, 8, 16-byte word가 single global instruction이 되려면 자연 정렬을 만족해야 한다고 설명한다. 특히 잘못 정렬된 넓은 word를 correctness 관점에서 가볍게 보아서는 안 된다. [CUDA C++ Programming Guide 12.9.1 — Device Memory Accesses, Size and Alignment Requirement](https://docs.nvidia.com/cuda/archive/12.9.1/cuda-c-programming-guide/index.html#device-memory-accesses)
 
@@ -749,30 +756,30 @@ source coordinate도 단순 참고문헌이 아니라 predicate를 다시 찾는
 memory instruction이 만든 requested address 집합의 하한과 낭비를 구한다.
 
 fixture A는 32 lane이 float 하나씩 읽는다. 기준 주소 `B`는 256-byte aligned이고 lane `i`의 주소는
-`B+4i`다. lane 0~7은 sector 0, 8~15는 1, 16~23은 2, 24~31은 3이다. useful 128 byte, 네 sector
+`B+4i`다. lane 0–7은 sector 0, 8–15는 1, 16–23은 2, 24–31은 3이다. useful 128 byte, 네 sector
 128 byte, 이용률 100%다.
 
-fixture B는 subview가 float 하나 밀려 `B+4+4i`다. lane 0~6은 sector 0, 7~14는 1, 15~22는 2,
-23~30은 3, lane 31은 sector 4를 건드린다. useful 128 byte지만 다섯 sector 160 byte를 덮어 80%다.
+fixture B는 subview가 float 하나 밀려 `B+4+4i`다. lane 0–6은 sector 0, 7–14는 1, 15–22는 2,
+23–30은 3, lane 31은 sector 4를 건드린다. useful 128 byte지만 다섯 sector 160 byte를 덮어 80%다.
 allocation base aligned와 warp row misaligned가 동시에 참이다. allocator alignment를 키워도 offset 4가
 남으면 결과는 같다.
 
 fixture C는 base가 `B+28`에서 시작한다. lane 0은 sector 0 끝, lane 1부터 sector 1로 넘어가며 마지막 lane은
 sector 4에 있다. 역시 다섯 sector다. 다만 참여 lane이나 vector 폭이 달라지면 암기하지 말고 다시 센다.
 
-fixture D는 stride two다. `addr(i)=B+8i`, 각 lane은 float 4 byte를 읽는다. lane 0~3이 sector 0의 offset
-0,8,16,24를 쓰고 lane 4~7은 sector 1로 간다. lane 28~31은 sector 7이다. useful 128 byte지만 여덟 sector
+fixture D는 stride two다. `addr(i)=B+8i`, 각 lane은 float 4 byte를 읽는다. lane 0–3이 sector 0의 offset
+0,8,16,24를 쓰고 lane 4–7은 sector 1로 간다. lane 28–31은 sector 7이다. useful 128 byte지만 여덟 sector
 256 byte를 덮어 50%다. 모든 pointer는 natural alignment를 만족한다. 문제는 warp address density다.
 
 fixture E는 lane마다 16-byte vector를 연속으로 읽는다. `addr(i)=B+16i`이면 warp useful 512 byte, sector
-0~15 총 16개다. scalar fixture보다 sector 수가 큰 것은 useful byte가 네 배인 결과다. sectors/request를
+0–15 총 16개다. scalar fixture보다 sector 수가 큰 것은 useful byte가 네 배인 결과다. sectors/request를
 vector width가 다른 kernel끼리 단독 비교하지 않는다.
 
 fixture F는 `addr(i)=B+64i`다. lane vector는 정렬됐지만 사이에 48-byte gap이 있다. lane 0은 sector 0,
 lane 1은 sector 2, lane 31은 sector 62를 건드리며 서로 다른 32 sector가 필요하다. useful 512 byte,
 covered sector byte 1,024로 50%다. 빈 gap sector는 건드리지 않으므로 span/32도 정답이 아니다.
 
-fixture G는 lane 0~9만 float를 읽는 tail이다. aligned base에서 40 useful byte가 두 sector 64 byte를 덮어
+fixture G는 lane 0–9만 float를 읽는 tail이다. aligned base에서 40 useful byte가 두 sector 64 byte를 덮어
 62.5%다. base가 28 byte 밀리면 세 sector 96 byte, 약 41.7%다. tail과 misalignment가 결합하면 상대
 낭비가 커진다.
 
@@ -784,7 +791,7 @@ fp16 KV row에 대입한다. dimension 128, lane당 fp16 네 개 즉 8 byte를 �
 `R mod32=0`이면 sector 여덟 개, `R mod32=8`이면 아홉 개로 256/288≈88.9%다. lane vector는 8-byte
 natural alignment를 만족해도 warp sector는 하나 늘 수 있다.
 
-dimension 120이면 row 240 byte고 lane 0~29만 참여한다. aligned row는 여덟 sector 256 byte로 93.75%다.
+dimension 120이면 row 240 byte고 lane 0–29만 참여한다. aligned row는 여덟 sector 256 byte로 93.75%다.
 `R mod32=8`도 offset 8부터 247까지라 여덟 sector다. 이 tail에서는 8-byte shift가 sector 수를 늘리지
 않는다. “misaligned면 항상 하나 추가” 규칙이 틀리는 예다.
 
@@ -865,7 +872,7 @@ length 8K에서 split 수가 1→4로 바뀌었고, 각 split이 마지막 parti
 존재하는 비용 후보였지만 backend 전환의 first divergence는 dispatcher의 split predicate였다.
 
 warp 주소를 손으로 계산한다. head dimension 120에서 lane당 8 byte, 30 lane이 참여한다. head0 mod0은
-240 byte가 여덟 sector를 덮는다. head1 mod16은 address offset16부터255까지로 역시 sector 0~7 여덟 개다.
+240 byte가 여덟 sector를 덮는다. head1 mod16은 address offset16부터255까지로 역시 sector 0–7 여덟 개다.
 즉 이 vector/tail 조합에서는 head1 shift가 sector를 추가하지 않는다. 팀은 dimension128 full row의
 “misalignment면 8→9” 계산을 dimension120 tail에 그대로 적용했다. 실제 row sector 증가 예측은 없었다.
 

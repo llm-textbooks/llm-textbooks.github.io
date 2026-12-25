@@ -1,5 +1,10 @@
 # Playbook 05. OOM과 fragmentation
 
+> **이 장의 킥** — GPU 메모리 부족(OOM)은 단순히 "모델이 너무 커서" 터지는 게 아니라 특정 순간에 여러 텐서의 수명이 겹치거나 빈 조각들이 잘게 쪼개져(단편화) 큰 연속 블록 하나를 못 내줄 때 터진다. 매 스텝 `empty_cache()`를 불러 급한 불만 끄거나 긴 샘플을 몰래 버리면 속도와 학습 분포가 함께 망가지므로, 예외 직전 스냅샷으로 **진짜 사용량(`allocated`), 조각난 빈칸(`inactive_split`), 스텝마다 쌓이는 누수, FSDP·MoE의 순간 복제 피크** 중 무엇이 범인인지부터 갈라야 한다.
+>
+> - **왜 읽는가:** `reserved - allocated`가 크다는 이유만으로 무조건 단편화 탓을 하는 오해, 한 GPU에서 OOM이 난 뒤 나머지 GPU들이 집합 통신에서 멈춘 현상을 네트워크 행(hang)이라는 별개 사건으로 잘못 쪼개는 혼선, 마이크로배치를 줄이면서 손실 분모와 클리핑 시점까지 함께 바꿔 버리는 부작용을 막아 준다.
+> - **읽기 가이드:** **꼭 읽을 때** — 학습·평가·체크포인트 저장 도중 `CUDA out of memory`가 발생하거나 스텝이 진행될수록 메모리 바닥선이 야금야금 차오를 때 · **건너뛰어도 될 때** — 메모리는 넉넉한데 GPU 사용률이 0%나 100%에 묶인 채 스텝이 전혀 전진하지 않는다면 [Playbook 06 rank hang](06-rank-hang.md)을 먼저 펼쳐야 한다.
+
 ## 실행 순서
 
 ### 메모리 시간축
@@ -18,7 +23,7 @@
 
 OOM handler가 allocator cache부터 비우면 가장 유용한 증거가 사라진다. 예외 직전의 device, rank, UpdateID, microbatch index, accumulation index, 요청 allocation byte, free byte, allocated·reserved·active·inactive split, peak, allocator snapshot을 먼저 보존한다. 증거 수집 자체가 추가 OOM을 일으키지 않도록 snapshot 용량과 실패 경로를 사전에 시험한다.
 
-배치 원장에는 sample ID, 샘플별 text token, image patch, audio frame, video token, padding token, valid-label 수, packing 구성, expert route 집계를 남긴다. 설정의 `max_length`나 평균 token은 실제 메모리를 대표하지 못한다. variable-resolution image, tool schema, chat template, MoE route skew가 실현 shape를 바꿘다.
+배치 원장에는 sample ID, 샘플별 text token, image patch, audio frame, video token, padding token, valid-label 수, packing 구성, expert route 집계를 남긴다. 설정의 `max_length`나 평균 token은 실제 메모리를 대표하지 못한다. 가변 해상도 이미지, tool schema, chat template, MoE 경로 쏠림이 실제 텐서 모양(shape)을 크게 바꾼다.
 
 ### 첫 10분의 질문을 고정한다
 
@@ -44,7 +49,7 @@ activation은 단순히 `B·S·H` 하나가 아니다. layer별 norm 입력, att
 
 ### 어느 구간에서 peak가 생겼는지 찾는다
 
-forward에서만 터지면 sequence length, attention 구현, multimodal feature, MoE dispatch, activation checkpointing을 본다. backward 시작에서 터지면 저장 activation과 gradient allocation이 겹치는 지점, fused backward workspace, checkpoint recomputation을 본다. optimizer step에서만 터지면 master weight·moment lazy initialization, foreach/fused temporary tensor, full parameter gathering을 본다. evaluation/generation에서 터지면 KV cache, 전체 logits 보관, metric 수집, train graph이 아직 살아 있는지 본다.
+forward에서만 터지면 sequence length, attention 구현, multimodal feature, MoE dispatch, activation checkpointing을 본다. backward 시작에서 터지면 저장 activation과 gradient allocation이 겹치는 지점, fused backward workspace, checkpoint recomputation을 본다. optimizer step에서만 터지면 master weight·moment lazy initialization, foreach/fused temporary tensor, full parameter gathering을 본다. evaluation/generation에서 터지면 KV cache, 전체 logits 보관, metric 수집, 학습 계산 그래프(train graph)가 해제되지 않고 아직 살아 있는지 본다.
 
 rank 하나만 OOM이면 해당 rank의 sequence/expert workload, shard ownership, topology-sensitive workspace를 비교한다. 모든 rank가 같은 순간 터지면 전역 shape·algorithm change를 본다. 한 rank의 OOM 후 다른 rank가 collective에 hang되면 두 incident로 나누지 말고 최초 OOM을 원인, hang을 파생 효과로 묶는다.
 
@@ -62,7 +67,7 @@ pipeline parallel은 stage마다 layer 수와 activation lifetime이 달라 peak
 
 ### 메모리–계산–통신 교환을 수치로 남긴다
 
-microbatch를 줄이면 activation peak는 줄지만 accumulation 횟수와 all-reduce 시점, valid-token 분모가 바뀌 수 있다. sequence를 줄이면 attention byte는 크게 줄지만 긴 문맥 분포와 truncation 정책이 바뀐다. activation checkpointing은 저장 byte를 재계산으로 바꾸지만 RNG·autocast parity와 throughput에 비용을 준다. optimizer sharding·CPU offload는 device 용량을 통신·bus·host memory로 옮긴다.
+microbatch를 줄이면 activation peak는 줄지만 accumulation 횟수와 all-reduce 시점, valid-token 분모가 바뀔 수 있다. sequence를 줄이면 attention byte는 크게 줄지만 긴 문맥 분포와 truncation 정책이 바뀐다. activation checkpointing은 저장 byte를 재계산으로 바꾸지만 RNG·autocast parity와 throughput에 비용을 준다. optimizer sharding·CPU offload는 device 용량을 통신·bus·host memory로 옮긴다.
 
 통제 조건은 한 번에 하나만 바꾸고 peak allocated/reserved, step time, recompute time, collective time, valid token/s, loss parity를 함께 보고한다. OOM이 사라졌다는 사실만으로 성공을 선언하지 않는다. 분모, sample mixture, optimizer step semantics와 최종 tensor가 같은지, 새 병목이 허용 범위 안인지 확인한다.
 

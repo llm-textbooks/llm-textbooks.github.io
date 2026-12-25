@@ -1,26 +1,22 @@
 # 27장. 토큰 예산은 하나가 아니다: 네 제약의 교집합에서 admission을 읽기
 
-서버에 여유가 있어 보이는데 새 요청이 들어가지 않는다. GPU utilization은 70%이고 이번 step의
-scheduled token도 상한보다 작다. 운영자는 `max_num_batched_tokens`를 올리지만 TTFT는 그대로이고,
-조금 뒤 OOM이 난다. 문제는 “batch budget”이라는 한 단어로 서로 다른 단위와 lifetime을 합친 데서
-시작한다.
+> **이 장의 킥** — 서빙 엔진의 입장 허가(`admission`)는 `batch_size` 숫자 하나로 열리지 않는다 — **이번 스텝 계산 토큰(`Q`) · 동시 탑승 좌석 수(`S`) · 끝날 때까지 사물함을 차지하는 장기 KV 용량(`K`) · 어휘 크기와 마스크에 비례해 순간 치솟는 작업대 메모리(`W`)**라는 네 개의 문이 동시에 열려야만 새 요청이 들어갈 수 있다.
+>
+> - **왜 읽는가:** "GPU와 토큰 예산이 남는데 왜 대기열이 안 줄어들까?"라는 답답함에 무작정 `max_num_batched_tokens`나 `max_num_seqs`를 두 배로 올렸다가, `M×N` 어텐션 마스크나 15만 어휘 `FP32 logits` 피크(`W`), 혹은 `CUDA Graph` 버킷 계단 현상에 부딪혀 한밤중 OOM을 내는 전형적인 튜닝 실패를 막기 위해 읽는다.
+> - **읽기 가이드:** **꼭 읽을 때** — `vLLM`·`SGLang`·`Transformers` 서빙 옵션을 조정해 처리량과 지연 시간을 튜닝하거나, 메모리가 남아 보이는데 발생하는 OOM과 입장 지연의 진짜 병목(`first false predicate`)을 찾을 때 · **건너뛰어도 될 때** — 예산 수식보다 요청이 대기·실행·선점·종료를 오가는 상태 전이와 취소 경합이 먼저 궁금하다면 28장으로 바로 가도 좋다.
 
-이 장은 예산을 네 축으로 분리한다. 첫째는 이번 forward가 계산할 query token 수다. 둘째는 scheduler,
-runner와 output bookkeeping이 동시에 소유할 active sequence/request 수다. 셋째는 이미 계산한 K/V를
-여러 step 동안 보존할 persistent capacity다. 넷째는 이번 shape가 잠시 요구하는 activation, FP32
-logits, attention mask와 kernel workspace다. 요청은 네 predicate가 모두 참일 때만 admission된다.
+서버에 분명히 여유가 있어 보이는데 대기열의 새 요청이 안으로 들어가지 않는다. GPU 사용률은 70%이고 이번 스텝에 배정된 토큰 수도 설정 상한보다 훨씬 작다. 답답해진 운영자가 `max_num_batched_tokens`를 두 배로 올려 보지만 첫 토큰 시간(`TTFT`)은 꿈쩍도 하지 않고, 잠시 뒤 느닷없이 메모리 부족(`OOM`)이 터진다. 현장에서 끊임없이 반복되는 이 혼란은 **"배치 예산(`batch budget`)"이라는 말 한마디로 단위와 수명이 전혀 다른 네 가지 제약을 뭉뚱그렸기 때문에** 시작된다.
+
+물류 창고에 비유해 보자. 한 번에 컨베이어 벨트에 올릴 수 있는 화물 개수, 동시에 출입증을 발급해 관리할 수 있는 작업자 수, 출고될 때까지 장기 보관함에 쌓아 둘 사물함 칸수, 그리고 포장 작업 중 순간적으로 펼쳐 놓는 넓은 작업대 면적은 서로 대체할 수 없는 별개의 한도다. 서빙 엔진의 예산도 정확히 이 네 축으로 나뉜다. 첫째는 이번 순전파(`forward`) 한 번이 계산할 **질의 토큰 수(`Q_step`)**다. 둘째는 스케줄러·러너·출력 장부가 동시에 이름을 올려 두고 관리할 **활성 시퀀스/요청 좌석 수(`S_active`)**다. 셋째는 이미 계산한 K/V를 요청이 끝날 때까지 여러 스텝에 걸쳐 보관할 **장기 KV 캐시 용량(`K_persistent`)**이다. 넷째는 이번 텐서 모양이 실행되는 동안 잠시 요구하는 활성화값(`activation`), `FP32 logits`, 명시적 어텐션 마스크, 커널 작업 공간(`workspace`) 같은 **순간 피크 메모리(`W_transient`)**다. 새 요청 `R`은 이 네 가지 조건(`predicate`)이 **모두 참(교집합)**일 때만 입장(`admission`)이 허락된다.
 
 ```text
 admit(R, step) = Q_step(R) ∧ S_active(R) ∧ K_persistent(R) ∧ W_transient(R)
 ```
 
-이를 극장 비유로만 설명하면 좌석 수, 입장 게이트 처리량, 창고와 무대 공간이 다르다고 말할 수
-있다. 그러나 비유는 token lifetime과 byte 계산을 설명하지 못한다. query token은 한 step 뒤
-사라질 수 있지만 그 token이 만든 K/V는 request가 끝날 때까지 남는다. sequence slot은 token 수가
-아니며 logits는 vocabulary에 비례한다. 이제 단위를 식으로 고정해야 한다.
+비유로 직관을 잡았다면 이제 물리적인 수명과 바이트 수식으로 단위를 엄격히 고정해야 한다. 질의 토큰(`Q`)은 이번 스텝 계산이 끝나면 컨베이어에서 사라지지만, 그 토큰이 남긴 K/V(`K`)는 요청이 완전히 종료될 때까지 사물함에 계속 쌓인다. 시퀀스 좌석(`S`)은 토큰 개수가 아니며, 순간 작업대(`W`)의 `logits` 크기는 모델의 어휘 사전 크기(`vocabulary`)에 정비례해 불어난다. 네 단위를 섞어 더하거나 빼지 않고 각각의 좌변(`현재 사용량 + 신규 요구량`)과 우변(`유효 한도`)을 분리해 읽는 법을 배운다.
 
-고정 소스는 vLLM v0.27.1 commit `6e448d0ea9bf3d88d898b65449ca6dc2aec170ac`, SGLang
-v0.5.18 commit `71de97b264b04dcd514cf904003028aefe9775c8`, Transformers v5.15.1 commit
+고정 소스는 vLLM v0.36.0 commit `770a0d5eab903ce8c34f7fd24334cb190dabae94`, SGLang
+v1.0.1 commit `48602b700b00aab999a28a1925c8012bec4c604a`, Transformers v5.15.1 commit
 `550d7b3834670483a4df436541272c055dc364bf`다. 실행 수치는 만들지 않는다. source가 증명하는 validation,
 consumer와 state mutation을 설명하고 실제 선택·성능은 관측 설계로 남긴다.
 
@@ -48,8 +44,8 @@ prompt와 세 요청의 future decode를 모두 보장하지는 못한다. sched
 | 예산 | 단위 | 대표 lifetime | 대표 owner/consumer |
 |---|---|---|---|
 | step query | tokens per forward | schedule transaction | scheduler→runner input |
-| active sequence | requests/sequences | admission~finish | scheduler·runner slots |
-| persistent KV | token slots 또는 bytes | computed token~free | cache allocator |
+| active sequence | requests/sequences | admission–finish | scheduler·runner slots |
+| persistent KV | token slots 또는 bytes | computed token–free | cache allocator |
 | transient | bytes by shape | kernel/step 또는 graph session | runner·memory handler |
 
 query token 512와 active request 3을 더할 수 없다. KV token-slot 4,096도 model architecture, dtype,
@@ -79,12 +75,12 @@ query budget을 올려도 해결되지 않는다. 각 step decision에 predicate
 ## 27.2 step query-token budget은 schedule transaction 안에서 변한다
 
 vLLM scheduler는 초기화에서 active request 상한과 step token 상한을 별도 field로 둔다.
-[`Scheduler.__init__`](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/v1/core/sched/scheduler.py#L109-L119)는
+[`Scheduler.__init__`](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/v1/core/sched/scheduler.py#L160-L171)는
 `max_num_running_reqs=max_num_seqs`를 저장하고, `max_num_scheduled_tokens`가 있으면 그것을,
 아니면 `max_num_batched_tokens`를 step 상한으로 쓴다. 이름이 둘인 이유와 fallback을 startup
 effective state에서 확인한다.
 
-[`schedule`](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/v1/core/sched/scheduler.py#L448-L638)은
+[`schedule`](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/v1/core/sched/scheduler.py#L811-L1098)은
 매 step `token_budget=self.max_num_scheduled_tokens`로 시작하지만 pause state에서는 0으로 바꾼다.
 config가 512라는 사실과 이번 step spendable budget이 512라는 사실은 다르다. structured
 output 준비, encoder budget, PP cadence와 model-specific alignment도 request별 배정량을 0으로
@@ -173,7 +169,7 @@ prefill은 같은 R/S가 여러 step에 걸쳐 Q를 반복 소비한다.
 ### SGLang의 running 상한과 chunked request 예외
 
 SGLang scheduler 초기화는 worker에서
-[`max_total_num_tokens`, `max_prefill_tokens`, `max_running_requests`](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/managers/scheduler.py#L1031-L1124)를
+[`max_total_num_tokens`, `max_prefill_tokens`, `max_running_requests`](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/managers/scheduler.py#L1415-L1522)를
 별도 값으로 받는다. `max_running_requests`는 KV token capacity도 chunk size도 아니다. request-to-token
 pool, batch metadata와 runner가 동시에 표현할 request 수의 상한이다.
 
@@ -183,7 +179,7 @@ prefill admission에서 allocatable request 수가 0이면 batch를 full로 표�
 닫지 못하고 memory leak을 만들 수 있다는 source 주석이 있다. 이는 “상한을 무시한다”는 일반 정책이
 아니라 이미 소유권을 가진 in-progress request가 완료 경계에 도달하도록 하는 예외다.
 
-[`PrefillAdder` 구성](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/managers/scheduler.py#L3222-L3268)은
+[`PrefillAdder` 구성](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/managers/scheduler.py#L5426-L5460)은
 dynamic chunk size, current running batch size, `max_prefill_tokens`, `max_running_requests`와
 `new_token_ratio`를 함께 전달한다. 같은 객체가 값을 받는다는 이유로 같은 예산이 되지는 않는다.
 adder는 후보가 네 제약 교집합을 만족하는지 판단하는 consumer다.

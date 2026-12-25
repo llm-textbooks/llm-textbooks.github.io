@@ -1,50 +1,53 @@
-# 59장. 모두 멈춰 보일 때 누가 먼저 달라졌는가: collective hang과 rank imbalance
+# 59장. 모두 멈춰 보일 때 누가 먼저 달라졌는가: 집합 통신 멈춤과 랭크 불균형
 
-8개 GPU로 tensor parallel serving을 운영한다고 하자. rank 0의 watchdog이 “all-reduce timeout”을 남겼고 모든 worker가 응답하지 않는다. 운영자는 rank 0 log부터 읽으며 timeout을 늘릴지, NCCL algorithm을 강제할지, node를 재시작할지 고민한다. 하지만 rank 0은 오류를 먼저 만든 process가 아니라 기다림을 먼저 보고한 process일 수 있다. 실제 첫 모순은 rank 5가 collective를 enqueue하지 않은 시점, 다른 count를 사용한 시점, CUDA stream의 오래된 event를 기다린 시점 또는 proxy가 network error를 기록한 시점에 있을 수 있다.
+> **이 장의 킥** — 여덟 GPU가 동시에 얼어붙은 집합 통신 멈춤(hang) 화면에서 가장 먼저 “시간 초과!”를 외친 랭크 0번은 범인이 아니라 기다리다 지쳐 호루라기를 분 목격자일 뿐이다. 모든 랭크가 마지막으로 똑같이 발을 맞췄던 일련번호 바로 다음 칸에서, 어느 랭크의 어느 진행 경계선(지문·스트림·프록시)이 가장 먼저 비어 있는지 찾아내면 막연한 ‘NCCL 멈춤’이 단 한 줄의 정확한 버그 위치로 좁혀진다.
+>
+> - **왜 읽는가:** 장애가 날 때마다 원인도 모른 채 타임아웃 시간만 30초에서 120초로 늘리거나 멀쩡한 0번 노드의 네트워크 카드를 교체하느라 시간을 허비하는 악순환을 끊고, 아예 멈춘 교착 상태(hang)와 극단적으로 느려진 낙오자(straggler)를 15분 안에 갈라내는 추적법을 건네준다.
+> - **읽기 가이드:** **꼭 읽을 때** — 멀티 GPU 텐서 병렬 서빙이나 분산 학습에서 `all-reduce timeout`으로 워커 전체가 응답 불능에 빠지거나 프로파일러만 켜면 버그가 감쪽같이 사라지는 유령 경합을 겪고 있을 때 · **건너뛰어도 될 때** — 통신 그룹 내부의 멈춤·불균형 진단은 이미 익숙하고 프리필과 디코드를 서로 다른 GPU 풀로 분리할 때의 경제적 손익분기 계산이 당장 궁금하다면 60장으로 바로 넘어가도 좋다.
 
-이 장에서는 communicator G17의 sequence 104, 줄여서 S104 하나를 끝까지 추적한다. ranks 0–7은 BF16 sum all-reduce에 참여하고 각 rank의 logical input은 1,048,576 elements, 즉 2 MiB다. 정상이라면 모든 rank가 같은 collective signature를 enqueue하고 device·proxy·network progress를 거쳐 같은 failure 또는 success generation으로 끝난다. 사건에서는 ranks 0–4와 6–7이 S104를 enqueue했지만 rank 5의 마지막 확실한 completion은 S103이다.
+여덟 장의 GPU로 텐서 병렬 서빙을 운영하고 있다고 해 보자. 갑자기 0번 랭크(`rank 0`)의 감시 타이머(watchdog)가 `all-reduce timeout` 로그를 남겼고, 여덟 워커 모두가 먹통이 되어 응답하지 않는다. 다급해진 운영자는 0번 랭크의 로그 파일부터 열어 보며 타임아웃 한도를 늘려 볼지, NCCL 알고리즘을 환경 변수로 강제해 볼지, 아니면 0번 노드를 통째로 재시작할지 고민에 빠진다. 하지만 잠시 멈춰 생각해 보자. **0번 랭크는 오류를 가장 먼저 일으킨 장본인이 아니라, 동료들을 기다리다 못해 가장 먼저 시간 초과를 보고한 프로세스일 가능성**이 훨씬 크다. 진짜 첫 단추의 어긋남은 5번 랭크(`rank 5`)가 아예 집합 통신을 대기열에 넣지(enqueue) 않았던 순간, 혼자 원소 개수를 다르게 넣었던 순간, CUDA 스트림에서 이미 지나간 옛 이벤트를 하염없이 기다리던 순간, 혹은 백그라운드 프록시가 조용히 네트워크 오류를 기록했던 순간에 숨어 있을 수 있다.
 
-“rank 5가 느리다”를 결론으로 쓰지 않는다. host enqueue order, collective signature, CUDA stream dependency, device/proxy/network progress, physical shared edge, compute/host straggler와 async error observation의 일곱 분기를 차례로 반증한다. 이 과정을 거치면 collective hang은 멈춘 화면이 아니라 rank별 frontier가 서로 어긋난 시간 지도에 가까워진다.
+여덟 명의 조정 선수가 한 배에 올라타 부표마다 구령을 맞춰야만 다음 구간으로 나아갈 수 있는 경기를 떠올려 보자. 103번 부표까지는 여덟 명 모두가 힘차게 노를 저어 통과했다. 그런데 104번 부표 앞에서 맨 앞자리 0번 선수가 30초를 기다리다 “출발 못 함!”이라고 호루라기를 불었다. 이때 0번 선수의 노를 새것으로 바꿔 준들 배가 앞으로 나아갈 리 없다. 다섯 번째 자리에 앉은 5번 선수가 104번 구령을 못 들었는지, 엉뚱한 박자를 세고 있는지, 아니면 노가 수초에 걸려 끙끙대며 아주 천천히 움직이고 있는지부터 돌아봐야 한다.
 
-## 59.1 rank fingerprint로 first absent/present를 먼저 찾는다
+이 장에서는 통신 그룹(communicator) `G17`의 104번째 집합 통신, 줄여서 `S104` 하나를 처음부터 끝까지 집요하게 추적한다. 랭크 0–7번 여덟 일꾼은 `BF16` 자료형의 합산(`sum`) `all-reduce` 연산에 참여하며, 각 랭크의 논리적 입력 크기는 원소 `1,048,576개`, 즉 정확히 `2 MiB`다. 정상이라면 모든 랭크가 똑같은 집합 통신 서명(signature)을 큐에 등록하고 장치 커널·프록시·네트워크 전진을 거쳐 똑같은 세대 번호로 깔끔히 끝나야 한다. 그런데 이번 사건에서는 랭크 0–4번과 6–7번 일곱 명은 모두 `S104`를 등록했지만, 유독 5번 랭크만 확실히 끝난 마지막 기록이 직전 단계인 `S103`에서 멈춰 있다.
 
-rank 0의 timeout은 관측 지점일 뿐이다. 모든 rank의 collective signature와 frontier fingerprint를 같은 sequence에 맞추고, 어떤 사건이 마지막으로 **전 rank present**였는지와 다음 사건이 어디서 처음 **absent**인지 찾는다. 그 경계부터 device/proxy/network transport를 양방향으로 걷고, 실패 generation을 abort한 뒤 새 communicator smoke test로 rollback을 닫는다. 명령과 source 좌표의 긴 목록은 장말 참고 카탈로그로 보낸다.
+그렇다고 성급하게 “5번 랭크가 느리다”를 결론으로 적어서는 안 된다. 우리는 ① 호스트 큐 등록 순서, ② 집합 통신 서명 일치 여부, ③ CUDA 스트림 선후 의존성, ④ 장치·프록시·네트워크 전진 상태, ⑤ 물리 공유 구간 포화, ⑥ 연산·호스트 스케줄링 낙오자(straggler), ⑦ 비동기 오류 관측 지연이라는 **일곱 갈래 분기**를 하나씩 증거로 소거해 나갈 것이다. 이 과정을 밟고 나면 막막하게 멈춰 있던 먹통 화면은 랭크별 진행 경계선(프런티어, frontier)이 어디서 처음 어긋났는지 보여 주는 정밀한 시간 지도로 바뀐다.
 
-### 59.1.1 symptom rank와 divergent rank를 나눈다
+## 59.1 랭크 지문(fingerprint)으로 ‘전원 출석’과 ‘최초 결석’ 경계부터 찾는다
 
-rank 0 watchdog은 t3에 30초 timeout을 기록했다. 이것은 rank 0이 root라는 증거가 아니다. rank 0의 framework가 coordinator 역할을 맡아 모든 rank의 future를 기다렸거나 log sink가 rank 0만 수집했을 수 있다. 첫 질문은 “누가 timeout을 말했는가”가 아니라 “마지막으로 모든 rank가 같은 상태였던 sequence는 무엇인가”다.
+0번 랭크의 타임아웃 로그는 맨 끝에 찍힌 관측 지점일 뿐이다. 가장 먼저 할 일은 모든 랭크의 집합 통신 서명과 진행 경계선 지문을 똑같은 일련번호 줄에 나란히 세워 놓고, **마지막으로 여덟 랭크 전원이 출석(present)했던 사건**이 무엇인지, 그리고 바로 다음 단계에서 **누가 가장 먼저 결석(absent)했는지** 그 경계선을 찾는 것이다. 그 경계선에서 출발해 장치·프록시·네트워크 전송 계층을 위아래 양방향으로 짚어 확인하고, 오염된 실패 세대(`G17`)를 안전하게 중단(abort)한 뒤 새 통신 그룹(`G18`)의 워밍업 시험(smoke test)으로 복구를 매듭짓는다(참조할 전체 명령어와 소스 코드 좌표 목록은 장 끝의 카탈로그에 한데 모아 두었다).
 
-flight recorder를 정렬했더니 S103은 모든 rank에서 completion됐다. S104에서는 ranks 0–4, 6–7에 host enqueue와 group end가 있지만 rank 5에는 wrapper enter만 있고 enqueue return이 없다. 또는 rank 5에는 return이 있지만 signature digest가 다를 수 있다. 이 둘은 전혀 다른 사건이다. 전자는 host branch나 group path를, 후자는 request shape와 collective order를 본다.
+### 59.1.1 증상을 외친 랭크와 처음 갈라진 랭크를 분리한다
 
-symptom rank, first divergent rank, resource owner를 별 열로 둔다. rank 5가 첫 divergence라도 원인이 rank 5 GPU일 필요는 없다. rank 2가 다른 collective order를 만들면 rank 5 proxy가 먼저 wait에 들어갈 수 있다. shared NIC edge가 다른 workload에 포화돼 rank 5 flow가 먼저 느려질 수도 있다. “rank 5 fault”라는 표현은 evidence가 device/process 자체를 가리킬 때만 쓴다.
+0번 랭크의 감시 타이머가 시각 `t3`에 30초 타임아웃을 기록했다고 하자. 이는 0번 랭크가 근본 원인이라는 증거가 결코 아니다. 서빙 프레임워크에서 0번 랭크가 대표 조율자(coordinator) 역할을 맡아 동료 전원의 완료를 기다리도록 짜여 있거나, 중앙 로그 수집기가 편의를 위해 0번 랭크의 표준 출력만 긁어가고 있었을 수도 있다. 따라서 현장의 첫 질문은 “누가 타임아웃을 외쳤는가?”가 아니라 **“마지막으로 여덟 랭크 모두가 똑같은 상태에 도달했던 일련번호는 몇 번인가?”**여야 한다.
 
-### 59.1.2 G17과 S104 identity를 고정한다
+비행 기록 장치(flight recorder)를 일련번호 순으로 맞추어 보았더니 `S103`은 여덟 랭크 모두에서 깨끗이 완료됐다. 그런데 `S104` 칸을 보니 랭크 0–4번과 6–7번에는 호스트 큐 등록 완료와 그룹 종료 기록이 찍혀 있는데, 5번 랭크에는 프레임워크 래퍼 함수 진입(`enter`) 기록만 있고 큐 등록 반환(`return`) 기록이 비어 있다. 혹은 반환 기록은 있는데 서명 요약 해시(digest)가 혼자 다를 수도 있다. 이 둘은 완전히 다른 사건이다! 앞의 경우는 호스트 조건 분기나 그룹 묶음 경로에서 멈춘 것이고, 뒤의 경우는 요청 배치 모양이나 통신 호출 순서가 뒤틀린 것이다.
 
-communicator identity는 world size 8 하나가 아니다. unique ID digest, process deployment epoch, rank membership/order, rank→GPU UUID/BDF, config와 communicator generation을 묶어 G17이라고 부른다. 일부 ranks가 timeout 뒤 G18을 만들고 다른 ranks가 G17을 이어 쓰면 같은 S104 숫자도 다른 collective universe에 속한다.
+따라서 조사 장부에는 **증상 보고 랭크(symptom rank)**, **최초 분기 랭크(first divergent rank)**, 그리고 **실제 원인 자원 소유자(resource owner)**를 반드시 별도 열로 나누어 적는다. 설령 5번 랭크에서 최초 분기가 관측됐더라도 진짜 범인이 5번 GPU 하드웨어일 필요는 없다. 2번 랭크가 엉뚱한 통신 순서를 만들어 5번 프록시가 가장 먼저 대기 함정에 빠졌을 수도 있고, 옆 작업이 공유 네트워크 카드를 포화시켜 5번 흐름이 가장 먼저 느려졌을 수도 있다. “5번 랭크 고장”이라는 말은 물리 장치나 해당 프로세스 자체를 가리키는 직접 증거가 확보됐을 때만 아껴 쓴다.
 
-S104 signature는 `(G17, seq=104, all-reduce, count=1,048,576, dtype=bf16, op=sum, root=none, in-place=false, buffer generation B104-r, stream generation CS17-r)`다. buffer address를 metric에 원문으로 싣지 않고 allocator generation과 digest를 쓴다. stream도 pointer equality가 아니라 lifecycle generation을 둔다.
+### 59.1.2 통신 그룹 G17과 일련번호 S104의 신원을 고정한다
 
-2 MiB는 application input bytes다. `1,048,576×2=2,097,152 bytes`라는 계산은 정확하지만 ring/tree가 이동하는 payload, protocol transaction, NVLink/NIC line bytes와 같다고 가정하지 않는다. physical edge load를 계산할 때 selected plan과 concurrent flows가 필요하다. logical bytes, transfer bytes와 counter bytes를 별 단위로 둔다.
+통신 그룹의 신원은 “참여 GPU 8장”이라는 숫자 하나가 아니다. 고유 식별자 요약 해시, 프로세스 배포 에포크, 참여 랭크 구성과 순서, `랭크 → GPU UUID/BDF` 매핑, 설정값과 통신 그룹 세대 번호를 한데 묶어 `G17`이라고 부른다. 만약 타임아웃 직후 성급한 일부 랭크만 새 그룹 `G18`을 만들어 넘어가고 나머지 랭크는 여전히 옛 `G17`에 머물러 있다면, 양쪽 로그에 똑같이 `S104`라는 숫자가 찍혀 있어도 전혀 다른 평행 우주의 집합 통신을 말하고 있는 셈이다.
 
-### 59.1.3 멈춤과 극단적 느림을 last progress로 가른다
+`S104`의 고유 서명은 `(G17, seq=104, all-reduce, count=1,048,576, dtype=bf16, op=sum, root=none, in-place=false, 버퍼 세대 B104-r, 스트림 세대 CS17-r)`로 구성한다. 보안과 카디널리티 원칙에 따라 날것의 메모리 포인터 주소는 메트릭에 싣지 않고 할당기 세대 번호와 해시만 적으며, CUDA 스트림 역시 단순 포인터 값 비교가 아니라 생성 수명주기 세대 번호로 기록한다.
 
-완전 hang은 관측 window에서 progress frontier가 변하지 않는 상태다. slow collective는 bytes, steps 또는 channel completion가 느리지만 증가한다. 30초 timeout은 두 상태를 동일한 user failure로 만들 수 있으나 원인은 다르다. rank별 last progress timestamp와 delta를 수집한다.
+여기서 `2 MiB`(`1,048,576 × 2 = 2,097,152 bytes`)는 애플리케이션이 넘긴 논리 입력 크기일 뿐이다. 실제 링이나 트리 알고리즘이 여러 단계에 걸쳐 실어 나르는 페이로드, 프로토콜 트랜잭션, NVLink·NIC 선로 카운터 바이트가 이와 정확히 똑같다고 가정해서는 안 된다. 물리 구간 부하를 계산할 때는 선택된 실행 계획과 동시 경합 흐름을 함께 넣어야 하므로 논리 바이트, 전송 바이트, 하드웨어 카운터 바이트를 각각 별도 단위로 적는다.
 
-rank 5 proxy의 transmitted bytes가 5초마다 증가한다면 signature deadlock보다 congestion, degraded link 또는 straggler 후보가 강하다. rank 5 host enqueue 자체가 없으면 network counter가 조용한 것이 정상이다. device kernel은 launch됐지만 proxy op가 만들어지지 않았다면 plan/transport handoff를 본다. 같은 utilization 0이라도 frontier에 따라 의미가 다르다.
+### 59.1.3 ‘완전 멈춤(hang)’과 ‘극단적 느림(straggler)’을 마지막 전진 흔적으로 가른다
 
-progress metric이 public API로 제공되지 않으면 source와 debug log, application recorder에서 가능한 bounded proxy를 쓴다. 관측이 없다고 “no progress”로 기록하지 않고 `progress unknown`이라고 쓴다. 다음 canary에서 필요한 event를 추가한다.
+**완전 멈춤(hang)**은 관측 시간 창 동안 진행 경계선이 단 한 발짝도 움직이지 않는 상태다. 반면 **극단적으로 느린 집합 통신(slow collective)**은 전송 바이트나 단계 번호, 완료 채널 수가 거북이걸음일지언정 조금씩 꾸준히 올라간다. 30초짜리 감시 타이머는 두 상태 모두에 똑같이 시간 초과 딱지를 붙여 사용자 실패로 만들지만, 밑바탕의 원인과 처방은 하늘과 땅 차이다. 그래서 랭크마다 **마지막 전진 시각(last progress timestamp)**과 변화량(`delta`)을 반드시 모아야 한다.
 
-## 59.2 rank-aligned timeline을 만든다
+만약 5번 랭크 프록시의 송신 바이트가 5초마다 조금씩이라도 늘어나고 있다면 서명 불일치 교착 상태(deadlock)보다는 네트워크 혼잡, 열화된 링크, 혹은 앞단 연산 낙오자일 가능성이 훨씬 크다. 반대로 5번 랭크가 아예 호스트 큐 등록조차 하지 않았다면 네트워크 카운터가 쥐 죽은 듯 조용한 것이 당연하다. GPU 커널은 실행됐는데 프록시 작업이 하나도 안 만들어졌다면 실행 계획과 전송 계층 사이의 바통 터치를 살핀다. 똑같은 ‘사용률 0%’라도 어느 경계선 앞에 서 있느냐에 따라 뜻이 완전히 달라진다. 공개 API만으로 세부 전진 지표를 뽑을 수 없을 때는 디버그 로그나 프레임워크 기록기가 제공하는 범위 안에서 확인하되, 관측 수단이 없는 칸을 함부로 “전진 없음”이라 단정하지 않고 정직하게 `전진 여부 미확인(progress unknown)`으로 적어 둔다.
 
-### 59.2.1 wall clock보다 sequence와 monotonic time을 우선한다
+## 59.2 전 랭크를 나란히 맞춘 시간선을 만든다
 
-여러 node의 wall clock은 skew와 jump가 있다. rank 5의 12:00:00.100 log가 rank 0의 12:00:00.090보다 실제로 먼저였다고 단정하지 않는다. process-local monotonic timestamp, S104 sequence, control-plane message sequence와 NTP/PTP uncertainty를 함께 둔다. cross-node ordering은 확실한 message edge가 있을 때만 확정한다.
+### 59.2.1 벽시계 시각보다 일련번호와 단조 증가 시계를 우선한다
 
-timeline 행은 wrapper enter, NCCL API return, group end, CUDA event record/wait, device launch, proxy post/progress, transport completion, stream completion, async error observation, watchdog와 abort transition을 가진다. 모든 rank가 같은 schema를 써야 빈 칸이 의미가 있다. rank 5만 wrapper instrumentation이 꺼져 있으면 missing enqueue와 missing evidence를 구별할 수 없다.
+여러 물리 서버에 흩어진 벽시계(wall clock)에는 늘 미세한 오차(skew)와 시간 보정 점프가 끼어든다. 5번 노드의 `12:00:00.100` 로그가 0번 노드의 `12:00:00.090` 로그보다 무조건 10밀리초 늦게 일어났다고 단정해서는 안 된다. 각 프로세스 내부의 단조 증가 시계(monotonic clock), `S104` 일련번호, 제어 평면 메시지 번호와 NTP·PTP 오차 범위를 함께 적어 두고, 서로 다른 노드 사이의 선후 관계는 실제로 메시지를 주고받은 인과 간선(causal edge)이 확인될 때만 확정한다.
 
-log arrival order도 event order가 아니다. rank 5 local file가 늦게 upload되거나 buffer flush가 timeout 뒤 일어날 수 있다. 원본 monotonic timestamp와 process epoch, file offset/hash를 보존한다. collector receive time은 별 열이다.
+시간선 장부의 각 행은 `프레임워크 래퍼 진입 → NCCL API 반환 → 그룹 종료 → CUDA 이벤트 기록·대기 → 장치 커널 실행 → 프록시 제출·전진 → 전송 완료 → 스트림 완료 → 비동기 오류 관측 → 감시 타이머 발동 → 중단(abort) 전이` 마디를 똑같은 양식(schema)으로 갖춘다. 여덟 랭크가 한 치도 빠짐없이 같은 양식을 써야만 비어 있는 칸이 단서가 된다. 만약 5번 랭크만 기록기가 꺼져 있었다면 실제로 호출이 빠진 것인지 단순히 기록만 안 남은 것인지 구별할 수 없다. 또한 중앙 수집기에 로그 파일이 늦게 도착하거나 타임아웃 뒤에야 버퍼가 쏟아져 나오는 일도 흔하므로 수집기 수신 시각과 원본 단조 시계 시각은 반드시 별도 열로 분리한다.
 
-### 59.2.2 한 표에서 일곱 frontier를 정렬한다
+### 59.2.2 한 장의 표 위에서 일곱 개의 진행 경계선을 나란히 정렬한다
 
 | rank | comm/epoch | seq·signature | host enqueue | stream frontier | device work | proxy/network | async error | terminal |
 |---:|---|---|---|---|---|---|---|---|
@@ -52,40 +55,38 @@ log arrival order도 event order가 아니다. rank 5 local file가 늦게 uploa
 | 5 | G17 | last S103 | enter only | unknown | absent | absent | candidate t0 | unknown |
 | 6–7 | G17 | S104/H104 | returned | launch eligible | running | waiting peer | none at t2 | watchdog t3 |
 
-이 표는 사건 초기에 가설을 강제한다. rank 5 host enqueue가 정말 없다면 CUDA와 network를 먼저 튜닝하지 않는다. rank 5 enqueue가 나중에 발견되면 stream/device 열로 이동한다. 각 새 증거가 어느 분기를 살리고 죽이는지 표를 갱신한다.
+이 표 한 장이 사건 초기의 헛발질을 막아 준다. 표에서 보듯 5번 랭크의 호스트 큐 등록(`host enqueue`) 자체가 정말로 비어 있다면, 엉뚱하게 CUDA 커널이나 네트워크 스위치 설정부터 만지작거릴 이유가 없다. 조사 도중 5번 랭크도 큐 등록까지는 마쳤다는 새 증거가 나오면 그때 바로 옆 칸인 스트림·장치 열로 시선을 옮기면 된다. 새로운 증거가 들어올 때마다 어느 가설이 살아남고 어느 가설이 기각됐는지 이 표를 갱신한다.
 
-signature hash H104는 원문 pointer나 tensor contents를 포함하지 않는다. collective kind, count, dtype, op, root, in-place, communicator generation와 semantic buffer/stream generation을 canonical serialization한 digest다. 서로 다른 framework version이 serialization order를 달리하지 않도록 schema version을 둔다.
+여기서 서명 해시 `H104`에는 날것의 포인터나 고객 텐서 값을 절대 넣지 않는다. 연산 종류, 원소 개수, 자료형, 리덕션 연산, 루트 랭크, 제자리 덮어쓰기(in-place) 여부, 통신 그룹 세대와 논리 버퍼·스트림 세대를 정해진 순서로 정규 직렬화해 뽑은 요약값이며, 버전 간 직렬화 순서가 어긋나지 않도록 스키마 버전 번호를 함께 붙여 둔다.
 
 ```mermaid
 sequenceDiagram
-  participant R0 as ranks 0-4,6-7
-  participant R5 as rank 5
-  participant C as coordinator/watchdog
-  R0->>R0: S103 complete
-  R5->>R5: S103 complete
-  R0->>R0: enqueue S104 / H104
-  R5--xR5: first divergent frontier
-  R0->>R5: peer progress waits
-  R5-->>C: optional async error t0-t2
-  C-->>R0: G17 failure at t3
-  C-->>R5: admission stop / cleanup generation
+  participant R0 as 랭크 0–4, 6–7
+  participant R5 as 랭크 5
+  participant C as 조율자 / 감시 타이머 (Coordinator)
+  R0->>R0: S103 정상 완료
+  R5->>R5: S103 정상 완료
+  R0->>R0: S104 큐 등록 (서명 H104)
+  R5--xR5: 최초 분기 경계선 (first divergent frontier)
+  R0->>R5: 동료 전진 대기 (peer progress wait)
+  R5-->>C: 선택적 비동기 오류 발생·관측 (t0–t2)
+  C-->>R0: t3 시각에 G17 실패 선언
+  C-->>R5: 신규 유입 차단 및 정리 세대 전환
 ```
 
-그림의 `first divergent frontier`를 빈 상자로 둔 이유가 있다. 조사 전에는 enqueue 누락, signature mismatch, stream wait, proxy error 또는 straggler 가운데 어느 것인지 모른다. 이후 evidence가 이 상자를 구체적인 event로 바꾼다.
+위 그림에서 5번 랭크의 `최초 분기 경계선`을 아직 특정 이름으로 못 박지 않고 비워 둔 이유가 있다. 증거를 열어 보기 전까지는 큐 등록 누락인지, 서명 불일치인지, 스트림 이벤트 대기인지, 프록시 오류인지, 아니면 느린 낙오자인지 알 수 없기 때문이다. 이어지는 절들의 증거가 이 빈 상자를 정확한 사건 이름으로 채워 넣을 것이다.
 
-### 59.2.3 first failure와 first observation을 분리한다
+### 59.2.3 오류가 처음 터진 시각과 사람이 처음 알아챈 시각을 분리한다
 
-rank 5 transport가 t0에 error를 만들고 proxy가 t1에 async state를 갱신하며 framework poller가 t2에 읽고 rank 0 watchdog이 t3에 timeout을 말할 수 있다. `t3-t0`은 failure detection delay다. 예를 들어 t0=2.0초, t2=12.0초, t3=30.0초라면 async poll observation은 10초 늦었고 user timeout은 28초 늦었다.
+5번 랭크의 네트워크 전송 계층이 시각 `t0`에 오류를 일으키고, 프록시가 `t1`에 내부 비동기 오류 상태를 갱신했으며, 프레임워크 폴링 스레드가 `t2`에 그 값을 읽어 들이고, 마침내 0번 랭크 감시 타이머가 `t3`에 타임아웃을 외쳤다고 해 보자. 이때 `t3 - t0`가 바로 **장애 탐지 지연(failure detection delay)**이다. 예를 들어 `t0 = 2.0초`, `t2 = 12.0초`, `t3 = 30.0초`였다면 비동기 오류 폴링은 실제 발생보다 10초 늦었고 사용자 타임아웃은 28초 뒤에야 울린 셈이다.
 
-이 계산은 transport root cause와 관측 policy를 분리한다. poll interval을 줄이면 t2를 앞당길 수 있지만 t0의 network/device failure를 고치지는 않는다. watchdog을 60초로 늘리면 t3만 늦어질 수 있다. 반대로 정상 shared-edge congestion이 35초 걸린다면 30초 watchdog은 false failure를 만든다. 정상 progress envelope를 측정해야 한다.
+이 단순한 뺄셈이 전송 계층의 근본 원인과 상위 감시 정책을 깔끔하게 분리해 준다. 폴링 주기를 촘촘하게 줄이면 `t2`를 앞당겨 더 빨리 알아챌 수는 있지만 `t0`에 터진 하드웨어·네트워크 고장 자체를 고쳐 주지는 않는다. 반대로 감시 타이머를 30초에서 60초로 무턱대고 늘리면 `t3`만 뒤로 밀려 아까운 GPU들이 먹통 상태로 붙잡혀 있는 시간만 두 배로 길어진다(물론 정상적인 공유 구간 혼잡 상황에서 원래 완료까지 35초가 걸리는 작업이었다면 30초 타이머가 멀쩡한 작업을 죽이는 오탐을 부르므로 평상시 정상 전진 분포를 먼저 재야 한다). 시간선에는 오류의 출처 역시 CUDA 오류, NCCL 비동기 오류, 프록시 소켓·`verbs` 오류, 운영체제 시그널, RAS 무응답, 오케스트레이터 타임아웃으로 명확히 나누어 적는다.
 
-timeline에는 error source도 둔다. CUDA error, NCCL async error, proxy socket/verbs error, process signal, RAS unresponsive와 orchestrator timeout은 서로 다른 관측이다. 하나를 다른 이름으로 덮어쓰지 않는다.
+## 59.3 호스트 큐 등록 순서와 집합 통신 서명부터 먼저 반증한다
 
-## 59.3 host enqueue order와 collective signature를 먼저 반증한다
+### 59.3.1 짧은 API 래퍼 코드에서 서명의 재료를 읽는다
 
-### 59.3.1 API wrapper의 짧은 코드를 의미 있게 읽는다
-
-[고정된 NCCL v2.30.7 `ncclAllReduce`](https://github.com/NVIDIA/nccl/blob/73cf112295c33aee2b895f329f592f2a9b4b0f97/src/collectives.cc#L166-L177)는 send/recv pointer, count, datatype, reduction op, communicator와 stream을 `ncclInfo`에 담아 enqueue path로 넘긴다. 필요한 부분만 줄이면 다음 형태다.
+[커밋이 고정된 NCCL v2.30.7의 `ncclAllReduce` 구현](https://github.com/NVIDIA/nccl/blob/73cf112295c33aee2b895f329f592f2a9b4b0f97/src/collectives.cc#L166-L177)을 열어 보면 송수신 버퍼 포인터, 원소 개수(`count`), 자료형(`datatype`), 리덕션 연산(`op`), 통신 그룹(`comm`), CUDA 스트림(`stream`)을 `ncclInfo` 구조체 하나에 가지런히 담아 내부 등록 경로(`ncclEnqueueCheck`)로 넘긴다. 핵심 뼈대만 추리면 다음과 같다.
 
 ```cpp
 struct ncclInfo info = { ncclFuncAllReduce, "AllReduce",
@@ -93,67 +94,55 @@ struct ncclInfo info = { ncclFuncAllReduce, "AllReduce",
 return ncclEnqueueCheck(&info);
 ```
 
-짧은 wrapper가 synchronous completion을 뜻하지 않는다. 오히려 rank-aligned signature의 입력이 한곳에 모인다는 점이 중요하다. framework wrapper enter만 있고 NCCL call event가 없으면 input preparation 또는 host branch에서 멈췄을 수 있다. NCCL return가 있어도 group accumulation 뒤 device work가 launch됐는지는 별 frontier다.
+이 래퍼 함수가 짧고 곧바로 반환된다고 해서 GPU 연산까지 그 자리에서 동기식으로 끝났다는 뜻이 결코 아니다. 우리가 주목할 대목은 **전 랭크가 서로 맞춰야 할 서명의 핵심 재료들이 바로 이 한 지점에 모두 모인다**는 사실이다. 프레임워크 래퍼 진입 기록만 있고 이 NCCL 호출 기록이 없다면 입력 텐서를 준비하던 앞단 파이썬·C++ 조건 분기에서 이미 멈춘 것이고, 반대로 이 함수가 성공을 반환했더라도 그룹 묶음(`ncclGroupEnd`)을 거쳐 실제 GPU 커널이 발사됐는지는 그다음 경계선의 문제다.
 
-S104 recorder는 info 전체를 raw dump하지 않고 safe signature fields를 canonicalize한다. pointer는 generation digest로, stream은 CS17-r로 바꾼다. count가 rank 5만 1,048,575라면 한 element 차이라도 H104가 달라져야 한다.
+우리의 `S104` 기록기는 `info` 구조체를 날것 그대로 덤프하는 대신 안전한 서명 필드만 정규화해 해시한다. 포인터는 버퍼 세대 해시로, 스트림은 `CS17-r` 세대로 바꾼다. 만약 5번 랭크만 원소 개수가 `1,048,576` 대신 단 하나 모자란 `1,048,575`로 들어왔다면 원소 1개 차이만으로도 `H104` 해시가 즉시 다르게 찍혀야 한다.
 
-### 59.3.2 call order mismatch는 valid API의 조합으로 생긴다
+### 59.3.2 호출 순서 어긋남은 문법적으로 완벽한 API 호출들의 조합에서도 생긴다
 
-rank 0–4가 S104 all-reduce 뒤 S105 all-gather를 호출하고 rank 5가 S105를 먼저 호출하면 각 local API argument는 valid할 수 있다. 그러나 peers가 같은 collective phase를 만나지 않는다. final symptom은 network wait지만 first divergence는 application order다.
+랭크 0–4번은 `S104 all-reduce`를 부른 뒤 `S105 all-gather`를 불렀는데, 5번 랭크만 조건문이 꼬여 `S105 all-gather`를 먼저 불렀다고 해 보자. 각 랭크가 로컬에서 넘긴 인자들만 떼어 놓고 보면 문법적으로나 범위상으로나 100% 유효한 정상 호출이다. 하지만 여덟 동료가 같은 시점에 같은 종류의 집합 통신 단계에서 만나지 못하므로 결국 네트워크 대기 화면에서 영원히 서로를 기다리게 된다. 겉으로 드러난 마지막 증상은 네트워크 대기지만 최초 분기점은 애플리케이션의 호출 순서다.
 
-rank별 sequence는 framework request order와 NCCL communicator order를 모두 가진다. 서로 다른 model runner threads가 같은 communicator에 calls를 넣으면 host scheduling이 순서를 바꿀 수 있다. group start/end 경계와 lock/serialization owner를 기록한다. 동일 CUDA stream이라고 host threads의 enqueue order가 자동 합의되는 것은 아니다.
+특히 한 프로세스 안에서 여러 모델 러너 스레드가 같은 통신 그룹에 호출을 밀어 넣는 구조라면 운영체제 스레드 스케줄링 타이밍에 따라 등록 순서가 뒤바뀔 수 있다. 똑같은 CUDA 스트림을 쓴다는 사실이 여러 호스트 스레드의 큐 등록 순서까지 자동으로 합의해 주지는 않으므로 그룹 시작·종료 경계와 직렬화 락(lock) 소유자를 반드시 기록하고, 격리 테스트에서는 의도적으로 `104`와 `105` 순서를 뒤집었을 때 조용히 멈추는 대신 기록기나 사전 검증기가 즉시 불일치를 터뜨리는지 확인한다.
 
-minimal fixture는 S103→S104→S105를 deterministic하게 반복한다. rank 5만 의도적으로 104/105 order를 바꾸는 것은 격리 test의 개념적 injection이며 production에서 하지 않는다. expected result는 silent hang이 아니라 application recorder 또는 validation이 mismatch를 빠르게 보여 주는 것이다.
+### 59.3.3 그룹 종료(`ncclGroupEnd`) 반환과 GPU 연산 완료를 하나로 합치지 않는다
 
-### 59.3.3 group end와 device completion을 합치지 않는다
+[고정된 NCCL 그룹 관리 소스(`group.cc`)](https://github.com/NVIDIA/nccl/blob/73cf112295c33aee2b895f329f592f2a9b4b0f97/src/group.cc#L27-L150)는 스레드 로컬 그룹 상태와 누적된 작업 제출, 예외 정리 흐름을 확인하는 기준 좌표다. 그룹 종료 호출이 성공적으로 반환됐다는 것은 모아 둔 통신 요청들이 실행·비동기 경로로 무사히 넘어갔다는 호스트 측 경계선일 뿐, GPU 출력 버퍼에 최종 계산 결과가 다 채워졌다는 뜻이 아니다.
 
-[NCCL group source](https://github.com/NVIDIA/nccl/blob/73cf112295c33aee2b895f329f592f2a9b4b0f97/src/group.cc#L27-L150)는 thread-local group state, jobs와 cleanup을 읽는 고정점이다. group end 성공은 accumulated calls가 launch/async path로 넘어갔다는 host 경계일 수 있지만 모든 GPU output가 ready라는 뜻이 아니다.
+만약 중첩된 그룹 깊이(`group depth`)를 여닫는 짝이 어긋나 5번 랭크만 바깥 그룹을 다 닫지 못했다면, 나머지 일곱 랭크는 그룹 종료를 지나 앞으로 나아가는 동안 5번 랭크 혼자 호스트 누적 단계에 갇혀 버린다. 따라서 기록기에는 현재 그룹 깊이, 그룹 세대, 보류 중인 작업 수와 그룹 종료 반환 코드를 함께 남기며, 타임아웃이 난 뒤 그룹 상태 변수만 억지로 리셋해 오염된 `G17` 통신 그룹을 재사용하려 들지 말고 전체 그룹을 일관되게 닫아야 한다.
 
-rank 5가 nested group depth를 잘못 닫지 못하면 다른 ranks가 group end 뒤 progress하고 rank 5는 host accumulation에 남을 수 있다. recorder에는 group depth, group generation, pending communicator tasks와 group end return/error를 넣는다. group 내부 두 번째 call validation이 실패했다면 첫 call이 launch됐는지 rollback됐는지 current source path를 확인한다.
+### 59.3.4 서명 불일치 사건을 닫는 종료 증거
 
-timeout 뒤 group state를 억지로 reset하고 같은 communicator를 재사용하지 않는다. partial async jobs와 tasks가 남았을 수 있다. failure generation을 freeze하고 cleanup owner가 G17 전체를 일관되게 닫는다.
+서명 불일치 버그는 단순히 모든 랭크에 텐서 모양을 한 번 브로드캐스트했다고 끝나지 않는다. 새 요청 수락, 끝난 시퀀스 제거, 패딩·활성 행 계산과 `TP` 샤드 모양이 모든 랭크에서 **정확히 같은 스텝 경계**에서 반영되는지 확인해야 한다. 가령 스케줄러가 취소된 요청 하나를 5번 랭크에서만 한 스텝 먼저 빼 버리면 그 즉시 원소 개수(`count`)가 갈라진다.
 
-### 59.3.4 signature mismatch의 종료 증거
+검증 실험 모형에는 정상(`count = 1,048,576`) 칸과 함께 5번 랭크 `count - 1`, 자료형 불일치, `S104/S105` 순서 뒤집기, 통신 그룹 세대 불일치 칸을 나란히 둔다. 정상 칸은 정확한 출력 해시로 완료되어야 하고, 불일치 칸들은 무한 멈춤이 아니라 큐 등록 전 즉각적인 거절(fail-fast)이나 명확한 감시 증거로 멈춰야 한다. 완료 보고서 역시 막연한 “NCCL 타임아웃 해결” 대신 **“5번 랭크 스케줄러가 종료 요청을 한 스텝 먼저 제거해 `S104` 원소 개수가 1 작아졌고 `H104` 서명이 갈라진 것이 최초 분기점이었다. 전 랭크 동기화 배치 명세 세대를 도입하고 등록 전 서명 검증으로 차단했다”**처럼 정확히 적는다.
 
-수정은 모든 ranks에 같은 tensor shape를 broadcast했다고 끝나지 않는다. request admission, finished sequence removal, padding/active rows와 TP shard shape가 rank별로 같은 시점에 반영되는지 본다. scheduler가 rank 5만 request 하나를 먼저 제거하면 count가 갈라질 수 있다.
+## 59.4 CUDA 스트림 의존성 사슬에서 5번 랭크를 찾는다
 
-종료 fixture는 count 1,048,576 정상, rank 5 count-1, dtype mismatch, S104/S105 order swap과 communicator generation mismatch를 포함한다. 정상 cell은 completion과 output digest가 같아야 하고 mismatch cells는 bounded fail-fast 또는 명시적 watchdog evidence를 가져야 한다. production을 hang시키는 injection은 사용하지 않는다.
+### 59.4.1 호스트 큐 등록에 성공했어도 GPU 실행 자격은 아직 못 얻었을 수 있다
 
-복구 보고서는 “NCCL timeout 해결”보다 구체적이다. “rank 5 scheduler가 finished request를 한 step 먼저 제거해 S104 count가 1 작아졌고 H104가 다른 것이 first divergence였다. rank-synchronous batch descriptor generation을 추가하고 mismatch를 enqueue 전에 거부했다”라고 쓴다.
+5번 랭크에서 `ncclEnqueueCheck`까지 멀쩡히 성공했는데도 정작 GPU 위에 집합 통신 커널이 실행된 흔적이 없다면 시선을 통신 스트림 `CS17-5` 앞단에 놓인 선행 작업으로 돌린다. 앞선 레이어의 연산 커널이 아직 안 끝났거나, 다른 스트림에서 넘어오는 이벤트 대기(`cudaStreamWaitEvent`)가 엉뚱한 세대 번호를 기다리고 있을 수 있다. 예를 들어 랭크 0–4번은 방금 끝난 생산자 이벤트 `E104`를 받아 문을 열었는데, 5번 랭크 혼자 이미 지나간 `E103`이나 아직 태어나지도 않은 `E105`를 기다리며 문 앞에 서 있는 경우다.
 
-## 59.4 CUDA stream dependency에서 rank 5를 찾는다
+CUDA 스트림은 제 마음대로 뛰어다니는 스레드가 아니라 **넣은 순서대로 하나씩 실행되는 작업 대기열**이다. 같은 스트림 안에서는 앞 작업이 끝나야 뒤의 집합 통신 커널이 발사 자격을 얻고, 서로 다른 스트림 사이에서는 명시적인 이벤트 기록·대기 다리가 놓여야 한다. 호스트 함수가 반환된 순서는 결코 GPU 완료 순서가 아니므로, 43장에서 익힌 선후 관계(happens-before) 원장을 그대로 펼쳐 `생산자 연산 → 이벤트 기록 → 집합 통신 스트림 대기 → NCCL 커널` 사슬을 그린다. `cudaStreamSynchronize` 타임아웃 역시 근본 원인이 아니라 의존성 순환 고리나 긴 선행 커널, 동료 대기 모두가 만들어 내는 결과 현상일 뿐이다.
 
-### 59.4.1 host enqueue가 있어도 launch eligible이 아닐 수 있다
+### 59.4.2 의존성 그래프에서 ‘순환 잠금(cycle)’과 ‘빠진 다리(missing edge)’를 구별한다
 
-rank 5 `ncclEnqueueCheck`가 성공했는데 device kernel이 보이지 않는다면 stream CS17-5 앞 work를 본다. producer compute가 끝나지 않았거나 다른 stream의 event wait가 잘못된 generation을 기다릴 수 있다. ranks 0–4는 producer event E104를 publish했지만 rank 5만 E103 또는 존재하지 않는 E105를 기다릴 수 있다.
+**순환 잠금(cycle)** 사고는 5번 랭크의 연산 스트림이 `all-reduce` 완료 이벤트를 기다리고, 정작 `all-reduce` 스트림은 연산 스트림의 생산자 완료 이벤트를 기다리는 맞물림 구조에서 터진다. 각자 이유 있는 대기처럼 보이지만 화살표 방향이 꼬리를 물어 영원히 풀리지 않는 교착 고리를 만든다. 연산과 이벤트 기록·대기를 노드와 화살표로 그려 보면 이 순환 고리가 단번에 드러난다.
 
-CUDA stream은 worker thread가 아니라 ordered work queue다. same stream이면 앞 work가 collective launch를 막고, cross-stream이면 explicit event dependency가 필요하다. host call return 순서는 device completion 순서가 아니다. 43장의 happens-before 원장을 재사용해 producer op→event record→collective stream wait→NCCL work를 그린다.
+반대로 **빠진 다리(missing edge)** 사고는 멈춤 대신 소리 없는 오답을 만들어 낸다. 5번 랭크의 생산자 커널이 버퍼 `B104-5`에 값을 다 채우기도 전에 집합 통신 커널이 먼저 출발해 쓰레기 값이나 직전 스텝 값을 읽어 전파하는 것이다. 아무도 멈추지 않고 속도도 빠르지만 심각한 집합 통신 장애다. 이 장이 타임아웃뿐 아니라 출력 내용 해시와 버퍼 세대 번호까지 함께 대조하는 이유가 바로 여기에 있으며, 이벤트 핸들 객체(`E`)를 매 스텝 재사용할 때도 핸들 포인터가 아니라 몇 번째 스텝을 가리키는지 세대 튜플로 검증해야 한다.
 
-stream synchronize timeout은 root cause가 아니다. dependency cycle, long producer kernel, device error, collective peer wait 모두 stream tail을 미완료로 만든다. wait node와 event generation, last completed op를 기록한다.
+### 59.4.3 캡처된 CUDA 그래프와 옛 통신 그룹을 섞어 재사용하지 않는다
 
-### 59.4.2 dependency graph에서 cycle와 missing edge를 구별한다
+집합 통신 노드를 CUDA 그래프(CUDA Graph)로 캡처해 두었다면, 그 실행 그래프는 캡처 당시의 통신 그룹, 고정 버퍼 주소, 스트림 문맥과 내부 NCCL 상태에 단단히 묶여 있다. 장애가 나 `G17`을 중단(abort)하고 새 통신 그룹 `G18`을 만든 뒤에 옛날에 캡처해 둔 그래프를 그대로 다시 재생(replay)하면, 버퍼 포인터 주소가 우연히 같더라도 밑바탕의 통신 그룹 세대가 이미 달라져 사고가 난다. 따라서 그래프 캐시 조회 키와 무효화 조건에는 반드시 통신 그룹 세대(`G17`, `G18`)를 포함해야 한다.
 
-cycle 사건은 rank 5 compute stream이 all-reduce completion event를 기다리고 all-reduce stream은 compute stream의 producer event를 기다리는 구조다. 둘 다 필요한 것처럼 보이지만 방향이 잘못됐다. directed graph에 operations와 event record/wait를 nodes/edges로 그려 cycle를 찾는다.
+또한 5번 랭크만 그래프 캐시 미스가 나 일반 즉석 실행(eager) 경로를 타고 나머지 일곱 랭크는 캡처된 그래프를 재생하다가 호스트 통신 호출 순서가 어긋나는 일도 생길 수 있다. 타임라인에 그래프 적중 여부와 우회 경로를 함께 기록하고, 이런 캡처·재생 불일치를 무거운 전체 동기화(`cudaDeviceSynchronize`)로 대충 덮어 가리려 하지 말고 정확한 그래프 세대와 이벤트 경계선, 통신 그룹 소유권을 바로잡은 뒤 거친 동기화를 빼고도 `S103 → S104 → S105`가 매끄럽게 통과하는지 검증한다.
 
-missing edge는 hang보다 stale data를 만들 수 있다. rank 5 producer가 끝나기 전에 collective가 B104-5를 읽으면 wrong value가 전파될 수 있다. 다른 ranks가 기다리며 hang하지 않아도 collective incident다. 그래서 이 장은 timeout만 아니라 output digest와 buffer generation도 본다.
+## 59.5 장치 커널·프록시·네트워크 전진을 서로 다른 주인으로 나누어 본다
 
-event object 재사용에는 generation이 있다. E라는 같은 handle이 이전 step 103과 현재 104를 가리킬 수 있다. record frontier, wait enqueue 위치와 buffer generation을 tuple로 검증한다. event count metric만으로 correctness를 증명하지 않는다.
+### 59.5.1 GPU 커널이 떴다고 네트워크 전송까지 출발한 것은 아니다
 
-### 59.4.3 graph capture와 old communicator를 함께 재사용하지 않는다
+하나의 집합 통신 실행 계획 속에는 GPU 위에서 도는 장치 커널(device kernel)과 호스트 백그라운드에서 도는 프록시·네트워크 연산이 함께 들어 있을 수 있다. 채널과 전송 수단에 따라 GPU가 로컬 합산·복사를 맡고 호스트 프록시 스레드가 네트워크 송수신을 밀어 주는 분업 구조다. 따라서 프로파일러에 NCCL GPU 커널 이름이 보였다는 사실만으로 네트워크 카드(NIC)에 작업 요청까지 제출됐다고 넘겨짚어서는 안 된다.
 
-CUDA Graph가 collective node를 capture했다면 graph executable은 communicator, buffer address, stream/capture context와 relevant NCCL state에 묶인다. G17 abort 뒤 G18을 만들고 old graph를 replay하면 pointer가 같아도 communicator generation이 다르다. graph cache key와 invalidation에 G generation을 포함한다.
-
-rank 5만 graph miss로 eager path를 타고 다른 ranks가 captured sequence를 replay하면 host collective order가 갈릴 수 있다. graph selection predicate와 fallback를 rank-aligned timeline에 넣는다. 모든 ranks가 같은 graph mode여야 한다고 무조건 주장하지 않고 collective ordering가 어떻게 합의되는지 framework contract를 읽는다.
-
-capture/replay 문제를 device synchronize로 가려도 최종 수정이 아니다. exact graph generation, event frontier와 communicator ownership을 복구하고 coarse sync를 제거한 상태에서 S103→104→105를 검증한다.
-
-## 59.5 device·proxy·network progress를 서로 다른 owner로 본다
-
-### 59.5.1 device work가 있다고 network work가 있는 것은 아니다
-
-collective plan은 device kernel과 host proxy/network operation을 포함할 수 있다. channel과 transport에 따라 GPU가 local reduce/copy를 진행하고 proxy thread가 network sends/receives를 진행한다. GPU kernel name이 보였다는 사실만으로 NIC work request가 post됐다고 결론 내리지 않는다.
-
-[NCCL v2.30.7 device work dispatch](https://github.com/NVIDIA/nccl/blob/73cf112295c33aee2b895f329f592f2a9b4b0f97/src/device/common.h#L380-L445)는 device-side work descriptor가 function을 선택해 실행하는 고정점이다. 다음처럼 핵심 질문만 남긴다.
+[고정된 NCCL v2.30.7의 장치 작업 디스패치 코드(`common.h`)](https://github.com/NVIDIA/nccl/blob/73cf112295c33aee2b895f329f592f2a9b4b0f97/src/device/common.h#L380-L445)는 GPU 측 작업 기술자(work descriptor)가 실행할 함수를 골라 부르는 기준 좌표다. 핵심 개념만 추리면 다음과 같다.
 
 ```cpp
 work = loadWork(...);
@@ -161,394 +150,206 @@ funcIndex = work.header.funcIndex;
 ncclDevFuncTable[funcIndex]();
 ```
 
-실제 code는 더 많은 state와 dispatch 조건을 가진다. 인용의 의도는 kernel launch와 collective 의미 사이에 work descriptor가 있다는 점을 보여 주는 것이다. rank 5의 S104 work가 device queue에 존재했는지, 어느 channel/function index와 generation인지 recorder에서 연결한다.
+실제 코드는 더 정교한 상태와 분기 조건을 담고 있지만, 이 세 줄이 일깨워 주는 핵심은 **커널 실행이라는 껍데기와 실제 집합 통신 동작 사이에 ‘작업 기술자(`work`)’가 놓여 있다**는 점이다. 5번 랭크의 장치 큐에 실제로 `S104`의 작업 기술자가 들어와 있었는지, 어느 채널·함수 인덱스와 세대 번호였는지를 기록기에서 이어 확인한다.
 
-### 59.5.2 proxy last progress는 bytes와 step으로 남긴다
+### 59.5.2 프록시의 마지막 전진은 바이트 변화량과 단계 번호로 남긴다
 
-[고정된 `ncclProxyProgress`](https://github.com/NVIDIA/nccl/blob/73cf112295c33aee2b895f329f592f2a9b4b0f97/src/proxy.cc#L1123-L1235)는 proxy thread가 active operations를 진행하고 abort/stop state를 관찰하는 source 좌표다. application은 내부 field가 public metric이라고 가정하지 않지만, debug trace나 framework hooks로 last posted/progress/completed frontier를 얻을 수 있는지 검토한다.
+[고정된 `ncclProxyProgress` 구현(`proxy.cc`)](https://github.com/NVIDIA/nccl/blob/73cf112295c33aee2b895f329f592f2a9b4b0f97/src/proxy.cc#L1123-L1235)은 백그라운드 프록시 스레드가 활성 전송 연산들을 한 단계씩 전진시키고 중단·정지 신호를 감시하는 소스 좌표다. 내부 구조체 필드가 영구 공개 API라고 가정하지는 않되, 디버그 트레이스나 프레임워크 훅을 통해 마지막 제출·전진·완료 경계선을 어디까지 읽어 낼 수 있는지 확인한다.
 
-S104 rank 5 proxy가 op를 받은 적이 없으면 device→proxy scheduling 또는 앞 단계가 의심된다. op가 있고 network post 전이면 connection/registration/resource를 본다. bytes가 증가하다 멈췄으면 last successful peer/channel과 error를 본다. completion까지 갔는데 stream이 미완료면 proxy→device notification 또는 CUDA dependency를 본다.
+경계선 위치에 따라 용의자는 단숨에 갈린다.
+- 5번 프록시가 `S104` 작업을 아예 건네받은 적이 없다면 → `장치 → 프록시` 인계나 그 앞 단계를 본다.
+- 작업은 받았는데 네트워크 제출 전이라면 → 연결 수립·메모리 등록·자원 부족을 본다.
+- 전송 바이트가 올라가다 도중에 멈췄다면 → 마지막으로 성공한 동료·채널과 전송 오류를 본다.
+- 프록시 완료까지 다 찍혔는데 CUDA 스트림이 안 끝났다면 → `프록시 → 장치` 완료 통지나 뒤쪽 스트림 의존성을 본다.
 
-`proxy active=1`은 progress가 아니다. monotonic work step, byte delta와 last timestamp가 필요하다. polling loop가 CPU를 소비하면서 같은 state를 반복할 수 있다. thread utilization 100%를 throughput로 오해하지 않는다.
+이때 `proxy active = 1`이나 프록시 스레드 CPU 사용률 `100%`를 전진하고 있다는 증거로 착각하지 말자. 빈 폴링 루프가 제자리에서 똑같은 상태만 수백만 번 확인하며 CPU 코어를 100% 태우고 있을 수도 있기 때문이다. 진짜 전진은 단조 증가하는 작업 단계(step) 번호와 바이트 증가량(`byte delta`), 마지막 변화 시각으로만 증명된다.
 
 ```mermaid
 flowchart LR
-  H[host S104 enqueue] --> Q[group/task plan]
-  Q --> S[CUDA stream eligible]
-  S --> D[device work]
-  D --> P[proxy operation]
-  P --> N[network progress]
-  N --> C[transport completion]
-  C --> E[stream/event terminal]
-  H -. missing/order .-> X1[first divergence]
-  S -. wait/cycle .-> X2[first divergence]
-  P -. no op/error .-> X3[first divergence]
-  N -. slow/shared edge .-> X4[first divergence]
+  H["호스트 S104 큐 등록"] --> Q["그룹 / 태스크 계획"]
+  Q --> S["CUDA 스트림 실행 자격 획득"]
+  S --> D["장치 작업 (device work)"]
+  D --> P["프록시 연산 (proxy op)"]
+  P --> N["네트워크 바이트 전진"]
+  N --> C["전송 계층 완료"]
+  C --> E["스트림 / 이벤트 최종 종료"]
+  H -. "누락 / 순서 어긋남" .-> X1["최초 분기 후보 1"]
+  S -. "이벤트 대기 / 순환 잠금" .-> X2["최초 분기 후보 2"]
+  P -. "작업 미생성 / 등록 오류" .-> X3["최초 분기 후보 3"]
+  N -. "느린 전진 / 공유 구간 포화" .-> X4["최초 분기 후보 4"]
 ```
 
-각 화살표는 source나 trace로 확인할 edge다. 앞 node가 있다는 사실이 다음 node의 existence나 completion를 자동 증명하지 않는다. rank 5가 마지막으로 도달한 node를 표시하면 조사 팀이 서로 다른 층을 동시에 튜닝하는 일을 줄일 수 있다.
+위 그림의 화살표 하나하나가 소스와 트레이스로 짚어 나갈 확인 간선이다. 앞 상자가 존재한다는 사실이 뒷 상자의 생성이나 완료를 자동으로 보장해 주지 않는다. 5번 랭크가 마지막으로 발자국을 남긴 상자에 동그라미를 치는 순간, 여러 팀이 우르르 몰려나와 서로 다른 계층을 동시에 뜯어고치는 혼선이 사라진다.
 
-### 59.5.3 RDMA registration과 descriptor generation을 이어 붙인다
+### 59.5.3 58장의 RDMA 등록과 명세표 세대를 S104에 그대로 이어 붙인다
 
-network path가 GPU buffer registration을 요구한다면 58장의 M/D/T generation을 S104에 결합한다. rank 5의 B104-5는 registration M104-5, remote descriptor D104-peer와 transfer handles를 가진다. stale rkey, deregistration race 또는 registration cache exhaustion은 collective peer wait로 보일 수 있다.
+다중 노드 집합 통신 경로가 GPU 버퍼의 네트워크 등록을 요구한다면 바로 앞 58장에서 배운 `M/D/T` 세대 원장을 `S104`에 그대로 결합한다. 5번 랭크의 입력 버퍼 `B104-5`는 등록 `M104-5`, 원격 명세표 `D104-peer`, 전송 핸들과 맞물린다. 낡은 `rkey`나 조기 등록 해제 경합, 등록 캐시 고갈이 집합 통신 화면에서는 그저 “동료를 기다리며 멈춤(peer wait)”으로 보일 수 있기 때문이다.
 
-host enqueue와 device work가 정상이고 proxy가 remote access error를 기록했다면 rank 5의 GPU/NIC BDF, selected rail, MR generation과 completion를 본다. 다른 ranks의 derivative waits를 각각 network failure로 세지 않는다. first transport error 하나와 그 이후 group impact를 분리한다.
+만약 호스트 등록과 장치 작업까지 모두 정상인데 5번 프록시가 `remote access error`를 기록했다면 5번 노드의 GPU·NIC `BDF`, 선택 레일, MR 세대를 즉시 확인하고, 나머지 일곱 랭크에 줄줄이 찍힌 대기 로그는 각각 별개의 네트워크 고장으로 세지 않고 **최초 전송 오류 하나가 낳은 파생 대기(derivative waits)**로 묶어 정리한다. 또한 부분 `RDMA Write` 도중 끊긴 집합 통신 버퍼 위에 애플리케이션이 임의로 재시도를 덮어쓰면 프로토콜 상태가 깨질 수 있으므로 백엔드가 보장하는 복구 계약 바깥에서 멋대로 재전송하지 않는다.
 
-retry가 있다면 동일 S104를 같은 buffer에 다시 쓰는 것이 idempotent한지 확인한다. partial RDMA write 뒤 retry와 collective protocol state가 겹치면 단순 재전송이 안전하지 않을 수 있다. NCCL/backend의 current recovery contract 바깥에서 application이 임의 retry하지 않는다.
+### 59.5.4 전진 분기 조사를 마치는 종료 증거와 다섯 가지 실전 판독표
 
-### 59.5.4 progress 분기의 종료 증거
+복구 확인은 네트워크 카운터 숫자가 다시 올라가기 시작했다는 한 줄로 끝나지 않는다. 5번 랭크의 `S104`가 호스트 등록, 장치 작업, 프록시 제출·전진·완료, 스트림 종료까지 모두 현재 세대로 깔끔히 통과하고 여덟 랭크의 출력 해시가 일치하며 이전 실패 세대의 잔여 핸들이 남지 않아야 한다(상세 `TRACE` 로깅이나 프로파일러가 폴링 속도와 스케줄을 흔들 수 있으므로 평상시 기록기 기준선과 디버그 실행 결과는 섞지 않는다).
 
-복구는 NIC counter가 다시 증가했다는 한 줄로 끝나지 않는다. rank 5 S104가 host enqueue, device work, proxy post/progress/completion, CUDA stream terminal을 모두 current generation으로 통과해야 한다. ranks 0–7의 output digest도 맞아야 한다. partial failure 뒤 old resource와 handles가 남지 않아야 한다.
+현장에서 마주치는 다섯 가지 전형적인 전진 원장 모양을 비교해 보자.
+1. **파생 대기형**: 0번 랭크 채널 0은 장치 작업 `D104-0`을 시작해 프록시 `P104-0`이 3단계에서 멈춰 서 있는데, 5번 랭크에는 아예 `D104-5` 자체가 없다. 이때 0번 프록시 멈춤은 원인이 아니라 안 나타난 5번 동료를 기다리는 파생 대기이므로 0번 NIC를 건드리지 말고 5번의 호스트·스트림 경계선을 살핀다.
+2. **전송 권한 오류형**: 5번 랭크에 `D104-5`와 `P104-5`가 모두 만들어져 네트워크 제출까지 갔으나 완료 상태에 `remote access error`가 찍혔고 0–4번은 동료 대기 중이다. 서명은 맞았지만 전송 신원이 어긋난 것이므로 58장의 `M/D/T` 원장을 5번 랭크에 펼쳐 든다.
+3. **느린 전진(혼잡)형**: 오류도 없고 하드웨어 치명 경보도 없는데 모든 프록시 단계가 조금씩 올라가며 유독 5번 흐름의 초당 증가량만 작다. 공유 구간 부하와 협상 링크 속도, 옆 경쟁 트래픽을 살피며, 감시 타이머가 느린 정상 전진을 멈춤으로 성급히 자른 것은 아닌지 기준선 분포를 확인한다.
+4. **완료 후 통지 누락형**: 모든 랭크에서 프록시 네트워크 완료까지 다 찍혔는데 5번 랭크의 CUDA 스트림 종료만 안 떨어진다. 이미 네트워크 선로는 무사히 건넜으므로 장치 측 완료 통지, 스트림 장벽, 소비자 이벤트 간선으로 시선을 되돌린다.
+5. **관측 지연형**: 5번 프록시 오류가 `t0`에 이미 터졌는데 비동기 폴러가 `t2`(20초 뒤)까지 읽지 않아 동료들이 20초 내내 파생 대기를 탔다. 이때는 전송 오류 수리와 별개로 오류 탐지·전파 주기 개선을 두 번째 과제로 분리해 고친다.
 
-network error 수정이라면 same topology와 representative sizes에서 cold/warm registration, connection와 progress를 본다. proxy scheduling 수정이면 CPU affinity와 thread lifecycle, abort/stop을 검증한다. device work 수정이면 exact work descriptor와 stream frontier를 확인한다.
+아울러 채널 0–2번은 끝났는데 3번 채널 하나만 멈춘 부분 정지를 놓치지 않도록 가장 느린 필수 채널 경계선을 찾고, 한 프록시 스레드가 다른 통신 그룹(`G16`, `G18`) 트래픽까지 함께 처리할 때 스레드가 바쁘다는 이유로 `G17 S104`도 전진 중이라 착각하지 않도록 연산 세대와 통신 그룹을 구분한다. 첫 호출의 지연 연결·등록(cold path)과 영구 불능, 5번 랭크에만 터진 간헐적 등록 캐시 미스까지 가려낸 뒤 콜드·웜·버퍼 재사용·중단 후 `G18` 재생성·동시 경합을 모두 아우르는 회귀 시험으로 매듭짓는다.
 
-관측 overhead도 기록한다. TRACE logging가 proxy polling을 늦출 수 있고 profiler가 GPU schedule을 바꿀 수 있다. 평상시 recorder와 상세 debug 결과가 다르면 둘을 같은 baseline으로 합치지 않는다.
+## 59.6 공유 구간 혼잡과 느린 낙오자(straggler)를 멈춤에서 발라낸다
 
-progress 원장을 실제 S104에 채워 보자. rank 0 channel 0은 device work D104-0을 시작했고 proxy operation P104-0의 step이 3에서 멈췄다. rank 5에는 D104-5 자체가 없다. 이때 rank 0 proxy stall은 root가 아니라 missing peer의 파생 wait일 가능성이 크다. rank 0 network interface를 교체하기 전에 rank 5 host/stream frontier를 복원한다.
+### 59.6.1 논리 입력 2 MiB를 물리 공유 구간 부하로 투영한다
 
-반대 표도 가능하다. rank 5 D104-5와 P104-5가 존재하고 network post까지 갔지만 completion status가 remote access error다. ranks 0–4의 proxy는 peer wait를 보인다. first divergence는 rank 5 registration/descriptor 또는 remote target generation이다. application signature가 맞아도 transport identity가 갈릴 수 있다. 58장의 M/D/T 원장을 S104 record에 붙인다.
+랭크당 논리 입력이 `2 MiB`라고 해서 물리 배선 하나가 정확히 `2 MiB`만 실어 나른다고 적지 않는다. 선택된 알고리즘과 채널, 청크 분할, 동료 경로가 실제 트래픽 행렬 `T[i, j]`를 만들고, 57장에서 배운 공식 그대로 물리 구간 지시자 `R[i, j, e]`를 곱해 `load(e) = Σ T[i, j] × R[i, j, e]`로 합산한다.
 
-세 번째 표에서는 모든 proxy steps가 증가하지만 rank 5 flow만 초당 delta가 작다. error는 없고 DCGM/NVML에도 fatal health가 없다. shared edge load와 negotiated link, competing traffic를 본다. 이때 watchdog은 정상보다 느린 progress를 hang으로 분류했을 수 있다. timeout을 바꾸기 전에 baseline envelope와 contention policy를 확인한다.
+예를 들어 가상 물리 구간 `E`가 단위 시간당 `8 GiB/s`의 유효 용량을 내는데, 우리 `S104` 흐름들의 합이 `6 GiB/s`를 요구하는 순간 옆의 다른 작업이 동시에 `4 GiB/s`를 밀어 넣으면 합산 요구량은 `10 GiB/s`로 용량을 넘어선다(원리 설명용 모형 수치다). 이 경합 속에서 `S104`의 전진 속도는 눈에 띄게 느려지지만 프로토콜 자체가 영원히 잠긴 교착 상태는 아니다. 57장의 [고정된 토폴로지 경로 계산(`paths.cc`)](https://github.com/NVIDIA/nccl/blob/73cf112295c33aee2b895f329f592f2a9b4b0f97/src/graph/paths.cc#L721-L866)을 통해 `랭크 → GPU/NIC BDF`와 후보 경로를 잇되, 외부 작업이 얹는 실시간 경합 트래픽은 포트·구간 카운터로 함께 더한다.
 
-네 번째 표에서는 proxy completion가 모든 rank에서 보였는데 rank 5 stream terminal이 없다. network를 이미 통과했으므로 CUDA completion notification, stream dependency와 consumer edge로 돌아간다. proxy success를 application readiness로 바꾸지 않는다. device-side barrier나 event record가 끝나지 않을 수 있다.
+### 59.6.2 링크 열화와 공유 포화를 카운터 무늬로 가른다
 
-다섯 번째 표에서는 rank 5 proxy error가 t0에 있었지만 async poller가 t2까지 읽지 않았다. other ranks는 20초 동안 derivative wait를 만들었다. transport error 수정과 detection latency 개선을 두 work item으로 나눈다. error poll interval, recorder trigger와 group failure propagation을 검증한다.
+공유 구간이 **포화(saturated)**되면 사용률과 전송 바이트가 천장 가까이 높게 유지되면서 전진은 꾸역꾸역 이어진다. 반면 링크가 **열화·감속(degraded/downtrained)**되면 협상된 레인 폭이나 속도가 기준선보다 떨어지고 재전송(replay)·오류 카운터가 오르며 도달 가능한 최고 처리량 자체가 낮아진다. 케이블이나 포트 단절은 명시적 오류와 재접속을 부른다. 셋 모두 `p99` 지연을 늘리지만 카운터에 남는 지문이 완전히 다르다.
 
-channel별 record를 aggregate 하나로 합치면 partial progress를 놓친다. channels 0–3 중 0–2가 완료되고 3만 멈출 수 있다. 전체 bytes가 조금 증가했다는 이유로 healthy라고 쓰지 않고 slowest required channel/peer frontier를 찾는다. 반대로 channel 수를 high-cardinality metric label로 무한 노출하지 않고 sampled trace에 둔다.
+5번 흐름만 유독 느려 보일 때는 같은 물리 구간을 공유하는 다른 쌍도 같은 시간 창에 함께 느려졌는지 확인하고, 승인된 배치 변경 카나리에서 병목이 물리 구간 자리에 남는지 5번 랭크를 따라 이동하는지 대조한다. 5번 GPU를 새것으로 갈아 끼웠는데도 병목이 원래 구간에 그대로 남는다면 장치 고장 가설은 깨끗이 기각된다.
 
-proxy thread가 여러 communicators를 진행한다면 unrelated G16/G18 traffic과 G17 S104를 구분한다. thread CPU가 높고 bytes가 움직여도 S104 op는 정지할 수 있다. operation generation과 communicator를 recorder에 넣는 이유다. thread-level aggregate는 service activity이고 request-level progress가 아니다.
+### 59.6.3 5번 랭크의 앞단 연산과 호스트 스레드 스케줄링도 함께 본다
 
-connection setup과 steady progress도 분리한다. first S104가 lazy connection, memory registration와 proxy resource creation을 포함하면 오래 걸릴 수 있다. 같은 G17의 warm S105가 빠르면 cold path 가설이 강해진다. 그러나 S104가 never completes면 cold latency가 아니라 failure다. time-to-first-progress와 progress-to-completion를 나눈다.
+집합 통신이 늦게 끝난 진짜 이유가 집합 통신 자체가 아니라 **그 직전 단계의 연산 생산자**에 있는 경우도 부지기수다. 5번 랭크의 앞단 어텐션·MLP 커널이 다른 동료들보다 늦게 끝나 `S104`를 늦게 부르면, 일찍 도착한 일곱 동료의 네트워크는 아무 잘못 없이 5번을 기다릴 뿐이다. 레이어 경계마다 준비 완료 시각과 `S104` 진입 시각을 나란히 비교해야 한다.
 
-registration cache exhaustion은 intermittent할 수 있다. rank 5만 새 buffer generation을 받아 M104-5 cache miss가 나고 other ranks는 pool hit일 수 있다. register error나 long pinning이 host enqueue 뒤 proxy work 전을 지연한다. framework가 registration을 NCCL call 이전에 한다면 host enqueue 자체가 늦을 수도 있다. source path로 frontier 위치를 확인한다.
+또한 호스트 스레드가 CPU 코어를 빼앗기거나(deschedule), 페이지 폴트, 파이썬 `GIL`·락 경합, 메모리 할당기, 동기식 디스크 로깅 I/O에 발목 잡혀 늦어질 수도 있으며, GPU 클록 저하와 발열·전력 스로틀링, `ECC`·`Xid` 오류도 같은 시간 창에서 실제로 5번 단계만 늦췄는지 대조한다.
 
-progress 복구 fixture는 단순 all-reduce loop 이상이다. cold connection, warm operation, buffer generation reuse, cancellation/abort 뒤 새 communicator와 representative concurrent traffic을 포함한다. 한 번의 2 MiB success로 cache/resource cleanup와 G18 readiness를 덮지 않는다.
+### 59.6.4 DCGM과 NVML은 하드웨어 상태 확인 범위로 엄격히 제한한다
 
-## 59.6 shared edge와 slow rank를 hang에서 분리한다
+- [DCGM Health Monitoring](https://docs.nvidia.com/datacenter/dcgm/latest/learn/modules/health-monitoring.html)은 평상시 운영 중 축적된 원격 측정값으로 PCIe, GPU 메모리, 발열·전력, NVLink·NVSwitch, 지원되는 ConnectX 상태를 가볍게 살피는 **수동(passive) 건강 관측**이다. 하드웨어 이상 범위를 좁히는 데 아주 유용하지만 `S104`의 서명이 맞았는지는 증명해 주지 못한다.
+- [DCGM Profiling](https://docs.nvidia.com/datacenter/dcgm/latest/learn/modules/profiling.html)의 구간 카운터는 연산 유닛(SM)·메모리·PCIe·NVLink 활동량을 넓게 보여 주지만 개별 커널 트레이스나 소스 줄 번호는 아니며, 공식 문서의 안내대로 개발자용 정밀 프로파일러와 하드웨어 카운터 자원이 충돌할 수 있으므로 장애 한복판에 여러 도구를 무차별로 포개 켜지 않는다.
+- [DCGM Diagnostics](https://docs.nvidia.com/datacenter/dcgm/latest/learn/modules/dcgm-diagnostics.html)는 장비에 직접 부하를 걸어 시험하는 **능동(active) 진단**이다. 상용 서빙이 살아 돌아가는 중에는 수동 증거부터 먼저 떠 놓고, 노드를 트래픽에서 안전하게 비운(drain) 뒤 승인된 점검 창에서 실행한다. 하드웨어 진단을 통과했다는 사실은 장비가 건강하다는 뜻일 뿐 애플리케이션 `G17/S104` 프로토콜이 무결하다는 증명은 아니다.
 
-### 59.6.1 logical 2 MiB를 physical edge load로 투영한다
+랭크 불균형을 숫자로 적을 때도 뭉뚱그린 평균과의 차이만 보지 말고 **단계별 최댓값, 최솟값, 중앙값(median)과 5번 랭크 값**을 나란히 적는다. 예컨대 `S104` 직전 생산자 준비 완료가 나머지 일곱 랭크는 `8 ms`인데 5번 랭크 혼자 `80 ms`였다면, 전체 집합 통신 소요 시간 속에 이미 앞단에서 벌어진 `72 ms`의 출발 격차가 통째로 들어 있는 것이다! 반대로 생산자 준비는 여덟 명 모두 `8 ms`로 똑같았는데 5번의 프록시 완료만 `80 ms`라면 순수 통신 단계 불균형이고, 프록시 완료도 같았는데 스트림 최종 종료만 `80 ms`라면 완료 통지·소비자 간선 문제다. 낙오자 배율(`랭크 소요 시간 / 전체 중앙값`, 예: `80 ms / 10 ms = 8배`) 역시 똑같은 단조 시계와 똑같은 단계 경계 위에서 계산할 때만 의미가 있으며, 20 ms 통신 중 5 ms만 겹친 옆 작업 부하와 정적 토폴로지 기호의 한계, 한 번에 변수 하나만 바꾸는 배치 A/B와 리셋 전 수동 증거 보존 원칙을 철저히 지킨다.
 
-rank당 2 MiB input이라고 physical edge가 정확히 2 MiB만 운반한다고 쓰지 않는다. selected algorithm, channels, chunk와 peer routes가 traffic matrix를 만든다. rank pair traffic `T[i,j]`와 physical edge indicator `R[i,j,e]`를 두고 `load(e)=ΣT[i,j]R[i,j,e]`를 계산한다.
+## 59.7 비동기 오류·RAS·감시 타이머의 시계를 각각 나눈다
 
-가상 edge E가 한 interval에 8 GiB/s payload capacity를 제공하고 S104 flows 합이 6 GiB/s, 동시에 다른 job이 4 GiB/s를 요구하면 aggregate demand는 10 GiB/s다. 이 수치는 교육 fixture이며 실제 line rate가 아니다. contention에서 S104 progress는 느려질 수 있지만 완전히 protocol-deadlock한 것은 아니다.
+### 59.7.1 비동기 오류 조회 함수는 발생 시점이 아니라 관측 경계선이다
 
-57장의 [고정된 topology path 계산](https://github.com/NVIDIA/nccl/blob/73cf112295c33aee2b895f329f592f2a9b4b0f97/src/graph/paths.cc#L721-L866)을 사용해 rank→GPU/NIC BDF와 candidate path를 연결한다. path type과 bottleneck bandwidth는 route 후보를 설명하지만 concurrent external traffic 전체를 자동 계산하지 않는다.
+[커밋 고정된 NCCL v2.30.7의 `ncclCommGetAsyncError`](https://github.com/NVIDIA/nccl/blob/73cf112295c33aee2b895f329f592f2a9b4b0f97/src/init.cc#L3448-L3465)는 통신 그룹 내부에 기록된 비동기 오류 상태를 호스트가 읽어 내는 소스 좌표다. 잊지 말아야 할 점은 **이 조회 함수를 호출해 오류를 발견한 시각이 곧 오류가 발생한 시각은 아니라는 것**이다. 프레임워크가 어느 스레드에서 얼마나 자주 폴링해 요청 상태 기계로 전파하는지에 따라 탐지 속도가 결정된다.
 
-### 59.6.2 degraded link와 saturation을 counter 변화로 가른다
+5번 랭크에서 `t0`에 터진 오류가 `t2` 폴링까지 10초 동안 읽히지 않으면 나머지 일곱 랭크는 그 10초 내내 영문도 모른 채 `S104` 대기에 묶여 있는다. 그리고 일단 오류가 한 번이라도 관측되면 그 즉시 오염된 `G17`으로 들어오는 신규 집합 통신(`S105` 이후) 유입을 막고 **가장 먼저 찍힌 최초 오류 기록을 덮어쓰이지 않게 불변 상태로 보존**해야 한다.
 
-shared edge가 saturated되면 utilization/bytes가 높고 progress는 이어질 수 있다. degraded/downtrained link는 negotiated width/speed, replay/error와 attainable throughput가 baseline에서 달라질 수 있다. cable/port failure는 explicit error와 reconnect를 만들 수 있다. 모두 p99가 길어지지만 증거가 다르다.
+### 59.7.2 NCCL RAS는 응답 없는 이탈 프로세스를 좁혀 주는 별도 관리망이다
 
-rank 5 flow 하나만 느려 보일 때 같은 edge를 공유하는 다른 pair도 동시 window에서 느린지 본다. rank placement를 바꾼 approved canary에서 병목이 edge와 함께 이동하는지 본다. rank 5 GPU를 교체했는데 병목이 그대로 edge에 남으면 device straggler 가설이 약해진다.
+[NCCL 2.30.7 RAS 공식 문서](https://docs.nvidia.com/deeplearning/nccl/archives/nccl_2307/user-guide/docs/troubleshooting/ras.html)는 프로세스마다 도는 RAS(Reliability, Availability, and Serviceability) 스레드가 생존 신호(keepalive)와 구성 상태를 서로 주고받으며, 실행 중인 작업의 전역 통신 그룹 상태를 외부에서 질의할 수 있게 해 준다고 설명한다. 수십·수백 랭크 가운데 먹통이 된 이탈 프로세스를 빠르게 좁히는 데 아주 강력한 도구지만, 그 자체가 CUDA 커널 의존성이나 서명 불일치, 본선 RDMA 데이터 경로의 근본 원인을 자동으로 판정해 주지는 않는다.
 
-line counter와 application latency의 clock window를 맞춘다. interval aggregate가 S104 한 건을 직접 식별하지 못할 수 있다. 주변 traffic, link direction와 duplex를 기록한다. 높은 counter라는 상관만으로 root를 확정하지 않는다.
+특히 RAS는 부트스트랩·대역 외(out-of-band) TCP 관리망을 사용하므로 본선 집합 통신이 달리는 RDMA 데이터 망과 물리 경로가 다를 수 있다는 점을 꼭 기억해야 한다. RAS에서 동료가 안 보이면 프로세스 강제 종료·멈춤이나 관리망 문제일 수 있고, 반대로 **RAS 생존 신호는 아주 건강한데 본선 RDMA 경로만 꽉 막혀 있는 상황**도 얼마든지 일어날 수 있다. 대규모 멈춤 상황에서는 RAS 상태 집계 응답 자체도 늦어질 수 있으므로 RAS 질의 타임아웃을 서빙 멈춤 타이머와 뒤섞지 않으며 운영 보안 정책에 맞춰 접근한다.
 
-### 59.6.3 rank 5 compute와 host scheduling도 본다
+### 59.7.3 여섯 개의 서로 다른 타임아웃 시계를 하나의 숫자로 뭉개지 않는다
 
-collective가 느린 이유가 collective 이전 producer일 수 있다. rank 5 compute kernel이 다른 ranks보다 늦어 S104 host enqueue 또는 stream eligibility가 늦어진다면 network는 기다릴 뿐이다. layer boundary별 ready event와 S104 enter를 비교한다.
+서빙 시스템 안에는 서로 다른 주인이 쥔 여섯 개의 시계가 동시에 똑딱거린다. ① 고객 요청 지연 목표(SLO) 타이머, ② 프레임워크 집합 통신 감시 타이머(watchdog), ③ 비동기 오류 폴링 주기, ④ RAS 상태 질의 타임아웃, ⑤ 하부 네트워크 재전송·타임아웃, ⑥ 쿠버네티스 같은 오케스트레이터의 생존 확인(liveness) 타이머다. 설계 표에는 각 타이머의 주인, 시작·종료 경계선, 만료 시 실행 동작, 정리 권한과 상하 위계를 분명히 적어야 한다.
 
-host thread가 CPU deschedule, page fault, GIL/lock, allocator 또는 logging I/O에 막힐 수 있다. process CPU time, run queue, thread stack와 scheduler events를 가능한 낮은 overhead로 본다. rank 5 GPU utilization 0은 host enqueue 부재와 일치하지만 원인을 정하지 않는다.
+고객 요청 타임아웃이 터져 파이썬 `Future`를 실패 처리했다고 해서 GPU와 네트워크 카드에서 달리고 있는 작업이 저절로 취소되지는 않으며, 감시 타이머가 울렸다고 해서 버퍼를 즉시 자유 목록에 돌려주어도 안전하다는 뜻도 아니다. 타이머를 너무 짧게 죄면 조금 느린 정상 낙오자를 죽여 버리고, 너무 길게 풀면 고장 난 통신 그룹이 자원을 오래 붙들고 늘어지므로 평상시 전진 분포와 비동기 탐지 지연, 중단 소요 시간을 실측해 계층별 간격을 맞춘다.
 
-GPU clocks, thermal/power throttle, ECC/Xid와 memory pressure도 본다. 그러나 throttle flag 하나가 S104 delay와 같은 window에 있고 rank-specific phase가 느려졌는지 확인한다. hardware telemetry는 source call order를 대신하지 않는다.
+### 59.7.4 최초 오류를 여덟 랭크 전체에 일관되게 전파한다
 
-### 59.6.4 DCGM·NVML은 hardware scope로 제한한다
+5번 랭크에서 터진 오류를 5번 프로세스 혼자만 알고 있으면 나머지 일곱 동료는 끝없이 동료를 기다린다. 조율자 제어 평면은 `G17` 실패 세대 선언을 전 랭크에 전파해 신규 유입을 닫고 대기 중인 요청들을 일관된 실패로 종료시켜야 한다. 이때 **일부 랭크만 부분 재시도하는 일은 절대 금물**이다. 5번 랭크 혼자 `G18`을 새로 파고 나머지는 `G17`에 남으면 소속 세대가 완전히 두 동강 난다. 전 랭크가 옛 작업을 비우거나 중단한 뒤 새 고유 ID로 함께 `G18`을 열어야 하며, 네트워크 지연 때문에 뒤늦게 도착한 옛 `G17` 실패 메시지가 갓 태어난 `G18`을 잘못 죽이지 않도록 메시지마다 세대 번호를 검증한다.
 
-[DCGM Health Monitoring](https://docs.nvidia.com/datacenter/dcgm/latest/learn/modules/health-monitoring.html)은 ordinary operation에서 보존한 telemetry를 이용하는 passive health 관측이다. PCIe, GPU memory, thermal/power, NVLink/NVSwitch와 지원되는 ConnectX 상태를 좁히는 데 유용하다. S104 signature가 맞았는지 증명하지 않는다.
+또한 5번의 `remote access error`와 2번의 `connection reset`처럼 한 고장 사슬의 양 끝이 거의 동시에 찍힐 때는 시계 오차와 채널 연결을 따져 주·부 오류를 가리고, 감시 스레드 자체가 과부하된 CPU 코어에 밀려 늦게 울린 경우와 실제 통신 지연을 분리하며, 멈춤 사고가 날 때마다 단순히 발생 건수만 세지 말고 일곱 가지 최초 분기 범주별 비율을 집계해‘원인 미확인’ 비중이 높다면 타이머 숫자보다 기록기 사각지대부터 먼저 메운다.
 
-[DCGM profiling](https://docs.nvidia.com/datacenter/dcgm/latest/learn/modules/profiling.html)의 interval counters는 SM/memory/PCIe/NVLink 활동을 넓게 보여 주지만 kernel trace나 source line이 아니다. profiling resource가 developer profiler와 충돌할 수 있다는 공식 주의도 따른다. 사건 중 도구를 무차별 중첩하지 않는다.
+## 59.8 비행 기록기(flight recorder)는 상시 켜 둘 수 있게 작고 가볍게 만든다
 
-[DCGM Diagnostics](https://docs.nvidia.com/datacenter/dcgm/latest/learn/modules/dcgm-diagnostics.html)은 active test다. serving workload가 살아 있는 순간에는 passive evidence를 먼저 모으고, drain된 node와 승인된 window에서 targeted diagnostic을 수행한다. diagnostics success는 hardware readiness의 일부이지 application G17/S104 protocol proof가 아니다.
+### 59.8.1 이벤트 스키마는 일곱 가지 원인 분기를 가려내도록 설계한다
 
-rank imbalance를 숫자로 표현할 때 평균에서 빼는 방식만 쓰지 않는다. phase별 rank maximum, minimum, median과 rank 5 값을 함께 둔다. S104 producer-ready가 ranks 0–4,6–7에서 8 ms, rank 5에서 80 ms라면 collective duration에 rank 5의 upstream 72 ms gap이 포함된다. collective kernel만 profile하면 기다림의 origin을 놓친다.
+이 장에서 말하는 비행 기록기는 특정 라이브러리의 비공개 기능에만 기대는 것이 아니라 서빙 프레임워크·애플리케이션 경계에 두는 **크기가 고정된 가벼운 메모리 링 버퍼**다. 각 기록 칸에는 프로세스 에포크, 통신 그룹 세대, 랭크, 일련번호, 서명 해시, 호스트·그룹 경계선, 버퍼·스트림·이벤트 세대, 선택된 실행 계획 범주, 장치·프록시 경계선, 비동기 오류와 정리 상태를 담는다.
 
-반대로 producer-ready는 모두 8 ms인데 rank 5 proxy completion가 80 ms라면 communication phase imbalance다. selected route, bytes/progress와 error를 본다. rank 5 stream terminal만 80 ms면 proxy 이후 device notification/consumer edge다. `rank 5 total 80 ms`를 세 분기로 내려야 한다.
+고객 프롬프트나 텐서 내용물, 날것의 포인터와 고유 ID, 테넌트 식별자는 절대 넣지 않으며 스키마 버전과 직렬화 순서를 고정해 랭크 간 해시를 즉시 대조할 수 있게 만든다. 링 버퍼가 한 바퀴 돌아 오래된 기록을 덮어쓰더라도 최초 오류와 정리 상태 전이는 별도 예약 슬롯에 박제해 남기고, 시그널 핸들러 안에서는 비동기 시그널에 안전하지 않은(async-signal-unsafe) 입출력을 부르지 않도록 주의한다.
 
-straggler score를 `rank duration / rank median`으로 둘 수 있다. rank 5가 80 ms, median 10 ms면 8×다. 그러나 duration이 서로 다른 clock domain과 phase boundary에서 측정되면 ratio가 무의미하다. 같은 recorder schema와 monotonic interval을 사용하고 missing events를 0으로 넣지 않는다.
+### 59.8.2 무거운 `NCCL_DEBUG=TRACE`를 상시 비행 기록기로 오해하지 않는다
 
-shared-edge load 계산에는 overlapping window가 필요하다. S104가 edge E를 20 ms 쓰고 다른 job이 그중 5 ms만 겹치면 전체 20 ms 동안 합산 capacity를 적용하지 않는다. interval을 작은 bins로 나누거나 trace overlap을 계산한다. counter sample이 1초라면 20 ms burst가 평균에 희석될 수 있다는 한계를 쓴다.
+NCCL 디버그 로그는 서브시스템과 상세도 조절을 통해 결정적인 단서를 주지만, 상용 서버에서 `TRACE` 레벨을 상시 켜 두면 엄청난 로그 양과 디스크 I/O가 실제 통신 타이밍 자체를 뒤틀어 놓는다. [NCCL 2.30.7 환경 변수 공식 문서](https://docs.nvidia.com/deeplearning/nccl/archives/nccl_2307/user-guide/docs/env.html)에서 `NCCL_DEBUG`, `NCCL_DEBUG_SUBSYS`, `NCCL_DEBUG_FILE`의 해당 버전 규약을 정확히 확인한다.
 
-topology matrix의 path label도 capacity 보증이 아니다. 같은 NVL/PIX 표기라도 negotiated state, concurrent flows와 direction이 다르다. startup topology dump와 incident-time health를 결합한다. static path는 가능성을, link counter와 progress는 사건 시점 상태를 말한다.
+평상시에는 `WARN` 수준과 가벼운 메모리 비행 기록기만 켜 두고, 격리된 최소 재현 환경에서만 `CALL`, `COLL`, `GRAPH`, `NET` 등 필요한 서브시스템만 좁혀 켠다. 이때 파일 경로에 랭크·호스트·`PID` 표식자를 넣어 여러 프로세스가 한 파일을 덮어쓰지 않게 하고 디스크 용량 한도를 관리한다.
 
-rank placement A/B는 한 요소만 바꾼다. rank 5를 다른 GPU로 옮기면 membership/BDF와 potentially algorithm plan이 달라질 수 있다. plan digest와 workload를 기록하고 병목이 physical edge와 함께 이동하는지 본다. 성능이 좋아졌다는 결과만으로 old GPU fault를 확정하지 않는다.
+### 59.8.3 전 랭크 정렬 스냅샷을 사건 증거물로 남긴다
 
-hardware error가 명확하면 passive evidence를 우선 보존한다. Xid, link error, PCIe replay와 thermal/power history, driver logs와 exact entity를 수집한다. active diagnostics는 node drain 뒤 실행한다. reset으로 counter를 지운 뒤 evidence를 모으는 순서를 피한다.
+최초 비동기 오류 감지, 감시 타이머 임박, 전진 정체 임계치 도달, 혹은 운영자 수동 요청이 들어오면 모든 랭크에 스냅샷 세대 신호 `F17`을 보내 로컬 단조 시계 범위, 링 버퍼 내용, 적용된 NCCL 설정, 토폴로지 해시, GPU·NIC 신원과 DCGM 수동 건강 상태를 한 묶음으로 저장한다. 만약 5번 랭크가 먹통이라 응답하지 않더라도 **“5번 스냅샷 미수신(`not_received`)” 그 자체를 빈 파일(`received_empty`)과 구별되는 핵심 증거**로 비트맵에 남기고 동료들의 기록에서 5번을 마지막으로 본 일련번호를 복원한다.
 
-## 59.7 async error·RAS·watchdog의 시계를 나눈다
+링 버퍼 용량과 보존 시간 창도 손으로 직접 계산해 맞추어야 한다. 이벤트 한 칸을 가변 문자열 없는 고정 `128 bytes`로 제한하고 랭크당 `65,536개` 슬롯을 잡으면 `128 × 65,536 = 8,388,608 bytes`, 정확히 프로세스당 `8 MiB`(8랭크 전체 분산 합계 `64 MiB`)밖에 들지 않는다. 그런데 만약 랭크당 초당 `20,000개`의 세밀한 이벤트가 쏟아진다면 `65,536 / 20,000 ≈ 3.28초` 치 기록만 남고 덮어써진다! 감시 타이머가 30초 뒤에 울리면 정작 28초 전에 벌어진 최초 분기점은 이미 지워지고 없는 것이다.
 
-### 59.7.1 async error getter는 관측 경계다
+이를 해결하는 영리한 방법이 **2계층(two-tier) 기록 구조**다. 1계층 링은 모든 집합 통신의 진입·서명·종료 이정표만 낮은 빈도로 길게 보존하고, 2계층 링은 지금 실행 중이거나 느려진 일련번호의 세밀한 장치·프록시 단계를 촘촘히 기록하다가 비동기 오류나 정체 임계치를 넘는 순간 즉시 얼려(freeze) 보존하는 것이다. 여기에 주기적인 시계 보정 이정표(`C900`), 배포 호환용 스키마 헤더, 실행 계획 요약 해시, 테넌트 크기 버킷 비식별화, 그리고 기록기 디스크가 꽉 차도 본선 서빙은 절대 멈추지 않게(대신 기록기 꺼짐 경보는 즉시 울리게) 하는 격리 원칙까지 더하면 완벽한 상시 블랙박스가 완성된다.
 
-[NCCL v2.30.7 `ncclCommGetAsyncError`](https://github.com/NVIDIA/nccl/blob/73cf112295c33aee2b895f329f592f2a9b4b0f97/src/init.cc#L3448-L3465)는 communicator의 asynchronous error를 host가 읽는 source 좌표다. getter 호출 시각은 error 발생 시각이 아니다. framework가 얼마나 자주, 어느 thread에서 poll하고 결과를 request/group state로 전파하는지 본다.
+## 59.9 최소 재현과 모의 장애 주입(fault injection)을 안전하게 설계한다
 
-rank 5 t0 error가 t2 poll까지 10초 보이지 않으면 ranks 0–4와 6–7은 그 사이 S104 wait에 머물 수 있다. poll interval을 줄이는 것은 detection latency 개선이다. error가 생긴 network/device root와 구분한다. poll overhead와 false escalation도 측정한다.
+### 59.9.1 거대 모델 전체를 띄우는 대신 `S103 → S104 → S105` 세 박자를 보존한다
 
-error가 관측되면 new collective admission을 막아야 한다. 실패 G17에 S105를 계속 enqueue하면 derivative waits와 buffer ownership이 늘어난다. first error record를 immutable하게 보존하고 later errors가 덮어쓰지 않게 한다.
+최소 재현(minimal reproduction)은 무거운 상용 모델과 고객 트래픽 전체를 통째로 복사해 오는 일이 아니다. 최초 분기를 일으킨 통신 그룹 구성, 랭크 물리 배치, 호출 순서와 서명, 스트림·전진 간선, 메시지 크기 경계값만 쏙 뽑아 보존하는 일이다. 버퍼 내용은 결정론적 패턴으로 채운 합성 `BF16` 텐서를 쓰고, 순서 밀림과 정리 찌꺼기까지 볼 수 있도록 반드시 `S104` 앞뒤의 `S103`과 `S105`를 함께 묶어 반복한다.
 
-### 59.7.2 RAS는 outlier를 좁히는 별 network다
+랭크 수를 8개에서 2개로 줄였더니 버그가 사라졌다면 5번 랭크가 지나던 공유 구간이나 8랭크 전용 알고리즘 분기가 빠진 것이므로 성급히 “재현 불가”로 덮지 않고 빠진 조건을 기록하며, 메시지 크기도 `2 MiB` 주변(`1 MiB`, `2 MiB`, `4 MiB`)을 훑어 특정 알고리즘·프로토콜 전환 경계인지 확인한다. 또한 랭크 `r`의 입력 원소를 모두 정수 `r + 1`로 채워 합산 `all-reduce`를 돌리면 정답은 반올림 오차 없는 깔끔한 정수 `1 + 2 + ... + 8 = 36`이 되므로, 멈춤뿐 아니라 낡은 입력이나 범위 침범으로 인한 오답까지 보초값(guard region)과 해시로 단번에 잡아낼 수 있다.
 
-[NCCL 2.30.7 RAS 공식 문서](https://docs.nvidia.com/deeplearning/nccl/archives/nccl_2307/user-guide/docs/troubleshooting/ras.html)는 process별 RAS thread가 keepalive와 configuration state를 교환하고 running job의 global communicator view를 query할 수 있다고 설명한다. unresponsive process를 찾는 데 유용하지만 CUDA kernel, collective signature 또는 main RDMA root를 자동 판정하지 않는다.
+### 59.9.2 모의 장애 주입은 일곱 갈래 분기를 한 번에 하나씩만 건드린다
 
-RAS가 bootstrap/OOB TCP network를 사용하고 main collective RDMA traffic과 경로가 다를 수 있다는 범위를 보존한다. RAS peer가 unreachable이면 process crash/hang, OOB network 문제와 collector delay 후보가 있다. RAS healthy인데 main RDMA path가 실패할 수도 있다.
+격리된 테스트 하네스에서만 일곱 분기를 하나씩 정밀하게 건드려 기록기가 기대한 최초 분기를 정확히 찍는지 검증한다.
+- **주입 A**: 5번 랭크의 `S104` 큐 등록 건너뛰기 → 5번 호출 누락과 동료들의 `S104` 대기 확인.
+- **주입 B**: 5번 랭크 원소 개수 `count - 1` 또는 `S104/S105` 순서 맞바꾸기 → `H104` 서명 불일치 확인.
+- **주입 C**: 5번 랭크 생산자 이벤트 발행 지연 → 호스트 등록 뒤 `CS17-5` 스트림 대기 확인.
+- **주입 D**: 테스트 훅으로 프록시 전진 제한 지연 → 프록시 단계 정지 확인.
+- **주입 E**: 격리 패브릭에 공유 구간 배경 트래픽 추가 → 오류 없는 느린 전진 확인.
+- **주입 F**: 5번 앞단 연산 커널이나 호스트 스레드에 알려진 지연 삽입 → 생산자 준비 지연(낙오자) 확인.
+- **주입 G**: 백엔드 모의 훅으로 비동기 전송 실패 주입 → 최초 오류 관측과 전 랭크 실패 전파 확인.
 
-`STATUS`와 verbose query는 incident snapshot이다. large/hung job에서 aggregation 응답이 늦을 수 있으므로 query timeout을 application hang timer와 합치지 않는다. RAS query 자체를 이 staging에서 실행한 것이 아니며 운영 환경에서는 access/security 정책을 따른다.
+상용 클러스터에서 즉석으로 광케이블을 뽑거나 NIC를 내리고 GPU 리셋·프로세스 강제 종료·방화벽 변경을 실행하는 무모한 짓은 절대 하지 않으며, 테스트 전용 주입 훅이 상용 바이너리에 켜진 채 배포되지 않도록 빌드 신원과 감사 로그로 엄격히 차단한다.
 
-### 59.7.3 timeout 여섯 개를 한 숫자로 맞추지 않는다
+### 59.9.3 사건별 반증 행렬을 펼쳐 놓고 한 번에 한 가설씩 소거한다
 
-request SLO, framework collective watchdog, async poll interval, RAS query timeout, network retry/timeout와 orchestrator liveness는 다른 interval과 action을 가진다. 표에는 timer owner, start/end frontier, expiry effect, cleanup 권한과 상하 관계를 둔다.
-
-request timeout은 user future를 fail할 수 있지만 CUDA/network work를 자동 취소하지 않는다. watchdog은 communicator failure escalation을 시작할 수 있지만 buffer safe-free를 자동 보장하지 않는다. RAS query timeout은 query가 답하지 않았다는 뜻이지 G17을 abort했다는 뜻이 아니다. orchestrator process kill은 더 넓은 recovery action이다.
-
-timeout을 짧게 하면 hang detection은 빨라져도 정상 straggler를 failure로 만들 수 있다. 길게 하면 false positive는 줄지만 bad communicator가 더 많은 work와 resource를 붙잡는다. 정상 progress distribution, async observation delay와 abort capacity를 근거로 설정한다.
-
-### 59.7.4 first error를 all ranks에 전파한다
-
-rank 5 error를 rank 5 process만 알면 다른 ranks는 peer progress를 계속 기다린다. coordinator/control plane은 G17 failure generation을 모든 ranks에 전파하고 new admission을 닫으며 pending futures를 consistent failure로 만든다. delivery 자체에도 sequence, ACK와 timeout이 필요하다.
-
-partial-rank retry를 하지 않는다. rank 5만 G18 communicator를 만들고 others가 G17이면 membership generation이 갈린다. all ranks가 old work를 drain/abort하고 new unique ID와 rank mapping을 합의해야 한다. old delayed failure message가 G18을 abort하지 않도록 generation을 검증한다.
-
-first error가 unknown이면 불확실성을 남긴다. rank 5 last progress 뒤 process가 사라졌고 local logs가 없을 수 있다. 이때 “network error”를 확정하지 않고 flight recorder, RAS와 system journal에서 다음 incident에 필요한 bounded evidence를 추가한다.
-
-error propagation message도 stale할 수 있다. G17 failure F17이 network delay 뒤 G18 ready 과정에 도착하면 receiver는 communicator generation을 확인해 old message로 분류한다. 단순히 “failure received”를 current group abort로 바꾸지 않는다. propagation ACK와 coordinator retry도 같은 generation을 가진다.
-
-여러 ranks가 서로 다른 first error를 거의 동시에 기록할 수 있다. rank 5 remote access error와 rank 2 connection reset이 같은 failure chain의 양끝일 수 있다. monotonic time uncertainty, peer/channel와 causal edge를 비교하고 earliest log line만 root로 고르지 않는다. primary/secondary 또는 unresolved concurrent errors로 표시한다.
-
-watchdog thread 자체가 deschedule되면 t3 observation가 늦을 수 있다. async poller, recorder trigger와 watchdog가 같은 overloaded CPU core나 lock을 공유하는지 본다. detection path의 health metric과 heartbeat를 둔다. 감시자가 늦다는 사실과 collective progress가 늦다는 사실을 분리한다.
-
-RAS keepalive와 application recorder를 상호 보완적으로 쓴다. RAS는 rank 5 process가 unresponsive함을 보여 주고 peer record는 마지막 S104 frontier를 보여 줄 수 있다. 둘이 모순되면 timestamp와 network scope를 확인한다. RAS 응답 success가 process main thread나 CUDA progress health를 보장하지 않는다.
-
-timeout incident가 반복되면 count만 세지 말고 first-divergence category를 집계한다. enqueue/signature, stream, proxy/network, shared-edge, straggler, async observation와 cleanup으로 bounded labels를 둔다. unknown 비율이 높으면 timeout 값을 바꾸기 전에 recorder coverage를 개선한다.
-
-## 59.8 flight recorder를 항상 켤 수 있게 작게 만든다
-
-### 59.8.1 event schema는 원인 분기에 맞춘다
-
-flight recorder는 NCCL public guarantee가 아니라 application/framework 측 bounded ring buffer다. event에는 process epoch, comm generation, rank, sequence, signature digest, host/group frontier, buffer/stream/event generation, selected plan category, device/proxy frontier, async error와 cleanup state를 둔다.
-
-raw unique ID, pointer, tensor contents, prompt와 tenant ID는 넣지 않는다. exact tensor name 대신 bounded operation class와 size bucket을 metric에 두고 detailed trace는 approved storage에 sample한다. schema version과 serialization order를 고정해 ranks의 digest를 비교할 수 있게 한다.
-
-ring은 최근 N events 또는 byte budget을 가진다. overwrite 시 last error와 cleanup transition를 별 reserved slots에 보존할 수 있다. process crash에서도 가능한 flush mechanism과 file integrity를 설계하되 signal handler에서 async-signal-unsafe operation을 호출하지 않는다.
-
-### 59.8.2 TRACE를 상시 recorder로 오해하지 않는다
-
-NCCL debug logging는 subsystem과 verbosity를 통해 강력한 evidence를 제공하지만 TRACE를 항상 켜면 volume, I/O와 timing을 바꿀 수 있다. [NCCL 2.30.7 environment 공식 문서](https://docs.nvidia.com/deeplearning/nccl/archives/nccl_2307/user-guide/docs/env.html)에서 `NCCL_DEBUG`, `NCCL_DEBUG_SUBSYS`, `NCCL_DEBUG_FILE`의 versioned 의미를 확인한다.
-
-평상시는 WARN과 low-overhead recorder/counters를 유지하고, 격리 minimal reproduction에서 CALL, COLL, GRAPH, NET 등 실제 archive가 지원하는 subsystem을 좁힌다. rank/host/PID별 file이 충돌하지 않게 하고 disk capacity, rotation과 retention을 둔다.
-
-debug log가 없었다고 incident를 포기하지 않는다. sequence/signature, async error, process exit와 topology snapshot만으로 기각할 분기가 있다. 다음 재현에서 가장 정보 가치가 큰 subsystem을 선택한다.
-
-### 59.8.3 rank-aligned snapshot을 사건 artifact로 만든다
-
-trigger는 first async error, watchdog 임박, progress age threshold 또는 operator request일 수 있다. 모든 ranks에 snapshot generation F17을 보내고 local monotonic range, recorder buffer, effective NCCL config, comm/topology digest, GPU/NIC identity와 DCGM/NVML passive snapshot을 보존한다.
-
-응답하지 않는 rank가 있어도 “missing rank 5 snapshot” 자체를 evidence로 남긴다. 다른 ranks의 views로 rank 5 last seen sequence와 peer progress를 복원한다. collector receive time과 local event time을 분리한다.
-
-artifact에는 접근 권한, retention과 redaction이 필요하다. source address나 rkey 같은 capability를 포함하지 않도록 default schema를 설계한다. 상세 memory/stack dump가 필요하면 별 승인과 secure path를 쓴다.
-
-recorder 용량을 손으로 계산한다. event 한 개를 고정 128 bytes로 제한하고 rank당 65,536 events를 보존하면 `128×65,536=8,388,608 bytes`, 즉 8 MiB다. 8 ranks 합은 64 MiB지만 process별 local memory이므로 한 process가 64 MiB를 쓰는 것은 아니다. variable string과 stack를 event 안에 넣으면 이 bound가 깨지므로 dictionary ID와 digest를 사용한다.
-
-초당 rank당 20,000 events라면 65,536-slot ring은 약 3.28초만 보존한다. S104 watchdog가 30초라면 trigger가 늦어 first divergence가 overwrite될 수 있다. event rate를 측정하고 larger ring, lower sampling, error-reserved buffer 또는 watchdog-pretrigger를 선택한다. 무조건 큰 ring은 memory/cache와 flush 비용을 늘린다.
-
-두 tier를 둘 수 있다. tier 1은 모든 collective의 enter/signature/terminal을 낮은 빈도로 오래 보존한다. tier 2는 current/slow sequence의 device/proxy steps를 짧고 자세하게 보존한다. first async error 또는 progress-age threshold에서 tier 2 snapshot을 freeze한다. 이렇게 하면 long history와 detailed frontier를 모두 bounded하게 유지할 수 있다.
-
-rank-aligned snapshot에는 missingness bitmap이 필요하다. F17 trigger에 ranks 0–4,6–7만 응답하고 rank 5가 응답하지 않았다면 collector가 rank 5 empty file을 정상 zero events로 해석하지 않는다. `not_received`, `received_empty`, `corrupt`, `redacted`를 구분한다. peer record의 last-seen rank 5 sequence로 일부를 복원하되 추론이라고 표시한다.
-
-clock calibration event를 주기적으로 넣을 수 있다. coordinator sequence C900을 각 rank가 받은 local monotonic time과 ACK time을 기록하면 cross-node interval의 범위를 추정할 수 있다. network delay가 비대칭일 수 있으므로 exact global ordering로 만들지 않는다. 확실한 causal message edge와 uncertainty window를 함께 표시한다.
-
-signature digest schema는 deployment compatibility 문제다. version A는 root field를 생략하고 version B는 포함하면 같은 S104도 hash가 달라진다. recorder header에 schema version과 canonical field list digest를 둔다. rolling deployment에서 versions가 다르면 raw safe fields로 비교하거나 traffic을 격리한다.
-
-plan digest도 결과 해석을 돕는다. algorithm/protocol/channel/transport 후보와 selected category를 bounded canonical string으로 만든다. plan digest mismatch가 곧 correctness mismatch는 아니지만 ranks가 incompatible plan/state를 가졌는지 조사할 좌표다. internal structures가 public contract가 아니므로 version pin과 source mapping을 남긴다.
-
-privacy 검토에서는 size와 timing도 민감할 수 있음을 인정한다. exact tensor size histogram이 tenant workload를 드러낼 수 있다면 metric은 buckets를 쓰고 detailed recorder는 restricted retention을 적용한다. collective contents는 수집하지 않는다. buffer generation digest는 process-local salt로 만들어 cross-tenant 추적 가능성을 낮춘다.
-
-recorder failure가 serving failure를 만들지 않도록 한다. ring allocation 실패, disk full과 collector unreachable이 collective critical path를 block하지 않게 policy를 정한다. 동시에 recorder가 조용히 꺼졌다면 health metric과 alert를 남긴다. evidence durability와 serving availability의 tradeoff를 명시한다.
-
-snapshot 파일은 manifest와 묶는다. framework/NCCL/CUDA/driver versions, container digest, effective env, rank membership, GPU/NIC UUID/BDF와 topology dump hash가 있어야 events를 해석할 수 있다. config secret와 raw unique ID는 redaction한다. manifest 자체에도 generation과 checksum을 둔다.
-
-사건 뒤 recorder를 회고한다. first divergence 이전 history가 충분했는지, event schema가 일곱 분기를 구분했는지, overhead와 dropped events가 있었는지 평가한다. “더 많이 로그하자”가 아니라 가장 가치 있는 missing edge를 추가하고 불필요한 events를 제거한다. recorder도 workload와 architecture에 맞춰 진화한다.
-
-## 59.9 최소 재현과 fault injection을 안전하게 설계한다
-
-### 59.9.1 model 전체보다 S103→S104→S105를 보존한다
-
-최소 재현은 production model과 traffic을 모두 복제하는 일이 아니다. first divergence를 만드는 communicator membership, rank placement, collective order/signature, stream/progress edge와 size threshold를 보존하는 일이다. synthetic BF16 buffers를 사용하고 contents는 rank별 deterministic pattern으로 만든다. S104 전후 sequence를 포함해야 order drift와 cleanup residue를 볼 수 있다.
-
-첫 fixture는 single node 또는 production과 같은 multi-node 8-rank topology 중 사건이 재현되는 가장 작은 범위를 찾는다. world size를 2로 줄였더니 사라지면 rank 5가 지나던 shared edge, algorithm threshold 또는 scheduling interaction가 빠졌을 수 있다. 곧바로 “재현 안 됨”으로 닫지 않고 제거한 조건을 기록한다.
-
-message size는 2 MiB 중심으로 작은/큰 이웃을 sweep한다. 1 MiB, 2 MiB, 4 MiB가 서로 다른 algorithm/protocol/channel을 선택할 수 있으므로 selected plan digest를 보존한다. 정확한 threshold는 current source/config/runtime 관측으로 확인하고 임의로 일반화하지 않는다. 2 MiB에서만 failure가 나면 plan이나 buffer geometry 분기가 강해진다.
-
-buffer는 guards와 digest를 가진다. rank r의 input을 단순한 constant 또는 deterministic sequence로 만들고 expected sum을 손계산한다. final output만 아니라 pre-collective input generation, active count와 guard region을 비교한다. out-of-bounds나 stale producer가 network hang처럼 보이는 것을 막는다.
-
-### 59.9.2 fault injection은 일곱 분기를 하나씩 건드린다
-
-개념적 injection A는 rank 5 S104 enqueue skip이다. expected evidence는 rank 5 recorder의 missing call과 peers의 S104 wait다. B는 rank 5 count-1 또는 S104/S105 order swap이다. expected evidence는 H104 mismatch다. C는 rank 5 producer event publication delay다. expected evidence는 host enqueue 뒤 CS17-5 stream frontier wait다.
-
-D는 test hook에서 proxy progress를 bounded delay하는 개념이다. E는 격리 fabric에서 shared edge traffic을 추가하거나 shaping해 slow progress를 만든다. F는 rank 5 producer compute 또는 host thread에 known delay를 넣는다. G는 backend가 제공하는 supported mock/test hook으로 async failure를 만든다. 각 injection는 단 하나의 first-divergence field를 바꾸고 expected timeline을 미리 쓴다.
-
-production에서 cable pull, NIC down, GPU reset, process kill, driver/module unload, firewall/IOMMU/ACS 변경을 즉석 실행하지 않는다. 이런 조치는 다른 workloads와 node stability에 영향을 주고 evidence를 파괴할 수 있다. 격리 cluster, synthetic data, 승인된 blast radius, 자동 rollback와 operator가 있을 때 별 runbook으로만 수행한다.
-
-injection가 timing을 바꾼다는 사실도 결과다. debug sleep이 watchdog을 먼저 발동시키거나 logging가 proxy를 늦출 수 있다. injected condition 자체와 instrumentation overhead를 분리할 control run을 둔다. fault가 제거된 뒤 S103→105가 clean generation으로 돌아오는지도 확인한다.
-
-### 59.9.3 사건별 반증 matrix를 작성한다
-
-| 가설 | 필요한 evidence | 기각 evidence | 안전한 다음 관측 |
+| 가설 | 필요한 증거 | 기각 증거 | 안전한 다음 관측 |
 |---|---|---|---|
-| rank 5 enqueue/order | rank별 sequence/signature | H104와 enqueue가 모두 일치 | group/stream frontier |
-| stream dependency | CS17-5 wait/cycle | launch eligible와 device work 관측 | device/proxy frontier |
-| proxy/network stall | op exists, no byte progress/error | proxy completion 존재 | stream completion edge |
-| shared edge | ongoing slow progress와 edge load | zero progress/explicit error | async error·device state |
-| straggler | producer/host phase rank max | producer ready가 동시 | collective internals |
-| async error | t0 error와 delayed propagation | no error, successful progress | signature/topology 재검토 |
+| 5번 랭크 등록 누락·순서 어긋남 | 랭크별 일련번호·서명 표 | `H104`와 큐 등록이 전 랭크 일치 | 그룹 종료·스트림 경계선 확인 |
+| 스트림 선행 의존성 대기 | `CS17-5` 이벤트 대기·순환 고리 | 실행 자격 획득 및 장치 작업 관측 | 장치·프록시 경계선 확인 |
+| 프록시·네트워크 정지 | 프록시 작업 존재, 바이트 전진 0 또는 오류 | 프록시 완료 기록 존재 | 스트림 완료 통지 간선 확인 |
+| 물리 공유 구간 혼잡 | 느리지만 꾸준한 전진과 높은 구간 부하 | 전진 완전 0 또는 명시적 전송 오류 | 비동기 오류·장치 상태 확인 |
+| 연산·호스트 낙오자(straggler) | 앞단 생산자·호스트 단계의 5번 최대 지연 | 생산자 준비 완료 시각이 전 랭크 동시 | 집합 통신 내부 단계 확인 |
+| 비동기 전송 오류 | `t0` 최초 오류와 지연된 전파 흔적 | 오류 없음 및 정상 전진 지속 | 서명·토폴로지 재검토 |
 
-matrix는 조사 순서를 고정하지만 evidence에 따라 앞뒤로 이동할 수 있다. 중요한 것은 모든 가설을 동시에 튜닝하지 않는 것이다. algorithm 강제, timeout 증가, rank placement 변경과 driver update를 한 번에 하면 무엇이 first divergence를 바꿨는지 알 수 없다.
+이 반증 행렬은 여러 팀이 우왕좌왕하며 알고리즘 강제, 타임아웃 증가, 랭크 재배치, 드라이버 업데이트를 한꺼번에 쏟아붓는 일을 막아 준다. 현장의 다섯 가지 흔한 착시 대화도 이 표로 명쾌하게 정리된다. ① “NCCL이 멈췄다”고 하면 대시보드보다 마지막 전원 완료 번호(`S103`)와 `S104` 서명 표부터 달라고 한다. ② “5번 GPU 사용률이 0%다”라는 말은 등록 누락·스트림 대기·장치 고장 셋 다 0%를 만들므로 호스트 래퍼와 스트림 경계선을 열어 본다. ③ “5번만 `TRACE` 로그 파일이 없다”면 프로세스 크래시나 파일 경로 충돌일 수 있으니 로그 부재를 곧바로 호출 누락으로 착각하지 않고 기록기·RAS·시스템 저널을 대조한다. ④ “타임아웃을 30초에서 120초로 늘렸더니 성공했다”면 그사이 바이트가 꾸준히 전진했는지, 아니면 90초 동안 얼어 있다가 갑자기 풀린 스레드 기아·재시도 백오프인지 확인한다. ⑤ “5번 노드를 통째로 갈았더니 사라졌다”면 하드웨어 가능성과 함께 새 노드의 `BDF` 토폴로지·NIC 레일·펌웨어·배치 변화까지 매니페스트 비교표로 남긴다.
 
-rank 5 enqueue가 없다는 증거가 나오면 그 전 scheduler/model runner state를 비교한다. active requests, tensor shape, finished removal, exception와 lock owner를 ranks와 맞춘다. count mismatch라면 byte padding으로 우회하지 않고 semantic tensor state가 왜 갈렸는지 고친다.
+## 59.10 타임아웃 뒤 오염된 G17을 안전하게 닫고 G18을 연다
 
-stream wait라면 coarse device synchronize를 잠시 진단 대조로 쓸 수 있으나 최종 수정은 exact event edge다. proxy stall이면 selected transport, connection/registration와 last error를 본다. shared-edge면 placement/traffic projection A/B를 하고 straggler면 compute/host phase를 분리한다. async error면 detection/propagation와 cleanup generation을 고친다.
+### 59.10.1 통신 그룹 중단(abort)은 오직 한 명의 주인이 이끄는 상태 기계다
 
-minimal reproduction가 한 번 성공했다고 종료하지 않는다. 정상 조건 반복, injected condition의 deterministic evidence, injection 제거 뒤 recovery를 포함한다. nondeterministic event라면 seed, workload timing와 recorder coverage를 보존하고 confidence를 명시한다.
+[커밋이 고정된 `ncclCommAbort` 구현(`init.cc`)](https://github.com/NVIDIA/nccl/blob/73cf112295c33aee2b895f329f592f2a9b4b0f97/src/init.cc#L3024-L3055)은 장애 시 통신 그룹을 중단하고 자원을 정리하는 소스 기준점이다. 현장에서 정상 종료(`finalize`/`destroy`), 비상 중단(`abort`), 프로세스 강제 종료(`kill`)를 뭉뚱그려 “정리(cleanup)”라는 한 단어로 부르지 말자.
 
-fixture acceptance 표에는 `expected first divergence`, `expected derivative waits`, `expected timeout/error`, `expected cleanup`을 둔다. enqueue skip에서 rank 5 network error를 기대하지 않고 peers의 wait를 기대한다. async injection에서는 first error와 all-rank failure propagation를 기대한다. 기대를 미리 쓰면 관측 뒤 이야기를 맞추는 편향이 줄어든다.
+무엇보다 `G17`을 닫는 정리 주체(cleanup owner)는 제어 평면에서 **단 하나**여야 한다. 0번 감시 타이머, 5번 비동기 폴러, 외부 오케스트레이터, 시그널 핸들러가 제각각 동시에 `abort`와 `destroy`를 부르면 이중 해제와 끔찍한 경합이 터진다. 상태 전이는 `활성(active) → 실패 진입(failing) → 신규 유입 차단(admission_closed) → 비우기 또는 중단 중(draining_or_aborting) → 자원 해제 완료(resources_closed) → 새 세대 교체(replaced)`로 두고 멱등하게 움직이게 한다. 타임아웃이 울렸다고 달리는 CUDA·네트워크 DMA가 즉시 증발하지 않으므로 43·56·58장의 소유권 규칙에 따라 버퍼 `B104-r`과 등록, 그래프를 함부로 자유 목록에 즉시 돌려주지 않으며, 반쪽짜리 출력이 다음 레이어나 고객에게 절대 흘러나가지 않게 막는다.
 
-fault injection hook도 versioned source와 test-only build identity를 가진다. production binary에 잠재적 delay/error hook를 무심코 남기지 않는다. enable condition, authorization, audit log와 automatic disable을 둔다. test result에는 hook commit, parameter와 affected rank/sequence를 기록한다.
+### 59.10.2 새 통신 그룹 G18의 준비 완료는 전 랭크 워밍업 시험으로 증명한다
 
-process kill 같은 coarse injection이 필요하더라도 이 장의 static 예제에는 명령을 싣지 않는다. 별 운영 runbook은 scheduler가 job을 격리하고 peer failure propagation, buffer cleanup와 replacement capacity를 보장할 때만 승인한다. goal은 chaos 자체가 아니라 특정 failure contract를 검증하는 것이다.
-
-재현 환경의 topology가 production과 다르면 명시한다. single-node NVLink fixture로 multi-node RDMA error를 재현할 수 없고, 2-rank fixture로 8-rank shared edge contention를 보존하지 못할 수 있다. 줄인 차원과 남은 claim 범위를 표로 둔다.
-
-deterministic contents는 wrong answer 조사에도 쓰인다. rank r input이 모두 r+1이고 sum all-reduce라면 output element는 `1+2+...+8=36`이다. BF16 표현 범위 안의 정수라 rounding ambiguity가 없다. count mismatch나 stale input가 있으면 checkpoint digest와 first bad index를 찾는다.
-
-2 MiB buffer 전체를 매 event log에 dump하지 않는다. fixed sentinel positions, cryptographic digest와 guard region을 사용한다. mismatch escalation에서 approved synthetic buffer만 자세히 보존한다. production model activations와 tenant data는 기본 artifact에서 제외한다.
-
-warmup와 measured iterations를 나눈다. first collective connection/registration cost가 사건이라면 cold run을 의도적으로 보존하고 cache/process epoch를 기록한다. steady hang이 사건이면 warmup 뒤 same generation을 반복한다. cold와 warm 평균을 합치지 않는다.
-
-재현이 실패해도 source evidence는 남는다. rank 5 signature mismatch가 captured recorder에 명확하면 재현되지 않았다고 fact를 버리지 않는다. 대신 환경 차이와 confidence, regression validation가 대신할 범위를 적는다. 재현 성공을 진실의 유일한 기준으로 만들지 않는다.
-
-실전 조사 대화도 matrix를 따른다. “NCCL이 멈췄다”는 말에 운영자는 먼저 last all-rank completed sequence를 묻는다. S103이라면 S104 signature 표를 요청한다. rank 5 H104가 없으면 network dashboard를 먼저 보지 않는다. H104가 맞고 device work가 없으면 stream graph를 본다. proxy bytes가 느리게 증가하면 timeout보다 topology와 load를 본다.
-
-두 번째 대화에서 rank 5 GPU utilization이 0이라는 정보가 나온다. 이것은 enqueue 부재, stream wait 또는 device failure를 구분하지 못한다. host wrapper와 stream frontier를 요청한다. producer compute가 이미 끝났고 NCCL work가 launch되지 않았다면 event wait를 좁힌다. producer 자체가 시작되지 않았다면 upstream scheduler를 본다.
-
-세 번째 대화에서 `NCCL_DEBUG=TRACE` log가 rank 5만 없다. process crash인지 file path collision/permission인지 debug config mismatch인지 확인한다. log absence를 missing enqueue로 바꾸지 않는다. application recorder와 RAS peer view, process journal을 사용한다. 다음 재현에서는 rank/host/PID가 들어간 file path와 disk budget을 검증한다.
-
-네 번째 대화에서 timeout을 30초에서 120초로 늘리자 성공했다. last progress가 계속 증가했는지 본다. 그렇다면 정상보다 느린 path/straggler일 수 있고 30초 policy가 너무 짧았을 수 있다. progress가 90초 정지했다가 갑자기 재개됐다면 host deschedule, retry/backoff 또는 resource starvation을 본다. 성공 하나가 protocol 건강을 증명하지 않는다.
-
-다섯 번째 대화에서 rank 5 node를 교체하자 문제가 사라졌다. hardware root 가능성은 강해지지만 새 node의 BDF topology, NIC rail, driver/firmware와 workload placement가 모두 바뀌었을 수 있다. old/new manifest diff를 만든다. passive health와 drained-node diagnostic을 활용하되 application signature와 stream evidence를 대체하지 않는다.
-
-## 59.10 timeout 뒤 G17을 안전하게 닫고 G18을 연다
-
-### 59.10.1 abort는 single owner의 state machine이다
-
-[고정된 `ncclCommAbort`](https://github.com/NVIDIA/nccl/blob/73cf112295c33aee2b895f329f592f2a9b4b0f97/src/init.cc#L3024-L3055)는 abort path를 읽는 source 좌표다. abort, finalize, destroy와 process kill을 같은 “cleanup”으로 부르지 않는다. graceful path는 new admission을 막고 in-flight work를 drain할 수 있으며, abort는 failure 상태에서 communicator resources를 중단/정리하는 별 경로다.
-
-G17 cleanup owner는 control plane에서 하나여야 한다. rank 0 watchdog, rank 5 async poller, orchestrator와 signal handler가 동시에 abort/destroy를 호출하면 double cleanup와 race가 생긴다. state는 `active→failing→admission_closed→draining_or_aborting→resources_closed→replaced`로 둔다. transition는 idempotent하고 generation을 검증한다.
-
-timeout은 `failing` 전이를 촉발할 수 있지만 in-flight CUDA/network work를 즉시 사라지게 하지 않는다. buffer B104-r, registration, CUDA graph와 stream/context를 언제 free할 수 있는지 43·56·58장의 owner contract를 따른다. force process termination이 유일한 bounded exit라면 external orchestrator가 clean GPU/process generation을 만든다는 운영 계약을 명시한다.
-
-request futures는 ranks마다 다른 결과로 오래 남지 않게 한다. first error와 G17 failure generation을 전파하고 S104 및 affected later requests를 consistent failure로 terminal 처리한다. output 일부를 publish하지 않는다. timeout된 user request의 buffer를 allocator에 즉시 반환하지 않는다.
-
-abort latency와 cleanup phase를 metric으로 둔다. oldest in-flight sequence, proxy threads/ops, registrations, graph entries, stream waits와 process exit를 추적한다. bounded abort timeout 뒤 escalation action은 운영 환경과 failure domain에 맞춘다. 무한 wait와 즉시 kill 사이의 명시적 policy가 필요하다.
-
-### 59.10.2 G18 ready는 all-rank smoke로 증명한다
-
-G17이 실패하면 모든 ranks가 새 unique ID와 communicator generation G18을 합의한다. failed rank 5만 recreate하거나 healthy ranks가 G17을 재사용하지 않는다. deployment/process epoch, membership/order, rank→GPU UUID/BDF, effective config와 topology digest를 다시 결합한다.
-
-old control messages와 descriptors를 reject한다. 늦게 도착한 G17 failure나 bootstrap message가 G18 state를 바꾸지 않게 generation을 확인한다. old CUDA graph cache와 buffer registration이 communicator identity를 포함했다면 invalidate/rebuild한다. process restart로 pointer가 우연히 같아도 generation이 다르다.
-
-readiness는 init API return 한 번이 아니다. representative S103→S104→S105 signature가 all ranks에서 일치하고 host enqueue, device/proxy progress, stream completion와 output digest가 맞아야 한다. async error polling과 failure propagation path도 작은 supported fixture로 검증한다.
-
-physical environment도 다시 확인한다. rank 5 replacement 뒤 UUID/BDF와 NIC rail, NVLink/NVSwitch fabric와 driver/firmware가 달라질 수 있다. topology override/cache가 새 generation을 반영하는지 본다. DCGM passive health가 clean하고 required active diagnostics가 승인된 drain window에서 통과했는지 운영 policy에 따라 기록한다.
-
-traffic resume는 canary부터 한다. size buckets, graph/eager, representative TP phases와 concurrent load를 늘리며 progress envelope와 tail를 본다. timeout을 임시로 늘렸다면 root 수정 뒤 원래/새 근거 기반 policy로 되돌린다. debug TRACE도 제거하고 low-overhead recorder가 필요한 evidence를 계속 남기는지 확인한다.
-
-복구 종료표는 일곱 분기마다 다르다. enqueue/signature 사건은 H104 all-rank 일치와 mismatch fail-fast, stream 사건은 producer→collective→consumer edge, proxy/network 사건은 current progress/completion와 resource cleanup, shared edge는 expected load/latency 변화, straggler는 rank phase 분포 회복, async error는 t0→t2 detection와 all-rank propagation, cleanup 사건은 single owner와 G18 smoke를 요구한다.
-
-임시 안전 조치와 root fix를 구분한다. rank 5 traffic을 빼거나 TP group을 축소하면 service를 살릴 수 있지만 order/signature bug를 고치지 않는다. host fallback이나 다른 NIC rail은 network incident blast radius를 줄일 수 있지만 registration/topology root가 남을 수 있다. 안전 상태에서 evidence를 보존하고 exact frontier를 복구한 뒤 임시 serialization/fallback을 제거한 검증이 필요하다.
+`G17`이 실패하면 여덟 랭크 전원이 새로운 고유 ID를 합의해 새 통신 그룹 `G18`을 함께 열어야 한다. 문제 난 5번만 다시 만들거나 멀쩡해 보이는 나머지 랭크가 옛 `G17`을 계속 이어 쓰는 일은 절대 허용하지 않는다.
 
 ```mermaid
 stateDiagram-v2
   [*] --> ActiveG17
-  ActiveG17 --> FailingG17: first error or watchdog
-  FailingG17 --> AdmissionClosed: freeze seq/signatures
-  AdmissionClosed --> Draining: graceful progress possible
-  AdmissionClosed --> Aborting: bounded failure path
+  ActiveG17 --> FailingG17: 최초 오류 감지 또는 감시 타이머 발동
+  FailingG17 --> AdmissionClosed: 일련번호 및 서명 동결
+  AdmissionClosed --> Draining: 정상 비우기가 가능한 경우
+  AdmissionClosed --> Aborting: 제한 시간 내 비상 중단 경로
   Draining --> ResourcesClosed
   Aborting --> ResourcesClosed
-  ResourcesClosed --> BootstrapG18: all ranks new generation
-  BootstrapG18 --> SmokeG18: identity/topology/signature check
-  SmokeG18 --> ReadyG18: S103-S105 complete
+  ResourcesClosed --> BootstrapG18: 전 랭크 새 세대 합의
+  BootstrapG18 --> SmokeG18: 신원 / 토폴로지 / 서명 대조
+  SmokeG18 --> ReadyG18: S103–S105 워밍업 통과
   ReadyG18 --> [*]
 ```
 
-이 그림에서 `ResourcesClosed`는 한 함수 return이 아니다. communicator, device/proxy work, graph, registration, buffer와 process owner 가운데 해당 failure path가 요구하는 것들이 닫힌 상태다. 어떤 resource가 process termination에 의해 정리되는지도 명시한다.
+위 상태도에서 `ResourcesClosed`는 함수 하나가 반환됐다는 뜻이 아니라 해당 실패 경로가 요구하는 장치·프록시 작업, CUDA 그래프, RDMA 등록, 버퍼 격리(또는 프로세스 완전 교체)가 모두 닫혔다는 뜻이다. 복구 점검표의 열 가지 항목(① 신규 유입 완전 차단, ② 대기 요청 일관된 실패 종결, ③ 버퍼 임대 격리 보호, ④ 58장 네트워크 등록·명세표 에포크 전환, ⑤ 옛 `G17` CUDA 그래프 캐시 무효화, ⑥ 프록시 잔여 연산 소거 확인, ⑦ 지연 도착한 옛 `G17` 제어 메시지 거절, ⑧ 교체 노드의 `UUID`·`BDF`·NIC 레일 재결합, ⑨ 임시 디버그·강제 환경 변수 원복 확인, ⑩ 포트 오픈과 트래픽 투입 상태 분리)을 빠짐없이 밟는다.
 
-복구 workbook의 첫 열은 admission이다. G17 failure가 선언된 시각 이후 어느 rank도 S105 이상의 new work를 받지 않았는지 확인한다. API wrapper enter, scheduler accepted sequence와 communicator task queue를 비교한다. rank 5만 admission을 막고 others가 계속 enqueue하면 cleanup해야 할 work가 늘고 group state가 더 갈린다.
+이어지는 3단 워밍업 시험(`S103` 잔여 오류 확인 → `S104` 사건과 동일한 `2 MiB` 경로 통과 확인 → `S105` 다음 일련번호 전진 및 이전 세대 정리 확인)을 전 랭크가 똑같은 서명과 정답 해시로 통과한 뒤에야 카나리 트래픽부터 단계적으로 문을 연다. 동시에 RAS 뷰에 `G18`이 정상 등록되고 옛 `G17`이 사라졌는지, 교체된 부품의 DCGM 기준선이 갱신됐는지, 오케스트레이터 강제 종료 타이머가 스냅샷 수집 시간보다 너무 짧아 증거를 날리지 않는지까지 맞추어 여섯 가지 핵심 질문과 일대일 맞춤형 처방으로 사건을 마무리한다.
 
-둘째 열은 pending request다. S104를 기다리는 user futures, model scheduler state와 output publisher가 모두 같은 failure generation을 보는지 확인한다. 일부 ranks가 output buffer를 valid로 표시하면 stale/partial tensor가 다음 layer나 request에 소비될 수 있다. collective failure는 request state machine에 명시적 terminal reason으로 전달한다.
+## 59.11 ‘최초 결석 대 전원 출석’ 판정의 상세 수치 장부
 
-셋째 열은 buffer lease다. B104-r은 CUDA stream/device/proxy work가 참조할 수 있으므로 timeout 즉시 allocator free list로 가지 않는다. rank별 last progress와 abort/drain completion를 release condition으로 연결한다. process termination이 release를 대신한다면 새 process가 old device/context state와 분리된 generation인지 확인한다.
+실제 현장에서 터졌던 사건의 숫자 장부를 그대로 펼쳐 보자. 처음 화면에 찍힌 증상은 0번 랭크 감시 타이머가 남긴 `30초 타임아웃`이었다. 여덟 랭크가 모두 얼어붙은 것처럼 보였고 0번 랭크의 호출 스택은 애플리케이션 작업 완료(`Future`)를 하염없이 기다리고 있었다. 신기하게도 네트워크 카드(NIC) 포트 합산 카운터는 타임아웃 직전까지 조금씩 올라가고 있었고, GPU 전체 사용률 역시 `0%`가 아니었다. 이 세 가지 겉모습만 얼핏 보면 영락없는 ‘네트워크 속도 저하’나 ‘0번 랭크 대기 버그’처럼 보인다. 그러나 여덟 랭크의 일련번호 지문(fingerprint)을 한 줄에 세워 맞춘 순간, 진짜 최초 모순은 5번 랭크의 `S104`에서 튀어나왔다.
 
-넷째 열은 registration과 network handles다. 58장의 MR/descriptor가 collective transport 아래 존재했다면 all handles terminal, descriptor revoke와 deregistration 또는 process-owned teardown이 필요하다. rank 5 remote access error 뒤 stale descriptor가 peer cache에 남아 G18 buffer를 가리키지 않게 epoch를 바꾼다.
+### 59.11.1 집합 통신 지문을 계산 결과 해시와 혼동하지 않는다
 
-다섯째 열은 CUDA graph다. G17 collective node를 담은 graph executable, static buffers와 stream capture context를 G18에서 재사용하지 않는다. cache invalidation가 communicator generation을 포함하는지 확인한다. graph disabled canary 성공 뒤 다시 enabled path를 검증해야 recovery가 완전하다.
+집합 통신 지문은 연산이 다 끝난 뒤에 나오는 결과물 체크섬이 아니다. **“이 랭크가 지금 어떤 약속을 들고 집합 통신의 문으로 들어서려 했는가”**를 출발선에서 찍어 두는 신분증이다. 스키마 버전, 통신 그룹 세대, 일련번호, 연산 종류, 원소 개수, 자료형, 리덕션 연산, 루트 랭크, 제자리 덮어쓰기 여부, 텐서의 논리적 의미 세대와 스트림 세대를 정해진 바이트 순서로 이어 붙인 뒤 요약 해시를 뽑는다. 날것의 포인터 주소나 고객 텐서 값, 임의의 레이어 문자열은 제외한다.
 
-여섯째 열은 proxy thread다. G17 operations가 active list에서 빠지고 abort/stop state가 일관되게 관찰됐는지 본다. thread object가 살아 있어도 old operations가 없어야 한다. 새 G18 proxy resources와 file descriptors가 old generation과 충돌하지 않는지 process/resource manifest로 확인한다.
-
-일곱째 열은 control messages다. G17 bootstrap, failure propagation, revoke와 G18 unique ID messages에 generation을 넣는다. delayed G17 message가 G18 coordinator에 도착하면 명시적으로 reject하고 counter를 남긴다. message TTL만으로 ordering를 추정하지 않는다.
-
-여덟째 열은 rank identity다. orchestrator가 rank 5 pod를 다른 node에 올리면 ordinal 5가 같은 physical GPU가 아니다. GPU UUID/BDF, NIC BDF/rail, NUMA, topology island와 driver/firmware를 다시 join한다. ranks 0–7 membership/order digest를 all-gather 또는 control-plane agreement로 고정한다.
-
-아홉째 열은 config다. `NCCL_DEBUG` 같은 임시 diagnostics, forced algorithm/protocol, interface selection, timeout와 framework environment가 ranks에서 같은 intended generation인지 비교한다. incident 중 넣은 debug/tuning option이 G18 production path에 우연히 남지 않게 rollback manifest를 둔다.
-
-열째 열은 readiness stage다. process listen, communicator init return, first device/proxy progress, S103–105 smoke와 traffic-ready를 별 state로 둔다. health endpoint가 listen만 확인하고 production traffic을 받지 않게 한다. first collective lazy connection/registration latency도 readiness budget에 포함하거나 warmup으로 명시한다.
-
-S103 smoke는 이전 sequence residue를 찾는다. G18의 첫 sequence number를 꼭 103으로 만들 필요는 없지만 fixture label을 대응시킨다. small deterministic all-reduce가 all ranks에서 current signature와 output digest를 갖는지 본다. old G17 error나 graph가 나타나면 ready를 취소한다.
-
-S104 smoke는 사건과 같은 2 MiB size와 placement를 사용한다. algorithm/protocol/channel과 transport category가 expected인지 관측한다. plan이 달라도 correctness가 맞을 수 있지만 사건 root가 size-specific path였다면 해당 path를 실제로 통과해야 regression가 의미 있다.
-
-S105 smoke는 next-sequence ordering와 cleanup을 본다. S104 success 뒤 모든 ranks가 같은 next collective를 enqueue하고 previous buffer/event generation을 잘 닫는지 확인한다. 한 번의 success만으로 sequence advance를 증명하지 않는다.
-
-canary traffic은 concurrency를 단계적으로 올린다. single request, representative batch, overlapping compute/collective, multi-tenant load와 shared-edge competition을 분리한다. each 단계에서 rank max latency, progress age와 async error를 본다. 평균 throughput가 좋아도 rank 5 tail가 다시 벌어지면 확대를 멈춘다.
-
-timeout policy를 재검토한다. root가 signature deadlock이면 timeout 길이와 무관하게 fail-fast validation가 중요하다. root가 정상 shared-edge slow path면 progress-aware watchdog와 capacity가 중요하다. root가 async observation delay면 poll/propagation가 중요하다. 하나의 30초 숫자를 모든 사건의 교훈으로 남기지 않는다.
-
-RAS integration도 복구 뒤 검증한다. G18 communicator가 RAS view에 current membership으로 나타나고 old G17이 사라지는지, query가 expected 시간 안에 응답하는지 본다. RAS healthy가 S104 completion proof는 아니므로 smoke와 함께 기록한다. RAS 주소/port와 보안 접근도 운영 manifest에 둔다.
-
-DCGM/NVML baseline은 rank identity별로 갱신한다. replacement GPU/NIC의 clocks, health, link와 counters가 old node와 다를 수 있다. passive watches가 current entity를 추적하는지 확인한다. incident 중 active diagnostic 결과는 production workload result와 별 artifact로 보존한다.
-
-rollback path도 실제 generation으로 검증한다. new framework/NCCL change가 root라면 old image로 돌아갈 수 있지만 communicator, recorder schema, config와 cache namespace가 호환되는지 본다. old image만 배포하고 new peer metadata나 graph/cache를 읽는 혼합 상태를 만들지 않는다.
-
-복구 종료 승인자는 evidence gaps를 본다. rank 5 local recorder를 잃어 root가 `host enqueue 또는 process crash` 두 후보로 남을 수 있다. 이 경우 service recovery와 root-cause certainty를 구분한다. 다음 release에 missing recorder edge를 추가하고 unresolved hardware/network risk에 별 조치를 둔다.
-
-incident 보고서 제목은 “rank 0 NCCL timeout”이 아니다. “G17 S104에서 rank 5 host enqueue가 누락돼 ranks 0–4,6–7이 peer wait에 들어감”처럼 first divergence를 쓴다. async 사건이면 “rank 5 proxy error t0, group observation t2=10초 지연”처럼 detection delay를 포함한다.
-
-보고서의 causal chain은 `trigger→first divergence→derivative waits→user symptom→temporary mitigation→exact fix→regression evidence` 순서다. root가 확정되지 않은 칸은 hypothesis로 표시한다. source line은 가능한 transition을, recorder는 actual event를, DCGM/RAS는 주변 system state를 각각 지원한다.
-
-운영자가 다음 사건에서 사용할 마지막 질문은 여섯 개다. 모든 ranks가 같은 G와 S를 말하는가. rank 5 host는 무엇을 enqueue했는가. CS17-5는 무엇을 기다리는가. device/proxy/network 중 마지막 움직인 owner는 누구인가. physical edge와 producer가 실제로 느리게 움직이는가. first error가 언제 모든 ranks에 보였는가.
-
-이 질문에 답한 뒤에만 action을 고른다. signature bug에는 scheduler/order fix, stream cycle에는 exact event edge, proxy/network error에는 transport/resource fix, shared edge에는 placement/capacity, straggler에는 upstream phase fix, observation delay에는 polling/propagation, cleanup race에는 single owner state machine이 대응한다. 모든 hang에 timeout 증가와 process restart를 적용하지 않는다.
-
-복구 중 새 failure가 나면 G18을 억지로 ready로 승격하지 않는다. G18 bootstrap, smoke 또는 canary 어느 단계에서 실패했는지 새 incident generation으로 남긴다. G17의 root와 G18의 별 configuration mistake를 합치지 않는다. 반복 replacement가 GPU/NIC와 registration resource를 누수하지 않는지도 본다.
-
-readiness controller는 rank별 ACK를 수집한다. identity/topology validated, communicator initialized, recorder healthy, smoke sequences completed, async error clear와 resource baseline을 각각 bit로 둔다. rank 5 한 bit가 missing이면 group 전체 ready가 아니다. timeout으로 missing bit를 success로 채우지 않는다.
-
-cleanup metric cardinality는 bounded해야 한다. communicator generation 원문을 persistent label로 계속 늘리지 않고 active/previous generation state를 trace에서 연결한다. rank는 world-size bounded label이 될 수 있지만 job/tenant ID는 metric에 그대로 넣지 않는다. exact correlation은 exemplar와 incident artifact가 담당한다.
-
-G17 buffers가 quarantine에 남았다면 G18 capacity planning에 반영한다. process termination 전까지 HBM, registration 또는 host resource를 잡을 수 있다. replacement를 반복해 node memory를 고갈시키지 않게 quarantined bytes와 owners를 관측한다. safe cleanup가 끝나기 전 강제 reuse하지 않는다.
-
-orchestrator liveness와 collective watchdog가 경쟁하지 않게 한다. application이 evidence snapshot과 bounded abort를 시작할 시간 전에 orchestrator가 process를 kill하면 root evidence와 graceful cleanup가 사라질 수 있다. 반대로 너무 긴 grace는 failed job이 capacity를 붙잡는다. timer ordering를 실제 worst-case snapshot/abort 측정으로 정한다.
-
-cross-job shared edge 사건에서는 한 job만 restart해도 contention가 잠시 사라져 해결처럼 보일 수 있다. competing job이 돌아오면 재발한다. cluster scheduler와 topology-aware placement, bandwidth isolation 또는 admission policy까지 root scope를 확장한다. application timeout만 조정하지 않는다.
-
-hardware replacement 사건에서는 old component의 evidence와 RMA 절차를 별 보존한다. DCGM online diagnostic가 comprehensive offline validation이나 RMA 판단을 대신하지 않는다는 공식 범위를 따른다. 책은 파괴적 진단 명령을 지시하지 않고 어떤 evidence bundle을 administrator에게 넘길지 설명한다.
-
-최종 승인 문장은 조건부 사실을 담는다. “G18 ranks 0–7은 동일 membership/config와 H104를 사용했고 2 MiB S104에서 device/proxy/stream completion가 모두 관측됐다. injected count/order mismatch는 enqueue 전 거부됐고 rank 5 async failure는 500 ms 안에 all-rank admission stop과 single abort owner로 전파됐다”처럼 쓴다. 측정하지 않은 latency 숫자는 넣지 않는다.
-
-## 59.11 first absent/present 판정의 상세 수치 장부
-
-사건의 증상은 rank 0 watchdog이 기록한 30초 timeout이었다. 여덟 rank가 모두 멈춘 것처럼 보였고 rank 0의 stack은 application work future에서 기다리고 있었다. NIC aggregate counter는 timeout 직전까지 조금씩 증가했고 GPU utilization도 0이 아니었다. 이 세 관측만 보면 느린 network 또는 rank 0 wait 문제처럼 보인다. 그러나 sequence fingerprint를 정렬하자 최초 모순은 rank 5의 S104였다.
-
-### 59.11.1 fingerprint를 결과 hash와 혼동하지 않는다
-
-Collective fingerprint는 output checksum이 아니다. Rank가 어떤 collective universe에 들어가려 했는지를 표현한다. Schema version, communicator generation, sequence, collective kind, count, datatype, reduction op, root, in-place class, tensor semantic generation과 stream generation을 canonical byte sequence로 만든 뒤 digest한다. Raw pointer, user tensor contents와 arbitrary layer name은 제외한다.
-
-Fixture의 정상 fingerprint 입력은 다음과 같다.
+이 사건 실험 모형의 정상 지문 입력은 다음과 같다.
 
 ```text
 schema=3
@@ -564,95 +365,75 @@ tensor=batch_step_912.proj_out.generation_44
 stream=collective_stream.generation_17
 ```
 
-Ranks 0–4와 6–7의 digest는 `H104-A`였다. Rank 5의 recorder에는 wrapper entry가 있었지만 enqueue fingerprint가 없었다. Missing digest를 다른 digest로 취급하지 않는다. `ABSENT`, `UNKNOWN`, `PRESENT(H)`를 별 상태로 둔다. Instrumentation failure 때문에 unknown일 수 있기 때문이다.
+랭크 0–4번과 6–7번 일곱 명의 지문 요약값은 모두 `H104-A`로 똑같았다. 그런데 5번 랭크의 비행 기록기에는 래퍼 진입(`enter`) 기록만 찍혀 있고 큐 등록 지문이 비어 있었다. 주의할 점은 **지문이 비어 있다는 상태를 곧바로 ‘다른 지문을 냈다’고 단정하지 않는 것**이다. `결석(ABSENT)`, `미확인(UNKNOWN)`, `출석(PRESENT(H))` 세 상태를 엄격히 나눈다. 기록기 버퍼가 미처 플러시되지 못해 비어 보이는 관측 누락일 수도 있기 때문이다.
 
-같은 request를 diagnostic canary에서 재현하자 rank 5에 fingerprint가 나타났고 값은 `H104-B`였다. Canonical decoded fields를 비교하면 count, dtype, op와 generation은 같았지만 tensor semantic generation만 rank 5가 43이었다. Rank 5 scheduler가 cancelled request row를 제거하기 전의 stale batch descriptor를 사용했다. NCCL pointer와 allocation size는 valid했고 bytes도 2 MiB였지만 rank 5가 의미상 이전 tensor를 제출했다.
+아니나 다를까, 똑같은 요청 흐름을 진단 카나리에서 재현해 기록기 플러시를 강제하자 5번 랭크에서도 지문이 모습을 드러냈는데, 그 값이 혼자 `H104-B`였다! 정규화된 원본 필드를 열어 대조해 보니 원소 개수(`1,048,576`), 자료형(`bf16`), 합산 연산(`sum`), 스트림 세대는 일곱 동료와 완벽히 똑같았는데, 오직 **텐서의 의미 세대(`tensor generation`) 하나만 동료들은 `44`인데 5번 혼자 `43`**이었다. 5번 랭크의 스케줄러가 취소된 요청 줄을 빼기 직전의 낡은 배치 명세표(세대 `43`)를 그대로 붙들고 있었던 것이다. 메모리 포인터도 유효하고 버퍼 크기도 똑같이 `2 MiB`였기에 하위 포인터 검사는 아무 불평 없이 통과했지만, 의미상 한 박자 옛날 텐서를 들고 모임에 나온 셈이었다.
 
-### 59.11.2 multi-rank 수치 timeline
+### 59.11.2 여덟 랭크를 나란히 맞춘 밀리초 단위 수치 시간선
 
-각 process-local monotonic clock을 coordinator message edge로 정렬하고 uncertainty ±0.08 ms를 표시했다. 아래 수치는 사건 fixture이며 production 측정이라고 일반화하지 않는다.
+각 프로세스의 로컬 단조 시계를 조율자 메시지 간선 기준으로 정렬하고 시계 불확실성 오차 `±0.08 ms`를 함께 표시한 사건 시간선이다(원리 설명용 사건 모형 수치이며 모든 상용 서버의 고정 상수는 아니다).
 
 | 상대 시각 | ranks 0–4,6–7 | rank 5 | 증거 해석 |
 |---:|---|---|---|
-| 0.000 ms | S103 event complete | S103 event complete | 마지막 all-rank 합의 |
-| 0.420 ms | batch gen44 publish | stale gen43 retained | 최초 control divergence |
-| 0.610 ms | fingerprint H104-A | recorder buffer flush 전 | 아직 unknown |
-| 0.640 ms | NCCL enqueue return | wrapper enter | symptom 이전 |
-| 0.730 ms | device work eligible | producer waits stale event E43 | stream divergence |
-| 1.100 ms | proxy peer wait 시작 | no S104 proxy op | derivative wait |
-| 12.0 ms | aggregate network bytes 증가 | unrelated G16 traffic | misleading counter |
-| 2,010 ms | async poll success | async poll success | future health 보장 아님 |
-| 30,000 ms | rank 0 watchdog | local work still pending | first observation 아님 |
+| 0.000 ms | S103 event complete | S103 event complete | 마지막 전 랭크 합의 지점 |
+| 0.420 ms | batch gen44 publish | stale gen43 retained | 최초 제어 평면 분기 (진짜 발단) |
+| 0.610 ms | fingerprint H104-A | recorder buffer flush 전 | 당시 기록상 아직 미확인(unknown) |
+| 0.640 ms | NCCL enqueue return | wrapper enter | 증상 발현 훨씬 이전 |
+| 0.730 ms | device work eligible | producer waits stale event E43 | CUDA 스트림 분기 |
+| 1.100 ms | proxy peer wait 시작 | no S104 proxy op | 동료들의 파생 대기 시작 |
+| 12.0 ms | aggregate network bytes 증가 | unrelated G16 traffic | 착시를 일으킨 포트 합산 카운터 |
+| 2,010 ms | async poll success | async poll success | 논리 대기를 정상으로 오인하기 쉬운 지점 |
+| 30,000 ms | rank 0 watchdog | local work still pending | 최초 원인이 아닌 맨 마지막 관측 |
 
-재현 run에서 recorder flush를 강제하자 rank 5 H104-B가 0.625 ms에 보였다. 즉 original incident의 “fingerprint absent”는 call absence 확정이 아니라 evidence gap이었다. Diagnostic run이 보여 준 semantic generation mismatch와 stale event E43을 source/controller path로 다시 확인해 first divergence를 0.420 ms batch publish로 올렸다.
+재현 실행에서 버퍼 플러시를 강제하자 `0.625 ms` 지점에 5번 랭크의 `H104-B`가 선명히 찍혔다. 즉 첫 장애 기록에서 보였던 ‘지문 없음’은 호출 누락이 아니라 플러시 직전의 기록 공백이었던 것이다. 이어 의미 세대 불일치(`gen44` 대 `gen43`)와 낡은 이벤트 `E43` 대기를 스케줄러 소스까지 거슬러 올라가 대조함으로써, 최초 분기점을 `0.420 ms`의 배치 명세 발행 지점으로 정확히 끌어올렸다.
 
-이 구분이 중요한 이유는 rank 5 NCCL enqueue를 고치는 패치가 너무 늦기 때문이다. Enqueue는 stale descriptor를 충실히 소비했다. 수정 owner는 rank-synchronous batch generation과 cancellation commit이었다. NCCL algorithm, protocol, timeout과 network 설정은 first divergence 이전 state를 바꾸지 않는다.
+이 추적이 결정적인 이유는 엉뚱한 곳을 고치는 헛수고를 막아 주기 때문이다. 5번 랭크의 NCCL 큐 등록 코드를 아무리 뜯어고쳐 봐야 이미 늦다. NCCL은 위에서 넘겨준 낡은 명세표를 아주 충실하게 소비했을 뿐이고, 진짜 고쳐야 할 주인은 **전 랭크 동기화 배치 세대 발행과 취소 확정 순서**였다. NCCL 알고리즘이나 프로토콜, 타임아웃 숫자, 네트워크 스위치 설정은 `0.420 ms` 이전에 벌어진 이 제어 분기를 단 1밀리초도 바꾸지 못한다.
 
-### 59.11.3 rank skew와 network counter를 분모부터 다시 읽는다
+### 59.11.3 랭크 연산 쏠림과 네트워크 카운터는 ‘분모’부터 다시 읽어야 한다
 
-Rank 5 compute duration p99가 다른 rank보다 4 ms 길다는 dashboard가 있었다. 그러나 S104 incident 구간에서 rank 5는 current producer gen44를 실행하지 않고 E43을 기다렸다. Compute skew histogram의 denominator는 completed kernels였기 때문에 pending wait를 포함하지 않았다. “Rank 5 compute가 느리다”는 aggregate는 이번 sequence의 evidence가 아니었다.
+사건 당시 대시보드 한쪽에는 “5번 랭크의 연산 커널 `p99` 소요 시간이 다른 랭크보다 4 ms 더 길다”는 그래프가 떠 있었다. 언뜻 범인처럼 보이지만 함정이 숨어 있었다. `S104` 장애 구간에서 5번 랭크는 아예 현재 세대(`gen44`) 생산자 커널을 실행조차 하지 못한 채 옛 이벤트 `E43`만 기다리고 있었다. 대시보드 히스토그램의 분모는 **이미 완료된 커널들**만 모아 그린 것이어서 영원히 대기 중인 미완료 작업은 그래프에 들어오지도 않았던 것이다!
 
-Network bytes도 마찬가지였다. NIC port counter는 같은 interface의 G16 checkpoint traffic과 storage traffic을 합쳤다. G17/S104 operation에 귀속되지 않았다. Port가 바쁘다는 사실은 S104가 progress했다는 뜻이 아니다. Proxy operation generation과 peer/channel을 가진 trace에서 rank 5 S104 op가 없음을 확인했다.
+네트워크 바이트 카운터의 착시도 똑같았다. 물리 NIC 포트 카운터는 같은 랜선을 함께 쓰던 옆 통신 그룹 `G16`의 체크포인트 저장 트래픽과 스토리지 트래픽을 한데 합쳐 보여 주고 있었다. 포트가 바쁘게 움직인다는 사실이 곧 `G17`의 `S104`가 한 발짝이라도 전진했다는 뜻은 아니었다. 프록시 연산 세대와 동료·채널 번호가 찍힌 정밀 트레이스를 열어 보자 5번 랭크에는 `S104` 프록시 작업이 단 한 개도 생성되지 않았음이 확인됐다.
 
-Counter evidence를 네 층으로 나눈다. Process/communicator counter는 G17 traffic을 분리할 수 있는가. Operation/channel trace는 S104에 귀속되는가. Port counter는 physical edge 전체의 load/error를 보여 주는가. Fabric counter는 remote peer와 rail까지 연결되는가. 위층 aggregate로 아래층 operation progress를 대체하지 않는다.
+따라서 카운터 증거는 반드시 네 층위(① `G17`만 발라낸 통신 그룹 카운터, ② `S104`에 귀속된 연산·채널 트레이스, ③ 물리 포트 전체 부하·오류 카운터, ④ 원격 동료·레일 패브릭 카운터)로 나누어 읽고, 랭크 쏠림 지표 역시 `예약됨 · 시작됨 · 완료됨 · 대기 중` 네 가지 분모를 분리해야 가장 느리게 멈춰 선 진짜 범인이 완료 통계에서 증발하지 않는다.
 
-Rank skew도 scheduled work, started work, completed work와 waiting work의 분모를 나눈다. Completed-only latency는 hang한 operation을 샘플에서 제거한다. In-flight age와 last frontier를 함께 보지 않으면 가장 느린 rank가 histogram에서 사라진다.
+### 59.11.4 비동기 오류 조회의 ‘정상(`success`)’ 반환을 과대평가하지 않는다
 
-### 59.11.4 async error success를 반증으로 과대평가하지 않는다
+타임아웃이 터지기 직전까지 모든 랭크의 `ncclCommGetAsyncError` 폴링은 줄곧 `정상(success)`을 돌려주었다. 이 결과는 단지 “그 시각까지 하드웨어나 전송 계층이 통신 그룹에 보고한 비동기 오류가 없다”는 뜻일 뿐이다. 5번 랭크의 애플리케이션 스트림이 혼자 낡은 이벤트 `E43`을 기다리는 상위 논리 버그를 NCCL이 알아서 전송 오류 코드로 번역해 줄 의무는 없으며, 나머지 동료들도 짝이 올 때까지 묵묵히 기다릴 뿐이다.
 
-Timeout 전 모든 rank의 async error poll이 success를 반환했다. 이것은 poll 시점에 보고된 communicator async error가 없다는 관측이다. Rank 5 application stream이 stale event를 기다리는 논리 오류를 NCCL이 반드시 error로 바꿔야 하는 것은 아니다. Peer ranks도 정상 signature counterpart를 만나지 못해 기다릴 수 있다.
+그러므로 `async_error = success`는 케이블 단절이나 원격 접근 실패 같은 하위 전송 오류 가능성은 낮춰 주지만, 호출 순서 어긋남이나 서명 불일치, 스트림 이벤트 대기 가능성은 조금도 기각하지 못한다. 반대로 5번 프록시가 명시적인 `remote access error`를 먼저 띄웠다면 그것은 최우선으로 파고들 강력한 양성 증거가 된다. 비동기 오류의 ‘존재’와 ‘부재’는 증거의 무게가 대칭이 아니다.
 
-따라서 `async_error=success`는 transport/device-reported failure 후보를 약하게 하지만 application call-order, signature, stream dependency와 progress absence를 기각하지 않는다. Poll interval과 last observation time도 기록한다. Timeout 후 error가 나타났다면 최초 occurrence와 poll observation을 나눈다.
+### 59.11.5 한 번에 한 축씩만 바꾸는 다섯 번의 반증으로 코드 주인을 못 박는다
 
-반대로 rank 5 proxy가 remote access error를 먼저 보고했다면 그 positive evidence를 priority 있게 조사한다. 다른 ranks의 watchdog timeout은 파생 관측일 수 있다. Async error의 존재와 부재는 대칭적이지 않다. 구체적인 최초 error는 강한 단서지만 한 번의 success sample은 제한된 negative evidence다.
+조사팀은 다섯 번의 깔끔한 격리 실험으로 범인을 완전히 포위했다.
+1. 네트워크·NCCL·스트림 설정은 손대지 않고 **조율자가 배치 명세표를 장벽(barrier) 합의로 확정**하게만 고치자 → 여덟 랭크 지문이 모두 `H104-A`로 일치하며 `S104`가 단번에 완료됐다.
+2. 명세표 버그는 그대로 둔 채 **NCCL 프로토콜만 변경**하자 → 멈추는 시각만 살짝 달라졌을 뿐 `H104-B` 불일치와 `E43` 대기는 그대로 남았다(프로토콜 원인 기각).
+3. 5번 랭크에 **전역 장치 동기화(`cudaDeviceSynchronize`)**를 넣어 보자 → 타이밍이 느려지면서 우연히 옛 이벤트가 먼저 닫혀 멈춤은 사라졌으나, 이는 스케줄러 경합 창을 잠시 가린 것일 뿐 근본 해결책이 아님을 확인했다.
+4. 옆 **배경 네트워크 트래픽을 완전히 격리**하자 → 포트 사용률은 뚝 떨어졌지만 세대 불일치가 있는 실행은 여전히 영원히 끝나지 않았다(공유 구간 포화 기각).
+5. 기록기까지 모두 끄고 **큐 등록 직전 세대 검증 단언문(assertion)만 남겨** 돌리자 → 프로파일러나 로그 없이도 5번 랭크가 등록 직전에 명확한 세대 불일치 사유를 뱉으며 즉시 멈춰(fail-fast) 원인을 정확히 포착했다.
 
-### 59.11.5 한 축씩 반증해 owner를 고정한다
+### 59.11.6 근본 수정과 깔끔한 사건 종결
 
-첫 실험은 batch descriptor만 coordinator가 barrier commit하도록 바꾸고 network, NCCL와 stream 설정은 유지했다. H104가 all ranks에서 A로 일치했고 S104가 완료됐다. 둘째 실험은 descriptor bug를 유지하고 NCCL protocol만 바꿨다. Hang 시점은 달라졌지만 H104-B와 E43 wait는 남았다. Protocol은 root를 고치지 않았다.
+최종 수정으로 스케줄러는 배치 명세표를 세대 번호가 붙은 불변(immutable) 스냅샷으로 만들어 여덟 랭크가 똑같은 해시에 합의한 뒤에야 로컬 생산자 커널을 띄우도록 잠갔고, 요청 취소는 반드시 다음 세대 경계에서만 반영하게 고쳤다. 집합 통신 래퍼는 등록 직전에 텐서 의미 세대와 생산자 이벤트 세대가 현재 스냅샷과 일치하는지 검사하며, 비행 기록기는 래퍼 진입과 지문 기록을 하나의 스레드 로컬 트랜잭션으로 묶고 버퍼가 넘치면 조용히 버리는 대신 유실 개수와 일련번호 범위를 명시적으로 남기게 개선했다. 오염된 `G17`을 닫고 새 계약 위에서 연 `G18`이 `S103–S105` 워밍업을 완벽히 통과한 뒤 다음과 같이 최종 보고서를 남겼다.
+> “0번 랭크는 30초 타임아웃을 알린 증상 보고자였다. 최초 제어 분기는 `0.420 ms`에 5번 랭크가 낡은 배치 세대 `gen43`을 유지한 사건이었고, 최초 집합 통신 증거는 `H104-B` 지문과 `E43` 스트림 대기였다. 포트 합산 바이트 증가와 비동기 오류 정상 반환은 `G17/S104`의 전진을 증명하지 못했다. 세대 장벽 합치와 사전 단언문 적용, 전 랭크 `G18` 전환 뒤 모든 경계 검증 모형이 통과됐다.”
 
-셋째는 rank 5에 전역 device synchronize를 넣었다. Timing이 바뀌어 stale event가 incident window 전에 완료되면서 hang이 사라졌다. 이는 stream timing 후보를 지지하지만 production fix가 아니다. 전역 sync는 scheduler race와 recorder flush를 함께 바꾼다. Exact generation assertion 없이 유지하지 않는다.
+## 59.12 애플리케이션 대기 지점에서 전송 계층까지 위아래 양방향으로 걷는다
 
-넷째는 network traffic를 격리했다. Port utilization은 내려갔지만 generation mismatch가 있는 run은 여전히 끝나지 않았다. Shared-edge saturation을 기각했다. 다섯째는 recorder를 끄고 generation assertion만 유지했다. Assertion이 enqueue 전에 rank 5를 fail-fast해 profiler/log 없이도 원인을 포착했다.
+원인을 오판하지 않으려면 위에서 아래로 내려가는 **순방향 걸음(forward walk)**과 아래에서 위로 거슬러 올라오는 **역방향 걸음(reverse walk)**을 동시에 밟아 한가운데서 딱 만나는지 확인해야 한다. 한쪽 방향만 따라가다 보면 같은 시간대에 우연히 옆을 지나가던 무관한 작업의 오류를 범인으로 오인하기 십상이다.
 
-종료 fixture는 normal gen44, rank 5 stale gen43, count-1, order swap과 missing producer event를 별 cell로 둔다. 각 invalid cell은 enqueue 전 bounded reason으로 실패하고, normal cell은 S103→S104→S105 completion과 expected output digest를 가진다. One fix가 모든 invalid cell을 같은 reason으로 덮지 않게 한다.
+### 59.12.1 순방향 걸음: 막연한 `wait()` 호출을 구체적인 진행 경계선으로 바꾼다
 
-### 59.11.6 수정 후 incident terminal
+호출 스택에 찍힌 `wait()` 한 줄만 봐서는 CPU 스레드가 CUDA 이벤트를 폴링하는 중인지, 스트림 대기를 걸었는지, 프로세스 그룹 `Future`나 감시 타이머 조건 변수를 기다리는 중인지 알 수 없다. 소스에서 대기 객체가 쥔 요청 ID, 통신 그룹 세대와 일련번호를 확인한 뒤 실제 집합 통신이 등록된 CUDA 스트림으로 한 계단씩 내려간다.
 
-Scheduler는 batch descriptor를 generation-tagged immutable snapshot으로 만들고 all ranks가 동일 digest에 합의한 뒤 local producers를 시작한다. Cancellation은 다음 generation에만 반영한다. Collective wrapper는 tensor semantic generation과 producer event generation이 current snapshot과 같은지 enqueue 전에 검사한다.
+NCCL 공개 진입점인 [`ncclAllReduce`](https://github.com/NVIDIA/nccl/blob/73cf112295c33aee2b895f329f592f2a9b4b0f97/src/collectives.cc#L166-L177)에서 `ncclInfo` 튜플을 확인하고 내부 검증 경로인 [`ncclEnqueueCheck`](https://github.com/NVIDIA/nccl/blob/73cf112295c33aee2b895f329f592f2a9b4b0f97/src/enqueue.cc#L3124-L3170)로 따라 들어가 애플리케이션 지문과 똑같은 원소 개수·자료형·연산·통신 그룹·스트림 세대를 가리키는지 잇는다. 그룹 호출로 묶여 있다면 [`group.cc`](https://github.com/NVIDIA/nccl/blob/73cf112295c33aee2b895f329f592f2a9b4b0f97/src/group.cc#L27-L150)의 태스크·잡 경계에서 `S104`가 실제로 제출 계획 목록 안에 들어 있는지 확인한다.
 
-Flight recorder는 wrapper enter와 fingerprint append를 같은 thread-local transaction으로 기록해 “enter만 있고 digest 없음”의 의미를 좁혔다. Buffer가 가득 차면 silent drop 대신 dropped-count와 sequence range를 남긴다. Recorder failure가 collective call을 막지는 않되 evidence quality를 unknown으로 표시한다.
+### 59.12.2 역방향 걸음: 프록시 전송 오류를 상위 서빙 요청까지 거슬러 귀속시킨다
 
-Rollback은 G17 admission을 닫고 all ranks의 pending S104 output을 폐기했다. G17 abort/cleanup 뒤 new communicator G18을 같은 batch generation contract로 만들었다. Old graph, selector와 recorder epochs를 invalidate했다. G18 smoke는 S103–S105 fingerprints, stream completion, output digest와 no-stale-callback을 통과했다.
+역방향 걸음은 뭉뚱그린 NIC 포트 오류 카운터가 아니라 구체적인 프록시 연산 하나에서 출발한다. [`ncclProxyProgress`](https://github.com/NVIDIA/nccl/blob/73cf112295c33aee2b895f329f592f2a9b4b0f97/src/proxy.cc#L1123-L1235)의 활성 연산 전진 루프를 소스 기준점으로 삼아 트레이스에서 통신 그룹 세대, 채널·동료, 진행 단계를 확인하고, 그 프록시 연산을 낳은 상위 실행 계획과 태스크로 거슬러 올라가 [`common.h`의 장치 작업 디스패치](https://github.com/NVIDIA/nccl/blob/73cf112295c33aee2b895f329f592f2a9b4b0f97/src/device/common.h#L380-L445) 및 실행 트레이스와 맞물리는지 확인한다. 커널 심벌 이름만 보고 넘겨짚지 않고 작업 기술자·통신 그룹·일련번호 연결 고리를 확인하며, 올라가는 도중 어디서든 세대 번호가 끊기면 “이 오류가 `S104`의 것이다”라는 주장을 즉시 보류한다.
 
-최종 보고서는 이렇게 썼다. “Rank 0은 30초 timeout의 symptom owner였다. First control divergence는 rank 5가 0.420 ms에 stale batch gen43을 유지한 사건이고, first collective evidence는 H104-B와 E43 wait였다. Network aggregate 증가와 async-error success는 G17/S104 progress를 증명하지 못했다. Generation barrier/assertion과 G18 all-rank rollback 뒤 boundary fixtures가 완료됐다.”
+### 59.12.3 위에서 내려온 발걸음과 아래서 올라온 발걸음이 만나는 검문소
 
-## 59.12 application wait에서 transport까지 양방향으로 걷는다
-
-Forward walk는 application future가 어떤 CUDA/NCCL work를 기다리는지 내려간다. Reverse walk는 proxy/transport의 마지막 event가 어떤 NCCL operation, stream과 application request에 속하는지 올라온다. 한 방향만 쓰면 동일 이름의 unrelated work를 root로 오인한다.
-
-### 59.12.1 forward: wait object를 concrete frontier로 바꾼다
-
-Application stack의 `wait()`는 의미가 불명확하다. CPU thread가 CUDA event를 polling하는지, stream wait를 삽입하는지, process-group future를 기다리는지, watchdog condition variable를 기다리는지 source에서 찾는다. Wait object에 request, model/communicator generation과 collective sequence가 있는지 확인한다.
-
-Framework work object에서 NCCL collective를 enqueue한 CUDA stream으로 내려간다. Producer stream의 event record, collective stream wait, NCCL API call, group boundary와 completion event를 순서대로 기록한다. Same stream ordering과 cross-stream dependency를 구분한다. Host future done을 device completion으로 번역하지 않는다.
-
-NCCL public [`ncclAllReduce`](https://github.com/NVIDIA/nccl/blob/73cf112295c33aee2b895f329f592f2a9b4b0f97/src/collectives.cc#L166-L177)에서 info tuple을 확인하고 [`ncclEnqueueCheck`](https://github.com/NVIDIA/nccl/blob/73cf112295c33aee2b895f329f592f2a9b4b0f97/src/enqueue.cc#L3124-L3170)로 들어간다. Info와 application fingerprint가 같은 count/dtype/op/comm/stream generation을 말하는지 연결한다.
-
-Group을 사용한다면 [`group.cc`](https://github.com/NVIDIA/nccl/blob/73cf112295c33aee2b895f329f592f2a9b4b0f97/src/group.cc#L27-L150)의 task/job 경계에서 어느 calls가 함께 submission되는지 본다. Group end return 뒤 device completion가 남는다는 점은 56장에서 확립했으므로 여기서는 S104가 task list와 plan에 실제 존재하는지에만 집중한다.
-
-### 59.12.2 reverse: proxy error를 request까지 귀속한다
-
-Reverse walk는 NIC error counter가 아니라 구체적인 proxy operation에서 시작한다. [`ncclProxyProgress`](https://github.com/NVIDIA/nccl/blob/73cf112295c33aee2b895f329f592f2a9b4b0f97/src/proxy.cc#L1123-L1235)의 active operation/progress owner를 source 좌표로 삼는다. Trace에서 communicator generation, channel/peer, operation step과 last progress를 얻을 수 있는 범위를 확인한다.
-
-Proxy op에서 plan/task로 올라가 S104와 연결한다. Device-side work는 [`common.h` work dispatch](https://github.com/NVIDIA/nccl/blob/73cf112295c33aee2b895f329f592f2a9b4b0f97/src/device/common.h#L380-L445)와 launch trace로 잇는다. Kernel symbol만으로 operation identity를 확정하지 않고 work descriptor/comm/sequence correlation을 사용한다.
-
-Plan에서 enqueue info, stream과 application work object로 올라간다. Reverse chain 어느 지점에서 generation/sequence를 잃으면 “이 error가 S104에 속한다”는 주장을 보류한다. Same NIC와 proxy thread는 여러 communicator의 traffic을 처리할 수 있다.
-
-Network port counter에서 시작할 수밖에 없다면 time/rail/peer 범위를 좁히고 proxy trace와 교차한다. Port error가 증가했지만 S104 proxy op가 생성되지 않았다면 error는 incident의 동시 현상일 수 있다. S104 op가 같은 시각 같은 rail에서 error terminal을 가졌다면 owner link가 강해진다.
-
-### 59.12.3 두 방향이 만나는 checkpoint
-
-Forward와 reverse는 다음 tuple에서 만나야 한다.
+순방향과 역방향 추적은 반드시 다음 일곱 항목으로 이루어진 하나의 신원 튜플에서 정확히 만나야 한다.
 
 ```text
 (request_generation,
@@ -664,191 +445,46 @@ Forward와 reverse는 다음 tuple에서 만나야 한다.
  stream_generation)
 ```
 
-모든 field를 NCCL public API가 제공한다고 주장하지 않는다. Framework/diagnostic recorder가 추가하는 correlation도 있다. Source evidence, instrumented execution evidence와 inference를 표에서 분리한다.
+이 일곱 칸을 모두 NCCL 기본 공개 API가 떠먹여 준다는 뜻이 아니라 프레임워크 진단 기록기가 덧붙인 연결 키와 합쳐 완성하는 검문소다. 순방향은 장치 작업에서 끊겼는데 역방향은 프록시 연산에서 시작하며 계획 세대가 안 이어지면 `장치 → 프록시` 인계가 공백이고, 양쪽 모두에 `S104` 흔적이 아예 없으면 더 위쪽인 호스트·스트림으로 올라가며, 역방향에서 찾은 오류가 다른 통신 그룹(`G16`) 소속이면 이번 멈춤의 원인으로 쓰지 않는다. 이 양방향 대조를 마치면 막연한 “5번이 NCCL에서 멈췄다” 대신 **“5번 애플리케이션 작업 `W912`는 `E43` 대기 때문에 `S104` 장치 작업을 만들지 못했고, 동료들의 `G17/S104` 프록시 대기는 결석한 동료를 기다리는 파생 상태였다”**라고 한 치의 오차 없이 적을 수 있다.
 
-Forward가 device work에서 끝나고 reverse가 proxy op에서 시작하지만 같은 plan generation으로 연결되지 않는다면 device→proxy handoff가 조사 공백이다. Forward에 S104 device work가 없고 reverse에도 S104 proxy op가 없다면 더 위 host/stream frontier로 돌아간다. Reverse에 error가 있지만 다른 communicator라면 이번 wait의 root로 쓰지 않는다.
+## 59.13 프로파일러와 상세 로그가 오히려 원인을 가리는 반례와 안전한 롤백
 
-이 양방향 walk가 끝나면 “rank 5가 NCCL에서 멈췄다” 대신 “rank 5 application work W912는 E43 wait 때문에 S104 device work를 만들지 않았고, peer ranks의 G17/S104 proxy waits는 missing peer의 derivative state였다”라고 쓸 수 있다.
+정밀 프로파일러와 `TRACE` 로그는 훌륭한 현미경이지만 동시에 **실행 타이밍을 바꾸어 놓는 거대한 외부 개입(perturbation)**이기도 하다. GPU 프로파일러는 커널 발사와 그래프 재생을 직렬화해 간격을 늘릴 수 있고, 수만 줄을 쏟아내는 상세 로그는 프록시와 호스트 스레드의 CPU 스케줄링을 흔들어 놓는다. 그래서 아주 좁은 시간 창에서만 터지는 경합 버그는 관측 도구를 켜는 순간 신기루처럼 사라지거나 엉뚱한 옆 랭크로 이사 가 버리곤 한다.
 
-## 59.13 profiler와 logging이 원인을 가리는 반례와 rollback
+### 59.13.1 프로파일러를 켰더니 거짓말처럼 사라진 멈춤 사건
 
-Detailed profiler와 TRACE log는 관측 도구이면서 scheduling 입력이다. GPU profiler는 launch/replay를 serialize하거나 timing을 늘릴 수 있고, verbose log는 proxy/host thread의 CPU scheduling과 buffer flush를 바꿀 수 있다. Rare stream race나 recorder drop은 도구를 켜면 사라지거나 다른 rank로 이동할 수 있다.
+앞서 본 `gen43` 불일치 사건에서 실제로 벌어졌던 일이다. 원인을 잡으려 `Nsight Systems` 프로파일러를 붙여 실행하자, 프로파일러 계측 오버헤드 때문에 5번 생산자 커널 시작이 살짝 늦춰졌고 그 틈에 조율자의 새 `gen44` 발행 메시지가 먼저 도착해 버렸다! 프로파일러를 켠 상태에서는 `H104` 지문이 완벽히 일치하며 멈춤이 한 번도 재현되지 않았다. 만약 여기서 “프로파일러로 찍어 보니 NCCL 커널은 아무 이상 없던데?”라고 결론 내렸다면 영영 원인을 놓쳤을 것이다.
 
-### 59.13.1 profiler-on에서 정상화된 사건
+조사팀은 프로파일러를 끈 상태(`profiler-off`)의 가벼운 메모리 세대 기록기를 1차 기준 증거로 삼아 두 조건을 나란히 비교했다. 프로파일러를 켰을 때는 `명세 발행 → 생산자 시작` 순서가 `0.31 ms` 여유로 앞섰지만, 프로파일러를 끄자 생산자가 발행보다 `0.19 ms` 먼저 출발하고 있었다. 관측 도구가 `0.5 ms` 남짓한 좁은 경합 창을 덮어 버렸다는 결정적 증거였다. 팀은 무작정 프로파일러를 반복 실행하는 대신 발행 지연을 `-0.5 ms / 0 ms / +0.5 ms`로 정밀하게 쓸어 보며 타이밍과 무관하게 세대 단언문이 잘못된 상태를 즉시 차단하도록 고쳤고, 수정 뒤에는 프로파일러를 켜든 끄든 100% 똑같은 정상 결과를 얻었다.
 
-Original incident에서 rank 5는 batch gen43을 stale하게 유지했다. Nsight Systems 수집 run에서는 instrumentation overhead 때문에 coordinator gen44 publish가 rank 5 producer 시작 전에 도착했고 H104가 일치했다. Hang은 재현되지 않았다. “Profiler에서 NCCL kernel이 정상”이라는 결과는 original timing의 반증이 아니었다.
+### 59.13.2 모든 랭크에 켠 `TRACE` 로그가 없던 프록시 멈춤을 새로 만든 반례
 
-팀은 profiler-off 경량 generation recorder를 primary evidence로 삼았다. Profiler-on/off에서 semantic inputs와 schedule intervals를 나란히 비교했다. On에서 publish→producer ordering이 0.31 ms 앞당겨졌고 off에서는 producer가 0.19 ms 먼저였다. Tool이 race window를 닫았다는 positive timing evidence였다.
+또 다른 현장에서는 전 랭크에 상세 `NCCL_DEBUG=TRACE` 로깅을 동시에 켰다가 프록시 전진 스레드가 로그 쓰기에 발목 잡혀 감시 타이머가 먼저 터져 버렸다. 원래 사건은 애플리케이션 호출 순서 어긋남이었는데, 과도한 디스크 로깅이 ‘CPU·로그 I/O 병목’이라는 두 번째 인위적 장애를 덧씌워 최초 분기점 자체를 바꾸어 놓은 것이다(특히 5번 노드의 로컬 로그 파일시스템만 유독 느려 쏠림이 증폭됐다). 따라서 상시 기록기는 백그라운드 내보내기가 분리된 고정 크기 바이너리 링 버퍼를 쓰고, 상세 로그는 제한된 카나리와 최소 랭크에만 조심스럽게 켜며 `TRACE` 실행에서 새로 생긴 타임아웃을 원래 사건 표본에 절대 섞지 않는다.
 
-Profiler를 원인 없이 반복 실행하지 않고 controlled delay로 ordering boundary를 sweep했다. Publish delay -0.5/0/+0.5 ms에서 generation assertion이 invalid state를 fail-fast하는지 확인했다. Correctness는 timing에 의존하지 않아야 한다. Assertion fix 뒤 profiler on/off 모두 같은 result를 냈다.
+### 59.13.3 최종 롤백과 재발 방지 승인은 반드시 ‘프로파일러를 끈 평상시 상태’에서 증명한다
 
-### 59.13.2 TRACE log가 proxy stall을 만든 반례
+복구 승인의 1차 관문은 **프로파일러를 끄고 평상시 일반 로깅만 켠 상태(`profiler-off`)**에서 통과해야 한다. 여덟 랭크의 `S103/S104/S105` 지문 일치, 등록·장치·프록시·스트림 완료, 정답 해시와 비동기 오류 청결을 확인하고, 지연 발행·낡은 이벤트·개수 불일치·순서 뒤집기 주입이 모두 등록 직전에 각기 구별된 사유로 즉시 거절되는지 본다. 그다음 2차 관문으로 프로파일러를 켠 상태에서도 소요 시간만 다를 뿐 의미론적 소유권 사슬과 출력이 완전히 똑같은지 확인한다.
 
-다른 fixture에서는 verbose NCCL logging을 모든 rank에 켜자 proxy progress가 느려져 watchdog이 먼저 발동했다. Original은 application order mismatch였지만 logging run은 CPU/log IO pressure라는 두 번째 failure를 추가했다. Log가 많아졌는데 오히려 first divergence가 바뀌었다.
+실무 운영 승인을 받기 전 마지막으로 아홉 가지 실전 점검 규칙을 단단히 잠근다.
+1. **카운터의 분모와 귀속 명시**: `GPU 사용률 70%`, `NIC 바이트 증가`, `프록시 활성 작업 12개`는 일련번호 `S104`와 연결되지 않으면 주변 환경 참고치일 뿐이며 누적 평생 카운터를 이번 사건 오류 횟수로 읽지 않는다.
+2. **랭크 불균형의 5단 분해**: 막연히 “5번이 4 ms 느리다” 대신 `앞단 연산 준비 · 큐 등록 · 스트림 자격 획득 · 바이트 전진 속도 · 최종 완료` 다섯 구간 중 어디인지 선행 단계를 마친 랭크만 분모에 넣어 가리킨다.
+3. **양방향 스택 교차 검증**: 위에서 찾은 `Future W912`와 아래서 올라온 프록시 `P104`가 정확히 같은 작업 객체에서 만나는지 확인하고 커널 심벌 이름만으로 단정하지 않는다.
+4. **기록기 자체의 완결성 수치화**: 4,096칸짜리 링 버퍼에 타임아웃 동안 4,300개 이벤트가 쏟아져 가장 오래된 204개가 덮어써졌다면 지문 부재를 호출 누락으로 오판하지 않도록 유실 카운터를 함께 남긴다.
+5. **지문 스키마 변경과 대역 외 비교 안전성**: 직렬화 바이트 폭·엔디언·스키마 버전을 고정하고, 지문 비교 자체를 본선 `all-reduce`에 태워 새로운 멈춤 의존성을 만들지 않도록 대역 외(out-of-band) 제어 평면이나 스케줄러 사전 단언문을 사용한다.
+6. **공유 구간·열화·호스트·GPU 쏠림의 깔끔한 종결 조건**: 각 가설을 기각한 직접 증거와 비동기 오류 발생(`t0`)–폴링(`t1`)–전파(`t2`)–중단(`t3`) 사건 그래프를 남기고, 코드 불변식·기록기 불변식·롤백 불변식 세 줄과 8개 행(신원·일련번호·경계선·결과·실패 분리·도구 개입·복구·`SLO`)으로 이루어진 운영 승인표를 채운다.
+7. **장애 발생 첫 15분 행동 시간표**: `0–3분`(멤버십·에포크·마지막 공통 완료 `S103` 고정) → `3–6분`(`S104` 지문 일치·불일치·미확인 대조) → `6–9분`(호스트·스트림 이벤트 `E43/E44` 경계선 확인) → `9–12분`(장치·프록시 양방향 귀속 및 최초 오류 시각 보존) → `12–15분`(신규 유입 차단 및 오염된 `G17` 격리·교체 결정) 순으로 움직이며 8종 최소 증거 파일 묶음을 남긴다.
+8. **재발 방지 테스트의 사각지대 및 진단 오버헤드 예산**: 여덟 랭크가 다 함께 똑같은 낡은 세대를 쓰거나 다 함께 바이트 수를 원소 개수로 잘못 넘기면 랭크 간 지문은 똑같이 나오므로 로컬 현재 스냅샷 대조와 텐서 원소 수 가드를 추가하고, 다중 통신 그룹 교차 대기와 CUDA 그래프 미스까지 점검한다. 또한 랭크당 초당 `50,000개` 이벤트(레코드당 `64 bytes`, 초당 `3.2 MB/s`)가 쏟아질 때 `4,096칸` 링은 고작 `82 ms` 역사밖에 못 담아 30초 타임아웃 진단에 턱없이 짧으므로 이정표 간격을 조절해 보존 시간 창을 확보하고 프록시 CPU 코어와 내보내기 스레드가 다투지 않게 분리한다.
+9. **업그레이드·롤백 격리와 한 줄 회고**: 라이브러리 업그레이드나 롤백 때 옛 바이너리가 새 그래프·이벤트 풀·`G17` 링 버퍼를 섞어 읽지 못하게 세대로 격리하고, 정확성 장애 수리와 성능 파라미터 튜닝을 절대 한 배포에 섞지 않는다. 사건 회고는 언제나 “NCCL이 멈췄다”가 아니라 **“`G17`의 마지막 전원 완료는 `S103`이었고 `S104`에서 5번 랭크의 배치 스냅샷·스트림 경계선이 처음 갈라졌다”**로 시작한다. 모든 실패는 타임아웃까지 질질 끌려가지 않고 자신이 처음 어긋난 바로 그 경계선에서 멈춰야 한다.
 
-CPU affinity, proxy last-progress delta와 log write latency를 함께 기록했다. Rank 5만 log filesystem가 느려 proxy/host scheduling skew가 커졌다. TRACE run의 30초 timeout을 original incident와 같은 sample로 합치지 않았다. Logging level/target을 실험 변수로 표시했다.
+## 59.14 참고: 명령·소스 코드·관측 범위 카탈로그
 
-상시 recorder는 fixed-size binary events와 bounded fields를 사용하고 background export를 분리한다. Overflow는 dropped count/range를 남긴다. Incident trigger 뒤 상세 log를 켤 때 traffic canary와 limited ranks부터 적용한다. 모든 ranks 동시 verbose가 collective schedule을 얼마나 바꾸는지 별 fixture로 검증한다.
+**타임아웃 화면 앞에서 가장 먼저 열어 볼 기준점을 고르는 역색인.**
 
-### 59.13.3 rollback terminal은 profiler-off에서 증명한다
+여덟 랭크의 호스트 서명이 처음부터 서로 다르다면 토폴로지나 DCGM 대시보드를 열기 전에 `ncclAllReduce → ncclEnqueueCheck → 그룹·태스크 상태` 소스를 먼저 읽는다. 호스트 서명은 모두 같은데 GPU 커널 발사 경계선이 갈라졌다면 통신 그룹 태스크 필드와 장치 작업 디스패치로 내려간다. 프록시 바이트·단계가 도중에 멈췄거나 전송 오류가 찍혔다면 프록시 전진 루프와 토폴로지 경로 계산을 열고, 하드웨어 이상이나 긴 구간 열화가 의심될 때만 비로소 RAS와 DCGM 묶음을 연다.
 
-Rollback은 G17을 abort하고 G18을 만든 것만으로 끝나지 않는다. Batch snapshot generation, graph/event generation, work/fingerprint recorder epoch와 network diagnostic session을 함께 갱신한다. Old G17 callback과 late log flush가 G18 recorder에 섞이지 않게 한다.
+이 순서를 지키는 이유는 감시 타이머 타임아웃이 원인의 위치가 아니라 맨 마지막 관측이기 때문이다. 호스트 등록 불일치를 네트워크 카운터로 설명할 수 없고, 비동기 오류 정상 반환이 현재 일련번호의 전진을 보장하지 않으며, DCGM 건강 통과가 원소 개수와 호출 순서를 증명해 주지 않는다. 아래 고정 링크들은 `호스트 서명 → 장치 작업 → 프록시/네트워크 → 하드웨어 관측 → 비상 중단/복구` 사슬 중 지금 비어 있는 칸을 채울 때 정확히 골라 쓴다.
 
-Primary terminal은 profiler off, normal logging에서 실행한다. Ranks 0–7의 S103/S104/S105 fingerprints, enqueue/device/proxy/stream completion, expected output digest와 async error state를 확인한다. Rank 5 delayed publish, stale event, count mismatch와 order swap injection은 enqueue 전 각각 구별된 reason으로 실패해야 한다.
-
-다음으로 profiler on과 bounded TRACE에서 같은 semantic terminal을 확인한다. Timing과 latency는 달라질 수 있지만 fingerprint/owner chain과 output은 같아야 한다. Tool-on에서만 성공하거나 tool-off에서만 성공하면 race 또는 perturbation이 남아 있다.
-
-SLO terminal은 profiling overhead를 제외한 baseline에서 측정한다. Rank max/p50 event latency, in-flight age, proxy progress gap과 timeout margin을 본다. Correctness terminal과 performance terminal을 분리하고 둘 다 닫힌 뒤 traffic을 확대한다.
-
-**Counter를 first-divergence 판정표에 넣는 법.** GPU, proxy와 network counter는 모두 분모와 귀속 범위를 적는다. `GPU utilization=70%`는 device 전체이고 S104 kernel activity가 아닐 수 있다. `NIC bytes increasing`은 port 전체이고 G17 communicator traffic이 아닐 수 있다. `proxy active ops=12`도 S104 op의 progress를 뜻하지 않는다. Operation/sequence correlation이 없으면 환경 증거로만 쓴다.
-
-Rank별 counter 표는 absolute 값보다 delta와 last change를 본다. Ranks 0–4,6–7의 S104 proxy step이 3에서 정지하고 rank 5에 S104 op가 없다면 일곱 ranks의 정지는 independent failures가 아니라 missing peer의 파생 wait일 가능성이 높다. Rank 5 op가 있고 bytes만 느리게 증가하면 congestion/straggler branch로 이동한다.
-
-Network error counter가 rank 5 rail에서 증가했어도 timestamp와 operation mapping을 확인한다. Error가 S104 이전부터 baseline에 있었는지, incident window에서 새 delta가 생겼는지, 같은 peer/rail인지 본다. Cumulative lifetime counter를 current failure count로 읽지 않는다. Counter reset/restart generation도 manifest에 둔다.
-
-Async error는 first positive observation을 보존한다. Later watchdog이 generic timeout으로 original code를 덮어쓰지 않게 한다. Rank 5 proxy error t0, poll t1, coordinator propagation t2와 all-rank abort t3를 별 event로 둔다. Root event와 recovery reaction을 같은 error timestamp로 합치지 않는다.
-
-**Rank skew를 compute·enqueue·progress·completion으로 분해한다.** Compute skew는 producer-ready 시각 차이다. Enqueue skew는 fingerprint/API entry 차이다. Launch eligibility skew는 stream dependency completion 차이다. Progress skew는 device/proxy byte/step 변화율 차이다. Completion skew는 collective event terminal 차이다. “Rank 5가 4 ms 느리다” 대신 어느 interval인지 말한다.
-
-각 interval은 predecessor가 닫힌 rank만 denominator에 넣는다. Producer가 ready하지 않은 rank를 proxy throughput denominator에 넣으면 안 되고, proxy op가 없는 rank를 zero bandwidth라 부르면 안 된다. 대신 frontier category와 in-flight age를 보여 준다. Missing prerequisite와 zero performance를 분리한다.
-
-Straggler control fixture는 rank 5 producer에 known 5 ms delay를 넣되 fingerprint와 stream graph는 맞게 유지한다. Expected outcome은 enqueue/launch가 늦지만 모든 ranks completion과 output이 맞는 것이다. Hang fixture는 stale event 또는 order mismatch를 넣어 progress frontier가 멈춘다. 두 pattern을 counter/log classifier가 구별하는지 확인한다.
-
-**Application wait stack을 반대로 검증한다.** Timeout stack에서 work future W912를 찾으면 W912가 기다리는 completion primitive를 식별한다. CUDA event E104인지 background condition인지 확인하고, E104가 어느 stream의 어느 위치에 record됐는지 본다. Event 앞에 실제 S104 NCCL call이 있는지 trace/source로 잇는다.
-
-반대로 proxy P104를 발견하면 communicator G17, plan/task와 sequence 104로 올라간다. 그 task의 info가 H104 fingerprint와 맞고 framework work W912에 속하는지 확인한다. Forward와 reverse가 다른 work object에서 만나면 동일 timeout window의 unrelated traffic을 잘못 연결한 것이다.
-
-Device kernel symbol은 중간 evidence다. NCCL kernel 하나가 여러 sequence/channel을 처리할 수 있고 profiler naming이 wrapper와 다를 수 있다. Work descriptor/launch correlation 없이 symbol 존재만으로 S104 launch를 확정하지 않는다. 반대로 symbol이 없으면 graph fusion, trace sampling과 profiler perturbation 가능성을 확인한다.
-
-**Recorder 자체의 completeness를 수치화한다.** Rank별 expected event schema는 wrapper-enter, fingerprint, enqueue-return, stream-frontier, device/proxy frontier, completion/error terminal이다. 실제 captured count와 dropped range를 비교한다. 한 event가 없을 때 call absence, instrumentation disabled, buffer overflow와 process crash를 구별한다.
-
-Fixed-size ring buffer가 4,096 events이고 timeout window에서 rank 5가 4,300 events를 만들었다면 oldest 204 events가 사라질 수 있다. S104 fingerprint absence를 call absence로 확정할 수 없다. Trigger 시점, write index, wrap generation과 dropped counter를 incident artifact에 넣는다.
-
-Log collector arrival time은 ordering 근거가 아니다. Local monotonic timestamp, process epoch와 file/ring offset을 보존한다. Clock uncertainty보다 작은 rank 간 차이는 정확한 선후로 쓰지 않는다. Message send/receive, CUDA event dependency처럼 causal edge가 있는 경우만 cross-rank ordering을 확정한다.
-
-**Profiler-off primary fixture를 자동화한다.** Lightweight recorder만 켠 상태에서 S103→S104→S105를 여러 번 실행하고 delayed publish boundary를 sweep한다. 모든 valid run은 동일 fingerprints/output을 만들고 invalid generation은 enqueue 전 fail-fast해야 한다. Hang을 expected failure로 두지 않는다.
-
-Profiler-on fixture는 semantic equivalence를 확인하는 secondary test다. Scheduling duration이 달라도 selected communicator/sequence, fingerprint와 output terminal은 같아야 한다. TRACE fixture는 bounded rank/time window에서 수행하고 proxy scheduling overhead를 기록한다. Tool이 timeout을 새로 만들면 diagnostic configuration failure로 분리한다.
-
-**Rollback의 정확한 트래픽 경계.** Coordinator가 G17을 failed로 표시한 시각 이후 new request가 G17 work object를 얻지 않아야 한다. 이미 snapshot을 가진 requests는 policy에 따라 drain 또는 fail하며 unknown collective output을 publish하지 않는다. G18 ready 이전 queue는 bounded backpressure를 받는다.
-
-All ranks가 G17 abort/cleanup terminal을 보고하거나 process replacement로 제거된 뒤 G18 unique ID를 배포한다. 일부 rank만 G18을 만들지 않는다. G18 manifest에는 membership, device, engine/build, batch snapshot schema와 recorder epoch를 포함한다. Graph cache와 stale callbacks도 generation을 검사한다.
-
-G18 smoke의 값은 단순 success가 아니다. S103/S104/S105 fingerprint equality, rank max completion, expected sum/output digest, no async error, no old-generation event와 proxy op를 확인한다. Then profiler-off production-like batch에서 TTFT/ITL과 in-flight age가 baseline envelope로 돌아오는지 본다.
-
-최종 terminal 표에는 `first divergent rank=5`, `first divergent frontier=batch snapshot publish`, `symptom rank=0`, `resource owner=scheduler snapshot`, `derivative owner=peer proxy waits`, `detection delay=watchdog-observation minus publish divergence`, `fix generation=G18`을 기록한다. 이렇게 역할을 나누면 다음 사건에서 rank 5 NIC를 무조건 교체하는 식의 기억 오류를 막는다.
-
-**Fingerprint schema를 변경할 때의 안전 규칙.** Digest algorithm보다 canonical input schema가 중요하다. Field order, integer width/endianness, enum mapping, absent/null 표현과 schema version을 고정한다. Rank마다 다른 engine version이 같은 의미를 다른 bytes로 serialize하면 false mismatch가 된다. Raw canonical fields를 sampled incident trace에 보존해 digest mismatch를 해석할 수 있게 한다.
-
-Collision은 확률이 낮다고 무시하지 않고 진단 목적에 맞는 충분한 digest 길이를 쓰며, critical mismatch에서는 fields를 직접 비교한다. Digest equality는 포함된 fields의 equality만 뜻한다. Producer event generation이나 tensor semantic ID가 schema에 없다면 equality가 그 의미를 증명하지 않는다. Incident를 통해 새 causal field가 드러나면 schema version을 올린다.
-
-Fingerprint를 all-reduce 자체로 매 step 비교하면 진단이 production collective order에 새 dependency를 추가한다. Out-of-band control plane, deterministic scheduler assertion 또는 sampled debug epoch를 사용한다. Compare mechanism이 실패했을 때 model collective까지 hang시키는지 policy를 명시한다. Always-on local record와 on-demand cross-rank comparison을 분리할 수 있다.
-
-Security와 cardinality도 고려한다. Tensor contents, raw address와 user identifiers를 hash input에 넣지 않는다. Semantic generation은 bounded internal ID로 만든다. Metric에는 mismatch count/schema/reason을, exact sequence와 decoded fields는 restricted trace에 둔다. Hash를 익명화라고 과신하지 않는다.
-
-**반증 matrix를 실제 rank pattern으로 채운다.** Call-order mismatch fixture는 rank 5만 S104/S105 semantic 순서를 바꾼다. Expected evidence는 H104 field mismatch와 no valid completion이다. Count mismatch는 rank 5 count를 one-element 줄여 H digest와 info count가 갈리게 한다. Stream fixture는 H가 같지만 rank 5 producer event generation이 다르다.
-
-Proxy fixture는 H와 stream frontier를 맞춘 뒤 rank 5 transport operation에 isolated failure를 주입한다. Expected evidence는 device work 존재, proxy error positive observation과 peers의 derivative waits다. Congestion fixture는 error 없이 byte/step delta가 계속 증가하고 completion latency만 baseline을 넘는다. Timeout policy가 slow progress와 no progress를 구별하는지 본다.
-
-Profiler perturbation fixture는 bug를 직접 재현하려는 것이 아니라 tool-on/off semantic invariant를 검사한다. Controlled delay sweep에서 fingerprint/owner assertion이 invalid state를 timing과 무관하게 차단해야 한다. Tool-on에서 race가 사라져도 invalid descriptor를 assertion 없이 통과시키면 수정되지 않았다.
-
-Log perturbation fixture는 bounded recorder, debug log와 TRACE를 차례로 올린다. Proxy CPU scheduling, log queue delay, event drop과 collective completion을 비교한다. TRACE에서만 새 timeout이 생기면 원 사건의 evidence로 병합하지 않는다. Diagnostic mode의 safe operating envelope를 runbook에 기록한다.
-
-**Network counter 반증의 종료 조건.** Shared-edge congestion을 기각하려면 port utilization이 낮다는 한 sample보다 S104 operation이 그 edge에 도달하지 않았다는 owner evidence가 강하다. Rank 5에 device/proxy op가 없다면 downstream counter가 조용한 것은 예상된다. Peer rank port traffic은 다른 operations 때문에 계속될 수 있다.
-
-Degraded link 가설은 negotiated width/speed, correctable/uncorrectable error delta, retry/replay와 peer symmetry를 incident window에서 본다. Counter lifetime baseline과 reset generation을 함께 둔다. Hardware counter가 정상이어도 application/order bug를 증명하지 않으며, counter가 비정상이어도 S104 causal link가 없으면 별 incident일 수 있다.
-
-Rank 5 host scheduling 가설은 wrapper-enter와 fingerprint/enqueue gap, thread runnable/off-CPU time, CPU affinity와 contention을 본다. Verbose logging가 gap을 늘릴 수 있다. Host delay가 있어도 eventual fingerprint가 H104-A이고 progress가 계속되면 straggler일 수 있다. Stale H104-B면 scheduling 속도보다 semantic snapshot이 먼저다.
-
-GPU compute skew 가설은 producer kernel start/end와 event record를 본다. GPU utilization aggregate가 높아도 current producer가 실행됐는지 모른다. Event E43 wait처럼 old generation dependency면 compute kernel duration histogram을 튜닝하지 않는다. First ready frontier를 rank-aligned 표에 넣는다.
-
-**Async error와 watchdog을 하나의 사건 그래프로 만든다.** Error node에는 occurrence-owner가 알려진 경우와 observation-only인 경우를 구분한다. Proxy source가 error를 생성한 line/return과 async state update, poller read, coordinator broadcast, watchdog timeout과 abort transition을 edges로 잇는다. Unknown occurrence를 poll timestamp로 위조하지 않는다.
-
-Poll success samples는 observation intervals다. `success at t=2s` 뒤 `error at t=3s`라면 error가 (2,3] 사이 또는 deferred exposure로 나타났다는 정도만 말할 수 있다. Source semantics가 더 강한 보장을 줄 때만 좁힌다. Poller가 stalled했다면 missing sample을 success로 채우지 않는다.
-
-Watchdog timeout은 cancellation 완료가 아니다. Timeout owner가 G17 failure transition을 시작하고 all-rank abort/cleanup terminal을 기다린다. User request deadline과 communicator watchdog, orchestrator kill timeout을 별 clock으로 둔다. Outer timeout이 먼저 process를 죽이면 cleanup observation은 truncated로 남는다.
-
-**수정 review에서 owner를 한 줄로 고정한다.** 이번 사건의 code invariant는 “rank-synchronous immutable batch snapshot generation이 tensor semantic ID와 producer event generation을 함께 소유하고 collective enqueue 전에 local current generation과 일치한다”이다. NCCL wrapper는 이 invariant의 consumer/guard이며 snapshot을 고치는 owner는 scheduler다.
-
-Flight recorder invariant는 “wrapper-enter 뒤 fingerprint append 또는 explicit recorder-drop marker가 같은 local transaction에 남는다”이다. Recorder가 causal state를 바꾸지 않게 lock/IO를 hot path에서 제한한다. Diagnostic export는 background owner이며 proxy CPU와 경쟁하지 않게 resource budget을 둔다.
-
-Rollback invariant는 “G17 failed 이후 new admission 0, pending unknown output publication 0, G17 graphs/work/proxy callbacks가 G18 state를 mutate하는 횟수 0, G18 all-rank fingerprint mismatch 0”이다. 단지 processes가 ready라는 health check로 대체하지 않는다.
-
-**운영 승인표.** 첫 행은 identity다. Engine/NCCL build, deployment epoch, communicator generation, membership/device digest와 recorder schema가 all ranks에서 expected relation을 가진다. 둘째는 sequence다. S103–S105 kind/count/dtype/op/tensor generation fingerprints가 같다.
-
-셋째는 frontiers다. Producer ready, enqueue, device work, proxy/transport와 stream completion가 rank마다 causal order를 만족한다. 넷째는 results다. Expected output digest/tolerance와 no stale write를 확인한다. 다섯째는 failures다. Stale generation, count/order mismatch, missing event와 transport error가 구별된 terminal로 간다.
-
-여섯째는 perturbation이다. Profiler off/on과 bounded logging에서 semantic result가 같고 TRACE overhead가 별도 표로 남는다. 일곱째는 recovery다. G17 leases/callbacks/graphs가 terminal이고 G18 smoke와 production-like canary가 완료된다. 여덟째는 SLO다. Tool-off rank-max completion와 detection delay가 approved envelope 안이다.
-
-승인표의 어느 행도 “NCCL timeout 없음” 한 칸으로 축약하지 않는다. Timeout이 없는데 wrong tensor generation을 합산할 수 있고, timeout이 생겨도 valid slow progress를 policy가 너무 일찍 끊었을 수 있다. Correctness, progress와 timeout policy를 별 verdict로 둔다.
-
-**처음 15분의 실제 명령 순서에 해당하는 질문.** 0–3분에는 G17 membership, process epoch와 rank-device mapping을 모은다. 각 rank의 last completed sequence와 current in-flight sequence를 정렬한다. S103이 공통 terminal이고 S104에서 갈렸다면 조사 범위를 고정한다. 최신 timeout line 전체를 시간순으로 읽는 것보다 먼저 한다.
-
-3–6분에는 S104 fingerprint 상태를 비교한다. Present digest equality, mismatch와 absent/unknown을 구분한다. Mismatch면 canonical fields를 열고 count/dtype/op/order/tensor/stream generation 가운데 첫 차이를 찾는다. Unknown이면 recorder completeness와 drop range를 확인한다. Evidence absence를 call absence로 바꾸지 않는다.
-
-6–9분에는 host/stream frontier를 본다. Wrapper enter, enqueue return, group end, producer event와 collective stream eligibility를 rank별로 놓는다. Rank 5가 E43을 기다리는데 others가 E44를 기다리면 CUDA kernel이나 network를 profile하기 전에 scheduler/event owner를 찾는다.
-
-9–12분에는 device/proxy/transport를 양방향으로 잇는다. Rank 5 S104 work descriptor와 proxy op가 있는지, peer ranks의 waits가 어느 missing peer/channel을 가리키는지 본다. Port counter는 operation correlation 뒤에만 사용한다. Async error positive observation이 있으면 source operation과 최초 timestamp를 보존한다.
-
-12–15분에는 containment을 결정한다. New enqueue를 닫고 output가 completed/failed/unknown인지 나눈다. Signature/order/generation mismatch면 timeout을 늘리지 않는다. Slow progress가 검증되고 output contract가 유지된다면 policy margin을 별도로 평가한다. G17을 재사용할 수 있는지 추측하지 않고 failure/abort contract를 따른다.
-
-**Incident artifact의 최소 파일 세트.** Rank manifest에는 engine/NCCL/build/device와 communicator generation이 있다. Sequence snapshot에는 ranks 0–7의 S103–S105 fingerprints와 frontier가 있다. Stream graph에는 producer record, collective wait/work와 completion event가 있다. Proxy snapshot에는 operation generation, peer/channel, last step/bytes와 error가 있다.
-
-Counter snapshot에는 수집 범위, reset generation와 denominator가 있다. Async-error timeline에는 occurrence/observation/propagation/timeout/abort가 있다. Perturbation matrix에는 recorder-only, profiler, debug log와 TRACE 조건이 있다. Recovery manifest에는 G17 terminal, G18 identity, fixture outputs와 SLO가 있다.
-
-이 artifact들은 raw log archive를 대체하지 않지만 결론을 재현하는 index다. 각 claim이 어느 artifact row로 지지되는지 연결한다. Source line은 path가 존재함을, runtime trace는 실행됐음을, counter는 환경 상태를 증명한다. 서로 대신하지 않는다.
-
-**재발 방지 test가 놓치기 쉬운 경우.** 모든 ranks가 동일하게 stale generation을 사용하면 cross-rank fingerprint는 같을 수 있다. Local current snapshot과 fingerprint generation을 비교해야 한다. 모든 ranks가 count를 bytes로 잘못 계산해도 digest는 같다. Tensor semantic numel과 NCCL count guard가 필요하다.
-
-Fingerprint가 맞아도 missing producer edge는 남는다. Stream fixture가 필요하다. Stream graph가 맞아도 transport descriptor generation이 틀릴 수 있다. Proxy/registration fixture가 필요하다. 모든 technical fixture가 맞아도 watchdog이 valid slow progress를 너무 일찍 끊을 수 있다. Progress envelope fixture가 필요하다.
-
-Graph replay도 별도로 다룬다. All ranks가 same graph key를 쓰는지뿐 아니라 captured communicator/tensor/event generations가 current snapshot과 맞는지 본다. Rank 5 graph miss와 eager fallback이 collective sequence를 바꾸지 않는지 확인한다. Profiler가 graph mode를 비활성화하면 original path를 검증하지 못할 수 있다.
-
-Multi-communicator ordering은 G17 하나의 fingerprint로 부족할 수 있다. Application이 communicators A/B에 반대 순서로 waits를 만들면 각 local sequence는 내부적으로 맞아 보일 수 있다. Cross-communicator application dependency graph와 global step semantic을 추가한다. 이 장의 S104 fixture는 single communicator지만 방법의 경계를 명시한다.
-
-**성능과 진단 비용을 함께 승인한다.** Always-on fingerprint recorder는 request hot path에서 allocation, formatting과 synchronous IO를 하지 않는다. Fixed record, preallocated ring과 sampled export를 사용한다. Event당 bytes, peak event rate와 wrap window를 계산해 timeout 이전 history가 남는지 본다.
-
-예를 들어 rank당 초당 50,000 events, record 64 bytes면 raw write rate는 약 3.2 MB/s다. 4,096-entry ring은 약 82 ms history만 담아 30초 timeout 진단에 부족하다. 이 숫자는 설계 fixture다. 더 큰 ring, lower-rate milestones 또는 trigger 전 rolling aggregation을 선택한다. “Flight recorder가 있다”보다 보존 window가 중요하다.
-
-Detailed payload를 늘리면 cache pressure와 CPU overhead도 늘어난다. Minimum schema와 on-demand extension을 나눈다. Proxy thread와 같은 CPU에 exporter를 pin하지 않는다. Dropped event가 0인지와 latency overhead를 baseline에서 측정한다. Overhead가 race window를 바꾸면 recorder 설계를 다시 줄인다.
-
-Network counter sampling도 너무 촘촘하면 management path와 CPU를 방해할 수 있다. Port/fabric counter는 hardware evidence cadence로, sequence recorder는 event cadence로 수집한다. 두 timestamp를 correlation하되 동일 해상도를 요구하지 않는다. Counter read latency와 caching을 observation metadata에 둔다.
-
-**최종 회고를 실행 문장으로 바꾼다.** Hang을 보았을 때 “NCCL이 멈췄다”가 아니라 “G17의 마지막 all-rank terminal은 S103이고 S104에서 rank 5 fingerprint/stream frontier가 처음 갈렸다”라고 시작한다. 이 문장은 조사 범위와 필요한 artifact를 동시에 정한다.
-
-다음 문장은 “Ranks 0–4,6–7의 proxy waits는 rank 5 missing current-generation work의 derivative이며, port bytes와 async-error success는 S104 progress 증거가 아니다”이다. Counter와 error의 한계를 명시한다. 마지막 문장은 수정 owner, G18 rollback과 profiler-off terminal을 말한다.
-
-이 세 문장을 source, trace와 fixture로 증명할 수 있으면 symptom rank, first divergent rank와 resource owner가 분리된다. 그렇지 않으면 timeout을 늘리거나 node를 교체하기 전에 unknown frontier를 채워야 한다. 진단의 목표는 모든 counter를 모으는 것이 아니라 최초로 rank들이 같은 사실을 잃은 경계를 찾는 것이다.
-
-**Upgrade와 rollback diff.** NCCL 또는 framework upgrade에서는 fingerprint field consumer, collective sequence allocation, group scheduling, stream/event ownership, proxy trace correlation과 async-error propagation을 먼저 diff한다. Function 이름이 같아도 scheduler가 batch snapshot을 publish하는 시점이나 work future 완료 의미가 바뀌면 진단 frontier가 달라진다.
-
-Old/new canary에는 같은 S103–S105 valid fixture와 invalid boundary cells를 실행한다. Auto-selected algorithm/protocol이 바뀌어 kernel symbols와 latency가 달라도 semantic fingerprint, output와 failure classification은 유지돼야 한다. New source가 progress trace field를 바꾸면 recorder adapter와 schema version을 함께 올린다.
-
-Persisted diagnostic state도 세대를 가진다. Old G17 ring buffer를 G18 incident에 이어 붙이지 않고 process/communicator/recorder epoch로 분리한다. Collector가 늦게 도착한 G17 events를 event time에 따라 올바른 artifact에 넣는다. Receive time 때문에 G18 first divergence로 오인하지 않는다.
-
-Rollback test는 new binary가 만든 graph, event pool과 work objects를 old binary가 재사용하지 않게 한다. Deployment generation이 바뀌면 communicator와 diagnostic cache를 invalidate한다. Canonical batch snapshot format이 호환되지 않으면 in-flight request를 drain/fail하고 mixed reader를 허용하지 않는다.
-
-운영자가 protocol이나 timeout을 바꾸고 싶다면 fingerprint/owner terminal 뒤 별 experiment로 진행한다. Correctness incident containment과 performance tuning change를 한 rollout에 섞지 않는다. 그렇지 않으면 hang이 사라져도 scheduler fix, timing perturbation, protocol change 가운데 무엇이 효과였는지 알 수 없다.
-
-최종 승인자는 profiler-off evidence를 primary로 읽고 profiler/log evidence를 perturbation annotation과 함께 읽는다. Recorder drop 0, clock uncertainty, rank coverage와 counter denominator를 확인한다. Evidence quality가 낮은 rank를 정상으로 추정하지 않고 canary를 반복하거나 instrumentation gap을 먼저 고친다.
-
-이 기준으로 G18을 승인한 뒤에도 first-divergence detector 자체를 모니터링한다. Fingerprint mismatch count, unknown/absent evidence, oldest retained event age와 export drop을 본다. 진단 장치가 조용하다는 사실이 healthy collective를 뜻하지 않지만, 다음 사건에서 필요한 frontier를 잃지 않았는지는 알려 준다.
-
-마지막으로 fault injection은 격리 환경에서만 수행한다. Production communicator의 order, count나 event generation을 일부러 어긋나게 하지 않는다. Test harness는 timeout 상한, process cleanup과 resource budget을 가진다. Expected failure가 hang이면 좋은 test가 아니라 fail-fast guard가 아직 부족하다는 신호다. 가능한 한 scheduler·wrapper 경계에서 invalid state를 launch 전에 거절한다.
-
-Fixture 결과에는 성공/실패만 아니라 first observed frontier를 적는다. Stale generation은 snapshot guard, count mismatch는 signature guard, missing event는 stream guard, transport injection은 proxy error에서 끝나야 한다. 서로 다른 잘못이 모두 watchdog timeout으로만 끝난다면 instrumentation과 containment가 완성되지 않았다.
-
-각 실패는 자신의 최초 경계에서 멈춰야 한다.
-
-## 59.14 참고: 명령·source·관측 범위 카탈로그
-
-**timeout 화면에서 첫 frontier를 고르는 역색인.**
-
-모든 rank의 host signature가 처음부터 다르면 topology나 DCGM을 열기 전에 `ncclAllReduce`→enqueue check→group/task state를 읽는다. host signature는 같지만 device launch frontier가 갈리면 communicator task fields와 device work dispatch로 내려간다. proxy bytes·steps가 멈췄거나 transport error가 있으면 proxy progress와 topology paths를, hardware health 또는 장시간 interval 이상이 의심될 때만 RAS·DCGM 묶음을 연다.
-
-이 순서의 이유는 watchdog timeout이 원인 좌표가 아니라 마지막 관측이기 때문이다. host enqueue 불일치를 network counter로 설명할 수 없고, async-error success는 current sequence의 전진을 증명하지 않으며, DCGM health pass도 collective count/order를 증명하지 않는다. 아래 링크는 `host signature→device work→proxy/network→hardware observation→abort/recovery`의 어느 빈칸을 채우는지 정한 뒤 선택한다.
-
-**frontier별 명령·source·관측 좌표.**
+**진행 경계선별 명령·소스 코드·공식 문서 좌표.**
 
 - [NCCL v2.30.7 `ncclAllReduce`](https://github.com/NVIDIA/nccl/blob/73cf112295c33aee2b895f329f592f2a9b4b0f97/src/collectives.cc#L166-L177)
 - [NCCL v2.30.7 `ncclEnqueueCheck`](https://github.com/NVIDIA/nccl/blob/73cf112295c33aee2b895f329f592f2a9b4b0f97/src/enqueue.cc#L3124-L3170)
@@ -866,20 +502,10 @@ Fixture 결과에는 성공/실패만 아니라 first observed frontier를 적�
 - [DCGM Profiling](https://docs.nvidia.com/datacenter/dcgm/latest/learn/modules/profiling.html)
 - [DCGM Diagnostics](https://docs.nvidia.com/datacenter/dcgm/latest/learn/modules/dcgm-diagnostics.html)
 
-**종합 회고: hang은 마지막 화면이 아니라 처음 갈라진 frontier다.**
+**종합 회고: 멈춤(hang)은 얼어붙은 마지막 화면이 아니라 처음 갈라진 경계선이다.**
 
-G17/S104 사건의 user symptom은 rank 0 watchdog timeout이었지만 조사의 중심은 rank 5와 모든 rank의 마지막 일치 sequence다. host enqueue와 signature가 다르면 network를 고치지 않는다. host가 같아도 stream launch frontier, device work, proxy/network progress, physical edge와 async observation가 차례로 남는다. 각 칸을 건너뛰지 않을 때 “NCCL hang”이라는 넓은 말이 수정 가능한 state transition으로 바뀐다.
+`G17/S104` 사건에서 사용자에게 드러난 겉증상은 0번 랭크의 감시 타이머 타임아웃이었지만, 조사의 진짜 중심축은 여덟 랭크가 마지막으로 하나였던 `S103`과 5번 랭크가 처음 갈라진 `S104` 사이의 틈새였다. 호스트 등록과 서명이 어긋났다면 네트워크를 건드리지 않는다. 호스트가 일치해도 스트림 발사 자격, 장치 작업, 프록시·네트워크 전진, 물리 공유 구간과 비동기 오류 관측이 차례로 기다리고 있다. 이 징검다리를 한 칸도 건너뛰지 않을 때 막연했던 “NCCL 멈춤”이라는 말은 손으로 고칠 수 있는 명확한 상태 전이로 바뀐다.
 
-slow와 stop도 분리해야 한다. shared edge saturation, rank 5 producer straggler와 정상 progress tail은 bytes/step이 움직인다. signature deadlock, dependency cycle와 explicit device/network error는 다른 last-progress 모양을 가진다. timeout 하나는 모두를 user failure로 만들지만 root와 안전한 recovery를 대신하지 않는다.
+느림(slow)과 멈춤(stop)도 언제나 갈라 보아야 한다. 공유 구간 포화와 앞단 연산 낙오자, 긴 꼬리 지연은 바이트와 단계가 조금씩이라도 앞으로 나아간다. 반면 서명 불일치 교착 상태와 스트림 순환 잠금, 명시적 전송 오류는 전혀 다른 정지 무늬를 남긴다. RAS와 DCGM 역시 제각기 맡은 시야(이탈 프로세스 식별과 하드웨어 수동·능동 건강) 안에서 비행 기록기 및 소스 좌표와 결합할 때 제 힘을 발휘하며, 타임아웃 뒤에는 반드시 신규 유입 차단과 단일 소유자 중단 절차를 거쳐 전 랭크가 새 신원 `G18`로 워밍업을 통과해야 복구가 완성된다. 성숙한 운영 문화는 무조건 빠르게 재시작한 사람만 칭찬하지 않고, 고객 피해를 줄인 응급 격리와 현장 증거를 지킨 조사, 정확한 경계선을 고친 패치, 그리고 아직 모르는 칸을 정직하게 `미확인`으로 남겨 다음 기록기를 개선하는 정밀함을 함께 칭찬한다.
 
-RAS와 DCGM은 강력한 관측이지만 scope가 있다. RAS는 running job의 process/communicator outlier를 좁히고 DCGM health/profile은 hardware와 interval activity를 보여 준다. 어느 것도 S104 count/order나 exact CUDA event generation을 혼자 증명하지 않는다. application flight recorder, pinned source와 rank-aligned timeline에 결합해야 한다.
-
-마지막으로 timeout은 cancellation가 아니다. G17 new admission을 막고 all-rank failure를 전파한 뒤 device/proxy/network와 buffer owners를 drain 또는 bounded abort로 닫아야 한다. 모든 ranks가 새 identity G18을 합의하고 S103→S105 smoke를 통과할 때 복구가 끝난다. 다음 incident에서도 첫 질문은 같다. “누가 timeout을 말했는가”가 아니라 “어느 rank의 어느 frontier가 가장 먼저 달라졌는가.”
-
-이 습관은 성능과 correctness를 동시에 보호한다. 너무 좁은 timeout은 느리지만 전진하는 rank를 죽이고, 너무 넓은 timeout은 실제 deadlock의 blast radius를 키운다. recorder가 보여 주는 progress, signature와 owner lifetime에 맞춰 detection과 recovery를 설계할 때 collective는 설명 가능한 분산 state machine이 된다.
-
-독자는 마지막으로 S104 표의 빈 칸을 스스로 채워 볼 수 있어야 한다. rank 5 host enqueue가 확인되지 않았다면 network root를 확정하지 않는다. enqueue와 H104가 맞지만 stream frontier가 없다면 device/proxy로 건너뛰지 않는다. proxy가 전진한다면 hang과 slow를 나누고, explicit error가 있다면 발생과 관측 시간을 나눈다. G17을 닫은 뒤에도 G18의 all-rank identity와 연속 sequence가 맞아야 한다. 이 순서가 지켜지면 다음 stack이나 hardware를 만나도 새로운 이름에 압도되지 않고 동일한 증거 질문으로 사건을 좁힐 수 있다.
-
-좋은 운영 문화는 빠른 재시작만 칭찬하지 않는다. 사용자 영향을 줄인 임시 조치, root evidence를 보존한 조사, exact frontier를 고친 변경과 재발 조건을 담은 fixture를 각각 평가한다. 원인을 모르면 unknown으로 남기고 다음 recorder 개선을 약속한다. 확신을 꾸미는 보고서보다 검증 가능한 빈 칸이 다음 장애를 더 빨리 끝낸다.
-
-Collective의 sequence와 progress를 닫았다고 P/D 전송 계약까지 닫힌 것은 아니다. 60장은 모든 rank가 함께 움직이는 collective byte와 prefill이 decode에 넘기는 KV object를 분리하고, 전송·재계산·대기의 break-even을 같은 요청의 byte와 시간 원장으로 비교한다.
+물론 통신 그룹 내부의 일련번호와 전진이 깔끔히 닫혔다고 해서 프리필 서버와 디코드 서버로 역할을 쪼개어 운영하는 구조의 경제성까지 저절로 증명되는 것은 아니다. 바로 이어지는 60장에서는 여덟 랭크가 한 몸처럼 움직이는 집합 통신 바이트와 프리필이 디코드로 건네는 거대한 KV 캐시 전송 바이트를 구분하고, 과연 언제 GPU를 두 팀으로 나누는 것이 기다림과 전송 비용을 이기는지 똑같은 요청의 바이트와 시간 원장 위에서 손익분기를 계산한다.

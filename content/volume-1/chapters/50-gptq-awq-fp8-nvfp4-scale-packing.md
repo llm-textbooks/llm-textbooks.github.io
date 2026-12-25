@@ -1,14 +1,19 @@
 # 50장. 4비트라는 이름 뒤의 계약 — scale axis에서 runtime ABI까지
 
-서버는 정상적으로 시작됐다. weight 파일도 모두 열렸고 missing key와 shape mismatch도 없었다. 새 FP8 checkpoint는 dense BF16보다 메모리를 덜 썼고 backend log에도 기대한 scaled GEMM 이름이 보였다. 그런데 첫 token부터 logits가 달랐다. 오차는 무작위처럼 보이지 않았다. 어떤 output channel은 거의 맞았고, 다른 channel은 두 배나 네 배의 일정한 비율로 어긋났다. 같은 model을 작은 square matrix로 시험하면 통과했지만 실제 non-square projection에서는 즉시 실패했다.
+> **이 장의 킥** — GPTQ·AWQ·FP8·NVFP4는 모두 “작은 비트로 숫자를 줄인다”는 점만 닮았을 뿐, **어느 축마다 눈금자(`scale`)를 대는지, 한 바이트 안에서 앞뒤 4비트 칸(nibble) 중 무엇을 먼저 읽는지, 16개짜리 소구간 눈금자와 전체 배율 두 겹을 어떻게 엮는지**가 포맷과 백엔드마다 완전히 다른 독립된 바이너리 계약(ABI)이다.
+>
+> - **왜 읽는가:** 파일도 잘 열리고 텐서 shape 검사까지 완벽히 통과했는데 첫 토큰부터 특정 채널만 2배·4배로 튀거나 백엔드 폴백 직후 오답이 나는 사고를, 막연한 “양자화 오차”로 덮지 않고 눈금 축·니블 순서·리패킹 경계에서 정확히 잡아낼 수 있다.
+> - **읽기 가이드:** **꼭 읽을 때** — GPTQ, AWQ, FP8, NVFP4, GGUF 모델을 엔진 간에 옮기거나 TP 샤딩·백엔드 교체 뒤 출력이 달라지는 원인을 한 좌표씩 검산해야 할 때 · **건너뛰어도 될 때** — 양자화 포맷 규격보다 멀티 테넌트 LoRA 어댑터 동시 서빙과 격리가 궁금하다면 51장으로, 백엔드 폴백 선택 규칙부터 보고 싶다면 53장으로 넘어가도 좋다.
 
-이 장은 이 장면에서 출발한다. 커널의 MMA pipeline을 다시 설명하지 않는다. 46장에서 이미 packed weight가 GPU tile로 들어가 unpack·dequant되는 과정과 resource trade-off를 살펴봤다. 여기서 필요한 질문은 그보다 앞에 있다. checkpoint의 `weight_scale`이 어떤 축을 뜻했는가. loader가 transpose와 TP shard를 적용한 뒤 그 축은 어디로 갔는가. runtime parameter는 direct scale을 들고 있는가 inverse scale을 들고 있는가. 선택된 backend는 scalar, channel, token, block 가운데 어느 broadcast ABI를 기대했는가.
+서버는 아무 경고 없이 깔끔하게 기동됐다. 가중치 파일도 모두 열렸고 누락된 키나 텐서 모양(shape) 불일치도 전혀 없었다. 새로 올린 FP8 체크포인트는 기존 BF16보다 메모리도 확실히 적게 썼고, 로그에는 기대했던 고속 스케일 행렬곱(scaled GEMM) 커널 이름도 선명하게 찍혔다. 그런데 첫 토큰부터 출력 확률(logits)이 기준 모델과 어긋났다. 이상한 점은 오차가 무작위 잡음처럼 보이지 않았다는 것이다. 어떤 출력 채널은 정답과 거의 같았는데, 다른 채널은 정확히 두 배나 네 배의 일정한 비율로 튀었다. 더 기막힌 것은 이 로더를 작은 정사각형 행렬(`4×4`) 테스트에 넣으면 멀쩡히 통과하다가, 실제 모델의 직사각형 투영층에 들어가자마자 곧바로 실패했다는 점이다.
 
-“FP8 모델”이나 “GPTQ 4비트 모델”이라는 이름은 이 질문에 답하지 않는다. GPTQ와 AWQ는 weight code를 고르는 방법을 설명한다. checkpoint schema는 code와 scale을 어떤 tensor 이름·shape·container로 저장하는지 정한다. serving loader는 그 tensor를 shard하고 재배치한다. runtime backend는 다시 자신이 소비할 pack order와 scale stride를 요구한다. 네 층의 이름이 비슷해도 byte 호환성은 자동으로 생기지 않는다.
+비유하자면 가로 3칸, 세로 4칸짜리 선반(`W[K=3, N=4]`)의 세로줄마다 서로 다른 눈금자(`1배, 2배, 4배, 8배`)를 붙여 두었는데, 조립 담당자가 선반 방향을 돌린 뒤 눈금자를 세로줄이 아니라 가로줄 방향으로 잘못 대고 치수를 읽은 셈이다. 정사각형 선반(`4×4`)으로 시험할 때는 가로 길이와 세로 길이가 똑같이 4라서 눈금자 방향이 뒤집혀도 치수 검사를 감쪽같이 통과해 버린다. 이 장은 바로 그 장면에서 출발한다. 46장에서 이미 다룬 GPU 내부의 MMA 파이프라인을 반복하는 대신 그보다 한 발 앞선 질문을 던진다. 체크포인트에 적힌 `weight_scale`은 원래 어느 축의 눈금자였는가? 로더가 행렬을 뒤집고(transpose) 텐서 병렬(TP)로 조각낸 뒤 그 눈금 축은 어디로 이동했는가? 런타임 파라미터가 들고 있는 값은 곱하는 배율(direct scale)인가 나누는 역수(`scale_inv`)인가? 그리고 선택된 커널 백엔드는 텐서 전체, 채널별, 토큰별, 블록별 눈금 가운데 어느 브로드캐스트 규격(ABI)을 기대하고 있는가?
+
+“FP8 모델”이나 “GPTQ 4비트 모델”이라는 짧은 이름표는 이 질문 중 어느 것에도 답해 주지 못한다. GPTQ와 AWQ라는 논문 이름은 어떤 양자화 코드와 눈금을 고를지 정하는 **알고리즘**이고, 체크포인트 스키마는 그것을 어떤 이름과 그릇(`int32` 등)에 담아 **파일**로 저장할지 정하며, 서빙 로더는 그 텐서를 잘라 **재배치**하고, 런타임 백엔드는 다시 자기 입맛에 맞는 **패킹 순서와 눈금 간격**을 요구한다. 네 층의 이름이 비슷하다고 해서 바이트 호환성이 저절로 생기지는 않는다.
 
 이 장을 다 읽은 뒤에는 한 weight coordinate를 끝까지 추적할 수 있어야 한다. config의 bits·group size·act-order에서 시작해 source tensor의 word와 nibble, scale/ZP/g_idx 좌표를 복원하고, TP/EP slice와 repack 뒤 runtime parameter를 찾고, backend가 거절됐을 때 fallback이 현재 representation을 안전하게 읽는지 판정한다. 값이 틀리면 config, native unpack, slice, repack, runtime dequant 가운데 최초로 갈라진 경계를 찾는다.
 
-조사는 current source에 고정한다. Transformers v5.15.1 commit `550d7b3834670483a4df436541272c055dc364bf`, vLLM v0.27.1 commit `6e448d0ea9bf3d88d898b65449ca6dc2aec170ac`, SGLang v0.5.18 commit `71de97b264b04dcd514cf904003028aefe9775c8`, llama.cpp v0.2.0 commit `bb4caa7540188872173c44d161602d9271386413`, FlashInfer v0.6.17 commit `a0a6b019b9b27d49d209f85d028a1ae5a9b347d7`이다. 논문은 algorithm의 의도를 설명하고, 현재 source는 file-to-runtime ABI를 증명한다.
+조사는 current source에 고정한다. Transformers v5.15.1 commit `550d7b3834670483a4df436541272c055dc364bf`, vLLM v0.36.0 commit `770a0d5eab903ce8c34f7fd24334cb190dabae94`, SGLang v1.0.1 commit `48602b700b00aab999a28a1925c8012bec4c604a`, llama.cpp v0.2.0 commit `bb4caa7540188872173c44d161602d9271386413`, FlashInfer v0.6.17 commit `a0a6b019b9b27d49d209f85d028a1ae5a9b347d7`이다. 논문은 algorithm의 의도를 설명하고, 현재 source는 file-to-runtime ABI를 증명한다.
 
 ## 50.1 shape가 맞는데 scale axis가 틀린 사건
 
@@ -108,7 +113,7 @@ backend compatibility는 GPU가 FP8 instruction을 갖는다는 한 조건으로
 
 ### 50.6.1 data·block scale·global scale을 한 bundle로 추적한다
 
-NVFP4를 “FP8의 절반 byte”라고 소개하면 가장 중요한 부분이 사라진다. 4-bit floating code 두 개가 한 byte에 들어갈 수 있지만, block별 FP8 scale과 global scale이 함께 있어야 logical value가 복원된다. data byte만 복사해 다른 backend에 넣을 수 없다. block size와 scale axis, scale byte의 encoding, interleave와 global multiplier 방향까지 하나의 ABI다.
+NVFP4를 단순히 “FP8에서 바이트 크기를 절반으로 줄인 포맷”이라고 소개하면 가장 결정적인 구조가 빠져 버린다. 4비트 부동소수점 코드로는 표현할 수 있는 값의 범위가 매우 좁기 때문에, NVFP4는 **16개짜리 작은 칸막이(블록)마다 개별 소형 눈금자(`FP8 block scale`)를 하나씩 붙이고, 그 위에 텐서 전체의 기준을 맞추는 대형 눈금자(`global scale`)를 한 겹 더 얹는 2단 눈금 구조**를 쓴다. 1바이트 안에 4비트 데이터 두 개가 나란히 들어가는 것은 맞지만, 데이터 바이트만 달랑 복사해 다른 백엔드에 넘겨서는 원래 값을 절대 복원할 수 없다. 블록 크기(16), 스케일 축, FP8 블록 스케일의 인코딩과 재배열(swizzle/interleave) 순서, 그리고 글로벌 배율의 곱셈 방향까지 한 묶음으로 맞아야 비로소 하나의 완결된 ABI가 된다.
 
 작은 fixture는 32개 logical values, 즉 16-value block 두 개를 쓴다. 첫 block code는 반복되는 작은 값, 둘째 block은 다른 pattern으로 두고 block scale도 서로 다르게 둔다. global scale은 1이 아닌 값으로 둔다. 첫 block만 검사하면 stride가 틀려도 통과할 수 있으므로 둘째 block 첫/끝 coordinate와 padding tail을 포함한다.
 
@@ -122,13 +127,13 @@ NVFP4 incident에서 첫 block은 맞고 둘째부터 틀리면 block stride와 
 
 ## 50.7 loader가 128-value 블록의 소유권을 만든다
 
-vLLM의 post-load repack은 representation이 바뀌는 명확한 경계다. [`marlin_utils.py` 465–549행](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/model_executor/layers/quantization/utils/marlin_utils.py#L465-L549)은 GPTQ/AWQ qweight repack, scale permutation과 zero-point conversion을 연결한다. qweight만 변환됐다는 식으로 읽지 않고 qweight·scale·ZP·g_idx가 같은 logical coordinate를 유지하는지 본다.
+vLLM의 post-load repack은 representation이 바뀌는 명확한 경계다. [`marlin_utils.py` 514–589행](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/model_executor/layers/quantization/utils/marlin_utils.py#L514-L589)은 GPTQ/AWQ qweight repack, scale permutation과 zero-point conversion을 연결한다. qweight만 변환됐다는 식으로 읽지 않고 qweight·scale·ZP·g_idx가 같은 logical coordinate를 유지하는지 본다.
 
-runtime call 경계인 [`marlin_utils.py` 698–765행](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/model_executor/layers/quantization/utils/marlin_utils.py#L698-L765)에서는 input reshape/pad, optional activation quantization, weight/scales/ZP/g_idx/workspace와 exact M/N/K가 만난다. 이 장은 kernel 내부를 다시 열지 않는다. loader가 만든 parameter shape와 이 call의 argument 의미가 같은지만 잇는다.
+runtime call 경계인 [`marlin_utils.py` 692–736행](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/model_executor/layers/quantization/utils/marlin_utils.py#L692-L736)에서는 input reshape/pad, optional activation quantization, weight/scales/ZP/g_idx/workspace와 exact M/N/K가 만난다. 이 장은 kernel 내부를 다시 열지 않는다. loader가 만든 parameter shape와 이 call의 argument 의미가 같은지만 잇는다.
 
-SGLang에서는 같은 Marlin 이름이 보여도 vLLM parameter object를 그대로 공유한다고 가정하지 않는다. [`moe_wna16_marlin.py` 42–130행](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/kernels/ops/moe/moe_wna16_marlin.py#L42-L130)은 packed expert weight, scale/ZP, act-order, workspace와 sorted token/expert metadata를 wrapper ABI에서 잇는다. expert axis가 추가됐으므로 dense linear의 `[K,N]` scale permutation을 앞에 expert dimension만 붙여 재사용할 수 있는지 source shape 식으로 확인한다.
+SGLang에서는 같은 Marlin 이름이 보여도 vLLM parameter object를 그대로 공유한다고 가정하지 않는다. [`moe_wna16_marlin.py` 58–181행](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/kernels/ops/moe/moe_wna16_marlin.py#L58-L181)은 packed expert weight, scale/ZP, act-order, workspace와 sorted token/expert metadata를 wrapper ABI에서 잇는다. expert axis가 추가됐으므로 dense linear의 `[K,N]` scale permutation을 앞에 expert dimension만 붙여 재사용할 수 있는지 source shape 식으로 확인한다.
 
-NVFP4/MXFP4 MoE 정책은 [`overrides.py` 1270–1305행](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/arg_groups/overrides.py#L1270-L1305)에서 device와 format 조건에 따라 backend를 조정한다. 이 override는 import 성공이 아니라 effective backend state를 바꾸는 정책이다. 그러나 모든 linear와 모든 SM에 적용되는 일반 규칙은 아니다. user option, model format, device capability와 package availability가 어느 순서로 우선하는지 기록한다.
+NVFP4/MXFP4 MoE 정책은 [`overrides.py` 1905–1985행](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/arg_groups/overrides.py#L1905-L1985)에서 device와 format 조건에 따라 backend를 조정한다. 이 override는 import 성공이 아니라 effective backend state를 바꾸는 정책이다. 그러나 모든 linear와 모든 SM에 적용되는 일반 규칙은 아니다. user option, model format, device capability와 package availability가 어느 순서로 우선하는지 기록한다.
 
 Transformers는 config와 quantizer lifecycle의 시작점이다. `quantization_config.py`에서 GPTQ/AWQ config constructor가 bits, group size, desc_act, sym, version/backend를 deserialize하고 어떤 invalid 조합을 거절하는지 읽는다. 이어 quantizer registry가 method를 고르고, model preprocess가 dense parameter를 quantized placeholder로 교체하며, state-dict loader가 source tensor 이름을 소비하는 순서를 잇는다. config가 serialize되는 이름과 serving engine이 인식하는 alias도 비교한다.
 
@@ -407,17 +412,17 @@ GPTQ/AWQ의 예시 container가 int32이고 한 code가 4 bit라면 word 하나�
 
 packed zero도 같은 pack factor를 쓴다고 단정하지 않는다. qweight와 qzeros의 logical shapes가 다르고, zero에는 group axis가 들어간다. 어떤 schema는 unsigned code가 표현하는 zero에 bias를 더하거나 뺀 값을 저장할 수 있다. 따라서 `qzeros`의 raw nibble 7을 수학식의 ZP 7로 바로 쓰지 않는다. unpack helper의 bit mask 뒤 보정 연산과 kernel dequant 식을 양쪽에서 확인한다.
 
-AWQ의 SGLang parameter 생성은 고정 소스의 [`awq_linear.py` 18–101행](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/layers/quantization/awq/schemes/awq_linear.py#L18-L101)에서 qweight, qzeros, scales가 각각 어떤 parameter class와 packed attributes를 받는지 보여 준다. 이 링크가 특정 checkpoint의 실제 값이나 선택된 kernel을 증명하지는 않는다. parameter의 physical shape와 loader slicing 규칙을 읽는 출발점이다.
+AWQ의 SGLang parameter 생성은 고정 소스의 [`awq_linear.py` 18–101행](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/layers/quantization/awq/schemes/awq_linear.py#L18-L101)에서 qweight, qzeros, scales가 각각 어떤 parameter class와 packed attributes를 받는지 보여 준다. 이 링크가 특정 checkpoint의 실제 값이나 선택된 kernel을 증명하지는 않는다. parameter의 physical shape와 loader slicing 규칙을 읽는 출발점이다.
 
 Transformers의 고정 소스에서 [`quantization_config.py` 618–879행](https://github.com/huggingface/transformers/blob/550d7b3834670483a4df436541272c055dc364bf/src/transformers/utils/quantization_config.py#L618-L879)은 GPTQConfig와 이를 잇는 AwqConfig의 bits, group size, damp, desc_act, sym, backend/version 계열 상태를 보여 준다. 이것은 config contract다. qweight byte order는 quantizer integration과 외부 producer schema까지 내려가 확인해야 한다. config class line을 packed ABI의 증거로 확대하지 않는다.
 
 FP8에서 `byte_offset=k·N+n`이라는 식은 contiguous row-major payload에만 해당한다. tensor가 `[N,K]`로 저장되거나 tile swizzle을 거치면 바뀐다. 더욱 중요한 것은 scale offset이다. per-tensor라면 0, per-output-channel이라면 n, blockwise라면 `floor(k/BK)·ceil(N/BN)+floor(n/BN)` 같은 좌표를 가진다. 실제 physical scale이 padded 또는 permuted됐다면 canonical block index에서 변환표를 한 단계 더 거친다.
 
-SGLang 고정 소스의 [`marlin_utils_fp8.py` 145–188행](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/layers/quantization/marlin_utils_fp8.py#L145-L188)은 `weight_scale`과 `weight_scale_inv` 이름을 받아 scale tensor를 만들고 Marlin용 permutation을 적용해 parameter를 교체하는 경계다. 독자는 이 구간에서 이름, reciprocal 처리 여부, scale shape 변환과 old attribute 삭제를 순서대로 확인해야 한다. 변수명이 `scales`가 됐다고 direct multiplier 의미가 자동 확정되는 것은 아니다. 이후 call consumer까지 이어 읽는다.
+SGLang 고정 소스의 [`marlin_utils_fp8.py` 142–185행](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/layers/quantization/marlin_utils_fp8.py#L142-L185)은 `weight_scale`과 `weight_scale_inv` 이름을 받아 scale tensor를 만들고 Marlin용 permutation을 적용해 parameter를 교체하는 경계다. 독자는 이 구간에서 이름, reciprocal 처리 여부, scale shape 변환과 old attribute 삭제를 순서대로 확인해야 한다. 변수명이 `scales`가 됐다고 direct multiplier 의미가 자동 확정되는 것은 아니다. 이후 call consumer까지 이어 읽는다.
 
 NVFP4의 data offset은 두 logical code가 한 byte를 공유하므로 flat logical index `i=k·N+n`에서 `floor(i/2)`가 첫 후보가 된다. nibble shift는 `4·(i mod 2)`다. 하지만 row padding과 tile packing이 있으면 row stride를 먼저 적용한다. block size 16이면 canonical scale id는 `floor(i/16)`이지만, 2차원 block schema는 K/N block 좌표를 따로 가질 수 있다. `i/16`은 fixture의 flat convention일 뿐 모든 NVFP4 파일의 규격이 아니다.
 
-SGLang의 [`utils.py` 599–770행](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/layers/quantization/utils.py#L599-L770)은 NVFP4 scale을 pad하고 blockwise interleave하는 helper와 MoE scale shuffle 흐름을 보여 준다. 특히 FlashInfer helper가 input을 flatten한다는 주석 때문에 caller가 사전에 어떤 axis permutation을 만드는지가 중요하다. flat length가 맞다는 사실은 expert, N-block와 K-block 의미가 맞다는 증거가 아니다.
+SGLang의 [`utils.py` 779–949행](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/layers/quantization/utils.py#L779-L949)은 NVFP4 scale을 pad하고 blockwise interleave하는 helper와 MoE scale shuffle 흐름을 보여 준다. 특히 FlashInfer helper가 input을 flatten한다는 주석 때문에 caller가 사전에 어떤 axis permutation을 만드는지가 중요하다. flat length가 맞다는 사실은 expert, N-block와 K-block 의미가 맞다는 증거가 아니다.
 
 각 포맷 worksheet의 마지막 칸은 byte가 아니라 consumer argument다. pointer만 기록하지 않고 shape, stride, dtype, direct/inverse, canonical/interleaved, generation과 owner를 적는다. pointer 주소가 같아도 view stride나 의미 version이 달라질 수 있고, 주소가 달라도 값과 layout이 동등한 복사본일 수 있다. ABI 판정은 주소 동일성보다 tuple의 의미 보존을 본다.
 

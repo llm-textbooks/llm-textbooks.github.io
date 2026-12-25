@@ -1,10 +1,15 @@
 # 22장 diffusion과 flow: 노이즈에서 경로를 학습한다
 
-autoregressive 모델이 다음 token의 조건부 분포를 맞힌다면 diffusion은 오염된 상태에서 깨끗한 방향을 맞힌다. 그러나 “노이즈를 지운다”는 한 문장만으로는 학습 코드를 읽을 수 없다. 실제 한 microstep은 **원자료와 조건 → latent → noise와 time 표본 → forward corruption 또는 interpolation → denoiser conditioning → prediction target → 가중된 합과 분모 → gradient → optimizer와 EMA → checkpoint**라는 상태 사슬이다. 생성은 이 사슬을 거꾸로 재생하는 일이 아니다. 학습된 score·noise·velocity field를 **별도의 수치 solver 계약**으로 적분하는 과정이다.
+> **이 장의 킥** — 확산과 플로 모델에서 ‘생성’은 학습 과정을 단순히 되감기(rewind)하는 일이 아니다. 학습은 안개 낀 허공 곳곳에 **깨끗한 데이터 쪽을 가리키는 나침반 바늘(벡터장)**을 심어 두는 과정이고, 생성은 별도의 **수치 적분기(solver)라는 항해사가 그 나침반을 읽으며 한 걸음씩 길을 더듬어 가는 독립된 계약**이다.
+>
+> - **왜 읽는가:** 텐서 형상도 딱 맞고 학습 손실도 매끄럽게 내려가는데 막상 이미지를 뽑으면 새까맣거나 형체 없는 노이즈만 나오는 사고—`prediction_type`(`epsilon` 대 `v` 대 `flow` 속도) 착오, VAE 잠재 눈금(`scaling_factor`) 누락, CFG 외삽 과포화, 다단계 솔버 이력 유실—를 최종 그림이 아니라 ‘첫 번째 어긋난 텐서’에서 즉시 잡아낸다.
+> - **읽기 가이드:** **꼭 읽을 때** — 이미지·오디오·비디오·행동 생성용 확산/플로 모델을 직접 미세조정(LoRA·DreamBooth·ControlNet)하거나, 스케줄러 교체·양자화·이산 텍스트 확산(MDLM·SEDD)의 궤적 오차를 디버깅해야 할 때 정독한다 · **건너뛰어도 될 때** — 자기회귀(AR) 언어 모델의 사후 지식 수정·삭제나 벤치마크 평가만 급하다면 `22.16`의 궤적 원장만 훑고 곧장 23장이나 24장으로 넘어가도 좋다.
 
-따라서 이 장의 기준 질문은 “어떤 diffusion인가”가 아니라 “어느 좌표의 상태를, 어느 시간 규약으로 만들고, 모델 출력의 어떤 의미에 손실을 주며, 어느 solver가 그 출력을 어떻게 해석하는가”이다. 이 네 질문 중 하나라도 비어 있으면 shape가 모두 맞고 loss도 내려가면서 잘못된 모델을 만들 수 있다. 특히 `prediction_type`, latent scale, time 방향과 loss denominator는 문자열이나 사소한 상수가 아니라 학습할 벡터장을 바꾸는 상태다.
+자기회귀(autoregressive) 모델이 앞 문맥을 보고 ‘다음 토큰 하나’의 확률 분포를 맞힌다면, 확산(diffusion) 모델은 안개가 자욱하게 낀 상태에서 ‘원래의 깨끗한 데이터로 돌아가는 방향’을 맞힌다. 하지만 “노이즈를 조금씩 지운다”는 한 줄짜리 비유만으로는 실제 학습 코드를 한 줄도 제대로 읽을 수 없다. 실제 학습의 한 마이크로스텝은 **원자료와 조건 → 잠재 표현(latent) → 노이즈와 시간 표본 추출 → 순방향 오염(corruption) 또는 보간(interpolation) → 디노이저 조건 주입 → 예측 목표(target) 구성 → 시간 가중 합과 분모 → 기울기 → 옵티마이저와 지수이동평균(EMA) → 체크포인트**로 이어지는 엄격한 상태 사슬이다. 그리고 추론(생성)은 이 사슬을 거꾸로 되감는 녹음기가 아니다. 학습을 통해 공간 곳곳에 새겨 놓은 스코어(score)·노이즈·속도장(velocity field)을 **별도의 수치 적분기(solver) 계약**에 따라 한 걸음씩 적분해 나가는 과정이다.
 
-`GR-001/DF-022`는 기존 causal-LM 실행을 버리는 별도 이야기가 아니다. `BatchID → ForwardID → LossID → UpdateID`라는 commit 골격은 보존하되, token shift 대신 time/noise draw와 corruption state가 들어오는 구조적 diff다.
+따라서 이 장의 핵심 질문은 막연하게 “어떤 확산 모델인가”가 아니라 다음 네 가지로 압축된다. “어느 좌표계의 상태를 움직이는가, 어느 시간 눈금으로 안개를 섞는가, 모델이 내놓은 출력에 어떤 물리적 의미를 부여해 손실을 매기는가, 그리고 추론 솔버는 그 출력을 어떤 공식으로 해석해 다음 발걸음을 내딛는가?” 이 네 질문 중 하나라도 아귀가 맞지 않으면 텐서 형상이 완벽히 일치하고 학습 손실이 순조롭게 내려가는데도 완전히 엉뚱한 모델을 만들게 된다. 특히 `prediction_type`, 잠재 공간 스케일(latent scale), 시간의 진행 방향, 손실 분모는 사소한 설정 문자열이나 상수가 아니라 모델이 배우는 벡터장 자체를 뒤바꾸는 핵심 상태다.
+
+기준 실행에서 분기한 `GR-001/DF-022` 역시 앞 장들의 인과 언어 모델 실행 규칙을 버리는 별개의 이야기가 아니다. `BatchID → ForwardID → LossID → UpdateID`라는 상태 확정(commit) 골격은 그대로 유지하되, 토큰 한 칸 밀기(token shift) 자리에 ‘시간·노이즈 표본 추출과 오염 상태 생성’이 들어오는 구조적 변경(diff)일 뿐이다.
 
 ```mermaid
 flowchart LR
@@ -54,13 +59,20 @@ DDPM과 DDIM의 차이는 단순히 “확률적 대 결정적”이라는 옵�
 
 ### DDPM과 score matching
 
-먼저 forward process와 목표를 고정한다. `x_t=√ᾱ_t x_0+√(1-ᾱ_t)ε`, `ε~N(0,I)`로 표본을 오염시킨다. 모델이 `ε`, `x_0`, velocity `v` 중 무엇을 예측하는지에 따라 target scale과 SNR weighting이 달라진다. 입력 latent `[B,C,H,W]`, timestep `[B]`, condition embedding `[B,L,D]`의 dtype과 broadcast 위치를 고정한다. prediction type을 바꾸고 checkpoint를 그대로 재개하면 loss 숫자는 나와도 다른 목적함수를 최적화한다.
+먼저 순방향 오염 과정(forward process)과 예측 목표부터 단단히 고정하자. 선명한 사진 위에 반투명 간유리를 여러 겹 포개 놓는 상황을 떠올려 보자. 누적 신호 보존율 $\bar{\alpha}_t$를 쓰면 시각 $t$의 흐릿한 상태는 `x_t=√ᾱ_t x_0+√(1-ᾱ_t)ε`(`ε~N(0,I)`)라는 한 줄짜리 공식으로 즉시 만들어진다. 가우시안 노이즈를 여러 번 더해도 여전히 가우시안이라는 성질 덕분에, 학습할 때 1단계부터 $t$단계까지 간유리를 한 장씩 차례대로 포갤 필요 없이 원하는 안개 농도 $t$로 단번에 건너뛰어 표본을 뽑을 수 있다.
 
-왜 timestep sampling이 데이터 sampling인가? uniform timestep은 각 정수 step을 같은 확률로 뽑지만 각 step의 SNR과 gradient 난이도까지 같게 만들지는 않는다. 특정 구간에서 gradient 분산이 커지면 loss-aware sampler가 그 구간의 표본 빈도를 바꾸고, 그 결과 모델이 보는 오염 난이도의 분포도 달라진다. 이 때문에 sampler histogram과 RNG는 부수적인 로그가 아니라 run state다. plateau가 나타나면 batch별 timestep histogram과 SNR bucket loss를 함께 대조해야 데이터 문제와 noise curriculum 문제를 나눌 수 있다.
+문제는 안개 속에 서 있는 모델에게 **무엇을 가리키라고 시킬 것인가**다. 모델이 맞혀야 할 목표에는 크게 세 가지 언어(`prediction_type`)가 있다.
+- **노이즈 예측(`ε`)**: “지금 원본 위에 덧씌워진 안개(`ε`) 자체를 찾아내라.”
+- **원본 예측(`x_0`)**: “안개 너머에 숨은 원래의 깨끗한 도착지(`x_0`)를 곧장 가리켜라.”
+- **속도 예측(`v`)**: 안개가 아주 옅은 끝점이나 아주 짙은 끝점에서 한쪽 숫자가 폭주하지 않도록 원본과 노이즈를 각도에 맞춰 회전 결합한 균형 벡터(`v`)를 가리켜라.
 
-다음 경계는 score와 epsilon parameterization이다. Gaussian perturbation에서 score `∇_{x_t} log p_t(x_t)`는 noise prediction과 scale 관계를 갖는다. epsilon target을 score로 해석할 때 `σ_t`를 빠뜨리면 timestep별 크기가 달라진다. 구현의 `prediction_type`과 scheduler가 model output을 어떤 식으로 `x_0` 또는 derivative로 바꾸는지 함께 읽는다.
+이 셋 중 무엇을 예측하느냐에 따라 목표값의 눈금과 신호 대 잡음비(SNR) 가중치가 모두 달라진다. 입력 잠재 텐서 `[B,C,H,W]`, 타임스텝 `[B]`, 조건 임베딩 `[B,L,D]`의 자료형과 브로드캐스트 축을 고정해야 하며, 학습 도중 `prediction_type`만 슬쩍 바꾼 채 이전 체크포인트를 이어서 재개하면 손실 숫자는 찍혀도 전혀 다른 목적함수를 최적화하게 된다.
 
-이 흐름에서 SNR weighting도 빠뜨릴 수 없다. 단순 MSE는 timestep별 정보량 차이를 그대로 둔다. min-SNR류 weighting은 특정 SNR 구간이 gradient를 독점하지 않게 한다. metric은 weighted loss만 내지 말고 raw MSE, weight, weighted contribution을 SNR bucket별로 낸다. weight 변경 뒤 평균 loss 숫자를 이전 run과 직접 비교하지 않는다.
+왜 타임스텝 추출(timestep sampling)이 곧 데이터 추출만큼 중요할까? 정수 스텝 `0`부터 `T-1`까지를 똑같은 확률(uniform)로 뽑더라도 각 스텝이 품고 있는 신호 대 잡음비(SNR)와 학습 난이도는 천차만별이다. 안개가 거의 없는 구간은 너무 쉽고 완전한 백색소음 구간은 찍기에 가까워서, 특정 중간 구간의 기울기 분산이 유독 커지기 쉽다. 손실 인지형 샘플러(loss-aware sampler)가 어려운 시간대를 더 자주 뽑기 시작하면 모델이 경험하는 안개 난이도 분포 자체가 바뀌므로 타임스텝 히스토그램과 난수 상태(RNG)는 단순 참고 로그가 아니라 핵심 실행 상태다. 학습 손실이 정체(plateau)될 때는 배치별 타임스텝 히스토그램과 SNR 구간별 손실을 나란히 펼쳐 보아야 데이터 문제인지 노이즈 커리큘럼 문제인지 가려낼 수 있다.
+
+다음 경계는 스코어(score)와 노이즈(`epsilon`) 매개변수화 사이의 비례 계수다. 가우시안 오염 아래에서 로그 확률 밀도의 기울기인 스코어 `∇_{x_t} log p_t(x_t)`는 노이즈 예측값에 `-1/σ_t`를 곱한 스케일 관계를 갖는다. 노이즈 예측 모델을 스코어처럼 해석할 때 분모의 `σ_t` 눈금을 빠뜨리면 시간대마다 이동 보폭이 엉망이 된다. 따라서 코드의 `prediction_type` 설정과 스케줄러가 모델 출력을 어떤 수식으로 `x_0`나 미분값으로 환산하는지를 반드시 한 쌍으로 읽어야 한다.
+
+여기에 SNR 가중치(weighting)도 맞물린다. 기본 평균제곱오차(MSE)는 시간대별 정보량 불균형을 있는 그대로 방치한다. `min-SNR` 계열 가중치는 이미 충분히 쉬운 고-SNR 구간이 전체 기울기 예산을 독차지하지 못하도록 상한선을 씌워 준다. 지표를 기록할 때에는 가중치가 곱해진 최종 손실 하나만 남기지 말고, 날것의 원소 MSE·시간 가중치·가중 기여도를 SNR 구간별로 따로 쪼개어 남긴다. 가중치 공식을 바꾼 뒤에는 평균 손실 숫자 자체의 눈금이 달라졌으므로 이전 실행의 손실 숫자와 단순 대소 비교를 해서는 안 된다.
 
 이제 살펴볼 것은 noise 생성에서 backward까지 이어지는 소유권이다. DDPM 논문의 forward Markov chain은 닫힌 형태의 `q(x_t|x_0)` 덕분에 중간 step을 순서대로 만들지 않고 임의 `t`를 직접 sample할 수 있다. 구현의 training loop는 clean batch, timestep, Gaussian noise를 뽑고 scheduler의 `add_noise` 또는 동등 식으로 `x_t`를 만든다. denoiser 입력과 target을 만든 뒤 weighted MSE를 reduce한다.
 
@@ -106,13 +118,13 @@ DDIM의 deterministic 경로와 stochastic DDPM 경로는 같은 denoiser를 써
 
 ### flow matching의 직관
 
-flow matching은 두 분포 사이의 확률 경로와 그 속도장을 학습한다. 단순 선형 interpolation에서는 `x_t=(1-t)x_0+t x_1`, target velocity는 `x_1-x_0`다. 실제 모델은 coupling과 time parameterization에 따라 난이도가 달라진다. “직선이라 쉽다”는 설명은 선택한 coupling이 실제 데이터 manifold에서 짧은 경로를 만든다는 보장이 없음을 함께 말해야 한다.
+플로 매칭(flow matching)은 노이즈 분포와 데이터 분포 사이에 확률이 흘러가는 길(path)을 먼저 설계하고, 각 지점을 지나는 입자의 **순간 이동 속도장(velocity field)**을 곧바로 학습한다. 가장 직관적인 직선 보간 경로 `x_t=(1-t)x_0+t x_1`에서는 출발점 `x_0`에서 도착점 `x_1`까지 일정한 속도로 곧장 달리는 컨베이어 벨트와 같아서 목표 속도가 `x_1-x_0`라는 상수로 깔끔하게 떨어진다. 다만 출발점과 도착점을 무작위로 짝짓느냐, 서로 가까운 것끼리 최적 수송(optimal transport)으로 짝짓느냐, 시간 눈금을 어떻게 휘어 놓느냐에 따라 개별 직선들이 중간에서 서로 교차하며 생기는 평균 속도장의 곡률과 학습 난이도가 크게 달라진다. 따라서 “직선 경로라 무조건 쉽다”고 뭉뚱그리지 말고, 선택한 짝짓기(coupling)가 실제 데이터 공간에서도 꼬임 없는 짧은 궤적을 만들어 주는지 함께 확인해야 한다.
 
 ### local truncation과 global trajectory error
 
-solver의 한 step 오차가 작아도 여러 step에서 누적된다. step `k`의 latent error와 최종 perceptual/task error를 함께 본다. model evaluation 수를 줄일 때 sigma grid가 고주파 구간을 건너뛰는지 확인한다. 같은 20-step이라도 spacing이 다르면 다른 실험이다.
+수치 솔버가 한 걸음 내디딜 때 생기는 국소 절단 오차(local truncation error)가 아주 작아 보여도, 수십 걸음을 이어 걷다 보면 오차가 눈덩이처럼 불어나 전역 궤적 오차로 누적된다. `k`번째 스텝의 잠재 텐서 오차와 최종 지각·과제 오차를 함께 추적하고, 모델 호출 횟수(NFE)를 줄일 때 시그마(sigma) 격자가 세밀한 고주파 형성 구간을 통째로 훌쩍 건너뛰지 않는지 확인한다. 똑같은 20스텝이라도 시간 눈금 간격(spacing)이 다르면 전혀 다른 실험이다.
 
-guidance가 벡터장을 바꾼다. classifier-free guidance는 conditional과 unconditional prediction을 `u+w(c-u)`로 조합한다. `w`가 크면 condition adherence가 좋아질 수 있지만 norm이 커지고 saturation/artifact가 생길 수 있다. 두 prediction norm과 조합 후 norm을 step별로 기록한다. guidance rescale 구현은 별도 옵션 계약이다.
+분류기 없는 가이던스(Classifier-Free Guidance, CFG) 역시 솔버가 따라가는 벡터장 자체를 변형시킨다. CFG는 프롬프트 조건을 뺀 무조건 예측 `u`와 조건을 넣은 예측 `c`를 나란히 구한 뒤, 두 화살표의 차이 방향으로 `u+w(c-u)`만큼 더 멀리 밀어붙이는 외삽 공식이다. 비유하자면 목적지 안내판이 없을 때 흘러가던 방향(`u`)과 안내판을 보고 틀어진 방향(`c`)을 비교해, 안내판이 끌어당기는 쪽으로 보폭 배율 `w`배만큼 핸들을 더 꺾는 셈이다. `w`를 키우면 프롬프트 지시 충실도는 올라가지만, 벡터 크기가 비정상적으로 커지면서 학습 때 한 번도 가 본 적 없는 분포 바깥 영역으로 궤적을 밀어내 색이 타 버리는 과포화(saturation)와 깨진 아티팩트가 나타난다. 따라서 두 예측의 크기와 결합 직후의 크기를 스텝별로 기록하며, 크기를 다시 눌러 주는 가이던스 리스케일(guidance rescale)은 별도의 옵션 계약으로 분리해 다룬다.
 
 이제 살펴볼 것은 scheduler 구현의 상태 머신이다. 대표 scheduler는 training noise schedule과 inference timestep schedule을 구분한다. `set_timesteps(N)`이 inference grid와 내부 index를 만들고 `scale_model_input`, model call, `step`이 반복된다. multistep solver는 이전 model output history를 소유할 수 있다. 중간 resume에는 latent와 loop index만이 아니라 이 history가 필요하다.
 
@@ -148,7 +160,7 @@ vocabulary 전체 softmax는 큰 비용이다. factorization/absorbing state와 
 
 이제 살펴볼 것은 text diffusion 실패 실험이다. all-mask, no-mask, padding-only, 하나의 corrupted token fixture를 만든다. all-mask에서 target count와 logits finite를, no-mask에서 loss 정책을, padding-only가 분모에 들어가지 않는지, single corruption의 posterior를 손으로 검산한다. generation resume에서 confirmed mask를 일부 지워 결과가 달라지는지 확인한다.
 
-AR 비교는 같은 tokenizer, prompt set, output length, hardware와 품질 관문를 사용한다. wall time에 model evaluation 수와 processed logits elements를 같이 기록한다.
+AR 비교는 같은 tokenizer, prompt set, output length, hardware와 품질 관문을 사용한다. wall time에 model evaluation 수와 processed logits elements를 같이 기록한다.
 
 ## 22.4 trajectory error와 checkpoint resume를 시간축으로 추적한다
 
@@ -200,7 +212,7 @@ step 0부터 model output이 다르면 model/condition path다. model output은 
 
 ### latent scaling 실패
 
-latent diffusion의 VAE scaling factor가 빠지면 `x_0` norm과 SNR 해석이 달라진다. denoiser가 학습 때 본 분포와 inference 분포가 달라져 과포화/무의미한 sample이 생길 수 있다. encoder 직후 latent norm, scale 적용 뒤 norm, initial noisy latent norm을 metric으로 둔다.
+잠재 확산(latent diffusion)에서는 픽셀 이미지를 VAE 인코더로 압축한 뒤 잠재 스케일 계수(예: `0.18215`)를 곱해 표준편차를 1 근처로 맞춘 눈금 위에서 노이즈를 섞는다. 만약 이 스케일 계수가 빠지면 설계도의 센티미터 눈금을 인치 눈금으로 잘못 읽은 것처럼 `x_0`의 크기와 신호 대 잡음비(SNR) 해석이 통째로 틀어진다. 디노이저가 학습 때 보았던 입력 분포와 추론 때 들어오는 분포가 어긋나 색이 완전히 타 버리거나 의미 없는 얼룩 표본이 나오게 된다. 이를 조기에 잡으려면 인코더 직후 잠재 크기, 스케일 적용 직후 크기, 초기 노이즈 합성 직후 크기를 별도 지표로 감시해야 한다.
 
 실패 실험에서는 동일 image를 encode하고 scaling factor를 1과 declared value로 바꾼다. model input checksum과 첫 prediction norm이 예상 비율로 변하는지 본다. final image만 비교하면 VAE decode clipping과 guidance가 오류를 가릴 수 있다.
 
@@ -872,9 +884,7 @@ concept erasure를 편집 문제로 연결한다. 특정 개념을 지우는 fin
 
 red-team 변환이 condition encoder를 겨냥한다. 텍스트 철자 변형, 이미지 안의 텍스트, control image perturbation, audio condition의 초음파·시간 이동은 condition encoder와 connector를 공격한다. 안전 평가가 prompt 문자열만 저장하면 실제 condition tensor를 재현하지 못한다. 21장의 asset·processor artifact를 그대로 참조한다.
 
-옵션을 실제 상태 변화로 번역하는 표
-
-`prediction_type`은 model output을 `x_0`나 update로 해석하는 식을 바꾼다. `variance_type`은 head channel과 reverse transition noise를 바꾼다. `num_train_timesteps`와 beta schedule은 forward measure를 바꾼다. inference step 수와 spacing은 solver grid를 바꾼다. guidance scale은 conditional-unconditional field의 선형 결합을 바꾼다.
+각 옵션을 실제 상태 변화로 번역해 두면 설정 실수를 미리 막을 수 있다. `prediction_type`은 모델 출력을 `x_0`나 업데이트 방향벡터로 환산하는 공식을 바꾼다. `variance_type`은 출력 헤드의 채널 수와 역방향 전이 노이즈 크기를 바꾼다. `num_train_timesteps`와 베타 스케줄은 순방향 오염 분포를 바꾸고, 추론 스텝 수와 간격(spacing)은 솔버 적분 격자를 바꾼다. 가이던스 스케일은 조건·무조건 벡터장의 선형 외삽 배율을 바꾼다.
 
 `clip_sample`, dynamic threshold는 predicted original sample의 범위를 바꾼다. flow의 shift는 time·sigma grid를 바꾼다. churn과 ancestral noise는 RNG 소비와 stochastic transition을 바꾼다. 각각 checkpoint 호환성, 메모리·NFE, 품질 효과, 확인 metric, 실패 증상을 기록한다.
 
@@ -902,9 +912,9 @@ scheduler state를 serialization한다.
 
 고정 data·noise 쌍에서 true forward path 주변에 작은 perturbation을 주고 vector field error를 측정한다. path 위 error와 수직 방향 perturbation의 error 증가율을 비교하면 local robustness를 볼 수 있다. 이는 전체 생성 품질을 대체하지 않지만 solver가 틀어졌을 때 되돌리는 field인지 더 밀어내는 field인지 설명한다.
 
-consistency·distillation의 교사 상태를 고정한다. 적은 step 모델을 distill할 때 teacher checkpoint, scheduler, guidance, solver와 sampled trajectory가 label generator다. teacher model 이름만 기록하면 target을 복원할 수 없다. teacher output 또는 trajectory checksum, time pair sampling, boundary condition과 student parameterization을 저장한다.
+일관성·증류(consistency·distillation) 학습에서는 기준이 되는 상위 생성 모델(teacher)의 상태를 완전히 고정해야 한다. 단 몇 스텝 만에 생성하는 하위 모델(student)을 증류할 때는 상위 모델의 체크포인트, 스케줄러, 가이던스, 솔버와 추출된 궤적 전체가 곧 정답 라벨 생성기 역할을 한다. 상위 모델의 이름만 달랑 적어 두어서는 학습 타깃을 복원할 수 없으므로 상위 모델의 출력·궤적 체크섬, 시간 쌍 샘플링 규칙, 경계 조건과 하위 모델의 매개변수화를 함께 저장한다.
 
-teacher가 EMA인지 raw weight인지, condition dropout과 guidance가 teacher target에 어떻게 들어가는지 확인한다. student의 낮은 step 품질 개선이 teacher 분포 모방인지 새 objective의 효과인지 ablation으로 분리한다.
+또한 상위 모델이 EMA 가중치인지 원본(raw) 가중치인지, 조건 드롭아웃과 가이던스가 상위 타깃 생성에 어떤 순서로 들어가는지 확인한다. 하위 모델의 적은 스텝 품질 향상이 상위 모델의 분포를 충실히 모방한 덕분인지, 새로운 일관성 목적함수 자체의 효과인지는 대조 실험(ablation)으로 분리한다.
 
 rectification의 coupling 비용을 측정한다. rectified flow는 현재 모델이나 transport로 endpoint pairing을 다시 만들어 path를 곧게 할 수 있다. 이 재결합은 추가 데이터 생성 단계이며 출발 모델과 seed, pairing algorithm이 provenance다. curvature proxy와 필요한 NFE가 줄었는지 보되 endpoint diversity가 줄지 않았는지 확인한다.
 
@@ -1132,7 +1142,7 @@ first-divergence 자동화부터 살펴보자. 두 trajectory의 condition, init
 
 학습 실험은 time sampler, target·weight, curriculum과 precision을 분리하고 log-SNR bucket별 gradient를 본다. inference 실험은 checkpoint를 고정한 채 solver grid·NFE·guidance를 바꾸며 trajectory error와 quality·latency를 본다. training 개선과 sampler 개선을 같은 주장으로 섞지 않는다.
 
-21장의 condition artifact, 14·15장의 precision·parallel, 17장의 checkpoint, 23장의 editing baseline, 24장의 statistics와 28~30장의 재현 실습이 이 장의 trajectory에 접속한다. 확산을 이해한다는 것은 noise metaphor가 아니라 state·time·target·condition·update의 모든 전이를 재계산할 수 있다는 뜻이다.
+21장의 조건 산출물(`ConditionArtifact`), 14·15장의 정밀도·병렬화, 17장의 체크포인트, 23장의 편집 기준선, 24장의 통계 검정과 28–30장의 재현 실습이 모두 이 장의 궤적 원장에 접속한다. 확산 모델을 제대로 이해했다는 것은 “노이즈를 걷어 낸다”는 은유를 외우는 것이 아니라 상태·시간·타깃·조건·업데이트의 모든 전이를 손과 코드로 재계산할 수 있다는 뜻이다.
 
 inverse problem과 posterior sampling을 분리한다. super-resolution, inpainting, deblurring은 관측 `y=A(x)+η`와 prior를 결합해 posterior를 표본화하는 문제로 볼 수 있다. 단순 text-to-image condition과 달리 observation consistency가 명시적이다. sampler가 매 step 관측 영역을 projection하는지, gradient guidance를 쓰는지, 별도 conditional model인지 구분한다.
 
@@ -1146,9 +1156,7 @@ consistency model과 적은-step 생성을 이해한다. consistency model은 �
 
 teacher-free 또는 distillation 설정에 따라 target network와 stop-gradient, EMA update가 달라진다. source에서 online·target model의 owner와 checkpoint를 추적한다. time pair가 adjacent인지 skip인지, solver가 target 생성에 들어가는지 기록한다.
 
-consistency의 transitivity test.
-
-`f(x_t,t)`와 중간 state를 거친 `f(x_s,s)`가 같은 endpoint를 내는지 작은 analytic path에서 확인한다. pair loss가 낮아도 긴 time skip에서 error가 누적될 수 있다. 여러 간격의 consistency matrix를 본다.
+일관성 모델(consistency model)에서는 추이성 시험(transitivity test)도 반드시 거친다. 먼 시각에서 한 번에 뛴 `f(x_t,t)`와 중간 상태 `x_s`를 거쳐 매핑한 `f(x_s,s)`가 실제로 같은 도착점을 가리키는지 작은 해석적 경로 위에서 먼저 확인한다. 인접한 시간 쌍 사이의 손실이 낮더라도 큰 시간 간격을 한 번에 건너뛸 때에는 오차가 누적될 수 있으므로 여러 시간 간격의 일관성 행렬을 함께 살핀다.
 
 이제 살펴볼 것은 few-step Pareto이다. 1·2·4·8 step에서 NFE, latency, diversity와 condition adherence를 비교한다. compile·VAE 시간을 포함한다. teacher quality와 student compute를 함께 보고 distillation data 생성 비용을 숨기지 않는다.
 
@@ -1188,9 +1196,7 @@ Diffusers `scheduling_ddpm.py:461`의 `step`과 `scheduling_flow_match_euler_dis
 
 18,000단어 인수는 분량이 아니라 이 연결이 실제 행동으로 이어지는가로 판단한다. 새 diffusion architecture나 scheduler를 만났을 때 state·time·target·condition·update·checkpoint를 찾고, 수식과 코드, 장애 trace와 평가를 한 경로로 설명할 수 있어야 한다.
 
-noise schedule을 정보 손실 곡선으로 해석한다
-
-`x_t`와 `x_0` 사이 mutual information은 noise가 커질수록 줄어든다. log-SNR은 이 정보 손실의 유용한 좌표지만 실제 data distribution과 VAE latent anisotropy 때문에 모든 방향이 같은 속도로 지워지지는 않는다. latent covariance의 principal direction별 signal·noise 비를 probe한다.
+노이즈 스케줄은 시간 번호가 아니라 **정보가 지워지는 속도 곡선**으로 읽어야 한다. `x_t`와 `x_0` 사이의 상호정보량은 노이즈가 커질수록 줄어들지만, 실제 데이터 분포와 VAE 잠재 공간의 방향별 비등방성(anisotropy) 때문에 모든 특징 방향이 똑같은 속도로 지워지지는 않는다. 잠재 공분산의 주성분 방향별 신호 대 잡음비를 측정해 보면 어떤 구조가 먼저 안개에 묻히는지 확인할 수 있다.
 
 schedule이 어떤 log-SNR 구간에 step을 많이 배치하는지와 data의 coarse·fine structure가 어느 구간에서 사라지는지 연결한다. 이는 “초기에는 구도, 후기에 세부”라는 직관을 검증할 출발점이지 고정 법칙이 아니다. frequency·semantic probe와 timestep intervention으로 확인한다.
 
@@ -1424,23 +1430,23 @@ quantized export는 training resume checkpoint가 아니다. scale metadata, pac
 
 성능 승인은 correctness를 통과한 동일 condition·seed·NFE에서 한다. memory·latency 개선, trajectory error와 paired quality의 허용 budget을 사전에 둔다. tolerance를 결과 뒤 넓히지 않는다.
 
-이제 살펴볼 것은 독립 검토 체크리스트이다. **state path.** raw sample과 condition에서 latent·time·noise·`x_t`를 재계산했는가. VAE scale, mask와 RNG owner가 고정됐는가. forward path equation과 stored scheduler arrays가 맞는가.
+이제 독립 검토 체크리스트를 아홉 항목으로 압축해 점검한다. **첫째, 상태 경로(state path)**에서는 원본 표본과 조건에서 잠재 텐서·시간·노이즈·`x_t`를 직접 재계산했는지, VAE 스케일·마스크·RNG 소유자가 고정되었고 순방향 공식이 저장된 스케줄러 배열과 일치하는지 본다.
 
-target. epsilon·x0·score·velocity convention, variance slice와 timestep weight를 source target 함수에서 확인했는가. numerator·valid count와 DDP·accumulation scale을 재구성했는가.
+**둘째, 예측 타깃(target)**에서는 `epsilon`·`x0`·`score`·`velocity` 규약과 분산 채널 분할, 타임스텝 가중치를 소스 타깃 생성 함수에서 확인하고 분자·유효 원소 수·DDP 및 누적 스케일을 재구성했는지 본다.
 
-model. patch/token positions, time·condition embedding, norm·gate·attention과 output head의 shape·dtype를 추적했는가. selected fused/compiled branch와 backward를 eager oracle에 맞췄는가.
+**셋째, 모델(model)**에서는 패치·토큰 위치, 시간·조건 임베딩, 정규화·게이트·어텐션과 출력 헤드의 형상·자료형을 추적하고 퓨전·컴파일 분기와 역전파를 eager 기준값에 맞췄는지 본다.
 
-solver. time grid, input scaling, prediction conversion, history, stochastic RNG와 NFE를 기록했는가. first next state를 package 없이 계산했는가. model과 solver 변경을 구분했는가.
+**넷째, 솔버(solver)**에서는 시간 격자, 입력 스케일링, 예측값 변환, 다단계 이력, 확률적 RNG와 NFE를 기록하고 첫 다음 상태를 패키지 호출 없이 손계산해 모델 변경과 솔버 변경을 구분했는지 본다.
 
-bundle. raw·EMA weight, VAE, condition encoders, tokenizer·processor, scheduler와 generation defaults가 compatible revision인가. mutable component를 조용히 섞지 않는 admission gate가 있는가.
+**다섯째, 번들(bundle)**에서는 원본·EMA 가중치, VAE, 조건 인코더, 토크나이저·프로세서, 스케줄러와 생성 기본값이 호환 리비전으로 묶여 있고 가변 부품을 조용히 섞지 못하게 막는 승인 관문이 있는지 본다.
 
-resume. next data·time·noise, optimizer·scheduler·scaler, EMA, sampler controller와 cursor가 복원되는가. first raw·EMA delta를 uninterrupted control과 비교했는가.
+**여섯째, 재개(resume)**에서는 다음 데이터·시간·노이즈, 옵티마이저·스케줄러·스케일러, EMA, 샘플러 제어기와 커서가 모두 복원되어 첫 원본·EMA 변화량이 중단 없는 기준 실행과 일치하는지 본다.
 
-분산. variable valid elements의 global denominator, sequence/context ownership과 global position을 dense reference에 맞췄는가. zero-valid rank·uneven shape와 collective failure를 시험했는가.
+**일곱째, 분산(distributed)**에서는 가변 유효 원소의 전역 분모, 시퀀스·문맥 소유권과 전역 위치를 밀집 기준값에 맞추고 유효 원소가 0인 프로세스·불균형 형상·통신 고장을 시험했는지 본다.
 
-평가. paired condition·seed, NFE·latency, model·solver·decoder component와 metric revision을 분리했는가. quality·diversity·safety·memorization의 hard floors와 uncertainty가 있는가.
+**여덟째, 평가(evaluation)**에서는 짝지은 조건·시드, NFE·지연시간, 모델·솔버·디코더 부품과 지표 리비전을 분리하고 품질·다양성·안전·암기 여부의 최소 하한선과 불확실성을 두었는지 본다.
 
-반증. wrong prediction type, VAE scale, stale condition, missing solver history, EMA swap와 precision overflow가 expected first detector에서 잡히는가. failure 뒤 clean control을 반복했는가.
+**아홉째, 반증(falsification)**에서는 잘못된 `prediction_type`, VAE 스케일 누락, 낡은 조건 캐시, 솔버 이력 유실, EMA 뒤바뀜, 정밀도 오버플로가 각각 예상한 첫 번째 감지기에서 즉시 잡히고 복구 뒤 정상 대조군이 다시 통과하는지 확인한다.
 
 모든 답은 소스 좌표, tensor artifact나 executable fixture를 가리킨다. 미실행 modality·resolution·solver는 필요한 input·명령·expected invariant와 함께 `NotExecuted`로 남긴다.
 
@@ -1560,17 +1566,17 @@ negative run에서는 prediction type을 의도적으로 바꾸고 VAE scale을 
 
 마지막 인수 문장은 범위를 포함한다. “이 state와 target, schedule·solver·condition 조합에서 수식과 구현, 재현 trajectory와 품질·비용을 확인했다.” 그보다 넓은 architecture·modality 주장은 새 evidence를 필요로 한다. 정확한 기술적 범위가 장기적인 실험 재현성과 독립적인 결과 검증 가능성을 함께 지킨다. 다음 새로운 구현 변경과 runtime 최적화도 동일한 엄격한 기준과 golden trajectory에서 독립적으로 다시 평가한다. 그 차이와 모든 미검증 경계를 공식 기록으로 함께 남긴다. 영구 보존한다.
 
-forward diffusion을 조건부 Gaussian의 기하로 다시 유도한다. DDPM의 한 step은 \(q(x_t|x_{t-1})=\mathcal N(\sqrt{1-β_t}x_{t-1},β_tI)\)다. \(α_t=1-β_t\), \(\bar α_t=\prod_{s=1}^tα_s\)라 두면 여러 step을 접어 \(x_t=\sqrt{\bar α_t}x_0+\sqrt{1-\bar α_t}\epsilon\)로 직접 sampling할 수 있다. training loop가 매번 t번 noising하지 않는 이유가 이 Gaussian closure다.
+forward diffusion을 조건부 Gaussian의 기하로 다시 유도한다. DDPM의 한 step은 $q(x_t|x_{t-1})=\mathcal{N}(\sqrt{1-\beta_t}x_{t-1},\beta_t I)$다. $\alpha_t=1-\beta_t$, $\bar{\alpha}_t=\prod_{s=1}^t\alpha_s$라 두면 여러 step을 접어 $x_t=\sqrt{\bar{\alpha}_t}x_0+\sqrt{1-\bar{\alpha}_t}\epsilon$로 직접 sampling할 수 있다. training loop가 매번 t번 noising하지 않는 이유가 이 Gaussian closure다.
 
 기하적으로 x_t는 clean point x_0와 isotropic noise ε의 직교 좌표 조합이다. 계수 제곱의 합이 1인 variance-preserving convention에서는 t가 증가할수록 data 방향 성분은 줄고 noise 방향 성분은 커진다. 하지만 모든 scheduler가 같은 time convention을 쓰지는 않는다. sigma space, variance-exploding path와 flow interpolation을 ᾱ 식에 억지로 대입하지 않는다.
 
-posterior \(q(x_{t-1}|x_t,x_0)\)도 Gaussian이며 mean은 x_t와 x_0의 schedule-dependent 선형 결합이다. model이 ε를 예측하더라도 sampler는 이를 x_0 estimate로 변환해 posterior mean을 만들 수 있다. Diffusers `DDPMScheduler.step`의 prediction branch와 posterior coefficient가 바로 이 연결이다. training target과 step converter가 다른 convention이면 tensor shape는 맞고 결과도 그럴듯해 failure가 늦게 드러난다.
+posterior $q(x_{t-1}|x_t,x_0)$도 Gaussian이며 mean은 x_t와 x_0의 schedule-dependent 선형 결합이다. model이 ε를 예측하더라도 sampler는 이를 x_0 estimate로 변환해 posterior mean을 만들 수 있다. Diffusers `DDPMScheduler.step`의 prediction branch와 posterior coefficient가 바로 이 연결이다. training target과 step converter가 다른 convention이면 tensor shape는 맞고 결과도 그럴듯해 failure가 늦게 드러난다.
 
 작은 fixture는 scalar x_0=2, ε=-1과 세 개의 ᾱ를 고정한다. add_noise 결과, ε→x_0 역변환, posterior mean과 variance를 FP64로 계산한다. boundary t=0, clipping과 thresholding branch도 포함한다. library output이 수식과 다르면 schedule array index, dtype와 prediction_type부터 본다.
 
 forward process는 data를 파괴하는 과정이 아니라 training target을 여러 noise scale에서 관측하게 만드는 실험 설계다. 어느 t를 얼마나 자주 sample하고 loss를 어떻게 weight하는지가 model이 어느 SNR 구간을 잘 배우는지 결정한다. schedule를 sampling-only option으로 취급하지 않는 이유다.
 
-score, epsilon과 denoising 방향을 같은 좌표에서 연결한다. score는 noisy marginal의 log density gradient \(s_t(x)=\nabla_x\log p_t(x)\)다. Gaussian corruption에서 conditional score는 \(-(x_t-\sqrt{\bar α_t}x_0)/(1-\bar α_t)=-\epsilon/\sqrt{1-\bar α_t}\)다. ε-prediction과 score prediction은 scale 변환으로 연결되지만 loss weighting과 numerical range는 달라진다.
+score, epsilon과 denoising 방향을 같은 좌표에서 연결한다. score는 noisy marginal의 log density gradient $s_t(x)=\nabla_x\log p_t(x)$다. Gaussian corruption에서 conditional score는 $-(x_t-\sqrt{\bar{\alpha}_t}x_0)/(1-\bar{\alpha}_t)=-\epsilon/\sqrt{1-\bar{\alpha}_t}$다. ε-prediction과 score prediction은 scale 변환으로 연결되지만 loss weighting과 numerical range는 달라진다.
 
 score vector는 현재 noisy point에서 density가 빠르게 증가하는 방향을 가리킨다. 단순히 nearest clean image로 향하는 화살표는 아니다. p_t는 모든 data sample을 convolution한 marginal이므로 여러 mode의 영향이 섞인다. 고 noise에서는 global structure, 저 noise에서는 local detail에 가까운 field가 나타나는 직관은 유용하지만 각 coordinate의 exact behavior를 보장하지 않는다.
 
@@ -1580,7 +1586,7 @@ reverse-time SDE와 probability-flow ODE는 같은 marginal을 가질 수 있지
 
 score fixture는 1D Gaussian mixture에서 수치 density derivative와 analytic conditional expectation을 비교한다. 여러 t에서 scale을 확인하고 ε target을 score로 변환한 결과가 맞는지 본다. float16에서 작은 sigma division이 overflow하는 case를 포함해 model output보다 converter의 precision을 별도 검증한다.
 
-epsilon·x0·v parameterization을 회전 변환으로 읽는다. variance-preserving path에서 \(x_t=a_tx_0+b_tε\), \(a_t=\sqrt{\bar α_t}\), \(b_t=\sqrt{1-\bar α_t}\)라 두자. velocity target을 \(v_t=a_tε-b_tx_0\)로 정의하면 `(x_t,v_t)`는 `(x_0,ε)`의 직교 회전과 같다. 역변환은 \(x_0=a_tx_t-b_tv_t\), \(ε=b_tx_t+a_tv_t\)다.
+epsilon·x0·v parameterization을 회전 변환으로 읽는다. variance-preserving path에서 $x_t=a_tx_0+b_t\epsilon$, $a_t=\sqrt{\bar{\alpha}_t}$, $b_t=\sqrt{1-\bar{\alpha}_t}$라 두자. velocity target을 $v_t=a_t\epsilon-b_tx_0$로 정의하면 `(x_t,v_t)`는 `(x_0,ε)`의 직교 회전과 같다. 역변환은 $x_0=a_tx_t-b_tv_t$, $\epsilon=b_tx_t+a_tv_t$다.
 
 ε-prediction은 high noise에서 target scale이 안정적이지만 x_0 복원은 작은 a_t로 나눌 수 있다. x0-prediction은 low noise에서 clean target이 직접적이지만 high noise input에서 data를 추정해야 한다. v-prediction은 time에 따라 두 역할을 회전해 SNR 균형을 다르게 만든다. 어느 것이 우월하다는 보편 명제가 아니라 schedule, weighting과 model에 따른 선택이다.
 
@@ -1590,7 +1596,7 @@ golden test는 같은 x_0, ε, t에서 세 target을 만들고 각 target에서 
 
 loss 비교에서도 raw MSE 숫자를 직접 비교하지 않는다. 선형 target 변환은 time별 scale과 gradient 방향을 바꾼다. 같은 physical reconstruction error를 x0·ε·v 좌표로 변환해 보고, SNR bucket별 numerator·denominator와 gradient norm을 낸다. parameterization 교체는 checkpoint-compatible sampling option이 아니라 새 학습 objective다.
 
-SNR weighting을 time별 gradient budget으로 해석한다. SNR은 variance-preserving path에서 \(\bar α_t/(1-\bar α_t)\)다. 작은 t는 clean signal이 강하고 큰 t는 noise가 강하다. timestep을 균등하게 뽑아도 target parameterization과 loss scale 때문에 실제 gradient contribution은 균등하지 않다. sample count, loss mass와 gradient norm을 time bucket별로 따로 본다.
+SNR weighting을 time별 gradient budget으로 해석한다. SNR은 variance-preserving path에서 $\bar{\alpha}_t/(1-\bar{\alpha}_t)$다. 작은 t는 clean signal이 강하고 큰 t는 noise가 강하다. timestep을 균등하게 뽑아도 target parameterization과 loss scale 때문에 실제 gradient contribution은 균등하지 않다. sample count, loss mass와 gradient norm을 time bucket별로 따로 본다.
 
 Min-SNR류 weighting은 높은 SNR 구간의 과도한 영향에 cap을 두어 time task 사이 conflict를 완화하려는 설계다. 정확한 weight는 ε, x0, v prediction에 따라 변환될 수 있다. `min(snr,γ)`만 외워 모든 target에 적용하지 않는다. code에서 target branch, weighting branch와 final reduction 순서를 함께 읽는다.
 
@@ -1620,9 +1626,9 @@ churn은 특정 sigma 범위에서 noise를 추가해 stochastic exploration을 
 
 analytic fixture는 σ=0에 가까운 값, σ=σ_data와 큰 σ에서 c_in, c_skip, c_out을 계산한다. network output 0일 때 denoised estimate가 어떤 skip을 따르는지 본다. dtype cast와 σ broadcasting shape를 확인한다. preconditioning 누락은 첫 model input에서 잡혀야 한다.
 
-rectified flow를 straight line과 straight trajectory로 구분한다. 가장 단순한 flow matching path를 \(x_t=(1-t)x_0+tε\)라 두면 conditional velocity는 \(u_t=ε-x_0\)로 t에 무관하다. 그러나 model이 보는 것은 x_t와 condition이며 marginal conditional expectation을 학습한다. 개별 pair의 직선 target이 학습된 모든 sample trajectory가 완벽한 직선이라는 뜻은 아니다.
+rectified flow를 straight line과 straight trajectory로 구분한다. 가장 단순한 flow matching path를 $x_t=(1-t)x_0+t\epsilon$라 두면 conditional velocity는 $u_t=\epsilon-x_0$로 t에 무관하다. 그러나 model이 보는 것은 x_t와 condition이며 marginal conditional expectation을 학습한다. 개별 pair의 직선 target이 학습된 모든 sample trajectory가 완벽한 직선이라는 뜻은 아니다.
 
-continuity equation \(∂_tp_t+∇·(p_tv_t)=0\)은 vector field가 probability mass를 운반하는 조건이다. flow matching은 path가 유도하는 conditional velocity를 회귀해 marginal field를 얻는다. source와 target coupling을 어떻게 정하느냐가 경로와 난이도를 바꾼다. independent noise-data coupling과 reflow coupling을 구분한다.
+continuity equation $\partial_t p_t+\nabla\cdot(p_t v_t)=0$은 vector field가 probability mass를 운반하는 조건이다. flow matching은 path가 유도하는 conditional velocity를 회귀해 marginal field를 얻는다. source와 target coupling을 어떻게 정하느냐가 경로와 난이도를 바꾼다. independent noise-data coupling과 reflow coupling을 구분한다.
 
 rectification 또는 reflow는 기존 field가 만든 coupling을 이용해 trajectory를 더 곧게 만들려는 단계가 될 수 있다. teacher-generated pair, solver와 distillation data가 새 lineage다. 단순히 같은 model을 더 학습한 것으로 쓰지 않는다. straightness metric도 Euclidean path length, curvature와 perceptual geometry 중 무엇인지 명시한다.
 
@@ -1694,7 +1700,7 @@ text conditioner를 prompt bytes에서 attention tensor까지 추적한다. prom
 
 classifier-free guidance training은 일정 확률로 condition을 drop한다. null condition이 empty string encoding인지 learned embedding인지, pooled와 sequence를 모두 drop하는지 확인한다. dropout RNG와 realized rate를 time·language bucket별로 관측한다. checkpoint resume에서 RNG가 달라지면 next update condition이 바뀐다.
 
-sampling CFG는 conditional prediction \(f_c\)와 unconditional prediction \(f_u\)를 `f_u+w(f_c-f_u)`처럼 결합한다. guidance scale은 model field를 바꾸고 큰 값은 off-manifold 방향과 saturation을 만들 수 있다. guidance rescale이나 dynamic guidance는 별 algorithm이다. training의 condition dropout 확률과 inference guidance scale을 같은 knob로 설명하지 않는다.
+sampling CFG는 conditional prediction $f_c$와 unconditional prediction $f_u$를 `f_u+w(f_c-f_u)`처럼 결합한다. guidance scale은 model field를 바꾸고 큰 값은 off-manifold 방향과 saturation을 만들 수 있다. guidance rescale이나 dynamic guidance는 별 algorithm이다. training의 condition dropout 확률과 inference guidance scale을 같은 knob로 설명하지 않는다.
 
 negative prompt는 unconditional branch를 empty가 아닌 별 text condition으로 바꾼다. cached embedding, tokenizer와 mask가 positive branch와 독립 identity를 갖는다. prompt weighting parser나 textual inversion token이 있으면 rendered token sequence와 embedding injection을 manifest에 둔다.
 
@@ -1710,7 +1716,7 @@ SD3·FLUX용 control example은 U-Net ControlNet과 model input·residual inject
 
 평가는 base quality, prompt alignment와 control adherence를 삼각형으로 본다. control scale sweep, missing·corrupt condition과 contradictory prompt를 시험한다. safety에서는 pose·depth나 identity-derived control의 privacy와 misuse를 data lineage에 포함한다.
 
-DreamBooth와 LoRA를 identity binding의 두 state 층으로 나눈다. DreamBooth는 소수 instance image와 unique identifier를 text-to-image prior에 결합한다. instance reconstruction만 밀면 language drift와 overfitting이 생길 수 있어 class prior preservation을 사용할 수 있다. instance prompt, class prompt, class image generator revision과 prior loss weight가 objective state다.
+DreamBooth와 LoRA는 특정 대상의 정체성을 묶는 두 가지 상태 층으로 나누어 이해해야 한다. DreamBooth는 단 몇 장의 특정 개체 이미지(예: 특정 반려견 사진)와 고유 식별자 토큰을 기존 텍스트-이미지 사전분포 위에 단단히 결합한다. 이때 개체 복원 손실만 밀어붙이면 원래 알고 있던 상위 범주 단어(‘개’ 일반)의 뜻까지 특정 개체 하나로 좁아지는 언어 표류(language drift)와 과적합이 생긴다. 이를 막기 위해 배치의 절반에 일반적인 범주 이미지를 함께 넣어 기존 상식을 붙잡아 두는 **사전분포 보존 손실(prior preservation loss)**을 더한다. 따라서 개체 프롬프트, 범주 프롬프트, 범주 이미지를 생성한 모델 리비전, 사전분포 손실 가중치 모두가 목적함수 상태를 이룬다.
 
 class image를 현재 model로 생성하면 seed, scheduler, guidance와 model revision을 보존한다. 부족한 class image를 resume 때 새로 만들면 dataset이 바뀐다. generated 산출물 digest와 selection filter를 manifest에 둔다. instance/class batch concatenate 뒤 각 loss의 numerator와 denominator를 분리한다.
 
@@ -1950,7 +1956,7 @@ variable resolution과 text length는 한 field evaluation 비용을 바꾼다. 
 
 stochastic sampler는 동일 NFE에서도 seed variance가 크므로 paired seed와 distribution 평가를 함께 한다. solver error가 field error보다 작은 구간에서는 step을 더 늘려도 이득이 작다. analytic toy와 held-out field residual을 이용해 compute를 field 개선과 solver refinement 중 어디에 쓸지 판단한다.
 
-adapter·ControlNet bundle의 병합과 scale을 검증한다. LoRA adapter를 base weight에 merge하면 \(W'=W+s(α/r)BA\) 같은 effective update가 생긴다. library convention에 따라 scale 위치가 다를 수 있으므로 실제 merge 함수와 forward injection을 고정 source에서 비교한다. unmerged scale 1과 merged output이 golden input에서 같아야 한다. dtype cast와 repeated merge를 negative fixture로 둔다.
+adapter·ControlNet bundle의 병합과 scale을 검증한다. LoRA adapter를 base weight에 merge하면 $W'=W+s(\alpha/r)BA$ 같은 effective update가 생긴다. library convention에 따라 scale 위치가 다를 수 있으므로 실제 merge 함수와 forward injection을 고정 source에서 비교한다. unmerged scale 1과 merged output이 golden input에서 같아야 한다. dtype cast와 repeated merge를 negative fixture로 둔다.
 
 여러 adapter를 동시에 쓰면 단순 합이 attention·normalization의 비선형 network 안에서 기대한 style interpolation을 보장하지 않는다. adapter ID, target module, scale와 load order를 PipelineBundleID에 넣는다. 이름 collision과 서로 다른 base digest의 adapter를 admission에서 막는다. scale sweep은 quality·identity leakage와 base regression을 함께 본다.
 

@@ -1,17 +1,17 @@
 {
   "volume-3": {
     "date": "2026-12-24",
-    "manuscriptSha256": "7c6eeed46f4b628dde43c7e47609980e167281286c75f27234911a1b79a80a03",
-    "epubSha256": "409cc01be8e534a1c47e49a4bd15b116e5d60baac75d813a816113382869c4ad"
+    "manuscriptSha256": "6d4962d3e9a033309a47fd3c4705e7cbbd95682390ba79b0c38600397908c662",
+    "epubSha256": "57cd91ce4e1406d5cdeef394080a03c8d2d28c0bc17cf11eb5c3aba90a1ccc96"
   },
   "volume-1": {
     "date": "2026-12-24",
-    "manuscriptSha256": "e25886e1415d1367b544d246a12d39675802a2f55f91f6f1cdc950075bc9e534",
-    "epubSha256": "da8ae3123745da065bec31a8443f008f4bc93c09e812f552a01c4a6b2fadbe55"
+    "manuscriptSha256": "3c616a57fbf86e76a45a55ca18f0f56bc19dbc8fc80b8770ba4c3accca2a4f95",
+    "epubSha256": "ff71b01884e7eccb4c5f2f0a5d1dc4c6025d03b02c3272d308994492708d6114"
   },
   "volume-2": {
     "date": "2026-12-24",
-    "manuscriptSha256": "77ce733e0ff6d1a4908e670069955cfec30183a2a071e69949ecfb35aae2419e",
-    "epubSha256": "0a524b5e74548c3680a4d05da8e9e63e099fb7538a83e3626c130830ff31766b"
+    "manuscriptSha256": "cb6cd21434425873ed0bd76b4c71d6c5fe9f07439f72df39f95042011c44e940",
+    "epubSha256": "2e416a65b2aecec3bae9e73ade37cde68d79f2b0bdfe57b50e75c9a663b39b94"
   }
 }

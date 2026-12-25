@@ -1,14 +1,19 @@
 # 48장. config의 숫자가 tensor의 모양이 되기까지
 
+> **이 장의 킥** — `config.json`은 단순한 참고용 설정 메모가 아니라 모델 클래스 선택, 가중치 텐서 모양, RoPE 회전 각도, KV 캐시 바이트 수까지 결정하는 **실행 그래프의 건축 설계도**이며, 시공 도중 누군가 타일 규격에 맞추려고 이 설계도 객체를 몰래 고쳐 적으면(`11008 → 11264`) 앞뒤 부품이 서로 다른 치수를 믿는 split-brain 사고가 터진다.
+>
+> - **왜 읽는가:** 가중치 파일은 멀쩡한데 로더가 shape 불일치로 멈추거나, 똑같은 체크포인트를 올렸는데 서버마다 KV 메모리 사용량과 첫 토큰 출력이 달라지는 원인을 `원본 JSON → 기본값 → 파생값 → 물리 레이아웃 → 커널 메타데이터`의 5단계 계보로 깔끔하게 추적할 수 있다.
+> - **읽기 가이드:** **꼭 읽을 때** — 새 모델을 서빙 엔진에 올릴 때 텐서 shape 오류, `tie_word_embeddings` 누락, RoPE 스케일링 불일치, 패딩 메모리 증가를 겪거나 모델 로더 구조를 이해하고 싶을 때 · **건너뛰어도 될 때** — 설정 해석보다 safetensors·GGUF 파일 바이트 구조와 샤드 로딩이 급하다면 49장으로, 아키텍처 간 수평 비교가 궁금하다면 52장으로 바로 넘어가도 좋다.
+
 ## 48.1 config shape와 effective graph가 갈린 도입 사건
 
-Llama checkpoint를 올리자 loader가 `q_proj.weight`의 shape가 예상과 다르다고 멈췄다. 운영자는 weight 파일이 깨졌다고 생각했다. 그러나 파일의 bytes는 원본과 같았다. 문제는 `num_key_value_heads`를 잘못 고친 config였다. model class는 그 config를 믿고 K/V projection와 KV cache를 다른 폭으로 만들었고, checkpoint tensors는 원래 폭을 유지했다. 오류가 발견된 곳은 weight copy였지만 첫 divergence는 config였다.
+Llama 체크포인트를 서버에 올리자마자 로더가 `q_proj.weight`나 K/V 투영 텐서의 모양(shape)이 예상과 다르다며 멈춰 섰다. 운영자는 다운로드 도중 가중치 파일이 깨졌다고 의심했다. 하지만 파일의 바이트 해시는 원본과 토씨 하나 다르지 않았다. 진짜 범인은 누군가 사소하게 여겨 잘못 고쳐 놓은 `config.json` 안의 `num_key_value_heads` 숫자 하나였다. 건축에 비유하면 창고에서 가져온 문짝(체크포인트 텐서)은 원래 규격 그대로인데, 현장 설계도(`config.json`)에 적힌 문틀 폭만 바뀌어 모델 생성자가 엉뚱한 크기의 빈 문틀과 KV 캐시를 먼저 짜 놓은 셈이다. 에러 메시지는 마지막 조립 단계인 가중치 복사에서 터졌지만, 어긋남이 시작된 첫 분기점은 설계도였다.
 
-다른 사건에서는 `tie_word_embeddings=true`가 됐다. loader는 별 `lm_head.weight`를 요구하지 않았고 embedding parameter를 output projection에 재사용했다. config가 false였다면 `[vocab_size,hidden_size]` LM-head tensor가 따로 필요하다. boolean 하나가 parameter inventory와 memory ownership, missing-weight 판정을 바꾼다.
+또 다른 현장에서는 `tie_word_embeddings=true`라는 불리언 값 하나가 발단이었다. 이 스위치가 켜져 있으면 로더는 별도의 출력층 가중치(`lm_head.weight`)를 찾지 않고 입력 임베딩 가중치를 출력 투영에 그대로 재사용한다. 반대로 이 값이 `false`라면 `[vocab_size, hidden_size]` 크기의 독립된 출력층 텐서가 반드시 파일 안에 들어 있어야 한다. 참·거짓 한 줄이 모델이 요구하는 부품 목록(parameter inventory), 메모리 공유 여부, 그리고 “가중치 누락” 판정 기준까지 통째로 바꾸어 놓는다.
 
-config를 “모델 설정값 목록”으로 읽으면 이런 인과를 놓친다. `model_type`은 config class registry를 고르고 `architectures`는 causal-LM 같은 concrete model class 선택에 쓰일 수 있다. `hidden_size`, query/KV head counts와 intermediate size는 parameter dimensions를 만든다. RoPE fields는 position transform를 고르고 vocab와 tie state는 embedding/LM-head inventory를 만든다. loader는 이렇게 만들어진 expected inventory에 checkpoint names와 shapes를 맞춘다.
+이처럼 `config.json`을 단순한 “옵션 메모장”으로 읽으면 실제 시스템에서 벌어지는 인과관계를 놓치게 된다. `model_type`은 어떤 설정 해석기를 부를지 고르고, `architectures`는 실제 실행할 모델 클래스를 선택한다. `hidden_size`, 질문/KV 헤드 개수, `intermediate_size`는 모든 가중치 행렬의 가로·세로 치수를 결정하며, RoPE 필드는 가중치 크기를 바꾸지 않고도 위치 회전 각도를 바꾸어 첫 레이어 점수를 달라지게 만든다. 로더는 이 설계도가 먼저 만들어 놓은 빈 부품 목록에 체크포인트 파일의 이름과 모양을 끼워 맞출 뿐이다.
 
-이 장은 교육용 Llama fixture 하나를 네 스택에 수직으로 통과시킨다. Transformers v5.15.1 commit `550d7b3834670483a4df436541272c055dc364bf`, vLLM v0.27.1 commit `6e448d0ea9bf3d88d898b65449ca6dc2aec170ac`, SGLang v0.5.18 commit `71de97b264b04dcd514cf904003028aefe9775c8`, llama.cpp v0.2.0 commit `bb4caa7540188872173c44d161602d9271386413`을 고정한다.
+이 장은 교육용 Llama fixture 하나를 네 스택에 수직으로 통과시킨다. Transformers v5.15.1 commit `550d7b3834670483a4df436541272c055dc364bf`, vLLM v0.36.0 commit `770a0d5eab903ce8c34f7fd24334cb190dabae94`, SGLang v1.0.1 commit `48602b700b00aab999a28a1925c8012bec4c604a`, llama.cpp v0.2.0 commit `bb4caa7540188872173c44d161602d9271386413`을 고정한다.
 
 Qwen·Gemma·Llama·MoE의 가로 비교는 52장으로 넘긴다. 여기서는 dense Llama 하나를 깊게 읽고 MoE fields는 잘못된 architecture/tensor inventory를 드러내는 경계로만 쓴다. artifact format와 shard mechanics는 49–50장, quantized packing은 46장이 소유한다.
 
@@ -175,7 +180,7 @@ expected name/shape/dtype와 mapping/slice가 architecture 계약에 맞는지�
 encoded byte mechanics를 반복하지 않는다. 장 사이 owner를 분리한다.
 
 backend audit도 kernel 내부를 반복하지 않는다. cache heads, head dimension, layout, dtype/scales, positions와
-logical/physical widths가 launcher metadata로 정확히 전달되는지 확인한다. kernel math와 transaction은 40~47장
+logical/physical widths가 launcher metadata로 정확히 전달되는지 확인한다. kernel math와 transaction은 40–47장
 좌표를 참조한다. 여기서는 잘못된 config가 backend predicate/input을 바꾸는 경계를 소유한다.
 
 원장의 diff는 release artifact가 된다. old/new raw hashes가 같아도 resolved manifest가 다르면 code/options
@@ -244,7 +249,7 @@ feature는 silent fallback보다 reject 또는 documented gap으로 둔다.
 
 HF→GGUF 변환에서 field가 absent/default였는지 converter가 materialize한 것인지 남긴다. transformed hparams가
 같아도 source provenance가 다를 수 있다. output tensor omission/tie, RoPE scaling과 expert metadata는 tensor
-directory와 함께 검증한다. encoded quant bytes는 49~50장 소유이고 여기서는 logical axes를 닫는다.
+directory와 함께 검증한다. encoded quant bytes는 49–50장 소유이고 여기서는 logical axes를 닫는다.
 
 incident terminal matrix의 첫 행은 identity다. raw artifact/config/tokenizer/weights/code/options hashes와 selected
 classes가 expected generation이다. 둘째는 resolution이다. 다섯-state manifest와 mutation reasons가 pod A/B에서
@@ -952,16 +957,16 @@ mutate되면 constructor 직전과 cache/backend 초기화 직전 값을 비교�
 field presence, source owner와 type을 보존한다. `None`, absence, false와 zero는 다른 상태다.
 
 vLLM registry는 Transformers auto model class와 별도로 native serving architecture를 resolve한다.
-[vLLM architecture resolution](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/model_executor/model_loader/utils.py#L195-L220)
+[vLLM architecture resolution](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/model_executor/model_loader/utils.py#L372-L403)
 선택된 native Llama class constructor가 MLP와 attention modules를 만든다.
-[vLLM Llama construction](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/model_executor/models/llama.py#L79-L247)
+[vLLM Llama construction](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/model_executor/models/llama.py#L81-L251)
 
 parameter inventory 다음은 weight mapping이다. separate q/k/v source tensors가 packed destination parameter의
 어느 segment로 들어가는지, gate/up도 같은 방식인지 본다. model/loader source는 architecture와 packed mapping을
-함께 보여 준다. [vLLM Llama weight loading](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/model_executor/models/llama.py#L344-L542)
+함께 보여 준다. [vLLM Llama weight loading](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/model_executor/models/llama.py#L348-L559)
 shape만 맞아도 q와 k segment가 바뀌면 의미가 틀리므로 constant-pattern fixture를 둔다.
 
-SGLang도 자체 registry와 Llama implementation을 가진다. [SGLang architecture resolution](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/model_loader/utils.py#L188-L234) [SGLang Llama model](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/models/llama.py#L70-L335) Transformers config class가 같아도 SGLang compatibility mutation, parallel layer와 backend consumer가 다른 effective values를 만들 수 있다.
+SGLang도 자체 registry와 Llama implementation을 가진다. [SGLang architecture resolution](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/model_loader/utils.py#L189-L236) [SGLang Llama model](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/models/llama.py#L87-L374) Transformers config class가 같아도 SGLang compatibility mutation, parallel layer와 backend consumer가 다른 effective values를 만들 수 있다.
 
 제품 이름이 아니라 field owner를 비교한다.
 
@@ -1049,18 +1054,18 @@ Model type과 architecture 이름은 맞아 보이는데 예상한 implementatio
 
 Class 선택은 맞지만 head, MLP, RoPE나 MoE shape가 처음 어긋날 때는 여기서 시작한다. Resolver에서 constructor와 hparam validation까지 같은 field가 어떻게 소비되는지 비교한다.
 
-- [vLLM v0.27.1 — architecture resolution](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/model_executor/model_loader/utils.py#L195-L220)
-- [vLLM v0.27.1 — Llama MLP와 attention construction](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/model_executor/models/llama.py#L79-L247)
-- [vLLM v0.27.1 — Llama model, causal LM과 weight loading](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/model_executor/models/llama.py#L344-L542)
-- [SGLang v0.5.18 — architecture resolution](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/model_loader/utils.py#L188-L234)
-- [SGLang v0.5.18 — native Llama attention/MLP/model loader](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/models/llama.py#L70-L335)
+- [vLLM v0.36.0 — architecture resolution](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/model_executor/model_loader/utils.py#L372-L403)
+- [vLLM v0.36.0 — Llama MLP와 attention construction](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/model_executor/models/llama.py#L81-L251)
+- [vLLM v0.36.0 — Llama model, causal LM과 weight loading](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/model_executor/models/llama.py#L348-L559)
+- [SGLang v1.0.1 — architecture resolution](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/model_loader/utils.py#L189-L236)
+- [SGLang v1.0.1 — native Llama attention/MLP/model loader](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/models/llama.py#L87-L374)
 
 ### Weight mapping, tie 또는 format 변환이 다른가
 
 Constructed graph는 맞지만 load 뒤 row identity나 tied representation이 달라질 때는 여기서 시작한다. Causal-LM loader, GGUF mutation과 llama.cpp tensor table을 artifact 이름부터 validation까지 잇는다.
 
-- [SGLang v0.5.18 — Llama causal LM, tie와 weight mapping](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/models/llama.py#L496-L813)
-- [SGLang v0.5.18 — GGUF tie mutation](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/model_loader/loader.py#L3190-L3260)
+- [SGLang v1.0.1 — Llama causal LM, tie와 weight mapping](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/models/llama.py#L548-L814)
+- [SGLang v1.0.1 — GGUF tie mutation](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/model_loader/loader.py#L3357-L3448)
 - [llama.cpp v0.2.0 — architecture/key/tensor tables](https://github.com/ggml-org/llama.cpp/blob/bb4caa7540188872173c44d161602d9271386413/src/llama-arch.cpp#L1-L170)
 - [llama.cpp v0.2.0 — GGUF architecture resolution](https://github.com/ggml-org/llama.cpp/blob/bb4caa7540188872173c44d161602d9271386413/src/llama-model-loader.cpp#L540-L590)
 - [llama.cpp v0.2.0 — hparams, head/RoPE/MoE validation](https://github.com/ggml-org/llama.cpp/blob/bb4caa7540188872173c44d161602d9271386413/src/llama-model.cpp#L1100-L1258)

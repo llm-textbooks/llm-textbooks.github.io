@@ -1,10 +1,15 @@
 # 3장. 작은 GPT를 끝까지 학습한다
 
-이 장은 책 전체의 기준 실행 `GR-001`을 처음으로 닫는 곳이다. 1장의 `LossID`와 2장의 `BackwardID`를 실제 loop에 넣어 `UpdateID`와 `CheckpointID`를 만들고, 중단 없는 다음 step과 fresh-process resume의 다음 step을 비교한다. 뒤의 모든 최적화·분산·파인튜닝 기법은 이 작은 실행에서 어느 상태가 추가되거나 갈라지는지로 설명한다.
+> **이 장의 킥** — 체크포인트 파일을 다시 불러와 학습이 돌아간다고 ‘완벽한 재개(resume)’가 아니다. 가중치와 스텝 번호 외에 **난수 생성기(RNG), 미리 뽑아 둔 다음 배치(prefetch), 손실 스케일러 상태**까지 한 세트로 맞물려야 중단 없는 실행과 다음 업데이트가 한 치도 갈라지지 않는다.
+>
+> - **왜 읽는가:** 손으로 모든 텐서를 검산할 수 있는 초소형 투명 GPT(`nanoGPT`·`llm.c`·`Trainer` 비교)로 데이터 추출부터 업데이트·저장·복구까지의 전체 인과 고리를 한눈에 닫아, 이후 모든 대규모 디버깅의 기준 자(oracle)를 마련해 준다.
+> - **읽기 가이드:** **꼭 읽을 때** — 학습 코드 전체가 처음부터 끝까지 어떻게 맞물려 도는지 큰 그림을 잡거나 재개 직후 손실이 튀는 원인을 찾고 싶을 때 정독한다. · **건너뛰어도 될 때** — 단일 모델 루프는 이미 훤하고 데이터 파이프라인이나 모델 아키텍처 세부 부품이 급하다면 4장이나 7장으로 곧장 이동해도 된다.
+
+이 장은 책 전체의 기준 실행 `GR-001`을 처음으로 한 바퀴 완전히 돌리는 곳이다. 시계 장인이 거대한 시계탑을 수리하기 전에 손바닥만 한 투명 모형 시계로 톱니바퀴 하나하나의 맞물림을 확인하듯, 1장의 손실(`LossID`)과 2장의 역전파(`BackwardID`)를 작지만 모든 부품을 갖춘 실제 학습 루프에 넣어 `UpdateID`와 `CheckpointID`를 만든다. 그리고 처음부터 쉬지 않고 달린 실행의 다음 스텝과, 중간에 저장한 뒤 새 프로세스에서 다시 불러와(resume) 달린 다음 스텝이 과연 똑같은지 나란히 맞대어 본다. 뒤에 나올 모든 초거대 분산 학습과 파인튜닝 기법은 결국 이 작은 투명 시계에서 어느 톱니바퀴가 쪼개지고 어느 상태가 새로 추가되는지의 확장일 뿐이다.
 
 ## 재개 가능한 루프는 무엇을 기억해야 하는가
 
-작은 예제는 checkpoint 파일을 읽으면 곧바로 “resume”했다고 말하기 쉽다. nanoGPT의 고정 소스를 보면 실제 inventory가 선명하다. model, optimizer, model arguments, `iter_num`, `best_val_loss`와 config를 저장하고, 재개 때 model과 optimizer를 복원한다. 반면 Python·NumPy·CPU/CUDA RNG, 데이터 sampler cursor, GradScaler와 독립 scheduler state는 그 묶음에 없다. 따라서 이 예제는 학습을 다시 **시작할 수 있음**을 보여 주지만 중단하지 않은 실행과 다음 sample·다음 update가 같다는 뜻의 exact replay를 약속하지 않는다.
+작은 예제 코드를 돌리다 보면 체크포인트 파일(`ckpt.pt`)을 불러와 손실 그래프가 다시 이어지는 것만 보고 “완벽하게 이어 달리기(resume)에 성공했다”고 믿기 쉽다. 하지만 보드게임을 도중에 멈췄다가 내일 이어 하려는 상황을 떠올려 보자. 말판 위 말들의 현재 위치(모델 가중치)와 몇 턴째인지(`iter_num`)만 사진 찍어 두고, 잘 섞어 둔 카드 더미의 다음 순서(데이터 샘플러 커서와 난수 상태 RNG)나 점수 배율 주사위 상태(`GradScaler`)를 적어 두지 않았다면 내일 게임을 다시 시작할 수는 있어도 어제 계속했을 때와 똑같은 경기가 펼쳐지지는 않는다. nanoGPT의 고정 소스를 열어 보면 정확히 이 경계가 선명하게 드러난다. 모델 가중치, 옵티마이저 상태, 모델 구조 인자, `iter_num`, `best_val_loss`, 설정값은 저장하고 복원하지만, Python·NumPy·CPU/CUDA 난수 생성기(RNG), 데이터 샘플러 위치, `GradScaler`, 독립 스케줄러 상태는 그 가방 안에 들어 있지 않다. 즉 기본 예제는 학습을 **다시 출발시킬 수 있음**을 보여 줄 뿐, 중단하지 않은 실행과 다음 데이터·다음 업데이트까지 일치하는 완전 재현(exact replay)까지 약속하지는 않는다.
 
 상태를 네 칸으로 나누면 혼동이 줄어든다. model·buffer, optimizer moment/master weight/step, scheduler와 scaler, global step/token clock, RNG와 소비가 확정된 global sample cursor는 `saved/restored`다. compile graph, kernel/autotune cache와 allocator cache는 `derived`로 버리고 다시 만든다. gradient accumulation 또는 PP microbatch transaction이 열린 순간의 저장, 해석할 수 없는 optimizer schema와 지원하지 않는 elastic world-size는 `rejected`다. 무시하고 계속하는 것이 호환성이 아니라 첫 divergence를 감추는 일이다.
 
@@ -31,7 +36,7 @@ flowchart LR
 
 ### micrograd·makemore·nanoGPT의 역할
 
-micrograd는 gradient 누적을, makemore는 token ID와 embedding lookup을, nanoGPT는 decoder block과 실제 학습 loop를 보여준다. llm.c는 autograd가 감춘 activation·gradient buffer를 다시 명시한다. 네 구현을 서로 경쟁하는 완제품으로 비교하지 않고, 같은 학습 스텝에서 숨겨진 상태를 차례로 드러내는 서로 다른 배율의 확대경으로 사용한다.
+네 가지 유명한 교육용 구현을 현미경의 네 가지 배율 렌즈라고 생각해 보자. 가장 고배율 렌즈인 `micrograd`는 숫자 하나하나를 따라 기울기가 여러 갈래에서 어떻게 더해지는지(`+=`)를 보여 주고, `makemore`는 글자 번호표(token ID)가 임베딩 서랍에서 벡터를 꺼내 오는 과정을, `nanoGPT`는 어텐션·MLP 블록과 실제 학습 루프 전체의 맞물림을 보여 준다. 그리고 순수 C 언어로 짠 `llm.c`는 PyTorch의 자동 미분 엔진이 커튼 뒤에서 대신 치워 주던 중간 활성화(activation)와 기울기 메모리 버퍼를 맨눈으로 다시 꺼내 보여 준다. 이 네 코드를 누가 더 뛰어난 완제품인지 겨루는 라이벌로 보지 않고, 똑같은 한 번의 학습 스텝 속에서 평소 숨어 있던 내부 상태를 차례로 들춰 보는 확대경 세트로 활용한다.
 
 이 책의 golden model은 nanoGPT commit `3adf61e154c3fe3fca428ad6bc3818b27a3b8291`의 GPT를 축소한 decoder다. 교육 manifest는 `B=2,T=8,C=32,H=4,L=2,V=256`, bias 없음, dropout 0을 기준으로 삼는다. 이 값은 성능 recipe가 아니라 tensor를 손으로 검사할 수 있는 좌표계다. `GoldenBatchID`는 두 길이-9 token window에서 `x=window[:-1]`, `y=window[1:]`로 만든다.
 
@@ -623,7 +628,7 @@ resume 때 scheduler state를 저장하거나 config와 update ID에서 순수�
 
 **payload와 commit marker 사이의 장애점을 정의한다**
 
-checkpoint payload에는 model, optimizer, scaler, scheduler, global update, microstep, RNG, sampler와 dataloader state, data/tokenizer/model config digest를 넣는다. tensor payload와 JSON manifest를 분리할 수 있지만 root manifest가 child filename, byte size와 checksum을 가리켜야 한다. load는 root가 commit된 checkpoint만 선택한다.
+체크포인트 저장은 대용량 파일을 디스크에 죽 쏟아붓는 단순 복사가 아니라, 은행 계좌 이체처럼 “전부 성공하거나 아예 없던 일로 되돌리는” **내구성 트랜잭션(durable transaction)**이어야 한다. 만약 모델 가중치는 새 스텝으로 덮어썼는데 옵티마이저 파일을 절반쯤 쓰다가 전원이 꺼지면, 그 폴더는 겉보기에 파일이 있어 보여도 절대 읽어서는 안 되는 반쪽짜리 유령 상태다. 이를 막기 위해 실제 페이로드에는 모델, 옵티마이저, 스케일러, 스케줄러, 전역 업데이트 번호, 마이크로스텝, RNG, 샘플러·데이터로더 상태, 데이터·토크나이저·모델 설정 해시를 한 세트로 담고, 최상위 목록표(root manifest)가 각 하위 파일의 이름·바이트 크기·체크섬을 모두 가리키게 만든다. 그리고 모든 파일 기록과 검증이 끝난 맨 마지막 순간에만 ‘완료 도장(commit marker)’을 찍어, 복구 로더는 완료 도장이 찍힌 체크포인트만 골라 읽게 한다.
 
 로컬 filesystem에서는 같은 filesystem의 임시 파일에 쓴 뒤 flush와 fsync, checksum, atomic rename을 사용할 수 있다. directory entry 내구성을 위해 parent directory sync가 필요한 환경도 있다. object storage에서는 rename 대신 immutable child object를 먼저 올리고 root pointer를 마지막에 publish한다. list 결과의 최신 timestamp만 믿지 않고 commit marker와 checksum을 검증한다.
 
@@ -1320,11 +1325,11 @@ failure injection은 하나씩 수행한다. target과 expected first difference
 
 5장은 rendered bytes, tokenizer, special token·template와 collator가 IDs·labels·mask를 만드는 함수 경계를 확장한다. shift나 mask failure는 3장의 loss에서 보이지만 원인은 5장의 preprocessing일 수 있다.
 
-7~10장은 tiny block의 embedding·position·norm, attention, MLP/MoE와 실제 model architecture를 넓힌다. 동일 tensor atlas schema를 유지하되 architecture-specific boundaries와 state를 추가한다.
+7–10장은 tiny block의 embedding·position·norm, attention, MLP/MoE와 실제 model architecture를 넓힌다. 동일 tensor atlas schema를 유지하되 architecture-specific boundaries와 state를 추가한다.
 
-11~14장은 AdamW·Muon, scheduler, low precision과 CUDA kernel을 확장한다. 3장의 two-step reference와 first divergence가 oracle이다. 15~17장은 rank/group ownership, cluster와 distributed checkpoint를 추가한다.
+11–14장은 AdamW·Muon, scheduler, low precision과 CUDA kernel을 확장한다. 3장의 two-step reference와 first divergence가 oracle이다. 15–17장은 rank/group ownership, cluster와 distributed checkpoint를 추가한다.
 
-18~20장은 SFT adapter, preference와 online RL objective로 LossManifest와 multi-optimizer/policy generation을 바꾼다. 24~26장은 evaluation, red-team과 observability가 같은 CheckpointID를 소비한다. 27~30장은 supply chain, golden/fault와 release DAG를 완성한다.
+18–20장은 SFT adapter, preference와 online RL objective로 LossManifest와 multi-optimizer/policy generation을 바꾼다. 24–26장은 evaluation, red-team과 observability가 같은 CheckpointID를 소비한다. 27–30장은 supply chain, golden/fault와 release DAG를 완성한다.
 
 이 연결은 단순 관련 장 목록이 아니다. GoldenBatchID, UpdateID, CheckpointID와 source digest가 실제 link key다. 독자는 어느 실패에서 출발해도 upstream input과 downstream artifact를 찾을 수 있다.
 

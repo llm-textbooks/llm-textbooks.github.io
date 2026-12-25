@@ -1,14 +1,21 @@
 # 45장. 전체 score matrix를 쓰지 않고도 정확히 같은 attention을 계산하는 법
 
-표준 attention 식은 짧다. `S=QKᵀ·scale+mask`, `P=softmax(S)`, `O=PV`다. 이 식을 그대로 종이에 펼치면 query length와 KV length의 곱만큼 score가 생긴다. 프롬프트 128 tokens라면 한 head에서 128×128 scores이고, 긴 decode context에서는 query 한 row가 8,192개의 scores를 만든다. 모든 scores를 HBM에 썼다가 softmax를 위해 다시 읽고 probabilities를 다시 썼다가 V 곱을 위해 읽는 구현은 arithmetic보다 memory traffic에 큰 비용을 낼 수 있다.
+> **이 장의 킥** — 수만 개의 토큰 점수를 거대한 메모리 칠판(HBM)에 전부 적어 둔 뒤 최댓값을 찾으러 다시 처음부터 읽지 않아도, 작은 타일 묶음씩 읽으며 **'새 최댓값이 나올 때마다 이전 누적합에 보정 비율 $\exp(m_{\text{old}} - m_{\text{new}})$만 곱해 눈금을 다시 맞추는' 온라인 소프트맥스(online softmax)** 원리 하나로 오차나 근사 없이 100% 동일한 어텐션 값을 얻을 수 있다.
+>
+> - **왜 읽는가:** 컨텍스트가 길어질수록 어텐션이 HBM 대역폭에 막혀 느려지는 이유와, FlashAttention·FlashInfer처럼 같은 수학을 쓰는 백엔드를 교체했는데 페이지 경계나 split-KV 병합에서 미묘한 오답·지연 악화가 터지는 진짜 원인(메타데이터 어댑터, 빈 split의 $-\infty$ 항등원, `plan`/`run` 수명)을 꿰뚫어 볼 수 있다.
+> - **읽기 가이드:** **꼭 읽을 때** — 온라인 소프트맥스와 split-KV 병합 수식을 손으로 검산하거나 vLLM FlashAttention과 SGLang FlashInfer 백엔드 선택·디버깅 기준을 세워야 할 때 · **건너뛰어도 될 때** — 어텐션 커널 원리는 이미 익숙하고 양자화 가중치 패킹과 MoE 커널이 급하다면 46장으로 바로 넘어가도 좋다.
 
-FlashAttention의 핵심은 dense attention의 답을 근사하거나 일부 tokens를 버리는 것이 아니다. Q와 K/V를 tiles로 가져와 score tile을 빠른 on-chip storage에서 만들고, running softmax state를 갱신하며, probability tile을 V와 곱한다. 전체 score/probability matrix를 HBM에 materialize하지 않아도 최종 `softmax(S)V`와 같은 값을 얻을 수 있다. 순서를 바꾸는 대신 수학적 결합법칙과 numerically stable max subtraction를 사용한다.
+표준 어텐션 식은 아주 짧다. `S=QKᵀ·scale+mask`, `P=softmax(S)`, `O=PV` 세 줄이면 끝난다. 하지만 이 식을 순진하게 그대로 메모리에 펼치면 질문(query) 길이와 문맥(KV) 길이의 곱만큼 거대한 점수표가 생긴다. 프롬프트가 128 토큰이면 헤드 하나당 $128 \times 128$개의 점수가 생기고, 긴 디코드 문맥에서는 질문 한 줄이 8,192개의 점수를 만든다. 이 모든 점수를 느린 외부 창고(HBM)에 전부 적어 두었다가 소프트맥스 분모를 구하려고 다시 읽고, 확률표를 또 HBM에 적었다가 Value(`V`)와 곱하려고 다시 읽어 오면, 정작 곱셈·덧셈을 하는 시간보다 창고를 왕복하는 배달 비용이 훨씬 커진다.
 
-그러나 “O(N²) 메모리를 O(N)으로 줄인다”는 구호만으로 kernel을 읽을 수 없다. 어떤 intermediate가 HBM에 쓰이지 않는지, running max `m`, exponential sum `l`, weighted accumulator `o`가 tile이 바뀔 때 어떻게 rescale되는지 알아야 한다. split-KV에서는 여러 CTAs가 서로 다른 KV 구간의 partial O와 log-sum-exp를 만들고 별 merge가 정확한 global softmax를 복원한다. empty split의 identity도 정확해야 한다.
+이 문제를 일상적인 정산에 비유해 보자. 수만 건의 입찰 점수를 한꺼번에 거대한 칠판에 다 적어 놓고 최고점을 찾은 뒤 처음부터 다시 비율을 계산하려면 칠판도 엄청나게 커야 하고 왔다 갔다 하는 발품도 감당할 수 없다. 반대로 손바닥만 한 메모장(온칩 레지스터·공유 메모리) 하나만 들고 작은 묶음(타일)씩 점수를 확인한다고 해 보자. 첫 묶음에서 최고점이 `2`였는데 다음 묶음에서 더 큰 최고점 `3`이 나타나더라도 처음 묶음을 다시 읽으러 갈 필요가 없다. 지금까지 메모장에 모아 둔 합계와 가중합에 보정 비율 $e^{2-3} = e^{-1}$만 곱해 눈금을 즉시 줄여 주면, 마지막 묶음까지 다 읽었을 때 거대한 칠판을 썼을 때와 정확히 같은 평균값이 나온다.
+
+FlashAttention의 핵심이 바로 이것이다. 일부 토큰을 버리거나 값을 대충 근사하는 기법이 전혀 아니다. `Q`와 `K`/`V`를 작은 타일 단위로 빠른 온칩 저장소에 불러와 점수 타일을 만들고, 달리는 소프트맥스 상태(running softmax state)를 실시간으로 보정해 가며 곧바로 `V` 타일과 곱해 누적한다. 거대한 전체 점수 행렬(`S`)과 확률 행렬(`P`)을 HBM에 실체화(materialize)하지 않고도 최종 `softmax(S)V`와 수학적으로 똑같은 답을 얻는 비결은, 덧셈의 결합법칙과 수치적으로 안전한 최댓값 빼기(max subtraction)를 타일 경계마다 이어 붙이는 데 있다.
+
+물론 “$O(N^2)$ 메모리를 $O(N)$으로 줄인다”는 표어 한 줄만으로는 실제 커널 코드를 읽을 수 없다. 정확히 어떤 중간 결과가 HBM 왕복에서 빠지는지, 타일이 넘어갈 때마다 현재까지의 최댓값 `m`, 지수 합 `l`, 가중 누적값 `o`가 어떻게 같은 비율로 다시 맞춰지는지(rescale) 손으로 따라가 봐야 한다. 더 나아가 긴 KV 문맥을 여러 작업조(CTA)가 쪼개어 계산하는 split-KV 경로에서는 각 작업조가 자기 구간의 부분 출력과 로그-합-지수(LSE)만 따로 구한 뒤 별도의 병합(merge) 커널이 전체 소프트맥스를 복원하는데, 이때 맡은 구간이 텅 빈 작업조(empty split)의 초기값 항등원(`LSE = -∞`) 하나만 어긋나도 전체 답이 틀어진다.
 
 동일한 작은 tile fixture가 이 수학과 구현 경계를 끝까지 연결한다.
 
-이 장은 score `[1,2]`와 `[3,0]`을 두 tiles로 나누고 scalar V를 붙여 full softmax와 online merge를 손으로 비교한다. 그 수학을 vLLM v0.27.1이 고정한 FlashAttention fork commit `28e862d21806bc3580207aa0ad4e2759151e9827`, SGLang v0.5.18 commit `71de97b264b04dcd514cf904003028aefe9775c8`, FlashInfer v0.6.17 snapshot commit `a0a6b019b9b27d49d209f85d028a1ae5a9b347d7`의 실제 함수 경로와 연결한다. 실행하거나 성능 수치를 만들지 않는다.
+이 장은 score `[1,2]`와 `[3,0]`을 두 tiles로 나누고 scalar V를 붙여 full softmax와 online merge를 손으로 비교한다. 그 수학을 vLLM v0.36.0이 고정한 FlashAttention fork commit `cb32b88131573a3d10784b851e583f3d8d47d406`, SGLang v1.0.1 commit `48602b700b00aab999a28a1925c8012bec4c604a`, FlashInfer v0.6.17 snapshot commit `a0a6b019b9b27d49d209f85d028a1ae5a9b347d7`의 실제 함수 경로와 연결한다. 실행하거나 성능 수치를 만들지 않는다.
 
 13장은 causal·prefix·window가 **어떤 score 좌표를 허용하는지**와 stable softmax의 정답을 소유한다. 이 장은 그 정답을 oracle로 받아, tile을 순회하는 동안 running state와 HBM traffic, split merge 및 kernel metadata가 의미를 보존하는지를 소유한다. 같은 softmax 식이 다시 나오는 이유는 수학을 반복하기 위해서가 아니라 kernel representation을 검산하기 위해서다.
 
@@ -62,9 +69,9 @@ scores를 `[1,2,3,0]`, scalar values를 `[10,20,30,40]`이라고 하자. 안정�
 
 ### 45.2.4 streaming recurrence로 쓴다
 
-running state `(m_old,l_old,o_old)`와 새 score tile의 local `(m_t,l_t,o_t)`가 있을 때 `m_new=max(m_old,m_t)`다. `alpha=exp(m_old-m_new)`, `beta=exp(m_t-m_new)`라 두면 `l_new=alpha·l_old+beta·l_t`, `o_new=alpha·o_old+beta·o_t`다.
+앞에서 손으로 확인한 두 타일 계산을 일반화하면 아주 깔끔한 실시간 갱신 규칙(streaming recurrence)이 된다. 지금까지 모아 둔 달리는 상태 `(m_old, l_old, o_old)`가 있고, 방금 새로 읽은 점수 타일의 지역 상태 `(m_t, l_t, o_t)`가 들어왔다고 하자. 새 기준 최댓값은 둘 중 더 큰 값인 `m_new=max(m_old,m_t)`다. 그러면 예전 누적값의 눈금을 맞추는 보정 배율은 `alpha=exp(m_old-m_new)`, 새 타일의 보정 배율은 `beta=exp(m_t-m_new)`가 되고, 분모 합과 분자 누적값은 나란히 `l_new=alpha·l_old+beta·l_t`, `o_new=alpha·o_old+beta·o_t`로 갱신된다.
 
-kernel은 local tile을 별로 완성한 뒤 merge할 수도 있고 score fragments를 순차로 읽으며 running max/sum를 갱신할 수도 있다. 중요한 invariant는 max가 커질 때 이전 sum와 output accumulator가 같은 alpha로 rescale된다는 것이다. l만 rescale하고 o를 그대로 두면 normalization 후 value weights가 틀어진다.
+커널 구현에 따라 타일 하나의 지역 합을 먼저 완성한 뒤 합칠 수도 있고, 레지스터 조각(fragment)을 차례로 읽으면서 최댓값과 합을 곧바로 갱신할 수도 있다. 어떤 방식을 쓰든 절대 깨지면 안 되는 불변식은 하나다. 기준 최댓값이 커질 때 **이전 분모 합(`l`)과 이전 출력 누적값(`o`)에 반드시 똑같은 보정 배율 `alpha`를 곱해야 한다**는 점이다. 만약 분모 `l`만 줄이고 분자 `o`를 예전 눈금 그대로 두면, 마지막에 나눗셈을 했을 때 앞쪽 타일 토큰들의 비중이 부풀려져 완전히 틀린 답이 나온다.
 
 ### 45.2.5 exp2와 scale folding
 
@@ -595,21 +602,21 @@ sharp해지고 누락하면 flat해진다. softcap이 있으면 적용 순서와
 같은 수학 뒤 실행 계약은 갈라진다. FlashAttention path는 vLLM Python backend가 varlen lengths, causal/window,
 block table와 scale을 native call로 넘기고 current pinned fork의 launcher가 architecture/shape specialization을
 고른다. kernel은 QK tile, mask, online state, PV와 finalization을 수행하며 split path면 partial workspace와
-combine이 추가된다. [vLLM FlashAttention adapter](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/v1/attention/backends/flash_attn.py#L743-L1065)
+combine이 추가된다. [vLLM FlashAttention adapter](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/v1/attention/backends/flash_attn.py#L1243-L1618)
 
 역할별 고정 좌표와 판정 범위는 다음과 같다.
 
 - FlashInfer path는 SGLang adapter가 qo/kv indptr, page indices, last-page length, heads, dtype와 workspace를 wrapper plan에 넣는다.
 - plan은 attention output이 아니라 work assignment와 auxiliary metadata를 준비한다.
 - run이 native module과 kernel을 launch하고 variable split이면 partial O/LSE를 cascade merge가 소비한다.
-- [SGLang FlashInfer plan metadata](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/layers/attention/flashinfer_mla_backend.py#L830-L879) [FlashInfer plan contract](https://github.com/flashinfer-ai/flashinfer/blob/a0a6b019b9b27d49d209f85d028a1ae5a9b347d7/flashinfer/attention/_core.py#L94-L213)
+- [SGLang FlashInfer plan metadata](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/layers/attention/flashinfer_mla_backend.py#L994-L1031) [FlashInfer plan contract](https://github.com/flashinfer-ai/flashinfer/blob/a0a6b019b9b27d49d209f85d028a1ae5a9b347d7/flashinfer/attention/_core.py#L94-L213)
 
 plan/run을 compile/run처럼 막연히 부르지 않는다. plan input generation이 바뀌면 같은 wrapper object를 재사용할
 수 있는지, workspace capacity와 active count가 어떻게 구분되는지, captured graph에서 pointer와 metadata가
 static인지 확인한다. plan 완료는 GPU output readiness가 아니다. run/merge가 같은 stream dependency와 workspace
 generation을 소비해야 한다.
 
-paged KV fixture는 page size2, logical KV positions0~3, physical pages `[7,3]`, last page valid2로 둔다.
+paged KV fixture는 page size2, logical KV positions 0–3, physical pages `[7,3]`, last page valid2로 둔다.
 scores `[1,2]`는 page7, `[3,0]`은 page3에서 와야 한다. backend A block table이 physical page IDs를 받고
 backend B가 byte offsets 또는 다른 layout을 기대한다면 같은 tensor pointer를 넘겨도 틀린 row를 읽는다.
 shape와 bounds는 유효해 crash 없이 wrong output가 난다.
@@ -656,7 +663,7 @@ O/LSE와 final output이 fp32 reference tolerance 안에 맞아 기각됐다. �
 설명했지만 page/split boundary에 고정된 큰 divergence는 설명하지 못했다. 셋째 page metadata, 넷째 merge
 layout, 다섯째 stale workspace generation을 경쟁시켰다.
 
-first divergence checkpoint는 loader였다. Q와 logical token0~1 scores는 reference와 맞았지만 logical token2의
+first divergence checkpoint는 loader였다. Q와 logical token 0–1 scores는 reference와 맞았지만 logical token2의
 K fingerprint가 달랐다. 새 wrapper의 page indptr/indices를 만들 때 old block-table row를 byte offset처럼
 재해석한 adapter bug였다. split≥2에서는 잘못된 second interval이 별 partial로 격리돼 merge 차이가 더 크게
 보였다. online recurrence와 merge는 주어진 잘못된 scores를 정확히 계산했다.
@@ -838,14 +845,14 @@ dtype, head shape, causal/window, paged 여부와 split 조건이 launcher/dispa
 specialization을 고르는 launcher와 kernel의 좌표는 다음과 같다.
 
 - 현재 vLLM pin의 Hopper launcher는 traits와 runtime params에서 grid, scheduler와 kernel template를 정한다.
-- [FlashAttention Hopper launch template](https://github.com/vllm-project/flash-attention/blob/28e862d21806bc3580207aa0ad4e2759151e9827/hopper/flash_fwd_launch_template.h#L160-L230) SM90 kernel은 Q/K/V tile movement, score, mask/softmax와 output pipeline을 수행한다.
-- [FlashAttention SM90 forward](https://github.com/vllm-project/flash-attention/blob/28e862d21806bc3580207aa0ad4e2759151e9827/hopper/flash_fwd_kernel_sm90.h#L320-L470) 링크는 capability와 state producer를 증명한다.
+- [FlashAttention Hopper launch template](https://github.com/vllm-project/flash-attention/blob/cb32b88131573a3d10784b851e583f3d8d47d406/hopper/flash_fwd_launch_template.h#L164-L234) SM90 kernel은 Q/K/V tile movement, score, mask/softmax와 output pipeline을 수행한다.
+- [FlashAttention SM90 forward](https://github.com/vllm-project/flash-attention/blob/cb32b88131573a3d10784b851e583f3d8d47d406/hopper/flash_fwd_kernel_sm90.h#L320-L470) 링크는 capability와 state producer를 증명한다.
 - 실행 request가 어떤 template를 탔는지는 binary symbol/dispatch trace가 증명한다.
 - source link를 runtime log처럼 쓰지 않는다.
 
 - FlashInfer 쪽 call graph는 plan을 별도 소유자로 둔다.
 - SGLang backend가 forward mode와 batch metadata를 보고 extend 또는 decode wrapper를 고른다.
-- [SGLang FlashInfer extend/decode calls](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/layers/attention/flashinfer_backend.py#L1244-L1465) wrapper plan은 qo/kv indptr, page indices, last-page lengths, heads, dimensions, dtype와 workspace를 native plan 계약으로 바꾼다.
+- [SGLang FlashInfer extend/decode calls](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/layers/attention/flashinfer_backend.py#L1562-L1824) wrapper plan은 qo/kv indptr, page indices, last-page lengths, heads, dimensions, dtype와 workspace를 native plan 계약으로 바꾼다.
 - run은 plan state와 Q/KV/output tensors를 소비한다.
 - variable splits라면 partial producer 뒤 cascade merge consumer가 있다.
 
@@ -863,8 +870,8 @@ weighted sum은 `10e^-2+20e^-1+30≈38.71093`, output 약 25.7521, LSE 약 3.407
 26.2089라면 full four-position set을 사용한 것이고, 약 17.31이라면 first page만 사용한 가능성이 있다.
 이 fingerprint는 root cause를 확정하지 않지만 어느 valid set을 의심할지 빠르게 좁힌다.
 
-causal mask fixture도 둔다. query position2라면 positions0~2만 valid이고 위 three-score reference와 같다.
-window size2라면 positions1~2만 valid해 mass `e^-1+1`, output `(20e^-1+30)/(e^-1+1)≈27.3106`이다. causal과
+causal mask fixture도 둔다. query position2라면 positions 0–2만 valid이고 위 three-score reference와 같다.
+window size2라면 positions 1–2만 valid해 mass `e^-1+1`, output `(20e^-1+30)/(e^-1+1)≈27.3106`이다. causal과
 window convention이 다르면 plausible하지만 다른 output이 나온다. online softmax 문제처럼 보이지만 valid
 score set owner는 metadata/mask다.
 
@@ -1089,16 +1096,16 @@ page convention, plan key, workspace generation, native artifact와 merge state�
 
 Python backend는 맞아 보이지만 effective symbol, grid 또는 warp 역할이 다를 때는 여기서 시작한다. Wrapper에서 launch template와 SM90 kernel까지 선택 사슬을 잇는다.
 
-- [vLLM v0.27.1 — FlashAttention Python backend varlen path](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/v1/attention/backends/flash_attn.py#L743-L1065)
-- [vLLM FlashAttention current pin — forward launch template](https://github.com/vllm-project/flash-attention/blob/28e862d21806bc3580207aa0ad4e2759151e9827/hopper/flash_fwd_launch_template.h#L160-L230)
-- [vLLM FlashAttention current pin — SM90 forward kernel](https://github.com/vllm-project/flash-attention/blob/28e862d21806bc3580207aa0ad4e2759151e9827/hopper/flash_fwd_kernel_sm90.h#L320-L470)
+- [vLLM v0.36.0 — FlashAttention Python backend varlen path](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/v1/attention/backends/flash_attn.py#L1243-L1618)
+- [vLLM FlashAttention current pin — forward launch template](https://github.com/vllm-project/flash-attention/blob/cb32b88131573a3d10784b851e583f3d8d47d406/hopper/flash_fwd_launch_template.h#L164-L234)
+- [vLLM FlashAttention current pin — SM90 forward kernel](https://github.com/vllm-project/flash-attention/blob/cb32b88131573a3d10784b851e583f3d8d47d406/hopper/flash_fwd_kernel_sm90.h#L320-L470)
 
 ### Paged/split plan과 merge가 어긋났는가
 
 Partial page, uneven split 또는 replanning 뒤에만 오답이나 workspace 문제가 날 때는 여기서 시작한다. Plan metadata와 실행 call, partial-state merge를 같은 generation으로 읽는다.
 
-- [SGLang v0.5.18 — FlashInfer MLA plan metadata](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/layers/attention/flashinfer_mla_backend.py#L830-L879)
-- [SGLang v0.5.18 — FlashInfer extend/decode calls](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/layers/attention/flashinfer_backend.py#L1244-L1465)
+- [SGLang v1.0.1 — FlashInfer MLA plan metadata](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/layers/attention/flashinfer_mla_backend.py#L994-L1031)
+- [SGLang v1.0.1 — FlashInfer extend/decode calls](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/layers/attention/flashinfer_backend.py#L1562-L1824)
 - [FlashInfer v0.6.17 — Python plan contract](https://github.com/flashinfer-ai/flashinfer/blob/a0a6b019b9b27d49d209f85d028a1ae5a9b347d7/flashinfer/attention/_core.py#L94-L213)
 - [FlashInfer v0.6.17 — paged prefill split and merge launches](https://github.com/flashinfer-ai/flashinfer/blob/a0a6b019b9b27d49d209f85d028a1ae5a9b347d7/include/flashinfer/attention/prefill.cuh#L4210-L4260)
 - [FlashInfer v0.6.17 — variable-length merge states](https://github.com/flashinfer-ai/flashinfer/blob/a0a6b019b9b27d49d209f85d028a1ae5a9b347d7/include/flashinfer/attention/cascade.cuh#L650-L720)

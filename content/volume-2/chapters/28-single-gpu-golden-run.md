@@ -1,10 +1,15 @@
 # 28장 단일 GPU golden run: 복잡성을 늘리기 전 기준선을 만든다
 
-멀티노드에서 처음 드러난 NaN도 원인은 token mask나 한 projection처럼 단일 batch에서 이미 재현되는 오류일 때가 많다. 곧바로 분산 계층부터 조사하면 통신 로그가 원래의 첫 차이를 가린다. 단일 GPU golden run은 작은 점수를 얻기 위한 축소 학습이 아니라, 입력에서 optimizer delta까지 정상 상태를 고정해 이후 TP·DP·kernel 확장에서 최초로 달라진 지점을 찾는 기준선이다.
+> **이 장의 킥** — 수백 대의 GPU 클러스터에서 터지는 알 수 없는 발산(`NaN`)과 재시작 오차도 뿌리를 캐 보면 대부분 GPU 한 장, 배치 하나에서 이미 틀어져 있던 라벨 마스크나 체크포인트 복원 누락에서 시작된다. 분산 통신이라는 안개를 걷어 내고 단일 GPU 위에서 입력 바이트부터 옵티마이저 변화량과 새 프로세스 재개까지 손으로 검산 가능한 '황금 기준선(`GR-001`)'을 세우는 순간, 이후의 모든 확장 오류는 최초 불일치 지점으로 단숨에 좁혀진다.
+>
+> - **왜 읽는가:** `seed=42`만 적어 놓고 재현됐다고 믿었다가 재시작 직후 학습률이 어긋나거나, `bf16`·`torch.compile`·비동기 저장을 한꺼번에 켰다가 어디서부터 수치가 깨졌는지 찾지 못해 며칠씩 실험을 되돌리는 시행착오를 끊어 준다.
+> - **읽기 가이드:** **꼭 읽을 때** — 새 모델·토크나이저·트레이너 조합을 멀티노드로 키우기 직전이거나, 체크포인트 재개(resume) 전후로 손실 곡선이 미묘하게 달라지는 원인을 뿌리 뽑아야 할 때 정독한다 · **건너뛰어도 될 때** — 단일 GPU의 레이어 이진 탐색과 2스텝 옵티마이저·재개 등가성 픽스처가 이미 모두 통과된 상태이고 당장 다중 노드 통신 멈춤(hang)과 장애 주입 검증이 급하다면 29장으로 바로 넘어가도 좋다.
 
-이 기준선은 사건의 순서를 따라 세운다. 먼저 source·환경·데이터 bytes를 artifact로 고정하고, 같은 row가 같은 token·mask·label을 만드는지 확인한다. 그 batch가 embedding과 각 block을 지나 logits와 loss numerator·denominator를 만들면, backward에서 gradient ownership과 finite 상태를 검산하고 optimizer가 moment와 parameter를 정확히 한 번 갱신했는지 확인한다.
+수십 장의 GPU가 맞물린 멀티노드 학습에서 처음 발견된 `NaN` 오류도, 막상 뿌리를 파헤쳐 보면 토큰 마스크가 한 칸 밀렸거나 특정 투영(projection) 층에서 수치가 넘친 것처럼 단일 배치 하나에서 이미 재현되는 결함일 때가 많다. 이때 곧장 분산 통신 계층부터 뒤지기 시작하면 쏟아지는 네트워크 로그가 원래의 첫 어긋남을 안개처럼 가려 버린다. 악기 수십 대가 한꺼번에 소리를 내는 오케스트라 합주 중에 어느 악기 현이 풀렸는지 찾으려 애쓰기보다, 합주 전에 조용한 방에서 소리굽쇠를 대고 악기 한 대의 음정부터 정확히 조율하는 편이 훨씬 빠른 것과 같다. 단일 GPU 골든 런(golden run)은 작은 점수를 얻기 위한 축소판 맛보기 학습이 아니라, 입력 바이트에서 옵티마이저 가중치 변화량(delta)까지 모든 정상 상태를 단단히 고정해 두고 이후 텐서 병렬화(TP)·데이터 병렬화(DP)·커널 최적화를 덧붙일 때 '어디서 처음 기준선과 달라졌는가'를 찾아내는 소리굽쇠다.
 
-이어 그 상태를 원자적 checkpoint로 저장해 fresh process에서 다음 batch까지 복원한다. 이 eager 기준선이 닫힌 뒤에야 compile·fusion·저정밀 같은 optimized candidate를 비교한다. 차이가 생기면 `artifact→data→forward→loss→backward→optimizer→checkpoint/resume`를 역으로 추측하지 않고 앞에서부터 최초로 갈라진 경계를 찾는다.
+이 기준선은 실제 데이터가 흐르는 사건의 순서를 따라 세운다. 먼저 소스 코드·실행 환경·데이터 바이트를 변하지 않는 산출물(artifact)로 동결하고, 같은 원천 행(row)이 언제나 똑같은 토큰·마스크·라벨을 만들어 내는지 확인한다. 그 배치가 임베딩과 각 트랜스포머 블록을 지나 로짓(logits)과 손실의 분자·분모를 만들면, 역전파(backward)에서 그래디언트 소유권과 유한성(finite 상태)을 검산하고 옵티마이저가 모멘트(moment)와 가중치를 정확히 한 번만 갱신했는지 확인한다.
+
+이어서 그 상태를 원자적(atomic) 체크포인트로 봉인해 완전히 새로 띄운 프로세스(fresh process)에서 다음 배치까지 빈틈없이 복원해 본다. 이 기본 실행(eager) 기준선이 빈틈없이 닫힌 뒤에야 비로소 `compile`·커널 퓨전(fusion)·저정밀도 같은 고속 최적화 후보들을 하나씩 올려 비교한다. 차이가 나타나면 `artifact → data → forward → loss → backward → optimizer → checkpoint/resume` 사슬을 끝에서부터 거꾸로 추측하지 않고, 맨 앞에서부터 최초로 갈라진 경계를 짚어 낸다.
 
 이 장에서 앞 장들에 흩어진 계약은 처음으로 `GR-001` 한 실행에 합쳐진다. 각 노드는 다음 노드가 실제로 읽는 artifact를 만들어야 하며, 로그 메시지나 성공 exit code는 artifact를 대신하지 못한다.
 
@@ -36,9 +41,9 @@ token ID 범위, special token, embedding/head vocabulary, mask-label 정렬, se
 
 ### 28.1.3 seed의 범위
 
-Python, NumPy, framework CPU/GPU generator, dataloader worker, augmentation의 seed를 구분한다. seed 숫자가 같아도 호출 순서와 kernel determinism이 다르면 결과가 다르다. RNG state checksum과 첫 draw fixture를 checkpoint에 둔다.
+흔히 코드 맨 위에 `seed=42` 한 줄만 적어 두면 모든 결과가 비트 단위까지 똑같이 재현될 것이라 기대하지만, 현실의 학습 시스템은 그렇지 않다. `seed=42`는 여러 벌의 카드 뭉치를 처음 섞는 출발 번호 하나일 뿐이다. 파이썬 기본 난수, NumPy, 프레임워크의 CPU 및 GPU 난수 생성기(generator), 데이터로더 워커 프로세스, 데이터 증강(augmentation)이 각자 별도의 카드 뭉치를 들고 돌아간다. 설령 출발 번호가 같더라도 데이터 워커의 작업 완료 순서가 바뀌거나 중간에 디버그 로깅·평가 콜백이 공용 생성기에서 카드 한 장을 먼저 뽑아 쓰면 그 뒤의 모든 드롭아웃 마스크가 한 칸씩 밀린다. 게다가 GPU 위에서 여러 스레드가 동시에 값을 더하는 비결정적 커널(atomic reduction 등)은 실행할 때마다 덧셈 순서가 미세하게 달라져 부동소수점 끝자리 비트를 바꾼다. 따라서 생성기별 내부 상태 체크섬과 첫 난수 추출 결과(first draw fixture)를 체크포인트에 함께 담아 두어야 한다.
 
-golden batch를 고르는 법. 가장 쉬운 batch 하나보다 padding, EOS, 긴/짧은 response, special token을 포함하되 사람이 검산 가능한 작은 batch를 고른다. 모델 성능을 대표하는 표본이 아니라 contract branch를 덮는 fixture다. 민감 데이터는 synthetic으로 대체한다.
+골든 배치를 고르는 법도 중요하다. 가장 평범하고 쉬운 문장 하나만 고르기보다 패딩, 문장 종료 토큰(EOS), 길고 짧은 응답, 특수 토큰이 골고루 섞이되 사람이 종이와 연필로 직접 검산할 수 있을 만큼 작은 배치를 고른다. 모델의 최종 성능을 대표하는 통계 표본이 아니라 코드의 모든 계약 갈래(contract branch)를 밟아 보는 검증용 시험편(fixture)이기 때문이다. 민감한 실제 고객 데이터는 반드시 합성 데이터로 대체한다.
 
 ## 28.2 forward에서 optimizer delta까지 수치 oracle을 세운다
 
@@ -60,17 +65,17 @@ finite-difference로 spot check한다. 작은 parameter 몇 개에 대해 `(L(θ
 
 ### 28.3.1 저장할 상태를 식별한다
 
-model, optimizer, scaler, scheduler, RNG, sampler cursor, consumed sample/token, config와 parent checkpoint를 저장한다. completion marker는 모든 shard/file hash가 확정된 뒤 쓴다.
+읽던 책을 덮었다가 완전히 새로운 방(새 프로세스)에서 다시 펼쳤을 때, 단순히 책 제목(모델 가중치)만 같다고 이어 읽기가 되는 것은 아니다. 정확히 몇 페이지 몇째 줄까지 읽었는지 가리키는 책갈피(샘플러 커서)와 지금까지의 가속도(옵티마이저 모멘트·스케줄러 시계)가 함께 있어야 중단 전과 똑같은 다음 걸음을 내디딜 수 있다. 따라서 체크포인트에는 모델 가중치뿐 아니라 옵티마이저 상태, 그래디언트 스케일러, 학습률 스케줄러, 계층별 난수 생성기(RNG), 데이터 샘플러 커서, 누적 소비 표본·토큰 수, 정규화 설정과 부모 체크포인트 계보를 빠짐없이 저장한다. 완료 표식(completion marker)은 모든 분할 파일(shard)과 해시가 디스크에 완전히 확정된 맨 마지막 순간에만 찍는다.
 
 ### 28.3.2 중단 없는 실행과 재개 실행을 비교한다
 
-N step uninterrupted run과 K step 저장+resume run을 비교한다. resume 직후 batch ID, LR, RNG draw, loss, parameter checksum을 본다. bitwise가 요구되지 않으면 허용 오차와 비교 대상을 미리 정한다.
+처음부터 끝까지 멈추지 않고 $N$스텝을 달린 연속 실행과, 중간 $K$스텝에서 저장하고 프로세스를 완전히 종료한 뒤 새 프로세스에서 이어 달린 재개 실행을 나란히 비교한다. 재개 직후인 $K+1$스텝의 배치 ID, 학습률(LR), 첫 난수 추출값, 손실, 가중치 체크섬을 차례로 대조한다. 커널 특성상 비트 단위 완전 일치가 요구되지 않는 경로라면 허용 오차와 비교 대상을 실행 전에 미리 선언해 둔다.
 
 ### 28.3.3 checkpoint commit을 원자화한다
 
-temporary generation에 files를 쓰고 size/hash manifest를 만든 뒤 completion marker를 publish한다. reader는 complete generation만 선택한다. single-file save도 write 도중 process가 죽을 수 있다. latest filename 덮어쓰기보다 generation과 parent를 사용한다.
+임시 세대 폴더(temporary generation)에 모든 파일을 먼저 기록하고 크기·해시 명세서를 만든 뒤, 마지막에 완료 표식(completion marker)을 원자적으로 공개(publish)한다. 체크포인트 로더는 완료 표식이 확인된 완전한 세대만 골라 읽어야 한다. 단일 파일 저장이라도 디스크에 쓰는 도중 프로세스가 강제 종료될 수 있으므로, 기존 `latest` 파일 이름을 바로 덮어쓰는 대신 세대 번호와 부모 포인터를 사용한다.
 
-resume 결정 트리를 실행한다. first batch가 다르면 sampler cursor, LR이 다르면 scheduler clock, loss만 다르면 RNG/dropout/kernel, parameter는 같은데 optimizer state가 다르면 load coverage를 본다. final metric이 비슷하다는 이유로 drift를 성공으로 판정하지 않는다.
+재개 결과가 어긋나면 결정 트리를 따라 원인을 좁힌다. 재개 직후 첫 배치부터 다르면 샘플러 커서, 학습률이 다르면 스케줄러 시계, 배치는 같은데 손실만 다르면 드롭아웃 RNG나 커널 경로, 가중치는 같은데 다음 업데이트 변화량이 다르면 옵티마이저 상태 복원 누락을 의심한다. 최종 평가 점수만 비슷하다고 중간 궤적 이탈(drift)을 재개 성공으로 눈감아 주지 않는다.
 
 ## 28.4 평가·manifest·출시 관문를 연결한다
 
@@ -86,7 +91,7 @@ resume 결정 트리를 실행한다. first batch가 다르면 sampler cursor, L
 
 Transformers trainer, PyTorch optimizer/AMP, OLMo-core·TorchTitan checkpoint 경로의 고정 revision을 읽는다. upstream test가 state-dict roundtrip을 확인해도 우리의 tokenizer·sampler·custom callback을 포함하지 않을 수 있다. golden lab은 이 gap을 manifest로 닫는다.
 
-단일 GPU 출시 관문를 판정한다. preflight, forward finite, gradient/parameter invariant, checkpoint resume, small eval, 산출물 hash가 모두 통과해야 멀티노드로 간다. 성능이 느리다는 이유로 correctness gate를 생략하지 않는다. failure bundle과 rollback checkpoint도 산출물이다.
+단일 GPU 출시 관문을 판정한다. preflight, forward finite, gradient/parameter invariant, checkpoint resume, small eval, 산출물 hash가 모두 통과해야 멀티노드로 간다. 성능이 느리다는 이유로 correctness gate를 생략하지 않는다. failure bundle과 rollback checkpoint도 산출물이다.
 
 이 장이 넘기는 것. `GoldenBatchID`, baseline activation/gradient/parameter checksum, 단일 GPU `CheckpointID`, `EvalID`와 signed manifest를 29장에 넘긴다.
 
@@ -308,7 +313,7 @@ optimizer state checksum은 parameter checksum과 별도로 둔다. moment가 �
 
 ### 28.8.1 exact·numerical·statistical 등급
 
-모든 출력을 bitwise로 강제하면 다른 합법적 reduction order를 결함으로 오인하고, 모든 것을 최종 metric tolerance로 풀면 token 순서 오류를 숨긴다. 따라서 invariant마다 등급을 정한다. token IDs, mask, parameter ownership, checkpoint file hash와 commit marker는 exact다. FP32 reference와 BF16 optimized activation·gradient는 absolute/relative tolerance를 쓴다. 장기 학습 metric은 반복 seed의 분포와 confidence interval로 본다.
+모든 출력을 무조건 비트 단위 완전 일치(bitwise exact)로 강제하면 합법적인 부동소수점 합산 순서 차이까지 버그로 오진하게 되고, 반대로 모든 기준을 최종 평가 점수의 느슨한 허용 오차로 풀어 주면 토큰 순서가 뒤집힌 치명적인 구조 버그까지 놓치게 된다. 비유하자면 밀리미터 눈금 자(FP32)와 센티미터 눈금 자(BF16)로 같은 책상 길이를 잴 때 생기는 끝자리 반올림 차이는 자연스러운 측정 허용 오차이지만, 아예 다른 책상을 재거나 설계도의 부품 개수가 바뀐 것은 눈금 오차로 덮을 수 없는 구조적 결함인 것과 같다. 따라서 불변식(invariant)마다 요구 등급을 엄격히 나눈다. 토큰 ID, 마스크, 파라미터 소유권, 체크포인트 파일 해시와 커밋 표식은 단 한 비트도 틀리면 안 되는 완전 일치(exact) 등급이다. 반면 FP32 기준선과 BF16 최적화 경로 사이의 활성화값·그래디언트는 절대/상대 수치 허용 오차(numerical tolerance)를 쓰고, 장기 학습 지표는 여러 시드 반복 실험의 분포와 신뢰 구간(statistical)으로 판정한다.
 
 수치 비교는 `|x-y| ≤ atol + rtol|y|`만으로 끝내지 않는다. 0 주변에서는 absolute error, 큰 norm에서는 relative error, vector 방향에는 cosine, 분포에는 quantile과 finite ratio를 함께 본다. 한 원소의 catastrophic outlier가 평균 오차에 묻히지 않도록 max error와 위치도 기록한다. tolerance는 실행 뒤 결과에 맞춰 늘리지 않고 dtype, reduction depth와 반복 baseline에서 사전에 정한다.
 
@@ -408,7 +413,7 @@ recovery 뒤에는 같은 fault를 다시 주입하는 regression test가 남아
 
 handoff gate는 세 문장으로 요약된다. exact invariant는 모두 통과한다. numerical invariant는 사전 오차 예산 안이며 최초 divergence가 설명된다. partial checkpoint, overflow와 data-cursor fault의 복구 assertion이 negative control을 포함해 작동한다. 셋 중 하나라도 빠지면 GPU 수를 늘리지 않는다.
 
-소스 좌표와 판정표를 연결한다. 고정 revision 소스 원장를 연결한다. 이 장의 PyTorch 근거는 revision `3691693263d2b66a68867e39b7449876844e06cf`에 고정한다. AMP unscale 및 stage 전이는 `torch/amp/grad_scaler.py:350-361`, nonfinite 때 update skip은 `363-385`, fused optimizer와 `found_inf` 전달 branch는 `418-469`다. gradient clipping의 함수 서명, global norm 의미, nonfinite 및 foreach 옵션은 `torch/nn/utils/clip_grad.py:185-232`다. 행 번호만 믿지 않도록 path, symbol과 semantic anchor를 모두 manifest에 기록한다.
+소스 좌표와 판정표를 연결한다. 고정 revision 소스 원장을 연결한다. 이 장의 PyTorch 근거는 revision `3691693263d2b66a68867e39b7449876844e06cf`에 고정한다. AMP unscale 및 stage 전이는 `torch/amp/grad_scaler.py:350-361`, nonfinite 때 update skip은 `363-385`, fused optimizer와 `found_inf` 전달 branch는 `418-469`다. gradient clipping의 함수 서명, global norm 의미, nonfinite 및 foreach 옵션은 `torch/nn/utils/clip_grad.py:185-232`다. 행 번호만 믿지 않도록 path, symbol과 semantic anchor를 모두 manifest에 기록한다.
 
 checkpoint 근거는 TorchTitan revision `b482babc5f1d5d718e1719a735f9a2d86d1b9aff`다. pipeline optimizer state의 이름 충돌과 FQN flattening 설명은 `torchtitan/components/checkpointer/dcp.py:89-118`, manager가 model·optimizer·dataloader·scheduler를 state에 넣는 코드는 `151-180`, async mode와 별도 process group/future 생성은 `201-215`다. 이 좌표들은 단일 GPU에서 보이지 않는 분산 failure surface까지 29장과 연결한다.
 
@@ -468,7 +473,7 @@ source upgrade 절차. PyTorch나 TorchTitan revision을 올릴 때 모든 golde
 
 새 baseline 승인은 source diff, 실행 diff와 negative control 세 증거를 요구한다. expected 값 변경만 담은 commit은 거부한다. old baseline은 과거 artifact를 재현하고 incident를 bisect하는 증거이므로 삭제하지 않는다. 이렇게 해야 golden test가 최신 코드에 맞춰 늘 통과하는 장식이 아니라 변화의 의미를 설명하는 계측기가 된다.
 
-장별 연결 지도. 5장의 tokenizer/template 계약은 이 장의 RenderedBytes와 TokenFixtureID로 들어온다. 6장의 packing과 mixture ledger는 BatchID와 denominator를 결정한다. 7~10장의 architecture 분석은 forward boundary observer를 정한다. 11~14장의 optimizer·scheduler·저정밀 지식은 commit state와 오차 예산을 만든다. 17장의 checkpoint 원칙은 kill-point 실험으로 실행된다. 18~20장의 SFT·preference·online RL은 loss component와 trainable ownership을 바꾼다.
+장별 연결 지도. 5장의 tokenizer/template 계약은 이 장의 RenderedBytes와 TokenFixtureID로 들어온다. 6장의 packing과 mixture ledger는 BatchID와 denominator를 결정한다. 7–10장의 architecture 분석은 forward boundary observer를 정한다. 11–14장의 optimizer·scheduler·저정밀 지식은 commit state와 오차 예산을 만든다. 17장의 checkpoint 원칙은 kill-point 실험으로 실행된다. 18–20장의 SFT·preference·online RL은 loss component와 trainable ownership을 바꾼다.
 
 반대 방향 연결도 중요하다. 이 장에서 loss denominator가 불분명하면 19장의 preference pair weighting과 20장의 policy update를 신뢰할 수 없다. optimizer step clock이 불분명하면 scheduler scaling 논의를 실험할 수 없다. checkpoint가 data와 RNG를 복원하지 못하면 장기 evaluation 차이를 algorithm 차이라고 해석할 수 없다. golden run은 앞 장의 개념을 단일 state machine으로 조립하고 뒤 장의 분산·release 실험에 검산 가능한 입력을 제공한다.
 
@@ -536,7 +541,7 @@ golden fixture는 trainable parameter 가운데 의도적으로 사용되지 않
 
 gradient accumulation에서는 update 시작 때 한 번만 초기화한다. microbatch마다 zeroing하면 accumulation이 사라지고 마지막 microbatch만 반영된다. 반대로 update 뒤 zeroing이 누락되면 이전 update gradient가 섞인다. observer는 accumulation window ID와 microstep index를 기록하고 손계산한 gradient sum 또는 mean과 비교한다.
 
-forward와 loss reduction을 microbatch 계약으로 묶는다. global batch를 \(K\)개 microbatch로 나눌 때 각 microbatch loss를 무조건 \(1/K\)로 나누는 것은 valid token 수가 같을 때만 전역 token mean과 일치한다. 길이와 mask가 다르면 각 loss numerator를 합하고 전체 valid token denominator로 나눠야 한다. framework가 반환하는 scalar mean에 단순 scaling을 적용하는 경로를 fixture로 검산한다.
+forward와 loss reduction을 microbatch 계약으로 묶는다. global batch를 $K$개 microbatch로 나눌 때 각 microbatch loss를 무조건 $1/K$로 나누는 것은 valid token 수가 같을 때만 전역 token mean과 일치한다. 길이와 mask가 다르면 각 loss numerator를 합하고 전체 valid token denominator로 나눠야 한다. framework가 반환하는 scalar mean에 단순 scaling을 적용하는 경로를 fixture로 검산한다.
 
 메모리 때문에 microbatch를 바꾸더라도 effective batch의 sample stream과 objective가 유지돼야 optimizer 비교가 가능하다. dropout mask와 batch-dependent layer가 있으면 microbatch 분할이 bitwise trajectory를 바꿀 수 있다. Transformer의 일반적인 layer normalization은 sample 독립적이지만 이것만으로 모든 custom module의 등가성을 보장하지 않는다. claimed reproducibility grade에 반영한다.
 
@@ -592,21 +597,21 @@ adapter의 parameter ownership을 증명한다. 이름 필터가 아니라 실�
 
 trainable parameter에는 backward 뒤 gradient가 존재하고 committed step 뒤 delta가 있어야 한다. frozen base는 gradient와 delta가 없어야 한다. 하지만 weight tying, shared storage, buffer와 optimizer decay 때문에 단순 이름 비교가 틀릴 수 있다. storage identity와 optimizer parameter group을 교차한다.
 
-LoRA의 초기화에서 한 factor를 0으로 두면 첫 step에 다른 factor의 gradient가 0일 수 있다. 이를 trainable failure로 오판하지 않도록 작은 수식 fixture로 예상 gradient를 계산한다. 두 step을 실행해 두 factor가 언제 움직이는지 확인한다. scale \(\alpha/r\), dropout과 merge flag가 forward path를 어떻게 바꾸는지 기록한다.
+LoRA의 초기화에서 한 factor를 0으로 두면 첫 step에 다른 factor의 gradient가 0일 수 있다. 이를 trainable failure로 오판하지 않도록 작은 수식 fixture로 예상 gradient를 계산한다. 두 step을 실행해 두 factor가 언제 움직이는지 확인한다. scale $\alpha/r$, dropout과 merge flag가 forward path를 어떻게 바꾸는지 기록한다.
 
 adapter save는 base weight를 포함하지 않을 수 있으므로 base 산출물 digest와 adapter config가 필수 parent다. load fixture는 올바른 base, 잘못된 base, target module 누락과 dtype mismatch를 시험한다. `strict=False` 경고로 base mismatch를 숨기지 않는다. merge export는 별도 파생 artifact와 evaluation을 만든다.
 
 QLoRA 계열에서는 quantized base storage, dequantization compute dtype, trainable adapter와 optimizer state dtype을 분리한다. “4-bit 학습”은 모든 계산과 state가 4-bit라는 뜻이 아니다. quantization option이 memory, forward numerical error와 kernel path를 바꾸는 상태 사슬을 측정한다.
 
-forward·loss·backward oracle을 손으로 닫는다. 작은 vocabulary에서 shift를 눈으로 확인한다. 두세 token의 sequence와 작은 vocabulary logits를 사용해 next-token target을 고정한다. position \(t\)의 logit이 token \(t+1\)을 예측한다는 shift, ignored prompt와 padding 위치를 table로 표시한다. stable log-softmax를 손으로 계산해 token별 negative log likelihood와 numerator 합, denominator를 얻는다.
+forward·loss·backward oracle을 손으로 닫는다. 작은 vocabulary에서 shift를 눈으로 확인한다. 두세 token의 sequence와 작은 vocabulary logits를 사용해 next-token target을 고정한다. position $t$의 logit이 token $t+1$을 예측한다는 shift, ignored prompt와 padding 위치를 table로 표시한다. stable log-softmax를 손으로 계산해 token별 negative log likelihood와 numerator 합, denominator를 얻는다.
 
-예를 들어 valid target 두 개의 loss가 \(\ell_1, \ell_2\)이면 batch loss는 \((\ell_1+\ell_2)/2\)다. sequence별 mean의 평균은 각 sequence valid token 수가 다르면 다른 값이다. collator와 model wrapper가 어느 reduction을 반환하는지 tiny fixture로 확인한다. label smoothing, auxiliary router loss나 preference component가 있으면 별도 numerator와 weight를 기록한다.
+예를 들어 valid target 두 개의 loss가 $\ell_1, \ell_2$이면 batch loss는 $(\ell_1+\ell_2)/2$다. sequence별 mean의 평균은 각 sequence valid token 수가 다르면 다른 값이다. collator와 model wrapper가 어느 reduction을 반환하는지 tiny fixture로 확인한다. label smoothing, auxiliary router loss나 preference component가 있으면 별도 numerator와 weight를 기록한다.
 
 embedding lookup은 token ID와 row mapping을 검증한다. tied output head에서는 embedding storage와 output projection relation을 확인한다. position ID와 attention mask를 명시해 padding·left/right padding 차이를 드러낸다. attention implementation을 바꿀 때 이 boundary observer가 최초 numerical divergence를 찾는다.
 
 모든 activation을 저장하면 golden artifact가 커지고 implementation detail에 과도하게 결합된다. embedding output, 첫 attention output, 첫 MLP output, 마지막 hidden, logits, loss처럼 architecture boundary를 선택한다. tensor shape, dtype, finite, norm과 small-fixture exact value를 기록한다.
 
-backward oracle을 방향과 크기로 분해한다. autograd가 gradient를 만들었다는 사실만 보지 않는다. scalar loss를 특정 parameter에 대해 finite difference로 근사해 gradient 방향과 크기를 교차 검증할 수 있다. 아주 작은 FP64 fixture에서 \([f(\theta+h)-f(\theta-h)]/(2h)\)를 계산하고 autograd와 비교한다. \(h\)가 너무 작으면 cancellation, 너무 크면 truncation error가 생기므로 여러 scale을 본다.
+backward oracle을 방향과 크기로 분해한다. autograd가 gradient를 만들었다는 사실만 보지 않는다. scalar loss를 특정 parameter에 대해 finite difference로 근사해 gradient 방향과 크기를 교차 검증할 수 있다. 아주 작은 FP64 fixture에서 $[f(\theta+h)-f(\theta-h)]/(2h)$를 계산하고 autograd와 비교한다. $h$가 너무 작으면 cancellation, 너무 크면 truncation error가 생기므로 여러 scale을 본다.
 
 production dtype과 모델 전체에 gradcheck를 강제하지 않는다. custom loss, adapter injection, mask와 새 kernel wrapper처럼 위험한 작은 함수에 사용한다. stochastic layer를 끄거나 RNG를 동일하게 고정한다. non-smooth clipping·quantization boundary에서는 finite difference 해석의 한계를 명시한다.
 
@@ -614,7 +619,7 @@ gradient accumulation oracle은 각 microbatch의 numerator gradient를 따로 �
 
 backward hook은 관측을 위해 graph lifetime과 ordering을 바꿀 수 있다. hook on/off의 gradient와 memory를 비교한다. checkpoint recomputation에서는 hook 호출 횟수가 늘 수 있으므로 invocation phase를 구분한다. gradient observer가 학습 code를 오염시키면 oracle 자격이 없다.
 
-AdamW와 Muon을 작은 행렬에서 검산한다. AdamW의 상태를 항별로 기록한다. 첫 step에서 gradient \(g\), first moment \(m\), second moment \(v\), bias correction, adaptive direction과 decoupled decay를 따로 계산한다. optimizer state dict의 step counter와 tensor dtype을 확인한다. parameter group별 learning rate, beta, epsilon과 decay exclusion이 canonical config와 일치해야 한다.
+AdamW와 Muon을 작은 행렬에서 검산한다. AdamW의 상태를 항별로 기록한다. 첫 step에서 gradient $g$, first moment $m$, second moment $v$, bias correction, adaptive direction과 decoupled decay를 따로 계산한다. optimizer state dict의 step counter와 tensor dtype을 확인한다. parameter group별 learning rate, beta, epsilon과 decay exclusion이 canonical config와 일치해야 한다.
 
 두 번째 step은 checkpoint round-trip에 중요하다. model weight가 같아도 moment나 step counter가 누락되면 update가 달라진다. save 전후 state tensor digest와 next delta를 비교한다. scheduler LR과 optimizer group LR이 restore 순간 언제 동기화되는지도 본다.
 
@@ -688,7 +693,7 @@ logging과 callback이 상태를 바꾸지 않게 한다. training callback은 l
 
 tensor `.item()`을 매 microstep 호출하면 device synchronization을 만들 수 있다. loss logging은 필요한 reduction과 update boundary에서 수행하고 비동기 queue를 사용하되 event order와 durability를 보존한다. queue full 정책이 학습 thread를 block할지 debug event를 drop할지 정한다.
 
-tracker resume는 checkpoint resume와 분리한다. run identity, attempt와 checkpoint generation을 연결한다. 같은 run ID로 오래된 checkpoint를 load하면 출시 관문가 실패해야 한다. 새 run ID가 생겨도 올바른 checkpoint parent relation을 기록할 수 있다.
+tracker resume는 checkpoint resume와 분리한다. run identity, attempt와 checkpoint generation을 연결한다. 같은 run ID로 오래된 checkpoint를 load하면 출시 관문이 실패해야 한다. 새 run ID가 생겨도 올바른 checkpoint parent relation을 기록할 수 있다.
 
 callback이 evaluation에서 model mode를 복원하지 않거나 공용 RNG를 소비하면 다음 training state가 달라진다. callback 전후 train/eval, grad enabled, RNG summary와 data cursor를 selected fixture에서 비교한다. hook reference가 activation graph를 붙잡아 memory가 증가하지 않는지 본다.
 
@@ -1015,13 +1020,13 @@ profiler를 관측 창과 비용 계약으로 사용한다. profiler의 목적�
 
 GPU utilization 하나로 병목을 판정하지 않는다. CPU dataloader queue depth, H2D bandwidth, kernel gap, occupancy, memory allocation, synchronization과 checkpoint stall을 함께 본다. utilization이 높아도 inefficient kernel이 오래 돌 수 있고 낮아도 작은 golden workload의 의도된 결과일 수 있다. golden run은 절대 최대 성능보다 option change의 first effect를 찾는다.
 
-trace에는 민감한 input shape, source path나 annotation이 들어갈 수 있다. export 전 redaction하고 추적 산출물를 접근 제어한다. profiler callback 실패가 training을 중단할지 degraded observation으로 계속할지 정책을 둔다. golden correctness run에서는 profiler failure를 숨기지 않고 관측 gate를 실패시키되 학습 state가 변하지 않았는지 clean control로 확인한다.
+trace에는 민감한 input shape, source path나 annotation이 들어갈 수 있다. export 전 redaction하고 추적 산출물을 접근 제어한다. profiler callback 실패가 training을 중단할지 degraded observation으로 계속할지 정책을 둔다. golden correctness run에서는 profiler failure를 숨기지 않고 관측 gate를 실패시키되 학습 state가 변하지 않았는지 clean control로 확인한다.
 
 option 비교는 한 축씩 한다. eager FP32 reference, BF16, activation checkpointing, compile, fused optimizer를 순차 edge로 만들고 각 edge에 correctness, peak memory, valid token/s, p95 step과 compile cost를 둔다. BF16+compile처럼 interaction이 큰 조합은 별도 edge다. 모든 조합의 수치를 추정으로 채우지 않고 `NOT-RUN`으로 남긴다.
 
-first divergence를 자동 양분한다. 두 run이 다르면 먼저 입력 자격을 비교한다. source, RunSpec, bundle, GoldenBatch와 environment가 다르면 수치 비교 전에 `INPUT_MISMATCH`다. 같다면 token·label·mask를 exact 비교한다. 그다음 selected forward boundary, per-token loss, scaled·unscaled gradient, clipped gradient, optimizer state, parameter delta, checkpoint와 resume 순으로 간다.
+first divergence를 자동 양분한다. 두 실행 결과가 다르면 먼저 출발선 자격부터 비교한다. 소스 코드, `RunSpec`, 번들, `GoldenBatch`와 실행 환경이 하나라도 다르면 수치 비교에 들어가기 전에 `INPUT_MISMATCH`로 판정한다. 출발선이 같다면 토큰·라벨·마스크를 완전 일치(exact) 기준으로 대조하고, 이어서 선택된 순전파 경계, 토큰별 손실, 스케일 전후 그래디언트, 클리핑된 그래디언트, 옵티마이저 상태, 가중치 변화량(delta), 체크포인트와 재개 순서로 좁혀 내려간다.
 
-layer가 32개이고 final logit만 다르면 midpoint layer 16의 activation digest와 numerical summary를 비교한다. 16까지 같으면 17~32, 다르면 1~16을 반복해 최대 5회 비교로 최초 layer 후보를 찾는다. digest는 exact candidate에만 쓰고 numerical candidate에는 max error, norm, cosine과 nonfinite를 쓴다. 같은 summary가 tensor permutation을 숨길 수 있으므로 distinctive selected elements와 shape도 본다.
+예를 들어 트랜스포머 레이어가 32개인데 최종 로짓만 어긋난다면, 32층 건물의 꼭대기 수도꼭지에서 탁한 물이 나올 때 1층부터 모든 배관을 다 뜯는 대신 한가운데인 16층 수질부터 확인하는 이진 탐색(binary search)을 쓴다. 정중앙인 16번 레이어의 활성화 다이제스트와 수치 요약을 먼저 비교해 16번까지 같으면 17–32번 구간을, 이미 달라졌다면 1–16번 구간을 다시 반으로 쪼개 들어가 최대 5번의 비교만으로 최초로 갈라진 레이어 후보를 찾아낸다. 해시 다이제스트는 비트 완전 일치 후보에만 쓰고, 저정밀도 수치 후보에는 최대 오차, 노름(norm), 코사인 유사도와 비유한값(`NaN`/`Inf`) 개수를 함께 쓴다. 평균 요약치만 보면 텐서 원소 위치가 뒤섞인 오류가 숨을 수 있으므로 구별 가능한 특정 위치 원소값과 텐서 모양(shape)도 함께 대조한다.
 
 forward가 같고 backward가 다르면 loss scalar만 다시 보지 않는다. gradient가 처음 생기는 output부터 reverse order로 hook한다. activation checkpointing이면 recomputed activation과 RNG mask를 비교한다. autocast와 scaler 상태, custom backward kernel을 확인한다. anomaly detection은 디버깅 variant이며 baseline 성능과 분리한다.
 
@@ -1463,7 +1468,7 @@ peak memory는 측정 window와 reset 시점이 있어야 한다. reserved·allo
 
 old/new를 ABBA 같은 교차 순서로 반복해 thermal·cache drift를 줄인다. numerical·behavioral gates를 먼저 통과한 결과만 성능 비교한다. 실행하지 않은 GPU에 speedup을 일반화하지 않는다.
 
-source upgrade를 golden run으로 인수한다. Transformers, PyTorch, PEFT, TRL 또는 CUDA dependency를 바꾸기 전에 old lock에서 package를 재생한다. 새 lock에서 같은 RunSpec의 소스 좌표s, effective options, dispatched functions와 artifacts를 diff한다.
+source upgrade를 golden run으로 인수한다. Transformers, PyTorch, PEFT, TRL 또는 CUDA dependency를 바꾸기 전에 old lock에서 package를 재생한다. 새 lock에서 같은 RunSpec의 소스 좌표, effective options, dispatched functions와 artifacts를 diff한다.
 
 API가 같아도 default padding, loss reduction, fused optimizer와 kernel dispatch가 바뀔 수 있다. bytes/token/mask→logits→gradient→update 경계에서 최초 차이를 찾는다. release note만으로 semantic parity를 가정하지 않는다.
 
@@ -1521,7 +1526,7 @@ small tensors는 값과 checksum, 큰 tensors는 selected slices·statistics와 
 
 ## 28.15 GR-001/Golden fork — 한 update를 독립 재생 가능한 묶음으로 봉인한다
 
-후반의 evidence·release 증보는 아래 실행 순서로 합친다. golden run의 목적은 production 성능 흉내가 아니라 변화가 어디서 시작됐는지 판정할 작은 기준선을 만드는 것이다.
+후반부에서 다룬 증거 패키지와 출시 검증 규칙은 아래 실행 순서 하나로 합쳐진다. 단일 GPU 골든 런의 목적은 상용 클러스터의 거대한 처리량을 흉내 내는 것이 아니라, 앞으로 어떤 최적화나 분산 확장을 얹더라도 변화가 정확히 어느 경계에서 시작됐는지 단번에 판정할 수 있는 작고 투명한 기준선(`GR-001`)을 세우는 데 있다.
 
 ```mermaid
 flowchart LR
@@ -1533,8 +1538,8 @@ flowchart LR
  R --> E[evidence package + independent replay]
 ```
 
-필수 artifact는 raw rows/messages, tokenizer/template, token/label/mask, model/config/parameter inventory, pre/post tensor digests, loss numerator·denominator, gradient, optimizer moments·scheduler·scaler, RNG/data cursor, environment/runtime digest와 checkpoint manifest다. 각 값은 producer·consumer·shape·dtype·bytes·tolerance를 갖는다.
+필수 보존 산출물은 원천 행과 메시지, 토크나이저·템플릿, 토큰·라벨·마스크, 모델·설정·파라미터 대장, 업데이트 전후 텐서 다이제스트, 손실의 분자·분모, 그래디언트, 옵티마이저 모멘트·스케줄러·스케일러, 난수(RNG)와 데이터 커서, 실행 환경 다이제스트와 체크포인트 명세서다. 모든 값에는 생산자·소비자·모양·자료형·바이트 크기·허용 오차가 명확히 적혀 있어야 한다.
 
-검증 순서는 forward boundary→gradient→moment/parameter delta→checkpoint object closure→next sample/update다. seed만 같다고 deterministic이라 하지 않고 bitwise·numerical·statistical grade를 분리한다. optimizer state swap, scheduler +1, RNG namespace 교환, label mask 이동, partial checkpoint와 CUDA/backend fallback을 한 번에 하나씩 주입한다. 최초 차이와 terminal resource 상태를 기록한다.
+검증 순서는 언제나 `forward boundary → gradient → moment/parameter delta → checkpoint object closure → next sample/update`를 따른다. 시드 숫자만 같다고 결정적(deterministic)이라 부르지 않고 바이트 일치·수치 허용 오차·통계 분포 등급을 분리한다. 옵티마이저 상태 뒤바꾸기, 스케줄러 시계 `+1` 어긋남, 난수 공간 교환, 라벨 마스크 한 칸 밀기, 쓰다 만 부분 체크포인트, CUDA 백엔드 폴백(fallback)을 한 번에 하나씩 주입해 최초 불일치 지점과 종료 시 자원 정리 상태를 기록한다.
 
-독립 reviewer는 writer가 만든 요약을 신뢰하지 않고 bundle resolver에서 재생한다. 장비가 없는 CUDA/multinode cell은 oracle과 command를 남기되 `NOT_RUN`이다. `golden-small-gpt-manifest`와 [단일 GPU 실습](../labs/28-single-gpu-golden-lab.md)이 canonical entry이며, 29장에는 동일 B117/U0042/CK43과 failure injection contract를 넘긴다.
+독립 검토자는 작성자가 제출한 요약 보고서를 그대로 믿지 않고 빈 작업 공간에서 번들 해석기(resolver)만으로 처음부터 재생한다. 물리 장비가 준비되지 않은 CUDA·멀티노드 셀은 판정 기준과 명령만 남기되 `NOT_RUN`으로 정직하게 표기한다. `golden-small-gpt-manifest`와 [단일 GPU 실습](../labs/28-single-gpu-golden-lab.md)이 표준 출발점이며, 다음 29장에는 여기서 봉인한 동일한 `B117/U0042/CK43` 기준선과 실패 주입 계약을 그대로 넘긴다.

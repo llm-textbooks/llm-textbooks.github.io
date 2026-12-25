@@ -1,6 +1,11 @@
 # Golden lab A: 작은 GPT artifact manifest
 
-이 lab은 실행 결과가 아니라 3장과 10장이 공유하는 실행 계약이다.
+> **이 장의 킥** — "코드가 에러 없이 돌아서 손실 숫자가 찍혔다"는 사실은 모델이 맞게 구현되었다는 증거가 아니다. 토큰 16개짜리 아주 작은 고정 입력(`GR-001`)이라도 각 층의 모양(shape), 인과 마스크, 유효 정답 개수(분모 14), 입출력 가중치 공유(weight tying) 포인터까지 한 줄의 명세서로 못 박아 두어야 비로소 어떤 장비·백엔드에서 돌려도 어디서 처음 계산이 갈라졌는지 짚어낼 수 있다.
+>
+> - **왜 읽는가:** 난수 씨앗만 고정하면 재현된다고 믿었다가 환경이 바뀔 때 원인을 못 찾는 문제, 무시해야 할 패딩 토큰(`-1`)이 손실 분모에 섞여 기울기 크기가 묽어지는 버그, 체크포인트 복구 시 가중치만 읽고 옵티마이저·난수 시계를 빠뜨리는 실수를 가장 작은 장난감 GPT에서 미리 차단해 준다.
+> - **읽기 가이드:** **꼭 읽을 때** — 3장과 10장의 작은 GPT 기준 실행(`GR-001`)을 내 컴퓨터에서 처음 재현하거나 새 커널·백엔드의 수치 오차 기준점을 세울 때 · **건너뛰어도 될 때** — 이미 `GR-001` 입력과 텐서 불변식을 숙지했고 실제 단일 GPU 훈련·재개 검증 절차부터 보고 싶다면 [Lab 28](28-single-gpu-golden-lab.md)로 바로 넘어가도 좋다.
+
+이 lab은 이미 끝난 실행 결과표가 아니라, 3장과 10장을 비롯한 이 책 전체가 공통 기준점으로 삼는 실행 계약서(manifest)다.
 
 ## 고정 대상
 
@@ -24,7 +29,7 @@ Activation·gradient checksum은 `golden_tensor_probe.py` 실행 결과로 채�
 
 ## 실행 등급과 환경 manifest
 
-결과 보고서는 `Proposed`, `LocallyExecuted`, `ExternallyReproduced` 중 하나의 등급을 갖는다. 코드와 예상 불변식만 있으면 `Proposed`다. 고정한 환경에서 실제 stdout·exit code·tensor digest를 보존해야 `LocallyExecuted`로 올린다. 독립한 사람이 다른 환경에서 같은 artifact로 재실행하고 허용 오차 계약을 만족해야 `ExternallyReproduced`다. 미실행 상태에 임의의 checksum·loss·속도를 채우지 않는다.
+결과 보고서는 증거의 단단함에 따라 `Proposed`(설계 제안), `LocallyExecuted`(내 장비 실행 완료), `ExternallyReproduced`(타인·타 환경 독립 재현 완료) 중 하나의 등급을 갖는다. 코드와 예상 불변식만 적어 둔 상태는 `Proposed`다. 고정한 환경에서 실제로 돌린 표준 출력(stdout)·종료 코드·텐서 지문(digest) 원본을 보존해야 `LocallyExecuted`로 올릴 수 있다. 다른 사람이 독립된 환경에서 같은 입력으로 다시 실행해 사전에 정한 허용 오차 계약을 통과해야 비로소 `ExternallyReproduced`가 된다. 아직 돌리지 않은 칸에 그럴듯한 체크섬이나 손실값, 속도를 미리 채워 넣지 않는다.
 
 환경 manifest에는 OS·architecture, Python, PyTorch, CUDA runtime/driver, cuDNN, GPU/CPU, deterministic option, TF32, matmul/attention backend, thread 수와 환경 변수를 적는다. CPU로 실행하면 CUDA 항목은 `NotApplicable`로 표시한다. package 이름만 적지 말고 lock file·wheel digest·source commit 중 재생에 필요한 좌표를 남긴다.
 
@@ -40,7 +45,7 @@ probe는 `input_ids`→token/position embedding→정규화→Q/K/V→causal att
 
 ### 3. loss와 backward를 재구성한다
 
-`-1`인 두 label은 loss 분자·분모에서 제외되어 valid label이 14개여야 한다. library mean만 믿지 말고 위치별 negative log-likelihood를 합산한 뒤 14로 나눠 비교한다. backward 후에는 각 parameter의 gradient shape·finite ratio·norm·digest를 남긴다. weight tying 때문에 embedding row의 gradient에는 input lookup 경로와 output classifier 경로가 합쳐진다.
+`-1`로 표시된 두 자리는 맞혀야 할 정답이 아니므로 손실의 분자와 분모에서 모두 빠져 유효 정답 개수(valid label)가 정확히 14개여야 한다. 라이브러리가 돌려주는 평균값 하나만 믿지 말고, 각 자리의 음의 로그 확률(NLL)을 직접 더한 뒤 14로 나누어 값이 일치하는지 검산한다. 역전파(backward) 뒤에는 각 매개변수의 기울기 모양·유한값 비율·크기(norm)·지문을 남긴다. 입력 단어표(embedding)와 출력 분류기(LM head)가 같은 메모리를 함께 쓰는 가중치 공유(weight tying) 구조이므로, embedding 행의 기울기에는 입구에서 단어를 꺼내 쓴 경로와 출구에서 다음 단어를 점찍은 경로의 기울기가 합쳐져 들어온다.
 
 ### 4. 한 step과 roundtrip을 검사한다
 

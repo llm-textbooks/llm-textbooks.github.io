@@ -1,5 +1,10 @@
 # Playbook 03. 조용한 sample repeat
 
+> **이 장의 킥** — 데이터 중복 소비는 에러도 띄우지 않고 오히려 이미 본 문제를 또 푸니 훈련 손실이 더 매끄럽게 떨어지는 것처럼 속이는 가장 조용한 독이다. 데이터 로더가 미리 퍼 올린 '읽기 커서(prefetch cursor)'와 실제로 가중치에 반영된 '커밋 커서(commit cursor)'를 분리해 맞추지 않으면, 체크포인트에서 재시작할 때마다 똑같은 샘플 묶음을 두 번 외우거나 통째로 건너뛰게 된다.
+>
+> - **왜 읽는가:** 재시작 직후 모든 GPU가 직전 구간을 되풀이 학습하거나 반대로 미리 읽어 둔 큐 분량을 날려 버리는 사고, 다중 워커·샤드 분할 실수로 서로 다른 GPU가 같은 스텝에 똑같은 문서를 동시에 읽는 중복을 샘플 ID 원장 대조만으로 정확히 잡아 준다.
+> - **읽기 가이드:** **꼭 읽을 때** — 체크포인트 재개(resume), 에포크 전환, 또는 노드 수 변경(elastic) 뒤 특정 도메인 과적합이나 데이터 소비 속도 이상이 의심될 때 · **건너뛰어도 될 때** — 샘플 순서는 일치하는데 재개 직후 학습률이나 옵티마이저 상태만 튀는 경우라면 [Playbook 09 partial checkpoint](09-partial-checkpoint.md)로 바로 넘어가도 좋다.
+
 ## 실행 순서
 
 ### 원장 비교
@@ -36,7 +41,7 @@ corpus manifest가 shard 집합과 가중치를 정한다. mixture scheduler가 
 
 checkpoint에 epoch만 넣는 것은 부족하다. mixture schedule position, source별 shard permutation과 cursor, shuffle RNG state, rank/world size, worker assignment, worker 내 prefetch queue, packer의 미완성 buffer, batch·accumulation cursor, 최종 committed UpdateID가 필요하다. 이 중 일부를 저장하지 않는 설계라면 sample-exact resume를 주장하지 말고, 어떤 분포 동치까지 보장하는지 등급을 낮춘다.
 
-prefetch cursor와 commit cursor를 따로 둔다. worker가 읽어 queue에 넣은 sample은 장애 전에 optimizer effect에 쓰이지 않았을 수 있다. checkpoint는 queue 자체를 저장하거나, durable commit cursor 이전 상태로 돌아가 prefetched sample을 결정적으로 재생해야 한다. 두 cursor를 하나로 쓰면 중복 또는 누락 중 하나가 생긴다.
+미리 읽기 커서(prefetch cursor)와 반영 완료 커서(commit cursor)는 반드시 따로 두어야 한다. 백그라운드 일꾼(worker)이 디스크에서 미리 읽어 대기열(queue)에 쌓아 둔 샘플은 장애가 난 시점에 아직 옵티마이저 업데이트에 쓰이지 않았을 수 있다. 따라서 체크포인트는 대기열 내용물 자체를 통째로 함께 저장하거나, 아니면 가중치에 실제로 반영된 커밋 커서 위치로 되돌아가 대기열 샘플들을 똑같은 순서로 다시 만들어 내야 한다. 두 커서를 숫자 하나로 뭉뚱그려 쓰면 재시작할 때 중복 학습 아니면 샘플 누락 중 하나가 반드시 생긴다.
 
 packing buffer에는 아직 완성되지 않은 span 조각, document boundary, loss mask 상태가 남아 있다. 이를 버리고 resume하면 다음 packed sequence 구성이 바뀐다. 전체 span multiset이 같아도 predecessor context와 position, loss denominator가 달라질 수 있다. PackedSampleID와 구성 span list를 비교한다.
 

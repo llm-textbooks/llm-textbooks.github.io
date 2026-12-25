@@ -1,8 +1,13 @@
 # 9장. MLP·MoE·residual
 
-8장의 attention output이 residual stream으로 돌아온 뒤 expert·MLP로 이동하는 상태를 추적한다. 15장은 expert dispatch/combine의 global ID·all-to-all 소유권을 받아 분산하고, 25장은 특정 domain·안전 prompt가 특정 expert로 쏠리는 현상을 red-team slice로 검증한다.
+> **이 장의 킥** — 어텐션이 옆 단어들과 메모를 주고받는 시간이라면, MLP(SwiGLU)와 전문가 혼합(MoE)은 각 토큰이 자기 작업대에서 특징을 조리하는 시간이다. 특히 MoE는 ‘전체 파라미터는 거대하지만 토큰당 `k`명의 전문가만 호출한다’는 단순한 구호 뒤에 **선택·정원(capacity) 승인·분산 배송(`all-to-all`)·재조립**이라는 네 개의 독립된 상태 장부를 숨기고 있다.
+>
+> - **왜 읽는가:** 특정 전문가로의 쏠림(collapse), 토큰 탈락(drop), `all-to-all` 통신 멈춤(hang), 그리고 라우터 기울기 단절의 진짜 발생 지점을 모양만 맞는 테스트 너머에서 정확히 짚어 낸다.
+> - **읽기 가이드:** **꼭 읽을 때** — SwiGLU 역전파 기하학이나 DeepSeek·Qwen 계열 희소 MoE 라우팅·전문가 병렬화(EP)를 다루고 디버깅할 때 정독한다. · **건너뛰어도 될 때** — 밀집(dense) 모델만 다루며 실제 공개 체크포인트를 통째로 해부해 보고 싶다면 9.2절까지만 읽고 10장으로 이동해도 된다.
 
-이 장을 읽는 동안 붙들어 둘 질문은 하나다. **한 토큰의 residual state가 어느 함수에서 어떤 모양으로 바뀌고, 그 결정을 역전파가 어떻게 되짚는가.** 이름이 MLP든 sparse MoE든 출발점과 종착점은 `[B,T,C]` residual이다. 차이는 그 사이의 계산을 모든 토큰이 공유하느냐, router가 선택한 expert에만 맡기느냐에 있다. 아래 실행 원장은 뒤의 수식·코드·통신·장애 절을 한 줄로 관통한다.
+8장에서 옆 단어들과 정보를 주고받은 어텐션 출력이 본선 고속도로(residual stream)로 돌아온 뒤, 이제 각 토큰이 자기 자리에서 특징을 깊게 가공하는 MLP와 전문가 혼합(**MoE, Mixture of Experts**) 단계로 이동하는 과정을 추적한다. 어텐션이 회의실에서 동료들과 메모를 교환하는 시간이었다면, MLP와 MoE는 각자 자기 작업대로 돌아와 모아 온 재료를 조리하는 시간이다. 15장은 여기서 결정된 전문가 배정표를 받아 여러 대의 GPU 사이에서 토큰을 실어 나르고 다시 합치는(`all-to-all`) 통신 소유권을 다루고, 25장은 특정 도메인이나 위험한 질문이 특정 전문가에게만 쏠리는 현상을 안전성 관점에서 검증한다.
+
+이 장 전체를 꿰뚫는 질문은 단 하나다. **“토큰 하나의 잔차 벡터가 어떤 함수를 거치며 어떤 모양으로 가공되고, 역전파는 그 선택과 계산을 어떻게 거꾸로 되짚어 오는가?”** 구조 이름이 모든 토큰을 똑같이 처리하는 밀집(dense) MLP이든 일부 전문가만 골라 쓰는 희소(sparse) MoE이든, 출발역과 도착역은 언제나 `[B,T,C]` 모양의 잔차 스트림이다. 차이는 그 사이의 주방을 모든 손님이 똑같이 통과하느냐, 아니면 안내 데스크(router)가 손님마다 가장 잘 맞는 전문 요리사 `k`명에게만 주문을 배정하느냐에 있다. 아래 실행 원장은 앞으로 나올 수식·코드·분산 통신·장애 진단을 한 줄로 이어 주는 지도다.
 
 | 단계 | 논리 상태와 shape | 만드는 연산 | 다음 단계가 의존하는 사실 |
 |---|---|---|---|
@@ -32,11 +37,11 @@ pre-norm decoder block을 단순화하면 dense 경로는 다음과 같다.
 
 MoE는 `X`까지 같고, 그 뒤 `Z=Router(X)`와 expert 함수 `f_e(X)`로 갈라져 `M_i=Σ_{e∈S_i}a_{i,e}f_e(X_i)`에서 다시 `[N,C]`로 모인다. shared expert `s(X_i)`가 있으면 `M_i+s(X_i)`인지, learned gate를 곱한 `M_i+g_i s(X_i)`인지 실제 forward에서 확인한다. 마지막 residual add가 동일해 보여도 routed branch의 분산, token drop, shared branch가 `D`의 의미를 바꾼다.
 
-SwiGLU의 기하를 “gate가 정보를 거른다”로 끝내지 말자. `U`는 `F`개의 후보 방향에 대한 좌표이고 `SiLU(G)`는 같은 입력에서 계산한 위치 의존적 대각 행렬 `diag(SiLU(G))`이다. 따라서 한 토큰에 대한 중간 변환은
+SwiGLU가 하는 일을 단순히 “문지기(gate)가 정보를 통과시키거나 막는다”는 한마디로 끝내지 말고 수식 속 기하학을 조금만 더 들여다보자. `U = W_u X`는 넓은 작업대 위에 펼쳐 놓은 `F`개의 후보 재료 방향이고, `SiLU(G) = SiLU(W_g X)`는 똑같은 입력 `X`를 보고 실시간으로 계산한 채널별 밸브 개폐율(대각 행렬 `diag(SiLU(G))`)이다. 따라서 토큰 하나가 겪는 중간 변환은
 
 `H=diag(SiLU(W_gX))W_uX`
 
-로 읽을 수 있다. 고정된 선형 subspace를 통과하는 것이 아니라, 입력이 자기 자신에게 적용할 채널별 scale을 만든다. `W_down`은 이 조건부 basis 좌표를 residual 공간으로 되돌린다. gate 값이 0 근처이면 해당 up direction과 그 weight gradient가 함께 약해지고, 큰 양수 영역에서는 SiLU가 거의 선형이 되어 두 projection의 곱이 지배한다. 음수 포화 영역에서는 `SiLU'(G)`가 작아 gate branch gradient가 약해져도 `U` branch의 gradient는 `SiLU(G)`를 통해 별도로 남는다. 그러므로 “SwiGLU가 gradient를 막았다”는 진단은 `dG`, `dU`, `dX_g`, `dX_u`를 나누어 보지 않으면 성립하지 않는다.
+로 읽을 수 있다. 항상 고정된 통로만 지나는 선형 변환과 달리, 입력 토큰 스스로가 “이번에는 몇 번 채널 밸브를 얼마나 열고 닫을지” 자기 맞춤형 배율을 만들어 곱한 뒤 `W_down`을 통해 다시 원래 잔차 고속도로로 합류하는 구조다. 밸브 값(`G`)이 0 근처에 머물면 해당 재료 채널(`U`)과 그 가중치로 가는 기울기가 함께 잠잠해지고, 큰 양수 구간에서는 `SiLU`가 거의 직선처럼 열려 두 투영의 곱이 출력을 이끈다. 반대로 음수로 깊게 잠긴 구간에서는 밸브 쪽 미분값(`SiLU'(G)`)은 거의 0이 되어도 재료 쪽(`U`) 기울기는 `SiLU(G)` 값을 타고 미세하게나마 따로 흐를 수 있다. 그러므로 “SwiGLU 때문에 기울기가 막혔다”고 진단하려면 뭉뚱그려 말하지 말고 밸브 경로(`dG`, `dX_g`)와 재료 경로(`dU`, `dX_u`)를 나누어 확인해야 한다.
 
 upstream을 `Q=∂L/∂D`라 놓으면 `∂L/∂H=QW_d`, `∂L/∂U=(∂L/∂H)⊙SiLU(G)`, `∂L/∂G=(∂L/∂H)⊙U⊙SiLU'(G)`다. 같은 `X`로 돌아오는 branch gradient는 `dX=dGW_g+dUW_u`로 합쳐지고, norm backward를 지난 값에 residual identity gradient가 더해진다. fused kernel은 이 식을 바꾸는 것이 아니라 중간 tensor의 물질화·저장·재계산 위치를 바꾼다. forward parity만 맞고 custom backward의 한 branch가 빠진 오류를 잡으려면 gate/up/down weight gradient와 input gradient를 각각 oracle과 비교해야 한다.
 
@@ -1249,7 +1254,7 @@ checkpoint에서 router weight만 저장하면 충분하지 않을 수 있다. c
 
 **Switch Transformers의 한 token을 router에서 combine까지 추적한다**
 
-여기서는 추상적인 MoE 의사 코드가 아니라 Hugging Face Transformers 공식 저장소의 `SwitchTransformersTop1Router.forward`, `SwitchTransformersExperts.forward`, `SwitchTransformersSparseMLP.forward`를 한 경로로 읽는다. 이 구현의 top-k는 `k=1`이다. 따라서 현대 top-2 MoE의 일반형을 모두 대표하지는 않지만, **선택과 capacity 승인, dispatch, expert 실행, combine이 서로 다른 상태**라는 사실과 shape 하나가 그 계약을 어떻게 무력화하는지를 짧게 드러낸다. 기준 revision은 `550d7b3834670483a4df436541272c055dc364bf`, 핵심 좌표는 `modeling_switch_transformers.py` 90~107행과 164~191행이다.
+여기서는 추상적인 MoE 의사 코드가 아니라 Hugging Face Transformers 공식 저장소의 `SwitchTransformersTop1Router.forward`, `SwitchTransformersExperts.forward`, `SwitchTransformersSparseMLP.forward`를 한 경로로 읽는다. 이 구현의 top-k는 `k=1`이다. 따라서 현대 top-2 MoE의 일반형을 모두 대표하지는 않지만, **선택과 capacity 승인, dispatch, expert 실행, combine이 서로 다른 상태**라는 사실과 shape 하나가 그 계약을 어떻게 무력화하는지를 짧게 드러낸다. 기준 revision은 `550d7b3834670483a4df436541272c055dc364bf`, 핵심 좌표는 `modeling_switch_transformers.py` 90–107행과 164–191행이다.
 
 핵심은 다음 두 짧은 조각이다. router 쪽은 probability에서 expert를 하나 고른 다음 token 순서대로 expert별 누적 순위를 매겨 capacity 밖의 assignment를 0으로 만든다.
 
@@ -1301,7 +1306,7 @@ upstream gradient를 세 row 모두 1로 두면 실제 expert 입력 경로의 g
 
 expert imbalance가 gradient imbalance로 번지는 최초 지점은 priority tensor다. 이 fixture에서는 expert 0의 두 번째 token이 의도와 달리 expert parameter gradient와 hidden gradient에 기여한다. selected count만 보고 capacity가 적용됐다고 믿거나 최종 loss만 보면 optimizer moment가 왜 reference와 갈리는지 설명할 수 없다.
 
-공식 test의 증명 범위도 읽어야 한다. `test_max_routing_capacity` 917~931행은 총 assignment 상한만 확인하며 실제 router의 accepted mask와 reference parity를 검사하지 않는다. `test_token_dropping` 1032~1040행은 capacity 0에서 출력이 모두 0인 극단만 본다. singleton priority도 `1<=0`에서는 false이므로 이 test는 통과할 수 있다. 위의 세-token fixture는 기존 test를 대체하는 것이 아니라, capacity 1의 **부분 overflow identity와 gradient**라는 빈 구간을 채우는 회귀 oracle이다.
+공식 test의 증명 범위도 읽어야 한다. `test_max_routing_capacity` 917–931행은 총 assignment 상한만 확인하며 실제 router의 accepted mask와 reference parity를 검사하지 않는다. `test_token_dropping` 1032–1040행은 capacity 0에서 출력이 모두 0인 극단만 본다. singleton priority도 `1<=0`에서는 false이므로 이 test는 통과할 수 있다. 위의 세-token fixture는 기존 test를 대체하는 것이 아니라, capacity 1의 **부분 overflow identity와 gradient**라는 빈 구간을 채우는 회귀 oracle이다.
 
 이 구현을 top-2나 expert-parallel 구현으로 옮길 때 보존할 것은 Python loop가 아니다. `selected=[B,S,K]`, `accepted=[B,S,K]`, `weight=[B,S,K]`, expert별 ragged row와 source token/slot, combine reduction이라는 상태 계약이다. capacity가 없는 dropless 구현에서는 selected와 accepted가 같고, capacity padding만 하는 구현에서는 logical accepted 수와 physical row 수가 다르다. 구현 이름이 모두 MoE여도 어느 상태가 사라지고 어느 상태가 추가되는지를 비교해야 같은 함수인지 판단할 수 있다.
 

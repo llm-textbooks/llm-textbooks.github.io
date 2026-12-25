@@ -1,90 +1,86 @@
-# 70장. Graph fallback과 커널 오답을 최초 불일치까지 추적하기
+# 70장. 그래프 우회 실행과 커널 오답을 최초 불일치까지 추적하기
 
-## 70.1 K70: graph를 끄면 사라지는 오답
+> **이 장의 킥** — 서버가 오류 코드 하나 없이 정상 응답(`HTTP 200`)을 돌려주더라도 안심할 수 없다. 고속 녹화 경로인 CUDA 그래프가 깨져 일반 즉시 실행(eager) 경로로 소리 없이 우회(fallback)하면 처리 속도가 뚝 떨어지고, 더 무섭게는 고정된 메모리 주소 위에 이전 요청의 낡은 번호표(page table)가 남은 채 재생되면 단 한 줄의 CUDA 오류도 없이 그럴듯하게 틀린 답(**조용한 오답**)을 내놓는다.
+>
+> - **왜 읽는가:** "CUDA 그래프를 끄면 오답이 사라진다"는 현상 하나만 보고 영구적으로 그래프를 꺼 버려 17% 이상의 성능 손실을 평생 떠안거나, 입력 메타데이터 복사 타이밍 버그를 애꿎은 어텐션 커널 산술 버그로 오진해 엉뚱한 코드를 헤매는 시행착오를 막아 준다.
+> - **읽기 가이드:** **꼭 읽을 때** — 특정 배치 크기나 프롬프트 길이 경계(예: 2049 토큰)에서만 출력 글자가 미묘하게 달라지거나, 양자화(AWQ/Marlin)와 어댑터(LoRA) 전환·요청 취소 직후 간헐적 오답과 성능 급락이 나타날 때 정독한다 · **건너뛰어도 될 때** — 첫 독서에서 전체 조사 뼈대만 빠르게 익히고 싶다면 70.1의 4칸 교차 행렬, 70.2의 실제 실행 경로 복원, 70.4의 정적 버퍼 세대 사건, 70.11의 복구 절차를 먼저 읽고 70.10과 70.12의 소스 심볼 좌표는 실제 코드를 디버깅할 때 참고해도 좋다.
 
-### 70.1.1 token 37에서 갈라진 출력
+## 70.1 K70: CUDA 그래프를 끄면 감쪽같이 사라지는 오답
 
-새 attention backend를 켠 뒤 batch 8, prompt length 2049에서만 greedy 출력이 token 37부터 달라졌다. Graph를 끄면 재현되지 않았지만 eager 경로는 17% 느렸다. Batch 7과 9, length 2048은 정상이었고 CUDA error와 NaN도 없었다. 이 상관관계만으로 graph bug, tail kernel bug, 수치 오차 중 어느 것도 확정할 수 없다.
+### 70.1.1 37번째 토큰에서 갈라진 출력의 미스터리
 
-이 장의 중심 질문은 “graph가 문제인가”가 아니라 “같은 logical request가 어느 실행 경계에서 처음 다른 값이 되었는가”다. 첫 독자는 70.1의 네 칸 행렬, 70.2의 effective path, 70.4의 static-buffer 사건과 70.11의 복구만 읽어도 조사 순서를 얻는다. 70.3과 70.5~70.9는 miss·tail·device·quant/adapter·cancel·cold update가 같은 증상처럼 보이는 경쟁 반례다. 70.10과 70.12.2의 symbol 좌표는 실제 revision을 파고들 때 쓰는 reference이며 선형 독서에서 암기할 부분이 아니다. 이 순서를 먼저 밝히는 이유는 `K70-e17`, buffer 주소와 kernel 이름이 dispatch→metadata generation→launch→first value라는 mental model을 밀어내지 않게 하기 위해서다.
+새로운 어텐션(attention) 계산 백엔드를 배포해 켠 직후, 유독 **배치 크기 8, 프롬프트 길이 2049 토큰** 조합에서만 가장 확률이 높은 글자만 고르는 탐욕적 생성(greedy decoding) 출력이 **37번째 토큰**부터 기준 답안과 달라졌다. CUDA 그래프 기능을 끄고 일반 즉시 실행(eager, 매번 파이썬이 커널을 하나씩 직접 호출하는 방식) 경로로 돌리면 오답이 한 번도 재현되지 않았지만 처리 속도가 `17%`나 느려졌다. 신기하게도 바로 옆 크기인 배치 `7`과 `9`, 그리고 길이 `2048` 토큰에서는 그래프를 켜도 완벽히 정상이었으며, 실행 도중 단 한 건의 CUDA 런타임 오류도, 숫자가 깨지는 `NaN`(Not a Number)도 찍히지 않았다. 이 정황 상관관계만 가지고는 CUDA 그래프 자체의 버그인지, 자투리 꼬리 타일(tail kernel) 계산 버그인지, 아니면 단순 부동소수점 반올림 오차인지 어느 것도 확정할 수 없다.
 
-조사자는 재현 요청을 `K70-r1`로 고정했다. 모델 revision, tokenizer, adapter generation, quantization layout은 같게 두고 batch와 prompt 길이만 바꿨다. 비교 기준은 최종 문자열이 아니라 각 layer의 residual과 attention output이다. Greedy decoding은 앞 token 하나가 달라진 뒤 모든 후속 token이 달라질 수 있으므로 token 37은 최초 계산 불일치가 아니다. Coarse comparison에서 layer 18까지 일치하고 layer 19 attention output의 head 11, token coordinate 2048에서 처음 차이가 나타났다. 이 좌표가 이후 모든 실험의 denominator다.
+연극 무대에 비유해 보면 왜 이런 기묘한 일이 벌어지는지 단번에 이해된다. **CUDA 그래프 포착과 재생(capture & replay)**은 배우들이 무대 위 동선을 딱 한 번 리허설해 통째로 녹화해 둔 뒤, 본공연에서는 눈을 감고도 외운 발자국 그대로 초고속 연기를 펼치는 방식이다. 단, 눈을 감고 손을 뻗는 식탁의 위치(`메모리 주소`)가 고정되어 있으므로 무대 스태프는 막이 오르기 직전 그 식탁 위에 이번 장면에 맞는 새 소품(`현재 요청의 페이지 번호표와 마스크 내용`)을 재빨리 갈아 놓아야 한다. 만약 스태프가 소품을 갈아 끼우기도 전에 막이 올라 배우가 이전 장면의 옛 소품을 집어 들면, 누구도 넘어지지 않고 연극은 매끄럽게 끝까지 진행되지만(`오류 0건`) 대사는 완전히 엉뚱한 내용(**조용한 오답, silent wrong answer**)으로 흘러간다.
 
-네 칸 행렬도 먼저 채웠다. Graph와 새 backend 조합만 불일치하고, graph+reference backend, eager+새 backend, eager+reference는 tolerance 안에서 일치했다. 이 결과는 새 backend 자체가 모든 실행에서 틀린다는 가설을 반증하지만, graph runtime만 범인이라고 확정하지는 않는다. Graph 경로에서만 사용되는 plan, static page table, active length, workspace content가 모두 후보이기 때문이다. 다음 실험은 backend를 끄는 것이 아니라 같은 backend의 입력 descriptor를 replay 직전에 덤프해 reference 실행에 공급한다.
+따라서 이 장을 관통하는 중심 질문은 `"그래프 기능이 문제인가"`라는 뭉툭한 물음이 아니라 **"논리적으로 똑같은 요청이 정확히 어느 실행 경계에서 처음으로 다른 숫자 값을 갖게 되었는가"**다. 처음 읽는 독자는 70.1절의 4칸 교차 행렬, 70.2절의 실제 유효 경로 복원, 70.4절의 정적 버퍼(static buffer) 사건, 그리고 70.11절의 안전한 복구 절차만 따라가도 완벽한 조사 순서를 손에 쥘 수 있다. 70.3절과 70.5–70.9절은 그래프 미스, 타일 경계, 특정 GPU 자원 한계, 양자화·어댑터 조합, 취소 슬롯 재사용, 차가운 그래프 갱신이 어떻게 겉보기에 똑같은 증상처럼 위장하는지 보여 주는 일곱 가지 경쟁 반례다. 70.10절과 70.12.2절의 소스 코드 심볼 좌표는 실제 커밋을 파고들 때 펼쳐 보는 지도이며 처음부터 달달 외울 필요가 없다. 이렇게 길을 안내하는 이유는 `K70-e17` 같은 사건 번호나 버퍼 주소, 커널 이름들에 파묻혀 `실행 분기 선택(dispatch) → 메타데이터 세대 → 커널 실행(launch) → 최초 어긋난 값(first value)`으로 이어지는 핵심 사고 모델을 놓치지 않게 하기 위해서다.
 
-Token 37은 독자가 처음 눈으로 확인한 차이일 뿐 최초 오답 값은 아니다. Layer 18의 attention output이 token 12에서 이미 달랐지만 residual과 argmax margin 때문에 36개 token 동안 같은 선택을 만들었을 수 있다. 반대로 tensor가 조금 달라도 허용 가능한 accumulation 순서 차이일 수 있다. 따라서 외부 token parity, intermediate tolerance와 exact first divergent index를 분리한다.
+조사자는 먼저 문제가 재현되는 요청을 `K70-r1`로 단단히 고정했다. 모델 리비전, 토크나이저, 어댑터 세대, 양자화 메모리 배치는 못 박아 두고 오직 배치 크기와 프롬프트 길이만 한 칸씩 움직였다. 이때 대조 기준은 화면에 찍힌 최종 한글·영어 문자열이 아니라 **트랜스포머 각 층(layer)이 뱉어 내는 잔차(residual) 텐서와 어텐션 출력 텐서**다. 탐욕적 생성에서는 앞쪽 토큰 단 하나만 미세하게 뒤집혀도 그 뒤로 이어지는 문장 전체가 눈사태처럼 달라지므로, 눈으로 발견한 '37번째 토큰'은 결코 계산이 처음 틀어진 지점이 아니다. 층별 거친 대조(coarse comparison)를 돌려 보니 18번 층까지는 기준 경로와 완벽히 일치하다가, **19번 층 어텐션 출력의 11번 헤드, 토큰 좌표 2048번**에서 처음으로 숫자가 갈라졌다. 바로 이 정확한 좌표가 앞으로 이어질 모든 실험의 공통 기준점이 된다.
 
-동일 fixture를 100회 반복했을 때 매번 같은 index에서 갈라지는지, cancel이나 다른 request와 섞일 때만 나타나는지도 본다. Deterministic boundary failure는 tail predicate나 stale metadata를, timing-dependent 재현은 buffer lifetime과 stream ordering을 더 강하게 지지한다. 이 수치는 K70 조사 fixture일 뿐 특정 제품의 성능 결과가 아니다.
+가장 먼저 **4칸 교차 행렬**부터 채웠다. `그래프 켜짐 + 신규 백엔드` 칸만 불일치가 터지고, 나머지 세 칸인 `그래프 켜짐 + 기준(reference) 백엔드`, `즉시 실행(eager) + 신규 백엔드`, `즉시 실행 + 기준 백엔드`는 모두 허용 오차 안에서 정확히 일치했다. 이 네 칸 결과 하나만으로도 `"신규 백엔드의 수학 공식 자체가 원래 틀렸다"`는 넓은 가설은 단번에 기각되지만, 그렇다고 `"CUDA 그래프 런타임 자체가 범인이다"`라고 성급히 확정할 수도 없다. 오직 그래프 경로에서만 활성화되는 실행 계획(plan), 고정 주소 페이지 테이블, 유효 길이 경계, 임시 작업 공간 내용물이 모두 유력한 용의자이기 때문이다. 따라서 다음 실험은 백엔드를 끄는 것이 아니라, 그래프 재생 직전 시점의 입력 기술자(descriptor) 메모리를 그대로 떠서 즉시 실행 기준 경로에 먹여 보는 일이다.
 
-### 70.1.2 다섯 원장
+37번째 생성 토큰에서 글자가 갈라졌다는 관찰과 내부 최초 수치 분기는 철저히 구분해야 한다. 예를 들어 이전 생성 단계에서 미세하게 틀어진 숫자가 잔차 연결과 최댓값 선택 여유 폭(argmax margin, 1등 후보와 2등 후보의 점수 격차) 안에 묻혀 36개 토큰 동안은 운 좋게 같은 단어를 뽑다가 37번째에서 마침내 1등과 2등이 뒤집혔을 수도 있다. 거꾸로 텐서 숫자가 아주 조금 달라도 부동소수점 덧셈 순서 차이에서 오는 정당한 허용 오차일 수도 있다. 그래서 최종 토큰 일치 여부, 중간 텐서 허용 오차, 그리고 최초로 허용 오차를 뚫고 갈라진 정확한 배열 색인(index) 세 가지를 분리해 기록한다.
 
-조사는 dispatch, graph, launch, value, lifetime 원장을 같은 replay generation으로 묶는다.
+또한 똑같은 고정 시나리오를 `100`번 연속 돌렸을 때 백 번 모두 한 치의 오차 없이 같은 색인에서 갈라지는지, 아니면 요청 취소나 다른 요청이 앞뒤에 섞일 때만 간헐적으로 터지는지도 확인한다. 백발백중 똑같이 터지는 결정론적 실패라면 자투리 타일 조건문이나 갱신이 빠진 고정 메타데이터를 강하게 가리키고, 타이밍에 따라 들쭉날쭉하다면 버퍼 수명 경합(race)과 스트림 순서 누락을 더 강하게 가리킨다. 물론 이 장의 수치들은 조사 논리를 훈련하기 위한 `K70` 고정 시나리오일 뿐 특정 상용 제품의 성능 수치가 아니다.
 
-Dispatch 원장에는 logical batch 8, sequence boundary 2049, head와 page dimension, dtype, quantization·adapter generation, 요청된 backend와 실제 backend, graph mode와 fallback reason을 기록한다. Graph 원장에는 key와 captured upper bound, static tensor 주소, 각 주소에 마지막으로 내용을 쓴 producer generation을 둔다. 주소가 같다는 사실은 내용이 현재 요청의 것이라는 증거가 아니다.
+### 70.1.2 한 실행 회차로 묶는 다섯 권의 원장(ledger)
 
-Launch 원장은 kernel symbol, grid, block, dynamic shared memory, workspace extent와 stream을 기록한다. Value 원장은 layer·tensor·index와 reference/observed 값, dtype별 tolerance를 가진다. Lifetime 원장은 request incarnation, scheduler slot, page-table generation, producer completion event와 consumer read를 잇는다. 다섯 원장 중 replay generation이 하나라도 다르면 서로 다른 실행의 증거를 합친 것이므로 결론을 내리지 않는다.
+정밀 조사는 **분기 선택(dispatch), 그래프(graph), 커널 실행(launch), 텐서 값(value), 수명(lifetime)** 다섯 권의 원장을 반드시 동일한 재생 세대 번호(`execution_id = K70-e17`) 하나로 묶는 데서 출발한다.
 
-K70에서 dispatch와 launch는 예상 경로를 가리켰지만 page-table static buffer의 주소만 기록되고 content generation은 없었다. 이 빈칸은 곧 stale buffer라는 증거가 아니다. 다만 replay-only 오답을 분리할 가장 값싼 관측점이다. Graph 직전 generation stamp와 active prefix를 기록하고, eager reference에도 동일한 descriptor snapshot을 넣는다. Snapshot을 넣은 eager가 틀리면 graph launch보다 descriptor producer가 앞선 divergence다.
+- **분기 선택(Dispatch) 원장:** 논리 배치 크기 `8`, 시퀀스 경계 `2049`, 헤드와 페이지 차원, 데이터 타입, 양자화 및 어댑터 세대, 사용자가 설정에서 요청한 백엔드 대 실제 선택된 유효 백엔드, 그래프 모드와 우회(fallback) 사유를 적는다.
+- **그래프(Graph) 원장:** 그래프 식별 열쇠(key)와 포착 당시 잡아 둔 최대 수용 크기(captured upper bound), 고정 텐서들의 메모리 주소, 그리고 **각 주소에 마지막으로 알맹이 데이터를 써 넣은 생산자 세대 번호(content generation)**를 적는다. 앞서 무대 식탁 비유에서 보았듯 메모리 주소가 그대로라는 사실은 그 식탁 위 소품이 이번 요청의 것이라는 증거가 절대 되지 못한다.
+- **커널 실행(Launch) 원장:** 실제 호출된 네이티브 커널 심볼 이름, 스레드 격자(`grid`)와 블록(`block`) 차원, 동적 공유 메모리(`dynamic shared memory`) 크기, 작업 공간 구간과 CUDA 스트림을 적는다.
+- **텐서 값(Value) 원장:** 층·텐서·논리 좌표 색인과 기준값 대 실측값, 데이터 타입별 허용 오차(tolerance)를 적는다.
+- **수명(Lifetime) 원장:** 요청 실행 회차, 스케줄러 슬롯 번호, 페이지 테이블 세대, 생산자 완료 이벤트와 소비자 읽기 시점을 한 줄로 잇는다.
 
-Dispatch 원장은 logical batch, sequence lengths, heads, pages, dtype, quantization, adapter와 device에서 effective backend와 specialization이 선택되는 과정을 기록한다. Graph 원장은 key, captured capacity, active bound, static address와 content generation을 가진다. Launch 원장은 kernel symbol, grid, block, dynamic shared memory, workspace와 stream을 기록한다. Value 원장은 reference와 observed tensor의 first divergence를, lifetime 원장은 request·slot·buffer generation과 producer completion을 기록한다.
+만약 그래프 열쇠는 `e17` 실행에서 가져오고 페이지 테이블 스냅샷은 `e16`에서, 커널 격자 모양은 옆 대조군 요청에서 긁어 와 합친다면 세상에 존재한 적도 없는 프랑켄슈타인 실행 경로를 꾸며 내게 된다. 집계 지표는 전체 피해 규모만 보여 줄 뿐이며, 표본 추출된 단일 실행 원장 다섯 권이 한 세대 번호로 정확히 맞물려야만 진범을 잡을 수 있다.
 
-다섯 원장이 동일 `execution_id=K70-e17`을 공유해야 한다. Graph key는 e17인데 page table snapshot은 e16이고 launch geometry는 다른 control request에서 가져왔다면 존재하지 않은 실행 경로를 만든다. Metric은 population을 보여 주고 sampled execution ledger가 정확한 join을 맡는다.
+`K70` 현장에서 분기 선택 원장과 실행 원장은 모두 예상한 정상 경로를 가리켰지만, 유독 페이지 테이블 정적 버퍼 칸에는 메모리 주소만 적혀 있고 내용물 세대 번호가 비어 있었다. 빈칸 자체가 곧바로 `"낡은 버퍼 버그 확정"`을 뜻하지는 않지만, 재생 경로에서만 터지는 오답을 가려낼 가장 값싸고 날카로운 관측 지점임은 분명하다. 재생 직전 세대 도장(stamp)과 유효 길이를 찍어 보고 그 스냅샷 그대로 즉시 실행 기준 경로에 넣어 보았을 때 즉시 실행마저 똑같이 틀린다면, 범인은 그래프 재생기가 아니라 그 앞단의 기술자 생성기다.
 
-### 70.1.3 경쟁 가설
+### 70.1.3 네 갈래 경쟁 가설과 안전한 초기 격리
 
-graph/eager와 selected backend/reference의 교차 행렬로 graph lifetime과 backend 계산 가설을 분리한다.
+`그래프 / 즉시 실행 × 선택된 신규 백엔드 / 기준 백엔드` 교차 행렬을 바탕으로 네 가지 경쟁 가설(`H1–H4`)을 세운다.
+- **`H1` (그래프 열쇠 뭉뚱그림):** 그래프 열쇠가 길이 `2048`과 `2049`를 똑같은 유효 경계로 취급해 버린다는 가설이다. 열쇠와 포착 경계가 실제로 `2049`를 구분하고 있다면 힘을 잃는다.
+- **`H2` (꼬리 타일 조건문 오류):** 커널의 자투리 타일 조건문(tail predicate)이 2049번째 마지막 토큰 하나를 빠뜨리거나 패딩 쓰레기 값을 읽는다는 가설이다. 똑같은 기술자와 똑같은 특수화 커널을 즉시 실행에서 돌렸을 때 정확한 답이 나온다면 순수 커널 산술 오류 가설은 약해진다.
+- **`H3` (정적 페이지 테이블 내용물 미갱신):** 고정 주소 페이지 테이블 안에 이전 슬롯 세대(`e16`)의 낡은 번호표가 남아 있다는 가설이다. 재생 직전 내용물 세대가 현재 요청(`e17`)과 일치하고 복사 완료 이벤트 대기가 끝났음이 확인되면 반증된다.
+- **`H4` (지나치게 깐깐한 허용 오차):** 오답이 아니라 정상적인 부동소수점 오차라는 가설이다. 첫 수치 차이가 미세한 떨림 수준이 아니라 `0.03` 대 `0.53`처럼 최댓값 선택 순위를 완전히 뒤집어 놓고 기준 경로 반복에서 바위처럼 일정하다면 즉시 기각된다.
 
-H1은 graph key가 length 2048과 2049를 같은 active bound로 취급한다는 가설이다. Key와 capture bound가 실제로 2049를 구분하면 약해진다. H2는 tail predicate가 마지막 token을 처리하지 않는다는 가설이다. 동일 descriptor로 eager 새 backend가 정확하면 단순 tail 계산 오류는 약해진다. H3은 static page table 내용이 이전 slot generation이라는 가설이다. Replay 직전 content generation이 현재 request와 일치하고 producer event가 완료됐다면 반증된다. H4는 tolerance가 너무 엄격하다는 가설이다. 첫 차이가 작은 부동소수 오차가 아니라 argmax margin을 뒤집고 reference 반복에서 안정적이면 반증된다.
+1단계 조사의 종료 조건은 범인을 단번에 맞히는 것이 아니라, 네 실행 칸의 실제 유효 백엔드와 그래프 모드를 확정하고 최초 분기 좌표를 백발백중 재현하며 각 가설마다 다음 관측 하나로 승패가 갈리는 반증 조건을 매다는 것이다. 이때 당장 고객을 보호하는 응급 안전 조치는 **문제가 된 모양(`배치 8, 길이 2049, 신규 백엔드 그래프`)만 골라 안전한 즉시 실행 기준 차선으로 우회 격리(fence)**하는 일이다. 서버 전체의 CUDA 그래프를 통째로 끄는 롤백은 확실하기는 해도 멀쩡한 나머지 모든 요청에 `17%` 속도 저하 세금을 물리므로 정밀 격리보다 앞세우지 않는다.
 
-이 단계의 종료 조건은 원인을 맞히는 것이 아니다. 네 실행 칸의 effective backend와 graph mode가 확인되고, 최초 divergence 좌표가 재현되며, 각 가설에 다음 관측 하나로 판정 가능한 falsifier가 붙는 것이다. 안전 조치는 문제 shape만 reference eager lane으로 보내는 것이다. 전체 graph를 끄는 rollback은 정확하지만 17% 비용을 모든 요청에 부과하므로 임시 격리보다 우선하지 않는다.
+물론 `"그래프를 껐더니 나았다"`는 실험 하나가 포착·재생 동작 하나만 딱 도려낸 순수 통제 실험이 아님도 기억해야 한다. 그래프 스위치를 내리면 분기 선택 모드, 패딩 버킷 크기, 백엔드 특수화 커널 종류, 정적 작업 공간 할당, 스트림 스케줄링이 우르르 함께 바뀔 수 있다. 마찬가지로 길이 `2049`라는 숫자 역시 페이지 개수(`128 → 129`), 꼬리 타일 유무, 마스크 경계, 그래프 버킷을 한꺼번에 건드린다. 따라서 응급 격리 시에는 우회 사유와 피해 모양·장치·세대 번호를 원장에 또렷이 남겨 둔다.
 
-Graph를 끄는 실험은 capture/replay 하나만 제거하지 않는다. Dispatcher mode, padding bucket, backend specialization, static workspace와 stream scheduling이 함께 바뀔 수 있다. Eager 정상은 graph-enabled path 어딘가를 좁히지만 어느 edge인지는 말하지 않는다. Length 2049 역시 page count, tail tile, mask bound와 graph bucket을 동시에 바꾼다.
+## 70.2 설정 파일이 아니라 '실제로 선택된 실행 경로'를 복원한다
 
-첫 경쟁 가설은 stale page table 또는 active length다. 이는 graph-new 조합에서 buffer content generation mismatch와 attention layer first divergence를 예측한다. 둘째는 tail kernel predicate다. 같은 specialization을 eager에서도 사용하면 eager-new에서도 2049 경계 오답을 예측한다. 셋째는 slot reuse race다. Cancel/reuse timing과 재현율이 연동되고 old producer completion이 new generation 뒤에 나타날 것을 예측한다. 넷째는 reference/tolerance 오류다. 두 독립 reference가 서로 합의하지 않으면 비교 기준부터 다시 고친다.
+### 70.2.1 논리적 요청 모양(logical shape)과 실제 유효 백엔드(effective backend)
 
-K70의 즉시 rollback은 B8 L2049 new-backend graph 조합만 safe eager reference로 fence하는 것이다. 전체 graph를 끄는 것은 서비스 보호에는 쓸 수 있지만 원인 범위를 지나치게 넓히고 17% 성능 비용을 모든 요청에 준다. Fallback reason과 affected shape/device/generation을 남긴다.
+vLLM v0.36.0의 `CudaGraphManager`(`vllm/v1/worker/gpu/cudagraph_utils.py`)는 요청의 겉이름이 아니라 `BatchExecutionDescriptor`에 담긴 실행 모드와 런타임 열쇠 조합을 보고 전체 그래프(`FULL`), 조각 그래프(`PIECEWISE`), 그래프 미사용(`NONE`) 중 하나를 고른다. 설정 파일에 `"그래프 사용 = 켜짐"`이라고 적어 두었다는 사실이 곧 우리의 `K70-r1` 요청이 실제로 그래프 재생을 탔다는 증거는 아니다. 반드시 원시 모양과 버킷에 맞춰 패딩된 모양, 최종 선택된 모드와 열쇠를 해당 요청 세대에 직접 붙여 기록해야 한다.
 
-## 70.2 선택된 실행 경로를 복원한다
+SGLang의 `BaseCudaGraphRunner` 역시 버킷 선택과 포착 준비의 틀을 잡는 추상 기반 클래스(abstract base class)일 뿐, 이 기반 클래스 자체를 실제 재생 구현체라고 적으면 부정확하다. 토큰 생성(decode)과 사전 계산(prefill) 하위 클래스가 정적 버퍼를 채워 넣는 줄과 백엔드의 포착·재생 호출부를 끝까지 이어 읽고, 원시 길이 `2049`가 예컨대 `2056`이나 `2176` 버킷으로 올려 맞춰졌다면 유효 마스크와 최종 출력 잘라 내기(slicing)도 똑같은 경계 숫자를 소비하는지 대조한다.
 
-### 70.2.1 logical shape와 effective backend
+요청의 논리적 모양 역시 단순히 `(8, 2049)` 숫자 두 개가 전부가 아니다. 생성 단계인지 사전 계산 단계인지, 배치 안 8개 요청 각각의 시퀀스·페이지 분포, 쿼리(Q)와 키·값(KV) 헤드 수, 헤드 차원, 페이지 크기, 데이터 타입, 양자화 방식, 어댑터 세대, GPU 장치 연산 등급(compute capability)이 모두 백엔드 선택 조건문을 바꾼다. 설정에서 신규 백엔드를 지정했더라도 지원하지 않는 조건에 걸리면 프레임워크가 조용히 기존 백엔드로 우회(fallback)할 수 있다.
 
-vLLM v0.27.1의 `CudagraphDispatcher`는 요청 이름이 아니라 mode와 runtime key로 FULL, PIECEWISE, NONE을 고른다. 고정 소스의 key 초기화와 dispatch 분기를 함께 읽어야 한다. 설정에서 graph가 켜졌다는 사실은 K70-r1이 graph replay를 탔다는 증거가 아니다. 원장에는 raw shape, padding된 shape, 선택 mode와 key를 실제 request generation에 붙인다.
+그래서 `K70` 원장에는 `batch = 8`, `max_seq = 2049`, `page_size = 16`, `pages_for_longest = 129`, `tail_tokens = 1`, `heads = 32`, `head_dim = 128`, `dtype = fp16`, `adapter = none`, `device = sm90`처럼 파생 필드까지 모두 풀어서 적고, 정상 대조군인 배치 `7`·`9`도 똑같이 계산해 나란히 놓는다. 똑같은 파이썬 래퍼(wrapper) 이름 아래에서도 자동 생성된 특수화 커널과 범용 커널이 갈릴 수 있으므로 네이티브 분기 끝단까지 내려가 확인한다.
 
-SGLang의 `BaseCudaGraphRunner`는 bucket 선택과 capture 준비를 조직하는 abstract base다. 이 타입 자체를 replay 구현이라고 쓰지 않는다. Decode/prefill subclass가 buffer를 채우는 지점과 backend의 capture/replay 호출을 이어서 읽고, raw size가 어느 bucket으로 올라갔는지 기록한다. K70의 2049가 2056 bucket에 들어갔다면 active mask와 output slicing도 같은 bound를 소비하는지 확인한다.
+### 70.2.2 그래프 모드와 식별 열쇠(key) 감사
 
-Logical shape는 단순 `(8,2049)`가 아니다. Decode/prefill phase, request별 sequence/page distribution, query와 KV heads, head dimension, page size, dtype, quant scheme, adapter generation과 device capability가 selector predicate를 바꿀 수 있다. Configuration에서 새 backend를 요청했다는 사실은 effective backend 증거가 아니다. Unsupported condition이면 reference backend로 fallback할 수 있다.
+그래프 열쇠 감사는 단순히 `"열쇠 튜플에 어떤 변수들이 들어 있나"` 목록을 읽는 데서 끝나지 않는다. 계산 결과를 바꿀 수 있는 어댑터, 양자화 표현 방식, 페이지 배치, 유효 토큰 경계 가운데 **열쇠에는 빠져 있는 값이 매번 재생 직전에 고정 버퍼 내용물로 빠짐없이 새로 덮어써지는가**를 물어야 한다. 열쇠에도 없고 매번 갱신도 안 된다면 세대 충돌(generation collision) 버그다. 반대로 열쇠에 빠져 있더라도 재생 직전 정확히 복사되고 스트림 선후 순서가 보장된다면 열쇠에서 뺀 것 자체는 버그가 아니라 그래프 개수를 아끼려는 정당한 설계다.
 
-K70 ledger에는 `batch=8`, `max_seq=2049`, `page_size=16`, `pages_for_longest=129`, `tail_tokens=1`, `heads=32`, `head_dim=128`, `dtype=fp16`, `adapter=none`, `device=sm90`을 적는다. Batch 7·9 control도 같은 derived field를 계산한다. 한 축을 바꿨다고 생각했지만 bucket이나 pages가 함께 달라지는 일을 표면화한다.
+vLLM v0.36.0의 [`BatchExecutionDescriptor` 및 `CudaGraphManager` 모드·열쇠 계약](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/v1/worker/gpu/cudagraph_utils.py#L77-L161)은 `FULL`, `PIECEWISE`, `NONE` 세 범주의 정확한 의미를 확인하는 출발점이다.
 
-Effective path event에는 requested backend, selected backend, specialization key와 fallback reason을 넣는다. 같은 Python wrapper 이름 아래 generated kernel과 generic kernel이 달라질 수 있으므로 native dispatch 결과까지 내려간다. Selector가 계산한 logical dimensions와 launcher grid 각 차원이 같은 의미를 쓰는지도 확인한다.
+이어서 [`CudaGraphManager._init_candidates` 후보 초기화 코드](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/v1/worker/gpu/cudagraph_utils.py#L285-L427)에서 어떤 필드와 포착 크기가 열쇠 공간을 이루는지 확인하고, [`CudaGraphManager.dispatch` 런타임 분기 선택 코드](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/v1/worker/gpu/cudagraph_utils.py#L557-L602)에서 `K70` 요청이 실제로 어느 모드를 배정받는지 잇는다.
 
-### 70.2.2 graph mode와 key
+이처럼 **불변 열쇠(key)**와 **매번 갈아 끼우는 가변 내용물(mutable content)**을 명확히 구분해야 한다. 유효 길이가 열쇠에 없다고 무조건 결함이 아니듯, 양자화 가중치 재배열처럼 커널 구조 자체를 바꾸는 속성이 열쇠에도 없고 갱신 경로도 없다면 치명적인 낡은 산출물 위험이 된다. 메모리 주소가 포착 때와 똑같다는 사실은 포인터 안정성만 말해 줄 뿐이다. 페이지 테이블 주소는 멀쩡한데 그 안의 숫자가 이전 세대 `e16`이고 지금 요청은 `e17`이라면, 합법적인 유효 주소에서 남의 옛날 KV 페이지를 읽어 들여 단 한 줄의 CUDA 오류도 없이 감쪽같은 오답을 빚어낸다.
 
-Key 감사는 필드 목록 대조로 끝나지 않는다. 결과를 바꾸는 adapter, quantization representation, page layout, active token bound 가운데 key에 없는 값이 static buffer content로 매 replay 갱신되는지 묻는다. Key에 없고 갱신도 없다면 generation collision이다. Key에 없지만 replay 전에 정확히 복사되고 stream ordering이 보장된다면 누락 자체가 버그는 아니다.
+### 70.2.3 4칸 기준 대조 행렬(reference matrix)
 
-vLLM v0.27.1의 [`CudagraphDispatcher` mode·key contract](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/v1/cudagraph_dispatcher.py#L15-L31)는 FULL, PIECEWISE, NONE 범주의 의미를 읽는 출발점이다.
-
-[Key initialization](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/v1/cudagraph_dispatcher.py#L158-L227)에서 어떤 field와 capture size가 key space를 만드는지 보고, [runtime dispatch](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/v1/cudagraph_dispatcher.py#L235-L285)에서 K70 request가 실제 어느 mode를 얻는지 연결한다.
-
-Key와 mutable content를 구분한다. Active length가 key에 없다고 자동으로 결함은 아니다. Captured capacity 안에서 replay 전 mask와 metadata를 갱신하는 계약일 수 있다. 반대로 quant layout처럼 specialization 자체를 바꾸는 field가 key에도 없고 refresh 경로도 없다면 stale artifact 위험이 있다.
-
-Graph 원장에는 key, captured bounds, replay generation, static buffer address·capacity·active extent·content generation을 적는다. Address가 capture와 같다는 것은 pointer stability만 말한다. Page table 내용이 e16이고 현재 request가 e17이면 유효 주소로 잘못된 KV를 읽어 CUDA error 없이 오답을 만들 수 있다.
-
-### 70.2.3 reference matrix
-
-이 표는 backend의 승패표가 아니라 두 개의 intervention 축을 직교시킨다. 행은 graph가 address·launch를
-재사용하는지, 열은 새 계산 backend를 쓰는지다. 대표 칸은 `graph/new`다. 이 칸만 실패하면 graph 전체와
-backend 전체라는 두 넓은 가설은 약해지고, 둘이 만나는 metadata·workspace·specialization 계약이 강해진다.
-반대로 eager/new도 실패하면 graph lifetime보다 backend 계산 또는 공통 입력이 먼저다.
+아래 표는 어느 백엔드가 이겼나 겨루는 점수표가 아니라 **두 개의 독립된 개입 축을 직교(orthogonal)시켜 원인을 가두는 그물**이다. 가로줄(행)은 CUDA 그래프가 고정 주소와 녹화된 실행을 재사용하는지 여부이고, 세로줄(열)은 새로 도입한 계산 백엔드를 쓰는지 여부다. 핵심은 오른쪽 아래 칸인 `graph / new`다. 오직 이 칸 하나만 실패하면 `"그래프 시스템 전체가 망가졌다"`는 가설과 `"새 백엔드 수학 공식 자체가 틀렸다"`는 두 개의 거대한 가설이 동시에 힘을 잃고, **두 세계가 맞물리는 메타데이터 갱신·작업 공간·특수화 계약 경계**가 유력 용의자로 떠오른다. 반대로 `eager / new` 칸까지 함께 틀린다면 그래프 수명 문제를 뒤질 것 없이 백엔드 계산 자체나 공통 입력부터 파야 한다.
 
 | 실행 mode | reference backend | new backend |
 |---|---|---|
 | eager | pass | pass |
 | graph | pass | token 37 divergence |
 
-New backend graph 조합만 실패하면 graph 일반 결함과 backend 일반 산술 결함은 약해진다. Backend-specific graph metadata, workspace plan과 key를 조사한다. 그러나 eager와 graph가 서로 다른 specialization을 선택한다면 이 matrix만으로 graph lifetime을 확정하지 않는다. Effective kernel을 같은 행에 기록한다.
-
-Reference는 기존 backend 하나로 끝내지 않는다. Small fixture에서는 고정밀 또는 단순 경로를 추가하고 dtype, accumulation order, mask와 tolerance를 명시한다. Greedy token이 다르면 허용 오차 안의 tensor 차이라도 application correctness에 영향을 줄 수 있다. 반대로 exact bit parity를 모든 fp16 reduction에 강제하면 정상적인 순서 차이를 오답으로 분류할 수 있다.
+단, 즉시 실행 경로와 그래프 경로가 내부에서 서로 다른 특수화 커널 심볼을 고르고 있다면 이 네 칸 표만으로는 100% 그래프 수명 문제라고 못 박을 수 없으므로 반드시 각 칸 옆에 실제 호출된 커널 이름을 함께 적어 둔다. 또한 작은 검증 시나리오에서는 기존 백엔드 하나뿐 아니라 FP32 고정밀 단순 참조 경로를 제3의 심판관으로 추가해 허용 오차와 덧셈 순서 차이를 명확히 가른다.
 
 ```mermaid
 flowchart LR
@@ -95,45 +91,40 @@ flowchart LR
   E --> F[first value]
 ```
 
-## 70.3 사건 1: graph miss와 latency spike
+## 70.3 사건 1: 그래프 미스(graph miss)와 지연 시간 급등
 
-### 70.3.1 miss는 오답이 아니다
+### 70.3.1 그래프 미스는 속도 사건이지 오답 사건이 아니다
 
-새 shape가 capture bucket에 없으면 eager 또는 다른 graph mode로 안전하게 fallback할 수 있다. Miss는 coverage와 latency 사건이지 그 자체로 wrong value가 아니다. Graph hit 역시 static content generation과 kernel correctness를 보장하지 않는다. K70 window의 miss counter를 failing request dispatch event와 직접 join한다.
+처음 보는 생소한 배치·길이 모양이 들어와 미리 녹화해 둔 포착 버킷 목록에 없으면 엔진은 즉시 실행(eager) 경로로 내려앉거나 다른 그래프 모드로 안전하게 **우회 실행(fallback)**한다. 그래프 미스(miss)는 포착 범위(coverage)와 속도 저하 사건이지 그 자체로 틀린 값을 내는 오답이 아니며, 거꾸로 그래프 적중(hit)이 떴다고 해서 버퍼 내용물 세대와 커널 계산이 올바르다는 보증도 되지 않는다. 따라서 `K70` 시간 창의 그래프 미스 계수기 급등을 곧장 오답의 원인으로 엮지 말고 실제 오답 요청의 분기 사건과 직접 결합해 확인한다.
 
-1,000 request 중 B8 L2048 400건은 모두 hit/pass, B8 L2049 100건은 hit 60·fallback 40, B7 L2049 200건은 모두 safe fallback, 나머지는 hit 270·fallback 30이라고 하자. 총 miss 270건의 대부분은 정상 B7이며 오답이 B8 L2049 graph hit에서만 나타난다면 miss spike는 직접 원인이 아니다.
+숫자로 대조해 보자. `1,000`건의 요청 중 `B8 L2048` 400건은 전부 그래프 적중·정답, `B8 L2049` 100건은 적중 60건·우회 40건, `B7 L2049` 200건은 전부 안전한 우회·정답, 나머지 300건은 적중 270건·우회 30건이었다고 하자. 전체 미스 `270`건의 대다수는 멀쩡히 정답을 낸 `B7` 요청들이고 정작 오답은 **`B8 L2049`의 그래프 적중 `60`건 안에서만** 터졌다면, 미스 계수기 상승은 오답의 직접 원인이 아니다.
 
-### 70.3.2 capture와 fallback 비용
+### 70.3.2 최초 포착 비용과 우회 실행 비용 가르기
 
-Capture 비용 가설은 처음 본 shape의 첫 요청만 느리고 이후 replay에서 회복할 것을 예측한다. Shape churn 가설은 unique key와 recapture가 함께 증가할 것을 예측한다. Fallback overhead 가설은 fallback cohort만 17% 느릴 것을 예측한다. Warm graph-hit도 느리다면 capture나 fallback만으로 설명되지 않는다.
+경쟁 가설마다 뚜렷한 예측이 갈린다. **최초 포착 비용(first capture)** 가설이 맞다면 생소한 모양의 맨 첫 요청만 느리고 두 번째 재생부터는 즉시 빨라져야 한다. **열쇠 요동(key churn)** 가설이 맞다면 고유 열쇠 가짓수와 재포착 횟수가 나란히 치솟아야 한다. **우회 부담(fallback overhead)** 가설이 맞다면 우회한 집단만 `17%` 느려지고 적중 집단은 평소 속도를 유지해야 한다. 만약 이미 예열된 그래프 적중 집단까지 함께 느려졌다면 포착이나 우회만으로는 설명되지 않는다.
 
 | 가설 | 예측 | 반증 |
 |---|---|---|
-| first capture | 첫 요청만 spike | warm hit도 동일 |
-| key churn | unique key·recapture 증가 | key stable |
-| fallback overhead | fallback만 느림 | hit cohort도 느림 |
-| miss causes wrong value | miss request가 divergence | 오답은 hit에만 존재 |
+| 최초 포착 비용 | 생소한 모양의 첫 요청만 지연 급등 | 예열된 적중 집단도 동일하게 느림 |
+| 열쇠 요동 | 고유 열쇠 수와 재포착 횟수 동반 증가 | 열쇠 가짓수 안정 유지 |
+| 우회 실행 부담 | 우회 집단만 느려짐 | 적중 집단도 함께 느려짐 |
+| 미스가 오답 유발 | 미스 요청에서 수치 불일치 발생 | 오답이 그래프 적중 집단에서만 존재 |
 
-Graph coverage를 높이면 capture memory와 startup time이 늘 수 있다. Unsupported shape를 가장 가까운 작은 bound에 억지 replay해 miss를 줄여서는 안 된다. Captured capacity보다 raw shape가 크면 dispatcher가 fail closed 또는 fallback해야 한다.
+적중률을 올리겠다고 포착 모양 가짓수를 무턱대고 늘리면 69장에서 본 그래프 사설 풀 메모리와 서버 기동 시간이 크게 불어난다. 무엇보다 미스율을 낮추겠다며 지원되지 않는 큰 모양을 자기보다 작은 포착 버킷에 억지로 구겨 넣어 재생시키는 일은 절대 금물이다. 포착해 둔 정원보다 원시 모양이 한 토큰이라도 크면 분기 선택기가 단호히 거절하거나 안전하게 우회시켜야 한다.
 
-### 70.3.3 종료 조건
+### 70.3.3 그래프 미스 사건의 종료 조건
 
-Miss 사건은 counter가 0이 될 때 닫히지 않는다. 각 miss reason이 설명되고 fallback backend가 reference parity를 통과하며 capture churn과 latency가 budget 안이고 unsupported shape가 wrong graph key에 들어가지 않을 때 닫힌다. K70 correctness 조사는 graph-hit failing cohort로 계속한다.
+미스 사건은 미스 계수기가 `0`이 될 때 닫히는 것이 아니다. 모든 미스의 사유가 명확히 분류되고, 우회 실행 백엔드가 기준 답안 정합성을 통과하며, 포착 요동과 꼬리 지연이 예산 안에 들어오고, 지원 범위 밖 모양이 절대 엉뚱한 그래프 열쇠로 빨려 들어가지 않을 때 닫힌다. 이제 우리의 `K70` 오답 추격전은 미스가 아니라 **그래프 적중을 탔는데도 틀린 집단**으로 좁혀 들어간다.
 
-## 70.4 사건 2: replay에서만 silent wrong answer
+## 70.4 사건 2: 그래프 재생에서만 터지는 조용한 오답(silent wrong answer)
 
-### 70.4.1 static buffer generation
+### 70.4.1 정적 버퍼(static buffer)의 주소와 내용물 세대
 
-Graph capture가 고정하는 것은 흔히 address와 launch topology다. 현재 request의 input, positions, page table, active mask와 workspace plan은 replay 전에 그 address에 다시 써야 한다. “Static buffer”라는 이름은 내용도 영구적이라는 뜻이 아니다. K70은 address-valid/content-stale인 경우를 먼저 감사한다.
+CUDA 그래프 포착이 박제해 두는 대상은 메모리 **주소(address)**와 **커널 호출 연결 구조(launch topology)**다. 반면 매번 새로 들어오는 요청의 입력 토큰 ID, 위치 번호, KV 페이지 번호표(page table), 유효 마스크, 작업 공간 실행 계획은 재생 버튼을 누르기 직전에 그 고정된 주소 위에 빠짐없이 새로 덮어써야 한다. **`"정적 버퍼(static buffer)"`라는 이름은 집 주소가 고정되어 있다는 뜻이지 그 집 안에 사는 내용물까지 영구 불변이라는 뜻이 아니다.** 그래서 `K70` 조사는 '주소는 유효한데 내용물이 낡은(address-valid / content-stale)' 상태부터 가장 먼저 감사한다.
 
-vLLM의 [`CUDAGraphWrapper` replay와 persistent descriptor](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/v1/worker/gpu/cudagraph_utils.py#L360-L410)를 읽을 때 wrapper가 지속적으로 보유하는 object와 호출자가 매 replay 갱신해야 하는 content를 분리한다. Replay method가 호출됐다는 사실을 모든 metadata refresh 증거로 확대하지 않는다.
+vLLM의 [`CudaGraphManager.run_fullgraph` / `run_pw_graph` 재생 및 영속 기술자 코드](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/v1/worker/gpu/cudagraph_utils.py#L572-L622)를 읽을 때도 관리자가 계속 쥐고 있는 그래프 실행체와 호출자(`GPUModelRunner`)가 매 재생 전에 갱신해 주어야 하는 알맹이를 철저히 구분해 읽는다. 재생(`replay`) 메서드가 호출되었다는 기록만으로 모든 입력 메타데이터가 새로 고쳐졌다고 넘겨짚지 않는다.
 
-K70-e17의 buffer ledger를 채운다.
-
-비교 축은 주소가 같은지가 아니라 각 주소의 capacity·active extent·content generation·last producer가 현재
-replay와 일치하는지다. 대표 행인 page table은 주소 `A300`과 크기가 유효해도 내용 generation이 e16이면
-e17 request에 조용한 오답을 줄 수 있다. 그래서 이 표는 pointer stability를 correctness와 혼동하는 가설과
-stale content 가설을 가른다.
+실행 회차 `K70-e17`의 정적 버퍼 원장을 펼쳐 보자. 이 표를 읽는 잣대는 주소가 예전과 같은지가 아니라 각 주소의 수용량·유효 범위·**내용물 세대**·마지막 생산자가 현재 실행(`e17`)과 일치하는지다. 대표 행인 페이지 테이블(`page table`)을 보면 주소 `A300`과 할당 크기는 지극히 합법적이지만 그 안에 적힌 내용물 세대가 직전 요청인 `e16`에 멈춰 있다. 이 한 줄이 바로 포인터 안정성을 정합성과 혼동하는 착시를 깨뜨리고 낡은 내용물 가설을 정조준한다.
 
 | buffer | address | capacity | active extent | content generation | last producer |
 |---|---|---:|---:|---|---|
@@ -143,15 +134,13 @@ stale content 가설을 가른다.
 | active mask | A400 | 8×2176 | 8×2049 | e17 | mask prep |
 | workspace plan | A500 | 128MiB | 96MiB | plan16 | backend planner |
 
-Page table과 plan만 이전 generation이다. 주소와 allocation extent가 유효해 launch error나 sanitizer out-of-bounds가 없을 수 있다. Attention은 잘못된 KV page를 읽고 finite하지만 틀린 값을 만든다. First divergent layer가 attention이라는 예측을 세운다.
+입력 토큰과 위치, 마스크는 모두 `e17`로 산뜻하게 갈아 끼워졌는데 유독 페이지 테이블(`e16`)과 작업 공간 계획(`plan16`)만 이전 세대 그대로다. 메모리 주소와 할당 범위 자체는 완벽히 유효하므로 CUDA 실행 오류도 메모리 범위 이탈 검사기(sanitizer out-of-bounds)도 아무런 경보를 울리지 않는다. 어텐션 커널은 시키는 대로 엉뚱한 옛날 KV 페이지를 읽어 유한하고 멀쩡해 보이는 틀린 숫자를 계산해 낸다. 이로써 `"최초 수치 분기는 반드시 어텐션 층에서 나타날 것"`이라는 날카로운 예측이 도출된다.
 
-### 70.4.2 active bounds와 page table
+### 70.4.2 유효 경계(active bounds)와 페이지 테이블 꼬리 처리
 
-Captured capacity가 length 2176이고 active length가 2049라면 남은 127 token 영역을 어떻게 처리하는지가 계약이다. Mask producer가 e17 active bound를 쓰더라도 kernel이 mask load 전에 page index를 읽거나 rounded bound로 vector load하면 stale padding content가 영향을 줄 수 있다. Page table 마지막 entry와 padding initialization을 별도로 확인한다.
+포착된 버킷 최대 길이가 `2176`이고 현재 요청의 유효 길이가 `2049`라면, 남는 뒤쪽 `127`개 패딩 토큰 자리를 어떻게 다루느냐가 정합성 계약의 핵심이다. 설령 마스크 생성기가 `e17`의 유효 경계를 정확히 써 놓았더라도, 커널 코드가 마스크를 확인하기도 전에 페이지 번호표를 먼저 읽어 오거나 올림된 버킷 경계까지 벡터 단위로 한꺼번에 퍼 올린다면(vector load) 패딩 칸에 남아 있던 낡은 쓰레기 번호가 연산을 오염시킬 수 있다. 따라서 페이지 테이블의 마지막 유효 칸과 패딩 구간의 초기화 상태를 따로 확인하며, 배치 행 역시 버킷 정원 `8`에 실제 활성 요청 `7`개를 채운 패딩 사례와 `8`개 꽉 찬 특수화 사례를 엄격히 구분한다.
 
-Active rows도 batch 8과 실제 live request 수가 다를 수 있다. Capture bucket 8에 live batch 7을 padding했다면 row 7의 slot/page metadata가 이전 replay에서 남지 않도록 mask되어야 한다. K70 B8만 실패한다면 정확히 8 active rows인 specialization과 bucket padding case를 구분한다.
-
-Graph/reference×backend matrix에 current-generation refresh를 추가한다.
+이제 4칸 행렬에 **현재 세대 메타데이터 강제 갱신(forced `e17` metadata)** 실험 열을 하나 더 붙여 보자.
 
 | mode/backend | normal producer | forced e17 metadata | 결과 해석 |
 |---|---|---|---|
@@ -160,17 +149,17 @@ Graph/reference×backend matrix에 current-generation refresh를 추가한다.
 | graph/reference | pass | pass | graph 일반 lifetime 약함 |
 | graph/new | fail | pass | backend-specific graph metadata 강함 |
 
-Forced refresh가 timing도 바꿀 수 있으므로 pass 하나로 확정하지 않는다. Consumer 직전 generation assertion과 producer stream event를 추가해 e17 content가 실제 읽혔는지 증명한다. Graph key에 모든 mutable field를 추가하는 대신 refresh 계약인 field와 specialization key인 field를 나눈다.
+강제 갱신을 넣자 `graph / new` 칸의 오답이 거짓말처럼 사라졌다! 다만 강제 복사 코드를 끼워 넣는 행위가 실행 타이밍까지 살짝 늦추어 우연히 스트림 경합을 가렸을 수도 있으므로 이 결과 하나만으로 샴페인을 터뜨리지 않는다. 소비자 커널 실행 직전의 장치 측 세대 단언문(assertion)과 생산자 스트림 완료 이벤트 대기를 함께 걸어 실제로 `e17` 내용물이 읽혔음을 증명하며, 그래프 열쇠에 모든 가변 필드를 다 우겨 넣어 그래프 개수를 폭발시키는 대신 '열쇠로 가를 필드'와 '매번 갱신할 필드'의 계약을 명확히 재정립한다.
 
-### 70.4.3 lifetime falsifier
+### 70.4.3 수명 반증 조건과 그래프 내부 심박 계수기
 
-Page table을 다른 stream에서 async copy했다면 copy enqueue와 replay enqueue 사이 host 순서만으로 device happens-before가 생기지 않을 수 있다. Producer completion event를 graph replay stream이 wait하는지 원장에 넣는다. 같은 stream이면 stream order, 다른 stream이면 explicit event 또는 동등한 dependency가 필요하다.
+페이지 테이블 복사를 별도의 비동기 스트림에서 돌렸다면, 호스트 파이썬 코드에서 복사 함수를 재생 함수보다 한 줄 먼저 호출했다고 해서 GPU 장치 위에서도 복사가 먼저 끝난다는(happens-before) 보장은 전혀 없다. 같은 스트림이면 스트림 순서가 지켜 주지만 서로 다른 스트림이라면 반드시 생산자 완료 이벤트를 그래프 재생 스트림이 명시적으로 기다리는(`stream wait event`) 화살표가 원장에 있어야 한다.
 
-Falsifier는 세 가지다. 첫째, failing replay에서 모든 buffer generation이 e17이고 producer event도 complete라면 stale-buffer 가설이 약해진다. 둘째, e16 metadata를 일부러 넣어도 reference backend graph가 정상이라면 해당 field가 실제 consumer input인지 다시 본다. 셋째, eager new가 동일 page table과 specialization에서 실패하면 graph-only lifetime보다 kernel predicate가 가깝다.
+이 가설의 반증 조건은 세 가지다. ① 실패한 재생 순간 모든 버퍼 세대가 이미 `e17`이고 이벤트 대기도 완료된 상태라면 낡은 버퍼 가설이 물러난다. ② 일부러 `e16` 낡은 번호표를 집어넣었는데도 기준 백엔드 그래프가 멀쩡히 정답을 낸다면 그 버퍼를 실제로 소비하는지부터 다시 확인한다. ③ 똑같은 페이지 테이블과 특수화 커널로 돌린 즉시 실행 신규 백엔드마저 틀린다면 그래프 수명이 아니라 커널 내부 조건문 버그다.
 
-Generation 검사로 잡히지 않는 silent wrong answer도 있다. 기대한 연산이 graph에 아예 녹화되지 않은 경우다. 관측이나 조향을 끼워 넣은 확장이 capture보다 늦게 붙었거나, 확장 없이 만든 compile 산출물을 다시 읽었다면 모든 buffer가 e17이어도 답은 확장이 없는 답이다. 이때는 graph 안에 심박 계수기를 둔다. 끼워 넣은 첫 연산과 마지막 연산이 정수 텐서를 1씩 올리게 하고, replay 앞에서 0으로 두었다가 뒤에서 읽어 둘 다 올랐는지 본다. 오르지 않았으면 결과를 내보내지 않고 그 요청을 오류로 끝낸다. 계수기는 반드시 device 텐서여야 한다. Python 변수는 replay에서 갱신되지 않거나 엉뚱하게 갱신된다. 심박과 generation은 서로를 대신하지 못한다. 심박은 연산이 **돌았다**는 것만, generation은 읽은 내용이 **현재 것**이라는 것만 말한다. 심박의 구현과 잡지 못하는 고장은 [80장](80-in-graph-fixed-buffer-instrumentation.md) 80.8절에 있다.
+한편 버퍼 세대 번호 검사만으로는 절대 잡히지 않는 또 다른 유형의 조용한 오답도 있다. **기대했던 연산 자체가 CUDA 그래프 녹화본에 아예 찍히지 않고 통째로 빠진 경우**다. 관측이나 출력 조향(steering)을 위해 끼워 넣은 확장 연산이 그래프 포착이 다 끝난 뒤에 뒤늦게 붙었거나, 확장 없이 구워 놓은 컴파일 산출물을 캐시에서 다시 불러왔다면 모든 입력 버퍼 세대가 완벽한 `e17`이어도 결과는 확장이 빠진 엉뚱한 답이 나온다. 이때는 그래프 안쪽에 **심박 계수기(heartbeat counter)**를 심는다. 끼워 넣은 첫 연산과 마지막 연산이 GPU 장치 위의 정수 텐서 값을 `1`씩 올리게 녹화해 두고, 매 재생 직전 `0`으로 초기화했다가 재생 직후 읽어서 두 값 모두 `1`로 올랐는지 확인하는 것이다. 만약 오르지 않았다면 오염된 결과를 밖으로 내보내지 않고 즉시 오류로 차단한다. 이때 계수기는 반드시 **GPU 장치 텐서**여야 한다(일반 파이썬 변수는 그래프 재생 때 실행조차 되지 않거나 엉뚱한 값을 가리킨다). 심박 계수기와 세대 번호는 서로의 역할을 대신하지 못한다. 심박은 연산이 **실제로 돌았다**는 사실만 증명하고, 세대 번호는 읽은 입력이 **이번 요청의 것**이라는 사실만 증명한다. 심박 계수기의 상세 구현과 한계는 [80장](80-in-graph-fixed-buffer-instrumentation.md) 80.8절에서 깊이 다룬다.
 
-Safe fallback은 generation mismatch를 발견한 replay를 eager/reference로 보내고 해당 graph artifact를 quarantine한다. Stale content를 0으로 덮어 우연히 정상 token을 만드는 것은 fix가 아니다. Terminal은 buffer producer edge, generation assertion, boundary matrix와 performance budget이 모두 닫힌 상태다.
+안전한 우회 조치는 세대 불일치가 감지된 재생을 실행 전에 차단해 즉시 실행 기준 경로로 돌리고 문제의 그래프 산출물을 격리(quarantine)하는 것이다. 낡은 버퍼를 단순히 `0`으로 밀어 덮어써서 우연히 그럴듯한 토큰이 나오게 만드는 땜질은 수리가 아니다.
 
 ```mermaid
 stateDiagram-v2
@@ -180,79 +169,48 @@ stateDiagram-v2
   Replayed --> Validated
   Replayed --> Quarantined
 ```
-**Replay/capture 사건 K70-g41.**
 
+**재생·포착 실전 사건 `K70-g41`: `'그래프 적중(hit)'`이라는 단어 하나를 실행체·주소·내용물 세 층위로 해체한다.**
 
-**`hit`를 executable·address·content 세 층으로 해체한다.**
+현장에서 터진 첫 번째 심층 사건 `K70-g41`은 대시보드에 `graph_hit = true`가 선명히 찍혔고 CUDA 오류도 `0`건인데 어텐션 출력만 조용히 틀어진 사고다. 초동 당직자는 `"포착도 성공했고 똑같은 포인터 주소로 재생했으니 그래프 계층은 결백하다"`고 넘겨짚었다. 이 판단의 맹점은 서로 다른 세 가지 사실을 `'적중(hit)'`이라는 한 단어에 뭉뚱그렸다는 데 있다.
+1. **실행체 적중(Executable hit):** 현재 분기 열쇠에 맞는 녹화된 그래프 실행 객체를 사전에서 찾았다는 뜻이다.
+2. **주소 적중(Address hit):** 포착 당시 못 박아 둔 고정 텐서 주소를 이번에도 그대로 쓴다는 뜻이다.
+3. **내용물 적중(Content hit):** 그 고정 주소 안의 유효 구간 데이터가 이번 요청 세대의 생산자가 방금 써 넣은 따끈따끈한 값이라는 뜻이다.
 
-K70의 첫 번째 추가 사건은 dashboard에 `graph_hit=true`가 찍혔고 CUDA error도 없는데 attention output이 조용히 틀린 경우다. 당직자는 처음에 capture가 성공했고 같은 pointer를 replay했으므로 graph 계층은 정상이라고 판단했다. 이 판단에는 서로 다른 세 사실이 한 단어에 섞여 있다. Executable hit는 현재 dispatch key에 대응하는 graph executable을 찾았다는 뜻이다. Address hit는 capture 때 고정한 tensor 주소를 여전히 사용한다는 뜻이다. Content hit는 그 주소의 active extent가 현재 request generation의 producer가 쓴 값이라는 뜻이다. 앞의 두 사실은 세 번째를 증명하지 않는다.
+앞의 두 적중은 세 번째 내용물 적중을 조금도 보장해 주지 않는다! 재현 요청 `K70-g41`은 토큰 생성 배치 `7`개짜리였고 SGLang 실행기가 이를 포착 버킷 크기 `8`로 패딩해 올렸다. 버킷 8번 실행체와 정적 페이지 테이블 주소 `0xA300`은 직전 재생과 똑같았다. 활성 행 7개의 슬롯 매핑을 새 값으로 복사해야 했는데, 비동기 복사 스트림의 완료 이벤트가 그래프 재생 스트림에 연결되어 있지 않았다. 공교롭게도 `0–5`번 행 여섯 개는 직전 요청과 앞부분 페이지 경로가 우연히 똑같았고, 마지막 **`6`번 행 하나만 이전 요청의 낡은 슬롯 `44`번**을 가리킨 채 읽혔다. 그 결과 그래프 실행은 매끄럽게 성공했고 여섯 손님의 답변 토큰도 완벽히 맞았으며, 오직 일곱 번째 손님의 답변만 17번 층 어텐션에서 소리 없이 갈라졌다.
 
-재현 요청 `K70-g41`은 decode batch 7이었고 SGLang runner가 capture bucket 8로 올렸다. Bucket 8 executable과 static page-table address `0xA300`은 이전 replay와 같았다. 일곱 active row의 slot mapping을 새 값으로 복사해야 했지만 copy producer event가 replay stream에 연결되지 않았다. Row 0~5는 우연히 이전 요청과 같은 page prefix를 가졌고 row 6만 old slot 44를 가리켰다. 그래서 graph launch는 정상 완료했고 여섯 요청의 token도 맞았으며, 마지막 요청만 layer 17 attention에서 처음 갈라졌다.
+SGLang의 [`BaseCudaGraphRunner` 버킷 생성 및 정렬 코드](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/model_executor/runner/base_cuda_graph_runner.py#L76-L133)는 포착 후보 크기가 어떻게 정규화되는지 보여 주며, 이어지는 [`_pad_to_bucket` 패딩 계약](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/model_executor/runner/base_cuda_graph_runner.py#L131-L165)은 원시 크기가 최대 버킷을 넘을 때 호출자가 먼저 거절해야 함을 명시한다(물론 이 기반 클래스 코드 자체가 비동기 복사 누락을 직접 증명하지는 않으므로 실제 하위 클래스의 적재·실행과 복사 이벤트를 동일 추적에서 확인해야 한다).
 
-여기서 `capture_bs=8`은 raw batch 7의 의미를 없애지 않는다. Padding row가 존재하면 metadata producer는 active row, padded row, sentinel과 output slicing을 같은 bucket contract로 써야 한다.
-
-SGLang의 [`BaseCudaGraphRunner` bucket 생성과 정렬](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/model_executor/runner/base_cuda_graph_runner.py#L67-L102)은 capture 후보가 어떻게 정규화되는지 보여 주며, [`_pad_to_bucket` 계약](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/model_executor/runner/base_cuda_graph_runner.py#L105-L151)은 raw size가 bucket 범위를 벗어날 때 caller가 먼저 거부해야 함을 드러낸다.
-
-이 소스는 K70의 stale copy를 직접 증명하지 않는다. 실제 실행에서는 subclass의 load와 execute, copy event와 backend replay를 동일 trace로 확인해야 한다.
-
-원장에는 하나의 `graph_hit` 대신 다음 필드를 남긴다.
+따라서 원장에는 뭉뚱그린 `graph_hit` 한 칸 대신 아래 여섯 필드를 쪼개어 남긴다.
 
 | 필드 | K70-g41 관측 | 올바른 해석 |
 |---|---|---|
-| executable generation | `cg-118` | dispatch key와 실행 객체가 일치 |
-| captured bucket | 8 | capacity이며 active batch는 7 |
-| page-table address generation | `addr-22` | 주소 배치가 유지됨 |
-| page-table content generation | `req-40` | 현재 `req-41`보다 오래됨 |
-| last producer event | `copy-40` | 현재 copy completion 증거 없음 |
-| first consumer | layer 17 attention | stale mapping을 처음 읽은 연산 |
+| 실행체 세대(`executable generation`) | `cg-118` | 분기 열쇠와 녹화 실행 객체가 일치함 |
+| 포착 버킷 크기(`captured bucket`) | 8 | 최대 정원이며 실제 활성 배치는 7 |
+| 페이지 테이블 주소 세대 | `addr-22` | 고정 메모리 주소 배치가 유지됨 |
+| 페이지 테이블 내용물 세대 | `req-40` | 현재 요청(`req-41`)보다 한 세대 낡음 |
+| 마지막 생산자 완료 이벤트 | `copy-40` | 현재 요청 복사 완료 증거가 없음 |
+| 최초 소비 연산(`first consumer`) | 17번 층 어텐션 | 낡은 매핑을 가장 먼저 읽어 들인 연산 |
 
-주소가 같아야 replay할 수 있다는 요구와 내용이 매 요청 달라야 한다는 요구는 모순이 아니다. Stable address는 graph executable이 참조할 좌표다. Mutable content는 그 좌표에 replay 전에 써야 할 요청별 상태다. 올바른 계약은 `address_generation=capture_generation`이면서 `content_generation=request_generation`이고, consumer stream이 current producer completion 뒤에 실행되는 것이다.
+`"재생하려면 주소가 고정되어야 한다"`는 요구와 `"매 요청마다 데이터가 달라져야 한다"`는 요구는 전혀 모순이 아니다. 고정 주소는 배우가 눈 감고 손을 뻗을 식탁 좌표이고, 가변 내용물은 막이 오르기 전 그 식탁 위에 올려 둘 새 소품이다. 올바른 계약은 `주소 세대 == 포착 세대`이면서 `내용물 세대 == 현재 요청 세대`이고 소비자 스트림이 현재 생산자 완료 이벤트 뒤에 도는 것이다.
 
-**tensor oracle로 최초 오염 producer를 찾는다.**
+**텐서 판정기(tensor oracle)로 최초 오염 생산자를 좁혀 잡는다.**
 
-최종 token 29가 달랐다는 사실만 보면 sampler, logits processor와 attention이 모두 후보가 된다. K70은 tensor oracle을 계층별 checkpoint로 둔다. Oracle은 무조건 bit-exact인 golden tensor가 아니다. 동일 input snapshot을 단순하고 검증된 reference path에 공급하고 tensor 의미에 맞는 exact 또는 tolerance predicate를 적용하는 비교기다. Integer page table, positions, slot mapping과 generation stamp는 exact comparison을 쓴다. FP16/BF16 residual과 attention output은 absolute·relative tolerance, NaN policy와 argmax margin을 함께 기록한다.
+최종 29번째 토큰이 틀렸다는 현상만 놓고 보면 샘플러, 로짓 후처리기, 프로젝션, 어텐션이 전부 용의자다. 이때 모든 층의 거대한 텐서를 무작정 디스크로 다 덤프하지 않고 **이진 탐색식 텐서 판정기(tensor oracle)**를 돌린다. 판정기는 무조건 비트 단위까지 똑같아야만 통과시키는 경직된 정답지가 아니라, 동일한 입력 스냅샷을 단순하고 검증된 기준 경로에 넣어 데이터 의미에 맞는 비교 규칙을 적용하는 심판관이다. 정수형 페이지 번호표와 위치 번호, 슬롯 매핑, 세대 도장은 단 1의 오차도 없는 **정확 일치(exact comparison)**를 적용하고, `FP16 / BF16` 실수형 잔차와 어텐션 출력은 절대·상대 허용 오차와 `NaN` 여부, 최댓값 선택 여유 폭을 함께 본다.
 
-비교는 output에서 역으로 무작정 모든 tensor를 dump하지 않는다. 먼저 embedding 이후, 매 8개 layer residual, final norm과 logits checksum으로 범위를 이분한다. Layer 16 residual은 일치하고 layer 24는 다르면 17~24를 좁힌다.
+먼저 임베딩 직후와 8개 층 간격(`8, 16, 24`번 층)의 잔차 체크섬으로 범위를 반씩 접는다. 16번 층 잔차까지는 일치하는데 24번 층에서 달라졌다면 `17–24`번 층 사이로 포위망이 좁혀진다. 이어서 문제의 17번 층 안으로 들어가 `Q 텐서 → K/V 주소 메타데이터 → 어텐션 출력 → 프로젝션 출력 → 잔차 덧셈` 순서로 생산자 경계를 짚는다. `K70-g41`에서는 `Q` 텐서와 스케일까지는 완벽히 일치했는데, 페이지 테이블 6번 행 3번 색인의 정수가 기대값 `91` 대신 실측값 `44`로 찍혀 있는 현장이 잡혔다! 그 뒤에 나온 어텐션 실수 텐서 불일치는 틀린 페이지 `44`번을 충실히 읽은 결과일 뿐이다. 즉 **최초로 달라진 부동소수점 텐서는 17번 층 어텐션 출력이지만, 최초로 오염된 데이터 생산자는 어텐션 커널이 아니라 페이지 테이블 메타데이터 복사기**다. 이 구분이 있어야 애꿎은 어텐션 CUDA 커널 팀을 다그치거나 허용 오차를 넓히는 헛발질을 막고 메타데이터 복사와 스트림 의존성 담당자에게 정확히 패치를 맡길 수 있다.
 
-해당 layer에서 Q, K/V address metadata, attention output, projection output과 residual 순서로 producer boundary를 검사한다. K70-g41에서는 Q tensor와 scale이 일치했고 page-table row 6 index 3이 expected 91, observed 44로 처음 달랐다. Attention output 차이는 그 뒤의 소비 결과다. 따라서 first differing floating tensor가 layer 17 attention이더라도 first corrupt representation은 page-table metadata다.
+여기서 소름 끼치는 현장 함정을 하나 더 짚자(**`g41` 밀리초 타임라인**). `10:14:02.110`에 스케줄러가 41번 요청을 6번 슬롯에 배정했고, `2.114`에 호스트가 올바른 페이지 번호 `[12, 37, 91]`을 만든 뒤 비동기 복사 `copy-41`을 스트림 `M`에 올렸다. 불과 `1ms` 뒤인 `2.115`에 그래프 스트림 `G`가 스트림 `M`의 완료 이벤트를 기다리지 않고 그래프 `cg-118` 재생을 발사해 버렸다. `2.117`에 어텐션 커널이 주소 `A300`을 읽었을 때 장치 메모리에는 아직 40번 요청의 `[12, 37, 44]`가 들어 있었고, `2ms` 뒤인 `2.119`에야 비로소 `copy-41`이 끝나 메모리를 `[12, 37, 91]`로 덮어썼다! 사고 직후 당직자가 사후 메모리 덤프를 떠 봤을 때 **`"메모리에 정상 값 91이 잘 들어 있는데요?"`라며 미궁에 빠졌던 이유**가 바로 이 `2ms` 관측 시점 시차 때문이었다. 또한 무거운 전체 텐서 디버그 복사를 끼워 넣으면 그 복사 자체가 암묵적 스트림 동기화를 일으켜 버그가 감쪽같이 숨어 버리는 하이젠버그(Heisenbug)가 나타나는데, 디버그 복사를 켜자 버그가 사라졌다는 사실 자체가 역설적으로 스트림 순서 경합 가설을 강력히 뒷받침하는 단서가 된다.
 
-이 구분은 수정 owner를 바꾼다. Attention kernel 내부를 고치거나 tolerance를 넓힐 문제가 아니라 metadata copy와 stream dependency를 고칠 문제다. Kernel에 stale pointer가 들어와 계약대로 page 44를 읽었다면 계산은 입력에 대해 정확하다. 반대로 page table이 정확한데 attention output이 처음 다르면 effective kernel, mask, stride와 workspace로 내려간다. “첫 differing tensor”와 “첫 잘못된 producer”를 한 칸으로 합치지 않는다.
+반증 실험과 최소 수정도 명쾌하다. ① 같은 주소에 동기 복사를 강제한 뒤 재생했을 때 오답이 사라지고, ② 일부러 40번 번호표를 넣었을 때 똑같은 6번 행 분기가 재현되며, ③ 이벤트 대기를 건 채 그래프 실행체만 새로 포착해도 정상이 유지되면 낡은 실행체 가설이 기각되고 스트림 순서 누락이 확정된다. 최소 수정은 매 요청마다 비싼 그래프를 새로 포착하는 것이 아니라, 정적 버퍼 채우기가 요청 세대 도장을 찍고 재생 스트림이 그 복사 이벤트를 기다리며 패딩 행에는 정해진 보초값(sentinel)을 채우고 재생 직전 가벼운 장치 세대 단어를 검사해 불일치 시 즉시 안전 차선으로 빼는 것이다. 롤백은 문제의 버킷 8과 백엔드 조합만 정밀 격리하며, 이후 지속 부하 검증에서는 실제 버킷 8 실행 횟수와 일부러 주입한 구세대 번호표가 실행 전에 칼같이 거절되는 음성 시험(negative test) 통과까지 확인해 정합성·자원·성능 세 종료 관문을 함께 닫는다.
 
-Oracle artifact에는 `execution_id`, layer, tensor semantic name, logical shape, physical stride, dtype, quant/adapter generation, content generation, producer launch ID와 comparison policy를 둔다. Tensor 이름만 같아도 layout이 다르면 직접 비교하지 않는다. 예를 들어 packed quant weight와 dequantized reference weight는 representation이 다르므로 먼저 같은 의미 공간으로 변환하거나 각 representation의 독립 invariant를 검증한다. Page table도 raw storage checksum만 비교하지 않고 active rows와 sentinel 영역을 나눠 본다.
+## 70.5 사건 3: 타일(tile) 경계에서만 딱 터지는 오답
 
-오염이 timing-dependent라면 full dump가 race를 가릴 수 있다. 먼저 lightweight checksum과 generation stamp를 device-side 또는 기존 stream order 안에서 수집하고, 재현이 안정된 뒤 좁은 tensor slice를 복사한다. Debug copy가 implicit synchronization을 만들어 증상을 없애면 그것도 lifetime 가설을 지지하는 관측이다. Instrumentation on/off 재현율과 stream timeline을 함께 남긴다.
+### 70.5.1 타일 나눗셈 수치 시나리오
 
-**반증 실험과 최소 수정.**
+GPU 커널이 한 번에 묶어 처리하는 타일 폭(tile width)이 `128` 토큰이라면, 길이 `2048`은 `16`개의 꽉 찬 타일(`16 × 128 = 2048`)로 깔끔히 나누어떨어지지만, 길이 **`2049`는 `17`번째 자투리 꼬리 타일(tail tile)**을 하나 더 만든다. 이 17번째 타일 안에는 진짜 유효 원소가 단 `1`개뿐이고 나머지 `127`개 자리는 패딩 빈칸이다. 배치 `8`, 헤드 `32`개라면 단순 논리 타일 총수는 `8 × 32 × 17 = 4,352`개다(실제 커널 실행기가 이를 `x, y, z` 격자 어느 축에 배치하는지는 네이티브 소스로 직접 확인하며 지레짐작하지 않는다).
 
-첫 반증은 pointer를 일부러 바꾸는 것이 아니라 같은 pointer에 current content를 synchronous copy한 뒤 replay하는 것이다. 오답이 사라지면 executable 주소 결함보다 producer ordering 가설이 강해진다. 둘째는 e40 page-table 내용을 current address에 의도적으로 넣는다. 동일 row 6 divergence가 재현되면 metadata가 실제 consumer input임을 확인한다. 셋째는 current content generation과 event wait를 유지한 채 graph executable만 새로 capture한다. 재capture 여부와 무관하게 정상이라면 stale executable 가설은 약해진다.
-
-최소 수정은 매 요청마다 graph를 새로 capture하는 것이 아니다. Static buffer populate가 current request generation을 stamp하고, replay stream이 해당 copy event를 기다리며, active extent 밖 padded row에는 명시된 sentinel을 쓴다. Replay 직전 assertion은 address capacity, content generation과 active bound를 검사한다. Production hot path에서 모든 page를 CPU로 읽어 검증하지 않고 cheap generation word와 bounded sampled checksum을 사용한다. Mismatch는 launch 전에 fail closed하고 safe eager lane으로 보낸다.
-
-Rollback은 문제 bucket 8과 backend 조합만 quarantine한다. Graph 전체를 끄면 correctness는 보호할 수 있지만 unaffected bucket의 latency와 capacity를 잃는다. Quarantine key에는 model/adapter/quant generation, device capability, backend specialization과 capture generation이 포함되어야 한다. 너무 넓으면 정상 traffic까지 eager로 보내고, 너무 좁으면 같은 stale artifact의 alias가 남는다.
-
-**rollback 뒤 soak terminal.**
-
-수정 canary는 raw batch `1,7,8,9`, page boundary 전후 length, slot cancel/reuse와 서로 다른 page prefix를 섞는다. Bucket 8에서는 active 7과 padded 1을 구별하고 row permutation도 바꾼다. 동일 address를 수천 번 재사용하면서 content generation이 매 replay current인지, late producer가 old generation을 다시 쓰지 못하는지 확인한다. 정상 입력뿐 아니라 injected stale generation이 launch 전에 거부되는 negative test가 필요하다.
-
-Soak는 “오답 0” 하나로 닫지 않는다. Fixed canary가 실제 graph bucket 8과 intended backend를 선택한 횟수, generation assertion 통과·거부 수, first-difference probe sample 수와 fallback 이유를 분모로 둔다. Quarantine 때문에 failing path가 한 번도 실행되지 않았다면 0 errors는 수정 검증이 아니다. 최소 한 번 이상의 capture lifecycle과 slot reuse tail을 포함하는 관측 창을 정하고 hardware·load 조건을 기록한다.
-
-**g41 수치 timeline.** 10:14:02.110에 scheduler가 request generation 41을 slot 6에 배정했다. 10:14:02.114에 host metadata는 page `[12,37,91]`을 만들었고, async copy `copy-41`은 stream M에 enqueue됐다. 10:14:02.115에 graph stream G가 executable `cg-118`을 replay했지만 M의 event를 기다리지 않았다. G의 attention consumer가 10:14:02.117에 page-table address A300을 읽었을 때 device content는 generation 40의 `[12,37,44]`였다. Copy-41은 10:14:02.119에 완료되어 사후 dump에는 올바른 91이 보였다. 사고 중 “dump가 정상”이었던 이유가 바로 관측 시점이다.
-
-이 timeline은 buffer snapshot만으로 race를 반증할 수 없음을 보여 준다. Snapshot에는 read 시각과 producer completion 시각이 필요하다. Consumer launch 전 lightweight generation word를 읽거나 kernel launch event와 copy event를 trace로 잇는다. 사후에 pointer 내용을 확인하고 정상이라고 결론 내리면 소비가 끝난 뒤 덮어쓴 새 값을 증거로 사용하게 된다. CUDA API 성공 여부도 ordering dependency가 빠진 논리 오류를 보고하지 않는다.
-
-**오라클 판정표.** Metadata exact oracle가 실패하고 Q/KV content oracle는 아직 실행하지 못했다면 결과는 input-invalid이지 kernel-fail이 아니다. Metadata가 합의하고 attention output만 tolerance를 넘으면 kernel-or-workspace 후보로 이동한다. Attention output이 합의하고 projection output에서 처음 갈라지면 quant linear 경계로 이동한다. Projection까지 합의하지만 logits가 다르면 residual, norm, lm-head와 logits processor를 본다. 각 행은 다음 단계로 내려갈 권한을 주는 gate이며, 앞선 input이 틀린 상태에서 뒤 kernel을 유죄로 판정하지 않는다.
-
-Oracle 자체도 version을 가진다. Reference code revision, dequantization rule, tolerance와 tensor coordinate schema를 artifact에 남긴다. Optimized path와 reference path가 같은 잘못된 helper를 공유하면 둘의 합의가 correctness 증명이 아닐 수 있다. Metadata는 독립 CPU construction과 비교하고, 작은 quant slice는 명시적 canonical unpacker와 비교한다. 두 독립 reference가 불일치하면 production path의 승패를 정하기 전에 oracle 분쟁부터 닫는다.
-
-Correctness terminal은 current content generation, producer-consumer happens-before, oracle parity와 stale injection rejection이다. Resource terminal은 old executable reference 0, quarantine expiry와 static buffer bounded count다. Performance terminal은 graph coverage, fallback rate, TTFT/ITL와 goodput이 합의한 budget 안에 있는 상태다. 세 terminal 중 하나라도 열려 있으면 사건은 완화됐을 뿐 종료되지 않았다.
-
-## 70.5 사건 3: tile 경계에서만 생기는 오답
-
-### 70.5.1 숫자 fixture
-
-Tile width가 128이면 length 2048은 16개 full tile, 2049는 17번째 tail tile을 만든다. Tail에서 valid element는 1개이고 padding은 127개다. Batch 8, heads 32라면 단순 logical tile count는 `8×32×17=4,352`다. Launcher grid가 이 값을 어떤 차원에 배치하는지는 source로 확인하며 이 계산을 실제 grid라고 자동 단정하지 않는다.
-
-Fixture는 length `2047, 2048, 2049, 2050`, batch `7,8,9`, head dimension `64,128`을 사용하되 한 번에 한 축만 움직인다. 모든 batch에서 2049부터 실패하면 length tail이 강하다. B8 L2049만 실패하면 capture bucket이나 B8 specialization이 더 가깝다. Head dimension 128만 실패하면 vector width와 alignment가 후보가 된다.
+실험 시나리오는 길이 `2047, 2048, 2049, 2050`, 배치 `7, 8, 9`, 헤드 차원 `64, 128`을 놓고 한 번에 딱 한 축만 움직여 본다. 배치 크기와 상관없이 `2049`부터 죄다 틀린다면 길이 꼬리 타일 조건문이 유력하고, 오직 `B8 L2049`만 틀린다면 포착 버킷이나 배치 8 전용 특수화 커널이 유력하며, 헤드 차원 `128`에서만 틀린다면 벡터 적재 폭과 메모리 정렬이 후보로 떠오른다.
 
 | fixture | full tiles | tail valid | graph-new | eager-new |
 |---|---:|---:|---|---|
@@ -261,31 +219,25 @@ Fixture는 length `2047, 2048, 2049, 2050`, batch `7,8,9`, head dimension `64,12
 | L2049 | 16 | 1 | fail | pass |
 | L2050 | 16 | 2 | fail | pass |
 
-이 표는 tail 조건을 지지하지만 graph/eager 차이가 남으므로 pure kernel predicate 하나로 끝내지 않는다. Graph path가 rounded length 또는 stale active bound를 전달하는지 본다.
+위 표를 보면 꼬리 유효 원소가 `1`개나 `2`개일 때만 깨지므로 꼬리 타일 조건이 깊게 관여하고 있지만, 동시에 즉시 실행(`eager-new`)은 멀쩡하고 그래프(`graph-new`)만 깨지므로 순수 커널 산술 버그 하나로 단정하지 않고 그래프 경로가 올림된 패딩 길이나 낡은 유효 경계를 넘기고 있지 않은지 함께 파고든다.
 
-### 70.5.2 tail predicate와 alignment
+### 70.5.2 꼬리 조건문(tail predicate)과 메모리 정렬, 패딩 독극물 주입
 
-Logical payload pointer가 16-byte aligned여도 row stride나 page offset 때문에 tail row vector address가 alignment를 잃을 수 있다. Selector가 vectorized specialization을 선택하는 predicate와 kernel 내부 load predicate가 같은 alignment 조건을 쓰는지 비교한다. Host에서 전체 tensor aligned만 검사하고 row offset을 빠뜨릴 수 있다.
+전체 텐서의 시작 주소가 `16바이트` 정렬을 만족하더라도 행 간격(row stride)이나 페이지 오프셋 때문에 꼬리 행의 벡터 적재 주소가 정렬을 잃을 수 있으므로 호스트 선택기의 정렬 조건과 커널 내부 적재 조건이 일치하는지 대조한다. 꼬리 타일 커널은 **적재(load), 연산(compute), 저장(store)** 세 군데에 경계 조건문을 가진다. 무효 패딩 칸을 아예 읽지 않는지, 소프트맥스(softmax) 합산에서 무효 칸을 음의 무한대(`-inf`)로 확실히 배제하는지, 출력 저장이 유효 토큰 위치에만 쓰는지 각각 살핀다.
 
-Tail kernel은 load, compute, store의 세 predicate를 가질 수 있다. Invalid lane을 load하지 않는지, softmax reduction에서 invalid lane을 `-inf`로 제외하는지, output store가 active token에만 쓰는지 각각 본다. Padding을 0으로 초기화해 증상이 사라져도 invalid lane이 읽히는 계약 위반은 남는다. Padding poison fixture로 더 강하게 반증한다.
+패딩 영역을 `0`으로 밀어 초기화했더니 오답이 사라졌다고 해서 안심하면 안 된다. 무효 패딩 칸을 몰래 읽고 있다는 계약 위반 자체는 그대로 숨어 있기 때문이다. 이때 가장 강력한 반증 도구가 **패딩 독극물 주입(padding poison fixture)**이다. 패딩 빈칸 `127`개를 전부 `0`으로 채웠을 때, 아주 큰 유한 숫자로 채웠을 때, `NaN` 패턴으로 채웠을 때 유효 토큰의 출력값이 꿈쩍이라도 하는지 보는 것이다. 올바른 꼬리 조건문을 가진 커널이라면 패딩 칸에 무슨 독극물이 들어 있든 유효 출력값은 바위처럼 불변이어야 한다.
 
-예를 들어 padding을 모두 0, 일정 큰 finite 값, NaN pattern으로 바꿔 valid output이 달라지는지 본다. 정상 tail predicate라면 invalid padding content에 불변이어야 한다. 단, NaN poison이 speculative vector load 후 mask되는 정상 구현에서도 hardware/compiler behavior를 해석해야 하므로 first valid output과 reference를 중심으로 본다.
+### 70.5.3 최초 오답 좌표 좁히기
 
-### 70.5.3 최초 오답 index
+앞서 70.4절에서 익힌 층별 체크섬 이진 탐색(`0, 8, 16, 24`번 층 → `16–24`번 층 압축)으로 최초로 갈라진 층을 찾고 `(배치, 행, 헤드, 토큰, 차원)` 다섯 좌표를 정확히 찍는다. 만약 최초 분기가 `19번 층, 배치 7번 행, 31번 헤드, 꼬리 경계 토큰, 0번 차원`처럼 맨 마지막 모서리에 몰려 있다면 격자·꼬리 조건문과 유효 경계 전달 가설이 확증되고, 모든 행의 똑같은 차원에서 일제히 틀어졌다면 스케일·보폭(stride)이나 작업 공간 겹침 쪽으로 방향을 튼다. 기대값 `0.03125` 대 실측값 `0.53125`처럼 허용 오차를 훌쩍 뛰어넘고 패딩 독극물에 따라 실측값이 춤을 춘다면 단순 부동소수점 잡음 가설은 완벽히 사망한다.
 
-Final token부터 거꾸로 모든 tensor를 dump하지 않는다. Layer 0, 8, 16, 24 output checksum으로 범위를 이분하고, layer 16~24 사이를 좁힌다. Failing layer에서 attention output과 residual을 비교하고 `(batch,row,head,token,dim)` first index를 기록한다.
+## 70.6 사건 4: 특정 GPU 기종에서만 터지는 커널 실행 실패(launch failure)
 
-K70 fixture에서 first divergence가 layer 19, batch row 7, head 31, token tail boundary, dim 0이라고 하자. 마지막 row/head/tail에 집중되면 grid/tail predicate와 active-bound 가설이 강하다. 모든 row의 같은 dim이면 scale/stride 또는 workspace layout이 더 가깝다.
+### 70.6.1 장치별 특수화 커널과 하드웨어 자원 한도
 
-Reference tolerance는 absolute/relative와 dtype accumulation을 명시한다. Expected `0.03125`, observed `0.53125`처럼 margin보다 큰 차이를 기록하고, 인접 padding poison에 따라 값이 바뀌면 numerical noise 가설을 반증한다. Producer kernel launch ID까지 연결한다.
+똑같은 코드와 모델인데 특정 GPU 기종에서만 커널 실행 자체가 실패한다면 연산 등급(compute capability)에 따라 갈라지는 특수화 커널 선택기, 동적 공유 메모리(`dynamic shared memory`) 요구량, 레지스터 압박, 장치 하드웨어 한도를 나란히 대조한다. 원인 칸에 `"GPU 기종 D1 문제"`라고 뭉뚱그려 적지 않고 선택 조건문과 자원 요구량을 숫자로 적는다.
 
-## 70.6 사건 4: 특정 GPU에서 launch failure
-
-### 70.6.1 specialization과 resource limit
-
-특정 GPU에서만 launch가 실패하면 compute capability에 따른 specialization, dynamic shared memory, register pressure와 device limit을 본다. 동일 backend 이름 아래 다른 generated kernel이 선택될 수 있다. Device model을 원인으로 쓰지 않고 selector predicate와 launch resource requirement를 적는다.
-
-Kernel이 block당 dynamic shared memory 96KiB를 요구하지만 effective opt-in limit이 64KiB라면 해당 specialization은 launch할 수 없다. Block 256 threads, logical grid `(ceil(2049/128),8,32)`이면 `(17,8,32)` fixture다. Launcher가 x/y/z에 정확히 이 의미를 쓰는지는 native source로 확인한다.
+예를 들어 자동 선택된 고속 특수화 커널 `K128`이 스레드 블록당 동적 공유 메모리 `96KiB`를 요구하는데 장치 `D1`의 유효 설정 한도가 `64KiB`라면 그 커널은 출발선에서조차 뜰 수 없다. 스레드 블록 `256`개, 논리 격자 `(ceil(2049/128), 8, 32) = (17, 8, 32)` 시나리오를 표로 비교해 보자.
 
 | device class | selected spec | smem request | effective limit | outcome |
 |---|---|---:|---:|---|
@@ -293,49 +245,27 @@ Kernel이 block당 dynamic shared memory 96KiB를 요구하지만 effective opt-
 | D1 | K128 | 96KiB | 64KiB | launch fail |
 | D1 | generic | 48KiB | 64KiB | pass |
 
-이 표는 D1 hardware 자체보다 잘못된 specialization 선택을 지지한다. D1 generic도 실패하면 다른 launch field를 본다.
+장치 `D1`에서 `48KiB`만 쓰는 범용(`generic`) 커널은 거뜬히 성공하므로 하드웨어 고장이 아니라 **자원 한도를 확인하지 않고 `K128`을 고른 선택기 조건문 결함**임이 입증된다.
 
-### 70.6.2 enqueue와 error observation
+### 70.6.2 비동기 등록(enqueue)과 오류 관측 시점 분리
 
-CUDA launch는 enqueue와 execution completion이 분리된다. API call 직후 error가 없다고 kernel 완료를 증명하지 않는다. 어느 synchronization 또는 dependent operation에서 error가 관측됐는지 launch 원장에 쓴다. 다른 kernel의 error가 뒤 호출에서 표면화될 수도 있어 launch ID와 stream progression을 연결한다.
+CUDA 커널 호출은 호스트가 대기열에 밀어 넣는 시점과 실제 GPU 실행 완료가 분리되어 있으므로, 함수 호출 직후 오류가 안 떴다고 커널이 무사히 끝난 것이 아니며 반대로 이전 비동기 커널이 낸 오류가 한참 뒤 동기화 호출에서 뒤늦게 터져 나올 수도 있다. 스트림 진행 표식과 실행 ID로 진짜 범인 커널을 특정하며, 명시적 실행 실패와 조용한 오답을 섞지 않는다(메모리 검사기(sanitizer) 도구는 불법 주소 접근은 잘 잡아내도 합법 주소 안의 낡은 세대 데이터 읽기는 잡아내지 못한다). 작업 공간 역시 전체 할당량이 `128MiB`라도 현재 유효 범위(`64MiB`)보다 계획기 요구량(`80MiB`)이 크면 실행 전 래퍼 검증에서 즉시 차단(fail closed)해야 한다.
 
-Launch failure와 silent wrong answer를 섞지 않는다. Invalid configuration은 대개 명시적 error path를 만들 수 있지만 stale valid pointer와 wrong predicate는 정상 completion으로 오답을 낸다. Sanitizer는 illegal access와 일부 race를 찾는 데 유용해도 generation 의미가 틀린 valid-address access를 자동 판정하지 못한다.
+### 70.6.3 실행 전 안전한 우회(clean fallback)
 
-Workspace extent도 resource다. Planner가 80MiB를 요구하는데 static workspace active extent가 64MiB라면 wrapper validation에서 fail closed해야 한다. Pointer allocation capacity가 128MiB라는 이유로 plan offsets가 자동 안전한 것은 아니다. Plan generation과 offset end를 검증한다.
+지원 한도를 넘는 특수화 커널은 일단 던져 보고 터지면 예외를 잡는(`try-catch`) 방식이 아니라 **실행 전에 선택기 조건문에서 미리 범용·기준 백엔드로 우회**시켜야 한다. 실행 도중 터진 커널이 이미 출력이나 작업 공간 일부를 더럽혔을 수 있기 때문이다. 장치 지원 행렬은 마케팅용 GPU 모델명이 아니라 검증된 `(커널 특수화, 블록 크기, 공유 메모리, 최대 작업 공간, 데이터 타입·양자화, 그래프 모드)` 묶음 단위로 관리하며, 미지의 새 GPU가 들어오면 무리하게 가장 비슷한 고속 커널에 끼워 맞추지 않고 검증된 안전 우회 경로로 보낸다.
 
-### 70.6.3 안전한 fallback
+## 70.7 사건 5: 양자화(quantization)와 어댑터(LoRA)가 만날 때의 함정
 
-Unsupported specialization은 launch한 뒤 실패를 관측하는 것보다 selector에서 generic/reference backend로 보낸다. Fallback event에는 device capability, rejected specialization과 reason을 남긴다. Broad catch로 모든 error를 삼켜 fallback하면 partial output이나 corrupted state가 재사용될 수 있으므로 launch 전 predicate가 우선이다.
+### 70.7.1 스케일 배치와 압축된 행(packed row) 해석 규칙
 
-Device support matrix는 logical model name이 아니라 effective kernel specialization별로 유지한다. Correctness fixture와 maximum smem/workspace shape를 각 supported class에서 검증한다. Fallback은 parity를 통과하고 latency/goodput budget을 만족해야 한다. 모든 device를 가장 느린 kernel로 고정하는 것은 emergency rollback이지 최종 terminal이 아니다.
+4비트 등 양자화된 가중치는 압축된 정수 바이트와 스케일·영점(scale/zero-point) 배열 규칙이 한 쌍으로 맞물려야 원래 숫자의 뜻이 살아난다. 여기에 LoRA 어댑터는 기본 행렬 출력 위에 저마다 다른 보폭(stride)과 계수(rank)를 가진 변화량($\Delta$)을 덧입힌다. 아주 간단한 손계산 예를 보자. 4비트 두 개가 묶인 바이트 `0xA3` 하나를 하위 절반(low nibble)부터 먼저 읽는 규칙이면 값은 `3`과 `10`이지만, 상위 절반(high nibble)부터 읽는 규칙이면 `10`과 `3`으로 순서가 뒤집힌다. 여기에 스케일 `0.125`를 곱하면 각각 `(0.375, 1.25)` 대 `(1.25, 0.375)`가 된다. 첫 수치 분기가 이처럼 인접한 두 칸의 자리바꿈(pair swap)으로 나타난다면 이는 허용 오차 타령을 할 문제가 아니라 **데이터 해석 약속 불일치**다.
 
-Launch failure fixture는 resource 한 축씩 바꾼다. Block threads는 같게 두고 smem opt-in만 조정하거나, 동일 smem에서 head dimension specialization을 바꾼다. Kernel binary가 device에 맞게 compile됐는지와 runtime opt-in 설정을 분리한다. 여러 option을 동시에 낮춰 generic kernel이 선택되면 무엇이 fix였는지 알 수 없다.
+### 70.7.2 그래프 열쇠 누락과 정적 메타데이터 갱신
 
-Error attribution에는 stream-local progress marker가 유용하다. K70-L40 전 marker가 완료되고 L40 후 marker가 없으며 synchronization에서 invalid configuration이 관측됐다면 범위를 좁힌다. Marker 자체가 timing을 크게 바꾸지 않는 bounded fixture에서 사용한다. Previous async error가 뒤 call에 나타날 수 있다는 점을 packet에 남긴다.
+어댑터 `A` 요청과 어댑터 `B` 요청이 똑같은 고정 버퍼 주소를 재사용하더라도 그 안의 내용물 세대는 다르다. 그래프 열쇠에 어댑터 구분이 없고 재생 전 어댑터·스케일 메타데이터 갱신도 빠졌다면 `B` 손님이 `A` 손님의 가중치를 읽게 된다. 이때 테넌트별 수천 개 어댑터 ID를 무턱대고 그래프 열쇠에 다 집어넣으면 그래프 사설 풀이 폭발하므로, 커널 연결 구조 자체를 바꾸는 양자화 유무는 열쇠로 가르고 같은 구조 안의 어댑터 데이터는 재생 전 갱신과 세대 단언문으로 푸는 식으로 설계한다.
 
-Fallback으로 전환하기 전 partial workspace mutation이 가능한 launch failure라면 동일 buffer generation을 재사용하지 않는다. Enqueue 전 selector reject는 clean fallback이지만 execution 중 error는 artifact quarantine과 request fail/recompute 정책이 필요하다. “예외를 잡아 다른 kernel 호출”이 항상 안전하지 않은 이유다.
-
-Supported device terminal은 smem limit 하나가 아니다. Kernel specialization, block, required smem, workspace maximum, dtype/quant and graph mode tuple가 검증된다. New device를 같은 이름 family라며 자동 허용하지 않는다. Selector가 unknown capability를 safe fallback으로 보내는지도 시험한다.
-
-## 70.7 사건 5: quantization과 adapter 조합
-
-### 70.7.1 scale layout과 packed row
-
-Quantized weight는 packed data와 scale/zero-point layout이 함께 의미를 만든다. Adapter는 base output에 다른 stride와 rank의 delta를 더할 수 있다. 같은 batch/sequence shape라도 quant scheme, group size, packed row stride, adapter ID·rank가 specialization과 static metadata를 바꾼다.
-
-최초 값 walk는 packed input decode, scale load, accumulator, adapter delta, combined output 순서다. Final logits만 비교하면 base quant와 adapter 중 어느 producer가 처음 틀렸는지 모른다. Small matrix fixture에서 한 row와 group의 expected dequant 값을 손으로 계산해 layout을 검증한다.
-
-예를 들어 4-bit packed byte `0xA3`을 low nibble first로 읽으면 values 3과 10이지만 high nibble first면 10과 3이다. Scale 0.125를 적용하면 각각 `0.375,1.25`와 `1.25,0.375`다. First divergence가 pair swap이면 generic numerical tolerance로 설명할 수 없다.
-
-### 70.7.2 graph key 누락
-
-Adapter A와 B가 같은 static buffer address를 재사용해도 content generation은 다르다. Graph key에 adapter가 없고 replay 전 scale/adapter metadata refresh도 없다면 B request가 A pointer/content를 읽을 수 있다. Key 누락인지 producer 누락인지 다시 분리한다.
-
-Quant on/off가 다른 kernel topology를 만들면 graph executable 자체를 나눠야 할 수 있다. Adapter content만 같은 topology의 static input이라면 refresh가 계약일 수 있다. 무조건 key에 adapter ID를 넣으면 tenant·adapter 수만큼 graph artifact가 늘어 memory를 폭발시킬 수 있다.
-
-Graph artifact ledger에 `quant_scheme`, `group_size`, `packed_stride`, `scale_generation`, `adapter_generation`, `workspace_plan`을 기록한다. Consumer kernel이 실제 사용하는 field만 correctness key 또는 refresh invariant로 둔다.
-
-### 70.7.3 parity matrix
+### 70.7.3 양자화·어댑터 정합성 교차 행렬
 
 | graph | quant | adapter | result |
 |---|---|---|---|
@@ -346,11 +276,7 @@ Graph artifact ledger에 `quant_scheme`, `group_size`, `packed_stride`, `scale_g
 | on | on | none | pass |
 | on | on | A | fail |
 
-Graph+quant+adapter 조합만 실패하면 quant kernel 일반 오답과 adapter 일반 오답은 약해진다. Scale/adapter static metadata와 composite specialization을 본다. Adapter A→B 전환 직후만 실패하면 content generation 가설이 더 강하다.
-
-Safe fallback은 affected quant+adapter graph key만 eager 또는 validated backend로 보낸다. Correctness terminal은 A/B 전환, rank/group boundary, graph/eager matrix와 first intermediate parity다. Performance terminal은 graph artifact cardinality, fallback rate와 adapter switching latency를 포함한다.
-
-Packed row fixture는 group boundary 전후를 포함한다. Group size 128이라면 columns 127, 128, 129에서 scale index가 바뀐다. Adapter rank가 vector tile boundary 16이라면 rank 15,16,17을 비교한다. Batch/sequence를 고정한 채 이 축만 움직여 graph bucket과 분리한다.
+위 표처럼 `그래프 켜짐 + 양자화 켜짐 + 어댑터 A` 세 가지가 모두 모였을 때만 깨진다면 양자화 단독 버그나 어댑터 단독 버그는 기각되고 복합 정적 메타데이터 경계가 지목된다. 한 걸음 더 들어가 그룹 경계(`127, 128, 129`열)와 어댑터 전환 시점을 쪼개 보자.
 
 | graph | quant group | adapter rank | switch | result |
 |---|---:|---:|---|---|
@@ -359,23 +285,15 @@ Packed row fixture는 group boundary 전후를 포함한다. Group size 128이�
 | on | 128 | 16 | A steady | pass |
 | on | 64 | 16 | none→A | pass |
 
-첫 replay만 실패하면 static content population 또는 plan update가 강하고, steady A도 실패하면 persistent layout/kernel predicate를 본다. Group 64가 pass하는 것은 scale group boundary key 가능성을 더한다. 각 행의 effective kernel이 같아야 비교력이 있다.
+`어댑터 없음 → A`로 전환된 직후 **맨 첫 번째 재생만 틀리고** 이어지는 `A` 연속 재생은 맞다면 정적 버퍼 채우기나 계획 갱신 지연이 유력해진다.
 
-Adapter switch fix는 새 content가 producer stream에서 완료되기 전에 graph를 replay하지 않게 하고 generation을 assertion한다. Artifact key를 분리해야 한다면 bounded adapter classes와 eviction policy를 설계한다. Correctness를 위해 tenant별 무한 graph cache를 만들지 않는다.
-**Quant·adapter fallback 사건 K70-m23.**
+**양자화·어댑터 우회 실전 사건 `K70-m23`: 요청된 백엔드 이름과 실제 메모리 표현 방식(representation)을 분리한다.**
 
+두 번째 심층 사건 `K70-m23`은 AWQ 4비트 양자화 모델 위에 어댑터 세대 `A12`를 배포한 직후 특정 선형 프로젝션 층에서만 로짓이 틀어진 사고다. 설정 파일에는 `backend = auto`가 적혀 있었고 운영자는 `"고속 Marlin 커널로 돌든 범용 우회(generic fallback) 커널로 돌든 똑같은 가중치 메모리를 읽어 똑같은 행렬 곱셈을 하겠지"`라고 순진하게 믿었다. 하지만 백엔드가 바뀌면 함수 이름만 바뀌는 것이 아니다! **압축된 가중치의 타일 재배열(permutation), 스케일·영점 순서, 작업 공간 규칙이 통째로 다르다.** 세로쓰기로 인쇄된 책을 가로쓰기 규칙으로 읽으면 종이와 잉크 바이트는 그대로여도 문장이 완전히 외계어가 되는 이치와 같다.
 
-**requested backend와 effective representation을 분리한다.**
+vLLM의 [`AutoAWQ` 백엔드 선택 조건문](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/model_executor/layers/quantization/auto_awq.py#L322-L341)은 CUDA 환경과 배치 불변 조건, Marlin 지원 여부를 차례로 검사해 메서드를 고르며, 실제 다중 플랫폼 선형 계층 경로는 [`choose_mp_linear_kernel` 호출부](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/model_executor/layers/quantization/auto_awq.py#L411-L475)까지 내려가 가중치 전처리와 실행을 함께 읽어야 실제 커널이 확정된다.
 
-두 번째 사건 `K70-m23`은 AWQ 4-bit 모델에 adapter generation A12를 올린 뒤 특정 projection에서만 logits가 달라진 경우다. 배포 설정에는 `backend=auto`가 있었고 운영자는 “Marlin 또는 generic fallback은 같은 weight를 읽어 같은 GEMM을 계산한다”고 가정했다. 그러나 backend 선택은 이름만 바꾸지 않는다. Packed weight layout, scale/zero representation, permutation, workspace와 supported shape predicate가 함께 달라질 수 있다.
-
-vLLM의 [`AutoAWQ` backend 선택 조건](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/model_executor/layers/quantization/auto_awq.py#L303-L321)은 CUDA와 batch-invariant 조건 및 Marlin 지원 검사를 거쳐 method를 고른다.
-
-실제 multi-platform linear path는 [`choose_mp_linear_kernel` 호출](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/model_executor/layers/quantization/auto_awq.py#L417-L477)로 내려가며, weight 준비와 apply를 읽어야 effective kernel을 안다. Config 문자열 하나로 runtime path를 확정하지 않는다.
-
-K70-m23의 capture 시점에는 adapter A11, Marlin-packed weight representation `W17`, scale representation `S9`였다. Rollout 중 A12가 활성화되며 graph key는 adapter generation을 구분했지만 fallback lane이 기존 generic representation view를 재사용했다. Pointer는 동일 storage를 가리켰고 shape도 같았다. 그러나 Marlin용 permutation과 generic dequant view가 기대하는 logical column 순서가 달랐다. Fallback은 실행됐고 CUDA error도 없었지만 layer 23 `o_proj`의 column 128부터 값이 틀렸다.
-
-Representation ledger는 다음을 기록한다.
+`K70-m23` 현장을 복원해 보니 모델 적재 시점에 원본 AWQ 가중치를 Marlin 전용 타일 재배열 표현인 `W17`과 스케일 `S9`로 미리 변환해 메모리에 올려 두었다. 배포 중 `A12`가 켜지면서 본선 배치 13개는 Marlin 조건을 통과해 잘 돌았는데, 같은 요청의 꼬리 마이크로배치 `1`개가 모양 제약에 걸려 범용 우회 차선으로 빠졌다. 이때 분기 선택기가 커널 이름만 범용 커널로 바꾸고 **메모리 시야는 Marlin용으로 뒤섞인 `W17` 포인터를 변환 없이 그대로 넘겨 버린 것**이다! 포인터 주소도 유효하고 텐서 외형 크기도 똑같으니 CUDA 오류는 `0`건이었지만, 23번 층 `o_proj` 출력의 `128`번 열부터 숫자가 조용히 망가졌다.
 
 | 객체 | identity | representation generation | content generation | consumer contract |
 |---|---|---|---|---|
@@ -385,88 +303,28 @@ Representation ledger는 다음을 기록한다.
 | fallback view | same storage address | `W16-generic` expected | 실제 `W17` | generic dequant order |
 | output | o_proj | destination G23 | execution e23 | logical hidden order |
 
-Pointer equality는 allocation identity만 보여 준다. Representation generation은 같은 bytes를 어떤 layout·packing·scale 규칙으로 해석하는지 나타낸다. Content generation은 그 representation에 어떤 model/adapter 값이 써졌는지 나타낸다. 같은 pointer와 같은 content revision이라도 consumer가 다른 representation을 기대하면 오답이다. 반대로 representation이 같아도 old adapter content면 역시 틀린다.
+이때도 어텐션이 범인인지 양자화 선형 층이 범인인지 가리기 위해 중간 경계에 판정기를 세운다. `K70-m23`에서는 `0–22`번 층 잔차와 23번 층 어텐션 출력까지 모두 기준값과 완벽히 일치했고 `o_proj` 직후에만 처음 갈라졌으므로 어텐션 혐의가 벗겨졌다. 참고 좌표인 FlashInfer의 [`BatchDecodeWithPagedKVCacheWrapper` 작업 공간 경계](https://github.com/flashinfer-ai/flashinfer/blob/a0a6b019b9b27d49d209f85d028a1ae5a9b347d7/flashinfer/decode.py#L211-L284), [`plan` 계획 수립부](https://github.com/flashinfer-ai/flashinfer/blob/a0a6b019b9b27d49d209f85d028a1ae5a9b347d7/flashinfer/decode.py#L1239-L1515), [`run` 실행부](https://github.com/flashinfer-ai/flashinfer/blob/a0a6b019b9b27d49d209f85d028a1ae5a9b347d7/flashinfer/decode.py#L1766-L1830)처럼 어텐션 계획·실행과 그 뒷단 양자화 선형 층을 판정기로 갈라 확인하면 엉뚱한 라이브러리를 의심하지 않는다. 또한 압축 바이트 체크섬은 멀쩡한데 표준 FP32 공간으로 역양자화해 풀어 본 논리 `(out, in)` 행렬의 128번 열만 달랐으므로 메모리 파손이 아니라 **해석 규약(representation) 불일치**임이 100% 증명된다.
 
-**FlashInfer plan/run과 Marlin apply를 경계로 oracle을 둔다.**
-
-Attention 사건과 quant GEMM 사건을 final logits에서만 비교하면 어느 backend가 먼저 오염했는지 알 수 없다. K70-m23은 embedding과 layer 0~22 residual이 일치했고 layer 23 attention output도 일치했다. `o_proj` 입력 activation은 tolerance 안에서 같았지만 projection output이 처음 달랐다. 따라서 FlashInfer attention plan/run보다 뒤이고 residual add보다 앞인 quant linear consumer를 좁혔다.
-
-FlashInfer의 [`BatchDecodeWithPagedKVCacheWrapper` workspace 경계](https://github.com/flashinfer-ai/flashinfer/blob/a0a6b019b9b27d49d209f85d028a1ae5a9b347d7/flashinfer/decode.py#L211-L284), [`plan`](https://github.com/flashinfer-ai/flashinfer/blob/a0a6b019b9b27d49d209f85d028a1ae5a9b347d7/flashinfer/decode.py#L1239-L1515)과 [`run`](https://github.com/flashinfer-ai/flashinfer/blob/a0a6b019b9b27d49d209f85d028a1ae5a9b347d7/flashinfer/decode.py#L1766-L1830)은 metadata 계획과 실행을 나눠 확인할 좌표다.
-
-이 span은 K70-m23이 FlashInfer를 탔다거나 Marlin 버그임을 자동 증명하지 않는다. Runtime ledger에서 effective attention module과 projection kernel을 각각 확인하고 그 사이 tensor oracle이 합의했기 때문에 attention 가설을 반증한다.
-
-Oracle은 세 representation을 비교한다. 첫째, packed bytes와 scale의 structural invariant다. Expected packed extent, group count, permutation metadata와 checksum을 본다. 둘째, 작은 column slice를 canonical FP32로 dequantize한 semantic weight다. Marlin과 generic view를 각각 canonical space로 풀어 동일 logical `(out,in)` 좌표를 비교한다. 셋째, 동일 activation을 canonical matmul과 두 effective path에 넣어 output first index를 찾는다. K70-m23에서는 packed checksum은 동일했지만 generic view의 canonical column 128이 달랐다. 저장 손상이 아니라 해석 계약 mismatch다.
-
-Marlin path가 정상이고 fallback만 틀렸다고 곧바로 fallback kernel 산술 결함이라 쓰지 않는다. Fallback consumer가 Marlin-packed representation을 받았는지, 또는 conversion이 누락됐는지 먼저 본다. Same input이라는 말은 pointer·shape가 아니라 canonical logical values가 같다는 뜻이어야 한다. Conversion을 거친 뒤 fallback output이 reference와 맞으면 kernel 자체보다 dispatch/representation handoff가 first bad edge다.
-
-**두 wrong-answer 사건을 하나의 진단표로 합친다.**
-
-K70-g41과 K70-m23은 모두 valid pointer와 successful launch를 가졌지만 오염 축은 다르다. 첫 사건은 representation이 page-table로 같고 content generation이 old였다. 둘째는 bytes content는 같지만 consumer representation generation이 달랐다. 이 차이를 표로 고정하면 “pointer가 같으니 입력도 같다”는 오진을 막는다.
+이제 앞서 본 두 건의 조용한 오답 사고(`g41`과 `m23`)를 한 장의 진단표 위에 나란히 포개어 보자.
 
 | 사건 | address | representation | content | first bad edge | 최소 fence |
 |---|---|---|---|---|---|
 | g41 stale page table | valid/current | current | old request | metadata populate→replay | generation/event 검사 |
 | m23 wrong fallback view | valid/shared | incompatible | current model bytes | dispatch→consumer view | representation compatibility 검사 |
 
-두 사건의 공통 조사 순서는 effective backend를 먼저 확인하고, graph bucket과 executable generation을 붙이고, 모든 input object의 address·representation·content generation을 분리한 뒤 first differing tensor를 찾는 것이다. 차이는 intervention이다. g41은 current content copy와 stream wait로 고쳐지고, m23은 compatible conversion 또는 matching kernel을 선택해야 고쳐진다. Content를 다시 복사하는 것만으로 representation mismatch는 사라지지 않는다.
+두 사건 모두 포인터는 멀쩡하고 커널 실행도 성공했지만 오염된 축이 정반대다. `g41`은 해석 규칙은 같은데 **내용물 세대가 옛날 것**이었고, `m23`은 내용물 바이트는 최신인데 **소비자의 해석 규칙이 안 맞았다**. 따라서 `g41`은 최신 복사와 스트림 대기로 고치고, `m23`은 호환 변환기를 거치거나 표현에 맞는 커널을 골라야 고쳐진다(`m23`에서는 데이터를 백 번 다시 복사해 봤자 소용없다!). 우회 실행 역시 실패한 경로가 더럽힌 출력 버퍼를 재사용하지 않도록 깨끗한 새 출력 버퍼와 새 실행 세대를 할당받아야 하며, 부분 롤백 시 그래프 캐시 무효화 세대를 함께 올리고 작은 합성 가중치 적합성 시험(conformance fixture)과 세대 불일치 거절 음성 시험으로 적재기·선택기·그래프 관리자·변환기·커널 소비자·판정기 여섯 주체의 책임을 빈틈없이 닫는다.
 
-Fallback도 새 execution generation을 받아야 한다. 실패한 optimized path의 partial output과 workspace를 그대로 canonical destination으로 쓰지 않는다. Clean output을 할당하고 canonical representation을 준비한 뒤 reference kernel을 실행한다. Scheduler는 fallback 성공뿐 아니라 original backend, reason, conversion bytes/time과 discarded partial work를 기록한다. 그렇지 않으면 latency spike와 capacity 손실의 owner를 잃는다.
+## 70.8 사건 6: 요청 취소 직후 슬롯 재사용(slot reuse)이 부른 유령 쓰기
 
-**rollback·canary·soak를 실제 선택 경로로 닫는다.**
+### 70.8.1 아직 안 끝난 옛 작성자(old writer)와 새 주인(new owner)의 동거
 
-즉시 rollback은 A12와 문제 projection 조합을 representation-safe reference lane으로 보낸다. `backend=auto`를 그대로 두고 우연히 generic이 선택되길 기대하지 않는다. Policy에는 model/adapter/quant generation, layer method와 device capability를 넣고 effective path event로 선택 결과를 확인한다. Marlin representation을 generic consumer로 넘길 수 없다면 explicit conversion이 검증될 때까지 해당 edge를 금지한다.
+요청 `A`가 중간에 취소되면 호스트 스케줄러 장부에서는 즉시 종료 처리될 수 있지만, `A`가 이미 GPU 스트림에 올려 보낸 커널 작업들이 공중에서 그 즉시 증발하지는 않는다. 만약 스케줄러가 성급하게 `12`번 슬롯을 새 요청 `B`에게 내주었는데 아직 돌고 있던 `A`의 뒤늦은 생산자 커널이 그 슬롯의 페이지 테이블이나 작업 공간 주소에 값을 써 버리면, 메모리 주소 자체는 여전히 할당된 풀 안쪽이므로 어떤 메모리 오류 검사기도 눈치채지 못하는 **합법 주소 위의 유령 덮어쓰기**가 벌어진다.
 
-Canary matrix는 adapter A11/A12, batch boundary, graph eager, Marlin/reference, first load와 warmed replay를 교차한다. 각 칸에서 requested와 effective backend, representation IDs, conversion 여부, first tensor parity를 수집한다. Fallback 칸이 실제 fallback을 탔는지 dispatch event로 증명한다. Marlin만 계속 선택되어 fallback code가 실행되지 않았다면 test pass가 아니다.
+이를 막으려면 취소 비중이 높은 부하와 정상 완료 후 동일 타이밍 재사용, 취소 후 슬롯 미재사용 두 대조군을 돌려 모양 변화 효과와 순수 수명 경합을 분리한다.
 
-Negative test는 representation ID를 한 세대 늦춰 launch 전에 reject되는지 확인한다. Pointer와 checksum을 동일하게 유지해야 검사가 address나 content coincidence에 기대지 않는다는 것을 증명할 수 있다. Adapter generation만 늦춘 fixture, scale layout만 바꾼 fixture와 packed permutation만 바꾼 fixture를 분리해 어느 predicate가 막았는지 남긴다.
+### 70.8.2 스트림 완료 이벤트와 세대 울타리(generation fence)
 
-**m23 선택 timeline.** Model load G20에서 canonical AWQ weight를 Marlin representation W17과 scale S9로 변환했다. Rollout G23에서 adapter A12가 활성화됐고 batch 13은 Marlin 지원 predicate를 통과했다. 같은 요청의 tail microbatch 1은 policy 변화로 reference fallback을 탔다. Dispatcher는 backend 이름을 바꿨지만 representation owner는 W17 storage view를 그대로 넘겼고 conversion generation은 생성되지 않았다. Main microbatch의 projection은 맞고 tail 하나만 틀려 최종 batch 평균 metric에는 이상이 작게 보였다.
-
-이때 “fallback 성공률 100%”는 API가 예외 없이 반환했다는 뜻일 뿐 semantic success가 아니다. Fallback counter는 `reason=unsupported_batch_shape`, `source_rep=W17-marlin-p4`, `required_rep=canonical-awq`, `conversion=missing`을 함께 기록해야 했다. Tail output을 독립 tensor oracle과 비교하자 layer 23 column 128에서 처음 달랐다. Batch를 다시 합친 뒤 final token만 보면 다른 rows의 정상 결과가 사건 분모를 희석한다.
-
-**부분 롤백의 실패 반례.** 운영자가 A12 traffic만 reference backend로 보냈지만 graph artifact cache는 model generation R8만 key로 사용했다고 하자. A11 요청이 이전 W17 executable을 계속 replay하고 A12는 generic conversion을 쓰므로 표면 오답은 사라진다. 그러나 A12를 내리고 A11 비율이 늘 때 stale adapter-dependent workspace가 다시 사용될 수 있다. Rollback policy와 artifact/cache invalidation generation이 함께 전환되지 않으면 현재 traffic mix가 결함을 숨길 뿐이다.
-
-또 다른 반례는 Marlin을 완전히 끄고 generic path로 전환했지만 conversion workspace가 Marlin output buffer와 alias된 경우다. 실패 optimized launch가 일부 tile을 쓴 뒤 fallback이 같은 destination의 active extent만 덮으면 padding 또는 tail column에 old value가 남는다. 다음 fused residual consumer가 captured capacity 전체를 읽으면 fallback 결과도 오염된다. 그래서 fallback은 clean destination generation, written extent와 consumer active bound를 증명해야 한다.
-
-**배포 전 conformance fixture.** 저장소에 작은 packed weight와 activation을 고정하되 production model tensor를 그대로 싣지 않는다. Fixture는 group size, symmetric/asymmetric zero, permutation, scale dtype, in/out feature tail과 adapter rank boundary를 대표한다. Loader가 canonical weight를 각 backend representation으로 만들고, selector가 effective path를 고른 뒤, canonical oracle와 output을 비교한다. Unsupported 조합은 launch 후 예외가 아니라 selector 단계에서 명시적으로 reject 또는 conversion fallback해야 한다.
-
-Fixture 결과는 단순 pass/fail JSON보다 실행 경로 증명으로 남긴다. 예를 들어 `requested=auto`, `effective=marlin`, `rep=W17`, `content=R8+A12`, `bucket=16`, `graph=cg119`, `first_diff=none`을 한 행으로 기록한다. Reference 칸에는 `effective=torch`, `rep=canonical-awq`, `conversion=C31`을 둔다. 두 칸이 동일 pointer를 공유하는지는 부차적이며 canonical logical weight와 output 좌표가 합의하는지가 판정 기준이다.
-
-Production sampling은 모든 tensor를 외부로 내보내지 않는다. Layer와 tensor별 keyed checksum, bounded coordinate sample, generation IDs와 comparison result를 보안·성능 예산 안에서 수집한다. 원본 tensor가 필요한 재현은 접근 통제된 격리 환경에서 수행하고 retention과 삭제 owner를 둔다. 디버깅을 위해 고객 prompt나 모델 weight를 무제한 log에 남기는 것은 correctness 개선이 아니라 새로운 사고다.
-
-**수정의 owner graph.** Loader는 canonical→backend representation과 schema version을 소유한다. Selector는 device·shape·quant·adapter predicate와 effective backend를 소유한다. Graph manager는 executable/bucket generation과 static address를 소유한다. Metadata/conversion producer는 current content와 completion event를 소유한다. Kernel consumer는 required representation, active extent와 workspace 계약을 소유한다. Oracle은 두 경계 사이의 의미 동등성을 검증한다. 하나의 `kernel team` 티켓으로 합치면 handoff 결함의 주인이 사라진다.
-
-각 owner는 입력을 받았다는 acknowledgement가 아니라 자신이 만든 출력의 generation을 발행한다. Selector가 Marlin을 골랐다는 event 뒤에는 W17 compatible이라는 predicate evidence가 있어야 하고, conversion이 수행됐다면 C31 completion 뒤에만 fallback launch가 가능해야 한다. Graph replay는 current metadata generation과 required representation을 모두 확인한다. 이 연결을 trace에서 재생할 수 있어야 재발 시 첫 끊어진 edge를 자동으로 좁힐 수 있다.
-
-**사건 인계 질문.** 다음 당직자는 다섯 질문에 답할 수 있어야 한다. 실패 요청이 실제 선택한 backend와 kernel symbol은 무엇인가. Raw shape가 어느 capture bucket으로 올라갔는가. 각 static input의 address·representation·content generation은 무엇인가. Oracle이 찾은 first differing tensor와 그 앞의 마지막 일치 tensor는 무엇인가. 현재 rollback이 어떤 조합을 막고 어떤 정상 조합을 보존하는가. 답이 “설정상”, “아마”, “graph hit”에 머물면 인계는 끝나지 않았다.
-
-수정 PR에도 같은 질문을 적용한다. 새 key field를 추가했다면 cardinality와 recapture 비용을 측정한다. Replay 전 copy를 추가했다면 stream dependency와 overlap 손실을 측정한다. Representation conversion을 넣었다면 bytes, workspace와 tail latency를 측정한다. Correctness assertion이 production에서 너무 비싸다면 sampled 검증과 always-on cheap generation fence로 나누되, 검사를 전부 제거하지 않는다.
-
-최종적으로 이 두 사건은 CUDA graph나 Marlin을 피하라는 이야기가 아니다. 최적화가 재사용하는 것과 매 실행 새로 증명해야 하는 것을 분리하라는 이야기다. Executable과 address는 재사용할 수 있지만 request content는 current여야 한다. Packed representation은 재사용할 수 있지만 consumer contract와 generation이 맞아야 한다. 이 경계를 명시하면 fallback은 막연한 안전망이 아니라 검증 가능한 다른 실행 경로가 된다.
-
-운영 dashboard도 이 모델을 반영한다. Graph hit ratio 옆에 generation reject와 stale-content sampled mismatch를, backend distribution 옆에 representation conversion과 incompatibility reject를 둔다. Tensor oracle은 first-difference layer와 producer class를 집계한다. 단, 이 집계는 execution trace로 내려갈 수 있어야 한다. 비율만 있고 해당 실행의 bucket·generation·kernel을 복원하지 못하면 원인 분석에는 다시 같은 공백이 생긴다.
-
-마지막 승인에는 fixed failing fixture의 oracle artifact와 injected mismatch 거절 trace를 첨부한다. 정상 요청만 오래 흘렸다는 soak보다, 과거 결함을 정확히 재현하고 수정된 경계에서 차단했다는 증거가 rollback 해제의 핵심이다. 해제 뒤에도 한 capture lifecycle 동안 경보와 자동 quarantine을 유지한다.
-
-Release가 바뀌면 backend 이름만 비교하지 않는다. Selector predicate, representation schema version, conversion producer, graph key fields와 workspace extent의 diff를 읽는다. 같은 `marlin` 문자열이어도 supported device나 packing contract가 달라질 수 있고, 같은 `auto` 옵션도 effective distribution이 바뀔 수 있다. Canary는 이전/새 release에서 동일 fixture의 dispatch ledger와 tensor oracle을 나란히 보존한다.
-
-Soak 동안 output mismatch 0 외에 effective backend distribution, conversion fallback rate, graph capture/replay generation, quarantine count, workspace high-water mark와 latency tail을 본다. Correctness를 위해 conversion이 모든 요청에 발생해 goodput이 무너졌다면 임시 안전 상태이지 최종 성능 terminal이 아니다. 반대로 성능이 회복돼도 injected incompatible representation이 통과하면 correctness terminal은 열려 있다.
-
-Rollback terminal은 old A12-incompatible graph admission 0, mismatched representation launch 0, partial output reuse 0, old artifact references 0이다. Service terminal은 canary tensor parity, target graph coverage, fallback budget과 TTFT/ITL 회복이다. 관측 terminal은 모든 sampled execution이 requested/effective backend, bucket, representation/content generation과 first tensor 결과로 join되는 상태다. 세 묶음이 닫혀야 `K70-m23`을 종료한다.
-
-## 70.8 사건 6: cancellation 뒤 slot reuse
-
-### 70.8.1 old writer와 new owner
-
-Request A가 cancel되면 scheduler state는 terminal이 될 수 있지만 A가 launch한 GPU work가 즉시 사라지지는 않는다. Slot 12를 request B가 재사용한 뒤 A의 producer가 page table, output 또는 workspace에 늦게 쓰면 주소는 여전히 allocation 안이다. Memory checker가 illegal access로 보지 못하는 stale-but-valid writer다.
-
-Lifetime ledger에는 `request=A`, `slot=12`, `allocation_generation=G4`, `producer_launch=K70-L31`, `producer_stream=s2`, `cancel_seen`, `completion_event`를 둔다. B는 같은 address를 받아도 G5 owner다. Consumer는 address와 generation을 함께 확인해야 한다.
-
-Cancel-heavy fixture에서만 K70이 재현된다면 old writer 후보가 강해진다. 그러나 cancel은 batch composition과 graph key도 바꾸므로 control이 필요하다. A를 정상 완료시키되 같은 slot reuse timing을 만들고, cancel하되 slot을 재사용하지 않는 두 control로 lifetime과 shape 효과를 가른다.
-
-### 70.8.2 stream event와 generation fence
-
-Slot을 free list에 반환하는 predicate는 “request status cancelled”가 아니라 해당 slot을 쓸 모든 producer가 terminal 또는 fenced라는 사실이어야 한다. 같은 stream의 ordered completion, explicit CUDA event, backend-specific completion handle 가운데 authoritative edge를 정한다. Host sleep은 happens-before가 아니다.
+슬롯을 빈자리 목록(free list)에 돌려보내는 조건은 `"요청 상태 == 취소됨"`이라는 호스트 문자열이 아니라 **그 슬롯 메모리에 손을 댈 수 있는 모든 GPU 생산자가 완전히 끝났거나 차단되었다는 사실**이어야 한다. 호스트에서 몇 밀리초 잠깐 대기(`sleep`)하는 땜질은 절대 선후 관계 보장이 아니다.
 
 ```text
 A launch(G4) → producer event recorded
@@ -477,13 +335,11 @@ B producer/consumer may use slot
 late G4 callback observes mismatch and performs no mutation
 ```
 
-Generation fence가 device kernel 안에서 검사되는지 host callback에서만 검사되는지도 중요하다. 이미 kernel이 old pointer로 enqueue된 뒤 host state만 G5로 바꾸면 device write를 막지 못한다. Release 전 event wait 또는 per-generation buffer 격리가 필요하다.
+이미 옛 포인터를 들고 GPU 대기열에 들어간 커널은 호스트 변수만 `G5`로 바꾼다고 막을 수 없으므로 반드시 슬롯 반납 전 스트림 완료 이벤트 대기나 세대별 버퍼 격리가 선행되어야 하며, CUDA 그래프 정적 슬롯 테이블 역시 똑같은 이벤트 화살표를 거쳐야 한다.
 
-Graph static buffer가 slot table을 capture했다면 slot generation update가 replay 전에 같은 producer edge를 거치는지 확인한다. Eager는 fresh argument를 넘기고 graph는 static table을 읽어 graph-only race처럼 보일 수 있다.
+### 70.8.3 뒤늦은 완료 주입으로 반증하기
 
-### 70.8.3 late completion 반증
-
-Reuse delay를 `0,1,5,20ms`로 바꾸고 A completion을 의도적으로 늦춘다. Delay 증가로 재현이 사라지면 race와 양립하지만 sleep을 fix로 쓰지 않는다. Event wait를 넣은 뒤 delay 0에서도 pass하고 old completion이 G5를 mutation하지 않는지 본다.
+슬롯 재사용 대기 시간을 `0, 1, 5, 20ms`로 늘렸을 때 오답이 줄어든다면 경합 가설과 잘 맞지만 절대 `sleep(20ms)`를 수정 패치로 제출하지 않는다. 명시적 이벤트 대기와 세대 울타리를 건 뒤 **지연 `0ms` 즉시 재사용**에서도 완벽히 통과하는지 아래 행렬로 검증한다.
 
 | cancel | reuse | generation fence | result |
 |---|---|---|---|
@@ -492,17 +348,7 @@ Reuse delay를 `0,1,5,20ms`로 바꾸고 A completion을 의도적으로 늦춘�
 | yes | immediate | off | fail |
 | yes | immediate | on | pass |
 
-이 matrix는 cancel 자체나 reuse 자체보다 결합된 lifetime edge를 지지한다. Falsifier는 failure 시점에 A producer가 이미 completion됐고 모든 consumer generation이 G5인 경우다. 그때 graph metadata나 kernel tail로 돌아간다.
-
-Safe recovery는 affected slot을 quarantine하고 old stream/event terminal 뒤 pool로 반환한다. Correctness terminal은 late writer가 new owner에 영향을 주지 않고 double release도 없으며, performance terminal은 quarantine population과 reuse latency가 bounded한 상태다.
-
-Sanitizer 질문도 좁게 쓴다. Memcheck는 allocation 밖 access, racecheck는 일부 data race, synccheck는 synchronization misuse, initcheck는 초기화되지 않은 memory 접근을 찾는 데 도움을 준다. 그러나 G4와 G5가 같은 유효 address를 사용하고 old writer가 allocation 안에 쓰면 semantic generation 오류를 모를 수 있다. “도구가 깨끗하다”는 lifetime 가설의 falsifier가 아니다.
-
-Generation assertion을 host에만 두면 graph replay 내부의 stale static table을 놓칠 수 있다. Debug fixture에서는 device-side table entry에 expected generation을 넣고 consumer 전 검증하거나 output에 mismatch sentinel을 기록할 수 있다. Production 비용을 고려해 sampled assertion과 launch-time invariant를 조합한다.
-
-Cancel과 graph artifact eviction race도 시험한다. Artifact를 recapture하는 동안 old replay가 같은 workspace를 쓰지 않는지, graph executable destroy 전에 in-flight launch가 terminal인지 본다. Slot뿐 아니라 graph/workspace owner generation이 필요하다.
-
-Soak는 cancel rate와 immediate reuse를 실제보다 높여 race를 압박하고, late completion injection 뒤 wrong-value checksum과 quarantine age를 본다. Sleep-based fix는 load가 바뀌면 재발하므로 event/generation edge가 직접 pass해야 terminal이다.
+취소 단독이나 즉시 재사용 단독에서는 멀쩡하다가 `취소 + 즉시 재사용 + 울타리 꺼짐`에서만 깨지고 울타리를 켜자마자 해결되므로 수명 경합이 완벽히 입증된다. 메모리 검사 도구(`memcheck`, `racecheck` 등)가 깨끗하다는 결과가 이 의미론적 세대 오염의 반증이 될 수 없음도 명심한다.
 
 ```mermaid
 sequenceDiagram
@@ -515,25 +361,17 @@ sequenceDiagram
   S-->>N: reject stale generation
 ```
 
-## 70.9 사건 7: llama.cpp graph update 뒤 cold request
+## 70.9 사건 7: `llama.cpp` 그래프 갱신 직후 첫 번째(cold) 요청만 틀리는 사고
 
-### 70.9.1 update 결과
+### 70.9.1 그래프 실행체 제자리 갱신(update)의 반환값 확인
 
-llama.cpp 사건은 graph topology 또는 parameter가 바뀐 cold request에서 executable update를 시도하는 장면이다. Update API의 반환은 기존 executable이 새 graph를 실행할 수 있는지 알려 준다. 실패했는데 old executable을 그대로 launch하면 주소가 유효해도 stale node parameter를 사용할 수 있다.
+`llama.cpp` 계열 엔진에서 그래프 연결 구조나 매개변수가 바뀐 첫 요청(cold request)이 들어왔을 때 기존 녹화 실행체를 제자리 갱신(executable update)하려 시도하는 장면이다. 만약 갱신 API가 `"기존 실행체로는 이 새 구조를 덮어쓸 수 없음(실패)"`을 반환했는데도 호출부가 이를 무시하고 옛날 실행체를 그대로 발사해 버리면 주소는 유효해도 옛 노드 매개변수로 엉뚱한 계산을 수행한다. 두 번째 요청부터는 캐시가 데워지거나 초기화 안 된 버퍼에 값이 채워져 멀쩡해 보일 수 있지만, `"첫 요청 한 번만 틀리니 넘어가자"`고 덮을 수 없는 명백한 정합성 사고다.
 
-Cold-only 증상은 첫 input population, graph instantiate, workspace initialization과 update path가 만나는 지점을 가리킨다. 두 번째 request 정상은 cache warm-up과 uninitialized buffer가 우연히 채워졌다는 가설도 지지한다. “한 번만 틀리니 무시”할 수 없는 correctness 사건이다.
+### 70.9.2 안전한 재생성(reinstantiate) 경계
 
-Update generation ledger는 old executable ID, candidate graph signature, update result, destroy/reinstantiate result, tensor address generation, content producer와 first launch를 기록한다. Boolean success 하나만 log하지 않는다.
+고정 커밋된 `llama.cpp`의 [CUDA 그래프 실행체 갱신 및 재생성 코드](https://github.com/ggml-org/llama.cpp/blob/bb4caa7540188872173c44d161602d9271386413/ggml/src/ggml-cuda/ggml-cuda.cu#L2610-L2652)는 제자리 갱신이 실패했을 때 옛 실행체를 폐기하고 안전하게 새로 인스턴스화(reinstantiate)하는 모범 경계를 보여 준다. 이때 실행체 껍데기를 새로 만들었다고 해서 입력 텐서 안의 데이터까지 저절로 채워지는 것은 아니므로 **실행체 재생성 성공**과 **정적 입력 채우기 완료** 두 조건을 모두 기다린 뒤에야 첫 실행을 띄워야 한다.
 
-### 70.9.2 reinstantiate 경계
-
-Pinned llama.cpp의 [graph executable update와 재생성](https://github.com/ggml-org/llama.cpp/blob/bb4caa7540188872173c44d161602d9271386413/ggml/src/ggml-cuda/ggml-cuda.cu#L2610-L2652)은 update 실패 뒤 안전한 reinstantiate 경계를 비교할 source다. Exact branch에서 update result가 어떻게 검사되고 old executable과 새 graph가 어떻게 다뤄지는지 읽는다.
-
-재생성은 executable topology를 고치지만 input tensor content를 자동 초기화하지 않을 수 있다. Reinstantiate success와 static input population completion을 별 event로 둔다. Cold first launch는 두 조건을 모두 기다려야 한다.
-
-Update 실패를 error로 취급해 eager fallback할지 즉시 reinstantiate할지는 latency와 memory trade-off가 있다. 어느 쪽이든 old executable을 incompatible state로 replay하지 않는 것이 correctness 불변식이다. Reinstantiate 실패도 silent old replay가 아니라 fail closed 또는 validated fallback이어야 한다.
-
-### 70.9.3 address와 content lifetime
+### 70.9.3 주소와 내용물 수명 대조 및 초기화 독극물 검사
 
 | update result | request | buffer generation | result |
 |---|---|---|---|
@@ -542,43 +380,23 @@ Update 실패를 error로 취급해 eager fallback할지 즉시 reinstantiate할
 | failure→old replay | cold | stale | fail |
 | success | warm | current | pass |
 
-Cold/warm만 비교하지 않고 update result와 chosen recovery를 함께 기록한다. 같은 tensor address가 재사용돼도 content generation과 shape metadata가 current인지 본다. Poison initialization으로 cold buffer 누락을 드러낼 수 있다.
+갓 할당한 새 버퍼를 `0` 대신 일부러 눈에 띄는 비영(nonzero) 독극물 패턴으로 채워 본 뒤 첫 실행을 돌리면(`cold buffer poison`), 생산자가 덮어쓰지 않고 빠뜨린 초기화 구멍이 단숨에 정체를 드러낸다(`0`으로만 초기화해 시험하면 누락된 구멍이 우연히 정상 패딩 `0`처럼 위장해 숨는다).
 
-Falsifier는 update failure 뒤 reinstantiate와 content population이 모두 확인됐는데 first tensor가 여전히 틀린 경우다. 그때 kernel or reference path를 조사한다. Terminal은 every update outcome이 safe branch를 갖고 cold/warm parity와 reinstantiate cost budget을 통과한 상태다.
+## 70.10 파이썬 소스 코드에서 네이티브 CUDA 커널 실행까지 걸어 내려가기
 
-Update matrix에는 topology-same/parameter-change와 topology-change를 나눈다. 기존 executable이 update를 지원할 수 있는 범위와 반드시 reinstantiate해야 하는 범위가 다를 수 있다. Result code를 단순 boolean으로 정규화하며 세부 실패 reason을 잃지 않는다.
+### 70.10.1 vLLM과 SGLang의 그래프 소유 주체 잇기
 
-Cold buffer poison은 initialization 누락을 찾는다. Fresh allocation을 nonzero pattern으로 채우고 content producer 뒤 expected input checksum을 확인한다. Poison이 output에 영향을 주면 producer extent 또는 ordering이 잘못됐다. Zero-init로만 테스트하면 누락이 우연히 올바른 padding처럼 보일 수 있다.
+vLLM 소스를 읽을 때는 그래프 관리자(`CudaGraphManager.dispatch`)의 `BatchExecutionDescriptor` 결정과 `run_fullgraph` / `run_pw_graph` 재생 호출 사이에 놓인 **정적 입력 버퍼 채우기 호출자(`GPUModelRunner.prepare_inputs`)**를 반드시 함께 이어 읽어야 전체 수명이 완성된다.
 
-Reinstantiate 비용 때문에 warm-up request로 먼저 실행할 수 있지만, warm-up이 production content와 다른 shape라면 첫 real request 경계는 남는다. Supported graph signature마다 content initialization canary를 수행하고 admission을 연다. Correctness canary가 executable creation 성공을 대신하지 않고 둘을 함께 본다.
+마찬가지로 SGLang v1.0.1의 [`BaseCudaGraphRunner` 추상 계약(L136–L219)](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/model_executor/runner/base_cuda_graph_runner.py#L136-L219)은 단계별 하위 클래스가 포착·재생 백엔드를 소유하고 버킷 선택과 정적 버퍼 채우기, 어텐션 메타데이터 초기화를 조율한다는 뼈대를 보여 주며, 원시 길이 `2049`가 버킷 `[2048, 2176]`에서 `2176`으로 올려 맞춰질 때 패딩 정원과 실제 유효 길이 `2049`가 하위 어텐션 메타데이터까지 둘 다 온전히 전달되는지를 실제 하위 실행기 소스와 실행 원장으로 결합해 확인한다.
 
-Rollback은 graph update 기능을 끄고 매번 reinstantiate하거나 eager로 보내는 두 수준이 있다. 어느 방식이 safe하고 capacity를 감당하는지 performance ledger로 판단한다. Old executable과 tensor descriptor를 모두 generation fence해 다음 cold transition에서 재사용되지 않게 한다.
+### 70.10.2 FlashInfer의 계획(`plan`)과 실행(`run`) 경계 해부
 
-## 70.10 source에서 launch까지 걷는다
+고정 커밋된 FlashInfer 배치 디코드 래퍼의 [초기화 및 작업 공간 계약(L211–L284)](https://github.com/flashinfer-ai/flashinfer/blob/a0a6b019b9b27d49d209f85d028a1ae5a9b347d7/flashinfer/decode.py#L211-L284), [`plan` 계획 수립부(L1239–L1515)](https://github.com/flashinfer-ai/flashinfer/blob/a0a6b019b9b27d49d209f85d028a1ae5a9b347d7/flashinfer/decode.py#L1239-L1515), [`run` 커널 호출부(L1766–L1830)](https://github.com/flashinfer-ai/flashinfer/blob/a0a6b019b9b27d49d209f85d028a1ae5a9b347d7/flashinfer/decode.py#L1766-L1830)를 차례로 따라 내려간다.
 
-### 70.10.1 vLLM과 SGLang graph owner
+`plan` 단계는 페이지 시작 포인터(`indptr`), 페이지 번호 배열(`indices`), **마지막 페이지 안의 유효 토큰 개수(`last_page_len`)**, 헤드 수, 페이지 크기, 데이터 타입을 받아 실행 계획과 작업 공간 구획 지도를 짠다. `run` 단계는 쿼리·KV 텐서와 방금 짠 계획 상태를 읽어 실제 커널을 돌린다. 작업 공간 주소가 그대로라고 해서 그 안의 계획 내용물이 최신인 것은 아니며, 파이썬 래퍼의 모양 검사를 통과했다고 해서 네이티브 꼬리 조건문 정합성까지 보장되는 것도 아니므로 실제 호출된 커널 심볼까지 내려가 확인한다.
 
-vLLM source walk는 dispatcher에서 mode/key를, wrapper에서 replay/persistent descriptor를 찾는다. 그 사이 호출자가 static inputs를 populate하고 backend를 선택하는 지점을 이어야 한다. 두 고정 span만 읽고 buffer lifetime 전체가 증명됐다고 말하지 않는다. K70 effective execution에서 선택된 subclass와 call site를 runtime ledger로 확인한다.
-
-SGLang v0.5.18의 [`BaseCudaGraphRunner` L105-L160](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/model_executor/runner/base_cuda_graph_runner.py#L105-L160)은 phase별 subclass가 capture/replay backend를 소유하고 bucket selection·static buffer population·attention metadata initialization을 조율한다는 abstract contract다. `_pad_to_bucket`은 raw size가 max captured bucket 이하여야 한다는 assertion과 smallest fitting bucket 선택을 보여 준다.
-
-이 abstract base를 실제 replay 구현으로 과장하지 않는다. `capture_prepare`, `capture`, `capture_one_shape`가 abstract이므로 K70 effective decode/prefill subclass와 `BaseCudaGraphBackend` 구현의 capture/replay call site를 더 따라간다. Buffer를 누가 allocate/populate하고 replay 전에 무엇을 copy하는지가 실제 owner다.
-
-SGLang fixture에서는 raw size 2049가 buckets `[2048,2176]`에서 2176으로 pad되는지, `can_run_graph`가 max를 넘는 shape를 reject하는지 본다. Padded capacity와 active length가 attention metadata에 모두 전달되는지 subclass source와 execution ledger를 결합한다.
-
-### 70.10.2 FlashInfer plan과 run
-
-FlashInfer pinned commit의 batch decode wrapper [초기화·workspace 계약 L211-L284](https://github.com/flashinfer-ai/flashinfer/blob/a0a6b019b9b27d49d209f85d028a1ae5a9b347d7/flashinfer/decode.py#L211-L284), [`plan` L1239-L1515](https://github.com/flashinfer-ai/flashinfer/blob/a0a6b019b9b27d49d209f85d028a1ae5a9b347d7/flashinfer/decode.py#L1239-L1515), [`run` L1766-L1830](https://github.com/flashinfer-ai/flashinfer/blob/a0a6b019b9b27d49d209f85d028a1ae5a9b347d7/flashinfer/decode.py#L1766-L1830)을 따라간다.
-
-Wrapper version/path는 pinned repository에서 확인한다.
-
-Plan은 indptr, indices, last-page length, heads, page size와 dtype 같은 logical metadata로 execution plan과 workspace layout을 만든다. Run은 query/KV tensor와 plan state를 소비한다. Plan16을 request e17에 재사용할 수 있는 조건을 field별로 정의한다. Workspace address가 같다고 plan content가 current인 것은 아니다.
-
-Python validation은 device, dtype, shape 일부를 막을 수 있지만 generated/native kernel tail correctness를 보장하지 않는다. Plan/run wrapper 뒤 module selection, dispatch key와 native launch까지 내려간다. K70 first wrong value producer가 실제 FlashInfer kernel인지 effective symbol로 증명한다.
-
-### 70.10.3 grid block smem workspace stream
-
-Launch ledger 예시는 다음과 같다.
+### 70.10.3 격자·블록·공유 메모리·작업 공간·스트림 원장
 
 ```yaml
 kernel: batch_decode_spec_k128
@@ -589,32 +407,16 @@ workspace: {address: A500, capacity: 134217728, active_end: 100663296, plan_gene
 stream: {id: s_graph, waits: [metadata_ready_e17]}
 ```
 
-Grid 숫자가 맞는지는 launcher mapping으로 확인한다. Python의 heads와 native grid.z가 query heads인지 KV heads인지 이름만으로 추정하지 않는다. GQA에서는 둘이 다를 수 있다. Tail predicate가 logical sequence와 last-page length 가운데 무엇을 읽는지도 본다.
+그룹 쿼리 어텐션(GQA)에서는 쿼리 헤드 수와 KV 헤드 수가 다르므로 `grid.z = 32`가 어느 쪽 헤드를 뜻하는지 네이티브 실행기 매핑에서 직접 확인한다. 특히 `K70`의 FlashInfer 계획 수치를 계산해 보면 결정적 단서가 보인다. 배치 `8`, 페이지 크기 `16`, 최장 길이 `2049`이므로 최장 요청이 쓰는 페이지 수는 `ceil(2049 / 16) = 129`장이고, 129번째 마지막 페이지 안에 들어 있는 유효 토큰 길이(`last_page_len`)는 `2049 mod 16 = 1`개다! 만약 직전 `2048` 토큰 요청(`e16`)의 계획이 갱신되지 않고 남아 마지막 페이지 길이가 `16`으로 읽힌다면 어떤 일이 벌어질까?
 
-Workspace는 capacity, active layout와 generation을 나눈다. `active_end≤capacity` validation이 있어도 offsets가 서로 overlap하거나 plan generation이 stale할 수 있다. Producer stream과 graph stream 사이 event를 기록한다. Enqueue success, completion, error observation과 value read를 별 사건으로 둔다.
-
-첫 divergence가 kernel output에서 발견되면 input fixture와 launch ledger를 함께 고정한다. Input부터 다르면 upstream producer가 owner다. Kernel output만 다르면 specialization/tail/workspace 내부를 조사한다. 이 경계가 “FlashInfer를 썼으니 FlashInfer bug”라는 성급한 결론을 막는다.
-
-Plan과 run 사이 mutation도 audit한다. Plan 이후 batch composition이나 page indptr가 바뀌었는데 plan generation을 재사용하면 wrapper input tensor shape는 유효해도 내부 offsets가 stale할 수 있다. Request scheduler가 plan을 cache하는 key와 graph artifact key가 서로 다른 field를 사용하면 교차 generation이 생긴다. 두 key를 execution ledger에 나란히 둔다.
-
-FlashInfer plan fixture는 batch 8, page size 16, longest length 2049이므로 longest request pages는 129다. Indptr 마지막 값은 전체 batch page count를 나타내므로 단순 `8×129`와 같지 않을 수 있다. 실제 request별 lengths로 계산하고, last-page length는 2049 mod 16인 1이다. 이 `1`이 stale 16으로 남으면 tail consumer가 full page로 읽을 수 있다.
-
-| field | e16 plan | e17 expected | consequence |
+| 계획 필드 | `e16` 낡은 계획 | `e17` 기대 계획 | 결과 파급 |
 |---|---:|---:|---|
-| longest pages | 128 | 129 | last page 누락 |
-| last page len | 16 | 1 | padding을 valid로 취급 |
-| batch | 8 | 8 | key가 같아 보임 |
-| workspace active | 88MiB | 96MiB | stale offsets 가능 |
+| 최장 페이지 수(`longest pages`) | 128 | 129 | 129번째 마지막 페이지 누락 |
+| 마지막 페이지 유효 길이(`last page len`) | 16 | 1 | 패딩 빈칸을 유효 토큰으로 취급 |
+| 배치 크기(`batch`) | 8 | 8 | 열쇠가 겉보기에 똑같아 보임 |
+| 작업 공간 유효 구간(`workspace active`) | 88MiB | 96MiB | 낡은 구획 오프셋 참조 가능 |
 
-Batch만 graph key로 보면 e16/e17이 같아 보이지만 page tail 의미는 다르다. Plan input 또는 plan generation refresh가 필요하다. Last-page length를 current로 강제했을 때 first wrong gather가 사라지면 tail metadata hypothesis가 강해진다.
-
-Native launch까지 내려가는 목적은 assembly를 모두 해설하는 것이 아니다. Generated module dispatch가 어떤 specialization을 반환하고 launcher가 어떤 tensor/integers를 전달하며, kernel tail predicate가 그 값 가운데 무엇을 소비하는지 닫는 것이다. Python `seq_len=2049`가 있어도 native argument가 rounded 2176이면 logical predicate 전달이 끊겼다.
-
-Stream fixture에서는 plan metadata copy가 `s_meta`, graph replay가 `s_graph`라고 하자. Event `meta_ready_e17`이 없을 때 100회 중 일부만 fail하고, event wait 뒤 0회라면 ordering 가설과 양립한다. 그러나 event가 timing을 serialize해 다른 race를 숨길 수 있으므로 device-side consumed generation과 first-value parity를 함께 확인한다.
-
-Workspace overlap은 sentinel 영역으로 검사할 수 있다. Plan이 정한 subregion 끝에 guard generation을 두고 unrelated region producer 뒤 변하는지 본다. Guard가 바뀌면 offset/extent 문제가 강하다. Guard가 유지되고 input gather가 stale이면 workspace overlap보다 metadata provenance가 가깝다.
-
-Source-linked lifetime edge의 terminal은 `plan(e17) completion → static metadata copy(e17) completion → graph replay(e17) → kernel read(e17) → value validation`의 partial order다. 각 화살표는 stream order, event 또는 generation assertion으로 증명한다. Host logging timestamp만으로 device order를 만들지 않는다.
+배치 크기 `8`만 그래프 열쇠로 쳐다보면 `e16`과 `e17`이 쌍둥이처럼 같아 보이지만, 마지막 페이지 꼬리 의미는 하늘과 땅 차이다. 129번째 페이지를 아예 빼먹거나 패딩 빈칸 `15`개를 진짜 토큰으로 착각해 읽어 들이게 된다. 작업 공간 내부 구획 겹침 여부는 구획 끝자락에 보초값(guard generation)을 심어 확인하고, 최종적으로 `계획 수립 완료(e17) → 정적 메타데이터 복사 완료(e17) → 그래프 재생(e17) → 커널 읽기(e17) → 출력값 검증`으로 이어지는 선후 사슬을 호스트 로그 시각이 아닌 스트림 순서와 이벤트, 세대 단언문으로 증명한다.
 
 ```mermaid
 flowchart TD
@@ -624,39 +426,21 @@ flowchart TD
   L --> V[value fixture]
 ```
 
-## 70.11 최초 오답과 안전한 복구
+## 70.11 최초 오답 확정과 안전한 복구·종결
 
-### 70.11.1 coarse-to-fine tensor 비교
+### 70.11.1 거친 층별 탐색에서 미세 좌표까지(coarse-to-fine)
 
-K70 비교는 같은 logical request가 같은 effective input을 받았는지 확인한 뒤 시작한다. Token IDs, positions, page-table logical mapping, mask, adapter and quant generations가 다르면 downstream tensor 차이는 expected다. Graph/eager fixture를 만들 때 scheduler batch order와 slot mapping도 고정한다. “같은 prompt”만으로 execution input이 같다고 하지 않는다.
+비교를 시작하기 전 논리적으로 같은 요청이 실제로 똑같은 토큰 ID, 위치, 논리 페이지 매핑, 마스크, 어댑터·양자화 세대, 배치 행 순서를 입력받았는지부터 고정한다. 이어서 `0, 8, 16, 24`번 층 체크섬 이진 탐색으로 문제의 `19`번 층을 집어내고, 그 층 안의 `어텐션 정규화 → QKV → 위치 인코딩(RoPE) → 어텐션 → 프로젝션 → 잔차` 경계를 차례로 좁힌다. 패딩 보폭이 다르면 1차원 평탄화 색인이 엉뚱한 칸을 가리키므로 반드시 논리 좌표와 물리 오프셋을 함께 적는다.
 
-Coarse checkpoint는 layer 0, 8, 16, 24와 final hidden/logits에서 시작한다. Checksum은 빠른 위치 탐색용이며 collision과 cancellation을 고려해 mismatch 구간에서 exact selected values를 수집한다. Layer 16은 pass, 24는 fail이면 17~24를 이분한다. 처음 다른 layer에서 op boundary를 attention norm, QKV, RoPE, attention, projection, residual로 좁힌다.
+`K70` 시나리오의 19번 층 어텐션 출력 좌표 `(batch = 7, token = 2048, head = 31, dim = 0)`을 열었더니 기준값은 `0.03125`, 즉시 실행 신규 백엔드는 `0.03122`, 그래프 기준 백엔드는 `0.03125`로 옹기종기 모여 있는데 유독 **그래프 신규 백엔드만 `0.53125`**로 튀었고 패딩 독극물을 바꾸자 이 값도 덩달아 요동쳤다. 커널 입력 체크포인트에서 페이지 테이블 기반 KV 수집값부터 이미 달랐으므로 커널 내부 덧셈 버그가 아니라 **갱신이 빠진 계획·페이지 메타데이터**가 진범으로 확정된다.
 
-Reference와 observed tensor의 shape·stride·dtype를 함께 비교한다. 같은 logical shape라도 padded storage stride가 다르면 flatten index가 다른 위치를 뜻할 수 있다. First index는 logical coordinates와 physical offset을 모두 기록한다. Tail bug에서는 logical token 2048, physical rounded row의 경계가 중요한 단서다.
+### 70.11.2 안전한 우회(safe fallback)와 3단계 롤백
 
-수치 fixture를 보자. Layer 19 attention output의 `(batch=7, token=2048, head=31, dim=0)`에서 reference `0.03125`, graph-new `0.53125`, eager-new `0.03122`, graph-reference `0.03125`가 나왔다. 허용 absolute tolerance `2e-3`, relative `1e-2`를 크게 넘고 padding poison 값에 따라 graph-new observed가 바뀐다. Numerical accumulation noise 가설은 반증되고 graph-new tail/input 가설이 강해진다.
+안전한 우회는 오류가 난 뒤 더럽혀진 결과를 버리고 재실행하는 데 그치지 않고 오염 가능성이 있는 정적 버퍼와 그래프 산출물 세대를 즉시 격리하며, 가능한 한 실행 전에 분기 조건문에서 문제 조합을 차단한다. 롤백은 **① 신규 입장을 안전한 기준·즉시 실행 차선으로 전환 → ② 진행 중이던 그래프 재생과 정적 버퍼 세대 종료·격리 → ③ 오염된 그래프 산출물과 작업 공간 계획 캐시 무효화 및 재생성** 3단계를 모두 밟아야 한다. 트래픽 가중치만 `0`으로 내리고 캐시에 옛 산출물을 남겨 두면 다음 배포 때 어김없이 되살아난다. 또한 문제 조합 트래픽이 전체의 `40%`에 달할 때 한꺼번에 느린 즉시 실행 경로로 몰리면 서버 과부하가 터질 수 있으므로 입장 예산 조율을 함께 걸어 정합성 보호가 과부하 장애로 번지지 않게 한다.
 
-최초 오답 value의 producer launch는 `K70-L31`, graph replay `e17`, workspace plan `p16`, page-table generation `e16`과 연결된다. Kernel input checkpoint에서 page-table-derived gather가 이미 다르면 kernel arithmetic 내부보다 stale plan/page metadata가 먼저다. Kernel output만 다르고 모든 input이 current이면 tail predicate나 workspace overlap을 본다.
+### 70.11.3 정합성과 성능 두 종료 관문 동시에 닫기
 
-비교 자체도 instrumentation timing으로 값을 바꿀 수 있다. Debug copy가 stream synchronization을 추가해 slot race를 숨길 수 있다. 최소 checksum kernel이나 device-side generation assertion으로 timing 영향을 줄이고, full dump로 재현이 사라지면 heisenbug 가능성을 packet에 기록한다. 그 경우 event ledger와 poison/quarantine fixture가 더 중요하다.
-
-### 70.11.2 safe fallback과 rollback
-
-Safe fallback은 error 뒤 결과를 버리고 재실행하는 것만을 뜻하지 않는다. Wrong graph가 static buffer나 slot을 mutation했을 수 있으므로 reuse 전에 affected generation을 quarantine해야 한다. 가능하면 dispatch predicate에서 failing combination을 graph launch 전에 차단한다.
-
-K70 rollout policy는 `backend=new AND graph=FULL AND batch=8 AND tail_class=1 AND affected_device/spec`에 explicit fallback reason을 준다. 그러나 실제 root가 page-table generation이라면 다른 shapes도 latent risk가 있을 수 있다. Generation assertion을 전체 graph-new path에 적용하고 mismatch가 발견된 artifact를 quarantine한다.
-
-Rollback 단계는 세 층이다. 첫째, 신규 admission을 safe reference/eager로 전환한다. 둘째, in-flight graph replay와 static buffer generation을 terminal 또는 quarantine한다. 셋째, affected graph artifact와 workspace plan을 invalidate하고 recapture/replan한다. Traffic weight만 0으로 바꾸고 stale artifact를 cache에 남기면 다음 rollout에서 재발한다.
-
-Fallback의 정확성은 reference matrix로 확인한다. Same input에서 logits tolerance와 greedy token, cancel/slot cleanup을 통과해야 한다. Performance는 TTFT, ITL, goodput, graph coverage, recapture cost와 memory pool을 본다. Eager 17% slowdown은 받아들일 emergency cost인지 SLO와 capacity로 판단한다.
-
-Fallback이 한꺼번에 몰리는 상황도 고려한다. B8 L2049 traffic이 40%인데 모두 eager로 가면 scheduler timing과 batch mix가 변하고 다른 request tail도 악화될 수 있다. Admission budget이나 affected shape routing을 조정해 safe capacity를 넘지 않는다. Correctness를 위해 fallback했지만 overload로 deadline을 무너뜨리는 상태를 operational terminal로 부르지 않는다.
-
-Fix rollout은 graph artifact generation을 새로 만든다. Old/new executable과 metadata producer가 섞이지 않도록 process 또는 artifact generation fence를 둔다. Old request는 old artifact에서 terminal되고 new admission만 fixed path를 사용한다. Cross-generation buffer reuse는 content generation assertion을 통과해야 한다.
-
-### 70.11.3 correctness와 performance terminal
-
-Correctness matrix는 boundary를 체계적으로 덮는다.
+회귀 정합성 행렬은 아래 일곱 축의 경계값과 상호작용을 체계적으로 덮는다.
 
 | 축 | 값 |
 |---|---|
@@ -668,84 +452,29 @@ Correctness matrix는 boundary를 체계적으로 덮는다.
 | lifetime | normal, cancel, immediate reuse, late completion |
 | device | supported specialization classes |
 
-Cartesian product 전체를 무작정 실행할 필요는 없지만 selector/key boundary의 pairwise interaction과 K70 failing combination은 반드시 포함한다. Failing fixture는 exact expected tensor와 first index를 regression test로 고정한다. Reference revision과 tolerance도 versioned artifact다.
+정합성 패치가 통과했더라도 실수로 우회율이 `100%`가 되어 그래프 최적화가 사실상 꺼져 버렸다면 성능 관문 불합격이고, 반대로 `17%` 속도 이득을 되찾았더라도 패딩 독극물이나 취소 경합에서 단 한 건이라도 깨지면 정합성 관문 불합격이다. 두 종료 조건은 타협 없는 **동시 충족(AND)** 관계다.
 
-Performance terminal은 모든 graph hit를 최대화하는 것이 아니다. Supported combination의 hit rate, expected fallback reason별 population, capture/recapture cost, graph/private memory, p50/p99 TTFT·ITL와 goodput을 baseline에 비교한다. Correctness assertion이 hot path를 과도하게 block하는지 본다.
+일곱 사건의 최초 분기 위치와 반증 조건, 우회 시 감수해야 할 부수 비용을 한눈에 비교해 보자.
 
-Lifetime terminal은 old producer completion 없이 slot이 재사용되지 않고, stale generation callback이 mutation하지 않으며, quarantine oldest age와 population이 bound 안인 상태다. Graph terminal은 current key/bounds와 consumed buffer generation이 일치하고 unsupported shape가 fallback한다. Launch terminal은 supported device resource limit 안이고 error observation이 correct launch에 귀속된다.
-
-K70의 최종 분류는 “CUDA graph bug”보다 구체적이어야 한다. 예를 들어 `new attention graph path가 B8 tail bucket에서 workspace plan/page-table content generation을 replay 전에 갱신하지 않아 layer 19 tail gather가 e16 metadata를 읽음`처럼 first divergence와 owner를 쓴다. 실제 evidence가 tail predicate를 가리킨다면 그에 맞게 바꾼다. 이 원고의 수치는 조사 fixture이며 runtime 결론을 가장하지 않는다.
-
-Correctness fix가 pass해도 performance fallback이 의도 없이 100%라면 optimization feature는 사실상 비활성이다. 반대로 graph coverage와 17% 이득이 회복돼도 boundary poison fixture나 cancel race가 실패하면 출시할 수 없다. 두 terminal은 AND 조건이다.
-
-Soak는 shape distribution과 cancellation, adapter switch를 실제 비율로 재현하고 graph artifact churn과 first-value checksum을 sampled 관찰한다. 처음 10분만 통과하지 않고 generation rollover, recapture와 cold request를 포함한다. Any mismatch는 해당 execution ledger를 보존하고 artifact generation을 fence한다.
-
-72장으로 넘길 regression dossier에는 control/reference, 독립 변수, expected state transition, first wrong value, falsifier, safe rollback과 closure gates가 들어간다. 71장의 distributed hang과 달리 이 장은 local launch/value/lifetime edge에서 닫는다.
-
-일곱 사건의 first-value 위치를 비교하면 같은 output divergence도 조사 분기가 달라진다.
-
-| 사건 | first divergence 후보 | 가장 강한 falsifier | safe fallback collateral |
+| 사건 유형 | 최초 분기 후보 | 가장 강력한 반증 조건 | 안전 우회 시 부수 비용 |
 |---|---|---|---|
-| graph miss | 값 차이 없음 | fallback parity pass | latency·capture coverage |
-| silent replay | metadata/gather input | all generations current | graph-new coverage 감소 |
-| tile boundary | tail valid output | padding 불변·eager same spec pass | boundary shapes eager |
-| device launch | enqueue/configuration | generic도 같은 limit에서 fail | device-class throughput |
-| quant+adapter | dequant scale/adapter delta | eager composite도 fail/pass 관계 | adapter switch latency |
-| cancel reuse | new slot content | old producer already terminal | quarantine capacity |
-| graph update | cold first input/output | reinstantiate+population current | cold-start latency |
+| 그래프 미스 | 수치 차이 없음 | 우회 경로 정합성 통과 | 지연 시간 및 포착 범위 감소 |
+| 재생 시 조용한 오답 | 메타데이터·수집 입력값 | 모든 버퍼 세대가 최신임이 확인됨 | 신규 백엔드 그래프 적용 범위 감소 |
+| 타일 경계 오답 | 꼬리 타일 유효 출력값 | 패딩 독극물 불변 및 동일 특수화 즉시 실행 통과 | 경계 모양 요청의 즉시 실행 전환 |
+| 특정 GPU 실행 실패 | 대기열 등록·자원 설정 | 범용 커널도 동일 자원 한도에서 실패 | 해당 장치 등급 처리량 저하 |
+| 양자화·어댑터 조합 | 역양자화 스케일·어댑터 변화량 | 즉시 실행 복합 경로에서도 동일한 성패 재현 | 어댑터 전환 지연 시간 증가 |
+| 취소 직후 슬롯 재사용 | 새 슬롯 입력·출력 내용물 | 이전 생산자가 이미 완전히 종료된 상태임 | 슬롯 격리 대기 동안 동시성 감소 |
+| 차가운 그래프 갱신 | 갱신 직후 첫 입력·출력값 | 재생성과 버퍼 채우기가 모두 최신 완료됨 | 초기 요청(cold-start) 지연 증가 |
 
-Graph miss 사건에는 first wrong value가 없어야 한다. Miss와 latency만 있는데 value matrix를 억지로 채우지 않는다. Launch failure도 silent value보다 enqueue/error boundary가 first divergence다. Artifact schema의 null은 증거 부재를 숨기는 0이 아니다.
+이제 첫 사건 **`K70` 전체를 다섯 원장으로 깔끔하게 매듭지어 보자**. `B8 L2049` 요청이 신규 어텐션 백엔드의 `K128-tail` 그래프 특수화를 탔을 때, 유독 이 분기에서만 작업 공간 계획(`p16`)과 페이지 테이블(`e16`) 복사 줄이 건너뛰어졌고 그래프 스트림도 그 준비 이벤트를 기다리지 않았다. 그 결과 19번 층 어텐션이 합법 주소에서 낡은 페이지 번호와 패딩 값을 읽어 `(row 7, token 2048, head 31, dim 0)`에서 `0.03125` 대신 `0.53125`를 내놓았고, 그것이 굴러 37번째 토큰에서 눈에 보이는 오답이 되었던 것이다. `"CUDA 그래프 버그"`나 `"FlashInfer 버그"`라는 뭉툭한 딱지 대신 **`신규 백엔드 B8-tail 그래프 분기의 계획·페이지 메타데이터 생산자 갱신 및 스트림 이벤트 연결 누락`**으로 정확한 주인을 지목해 수리하고, 주입된 구세대 계획을 실행 전에 칼같이 거절하는 음성 시험과 성능 예산 회복까지 확인해 값(value)·수명(lifetime)·운영(operational) 세 종료 관문을 모두 닫는다.
 
-Safe fallback collateral은 사건별로 다르다. Device specialization fallback은 해당 GPU throughput을 낮추고, slot quarantine은 usable concurrency를 줄이며, adapter graph fallback은 switch-heavy tenant tail을 늘린다. Rollback capacity를 계산하지 않으면 correctness 보호가 overload failure로 바뀔 수 있다.
-
-Correctness soak에서 mismatch가 0이어도 assertion 자체가 실행됐는지 확인한다. Sampled consumed-generation telemetry와 injected stale plan이 실제 fallback되는 test가 필요하다. Fault injection이 조용히 current plan으로 정규화돼 mismatch branch를 실행하지 않았다면 negative test가 아니다.
-
-Performance terminal은 평균만 보지 않는다. Boundary shape와 fallback cohort의 p99, graph capture/recapture stall, workspace/private memory, quarantine count와 scheduler batch mix를 본다. Fix가 event wait로 모든 replay를 serialize하면 correctness는 좋아도 goodput이 무너질 수 있다. Producer copy와 dependency를 current generation에 필요한 최소 범위로 제한한다.
-
-지원 범위 밖 조합은 명시적이어야 한다. New quant scheme, unseen adapter rank, larger head dimension이나 unknown GPU가 들어오면 selector가 validated fallback reason을 내야 한다. Unknown 조합을 가장 가까운 specialization에 넣어 성능을 유지하는 것은 safe default가 아니다.
-
-종료 보고서는 오답률 0, supported matrix pass, injected stale/cancel/update faults의 expected rejection, no unowned in-flight artifact, fallback population과 latency/goodput budget, rollback availability를 모두 가진다. 원래 K70 token 37 fixture와 first tensor가 regression suite에서 유지되어야 한다.
-
-K70을 지금까지의 원장으로 닫아 보자. Dispatch event는 B8 L2049가 new attention backend의 graph specialization `K128-tail`을 선택했고 graph key는 `(mode=FULL,bucket=2176,batch=8,dtype=fp16)`이었다고 가정한다. Quant와 adapter는 꺼져 있다. Reference backend graph와 new backend eager는 모두 같은 token을 만들었다.
-
-Replay ledger에서 input IDs, positions와 active mask는 e17 generation이지만 page table은 e16, workspace plan은 p16이었다. Static address와 capacities는 모두 유효했고 `active_end≤capacity`였다. 따라서 allocation error나 illegal address는 없었다. Producer edge를 따라가니 new backend의 plan/page metadata copy가 B8 tail specialization branch에서만 건너뛰어졌다.
-
-Launch ledger는 grid `(17,8,32)`, block 256, dynamic smem 64KiB, workspace capacity 128MiB와 active extent 96MiB를 기록했다. Device limit 안이어서 특정 GPU launch failure 사건과 다르다. Stream `s_graph`는 active-mask ready event는 기다렸지만 plan/page metadata e17 ready event가 없었다. Enqueue와 completion은 성공했다.
-
-Value walk는 final token 37에서 시작해 layer 24 fail, layer 16 pass로 범위를 줄이고 layer 19 attention gather output을 first divergence로 찾았다. Logical index `(row7,token2048,head31,dim0)`에서 reference 0.03125, observed 0.53125였다. Q tensor는 일치했고 page-table-derived KV gather가 달랐다. Padding poison을 바꾸자 observed 값도 바뀌었다.
-
-이 evidence는 kernel의 floating-point reduction noise를 반증한다. Difference가 tolerance를 크게 넘고 gather input부터 다르다. Generic tail predicate 결함도 약해진다. 동일 K128-tail을 eager path에서 current metadata로 실행하면 pass했고, graph-new에서 current e17 page table과 p17 plan을 강제했을 때 pass했다. Graph runtime 일반 결함도 reference backend graph가 pass해 약해진다.
-
-최초 위반은 `new backend graph B8-tail path의 plan/page metadata producer generation이 current replay와 일치해야 한다`는 불변식이다. Immediate mechanism은 attention kernel이 유효 주소의 stale page mapping과 padding content를 읽은 것이다. “CUDA graph bug”나 “FlashInfer bug”처럼 넓은 label보다 producer branch와 generation edge를 owner로 지정한다.
-
-다만 이 결론은 이 원고의 canonical fixture를 닫는 예시이며 실제 runtime 측정 결과를 주장하지 않는다. 실제 조사자는 고정 source와 execution ledger에서 같은 증거를 수집해야 한다. Buffer generation field 자체가 없다면 instrumentation gap부터 보강한다.
-
-Emergency rollback은 new-backend graph의 B8 tail class를 eager reference로 보내고 해당 graph artifact와 plan generation을 quarantine한다. Old in-flight replay가 terminal된 뒤 workspace와 descriptor를 회수한다. 전체 graph를 끄지 않아 unaffected shapes의 coverage를 보존한다. Fallback capacity가 부족하면 admission을 함께 제한한다.
-
-수정은 plan/page metadata producer를 every replay의 current request generation에 연결하고 graph stream이 ready event를 기다리게 한다. Consumer 직전 generation assertion은 mismatch에서 launch하지 않고 safe fallback reason을 낸다. Key에는 topology와 specialization을 바꾸는 field만 추가하고 request별 mutable page table은 content refresh로 유지한다.
-
-Regression matrix는 B7/B8/B9, L2047/2048/2049/2050, graph FULL/PIECEWISE/eager, reference/new, padding poison, cold/warm, cancel/reuse와 plan rollover를 포함한다. B8 L2049 failing tensor exact fixture가 모든 supported device specialization에서 tolerance와 greedy parity를 통과해야 한다.
-
-Correctness terminal 뒤 performance를 확인한다. Current metadata copy와 event wait가 replay latency에 더하는 비용, graph hit rate, fallback rate, recapture와 workspace memory를 측정한다. Eager 대비 17% 이득을 모두 회복해야만 correctness fix인 것은 아니지만, agreed budget을 넘으면 producer update를 최적화하되 generation assertion을 제거하지 않는다.
-
-Soak는 shape mix와 cancellation, cold plan transition을 반복한다. Sampled replay의 consumed buffer generations가 current 관계를 유지하고, mismatch fallback은 예상 fault injection 외에는 0이며, first-value checksum이 reference와 맞고 graph artifact/quarantine age가 bounded해야 한다. Performance tail과 goodput도 baseline 범위에 있어야 한다.
-
-K70 closure packet은 first divergence와 세 종류의 terminal을 분리한다. Value terminal은 first wrong tensor가 사라진 상태, lifetime terminal은 stale producer가 current consumer보다 앞설 수 없는 상태, operational terminal은 safe fallback capacity와 performance budget이 충족된 상태다. 하나라도 미완료면 사건은 닫히지 않는다.
-
-이 분리는 일곱 사건을 하나의 “CUDA 문제”로 합치는 일을 막는다. Miss는 coverage, silent replay는 content generation, tile 사건은 tail predicate, device launch는 resource selection, quant+adapter는 composite metadata, cancel reuse는 lifetime, llama.cpp cold update는 executable/content transition을 각각 소유한다. 증상은 비슷해도 falsifier와 rollback이 다르다.
 **최종 회고.**
 
-Graph를 끄면 문제가 사라졌다는 사실은 출발점이지 원인이 아니다. Graph off는 backend specialization, bucket, static metadata와 stream ordering을 함께 바꿀 수 있다. Graph miss도 coverage 신호이지 wrong value가 아니며, graph hit도 현재 content generation을 증명하지 않는다.
+`"그래프를 끄면 오답이 사라진다"`는 관찰은 수사의 출발점이지 범인의 이름이 아니다. `K70`을 단번에 좁힌 열쇠는 동일 시나리오를 4칸 교차 행렬에 가두고 최종 37번째 토큰에서 19번 층 최초 분기 텐서까지 거슬러 올라가 다섯 원장을 한 실행 세대 번호로 묶은 것이었다. 최적화가 안전하게 재사용해도 되는 것(녹화된 실행체, 고정 주소, 변환된 가중치 배치)과 매 요청 새로 증명해야 하는 것(현재 요청 내용물 세대, 스트림 선후 이벤트, 소비자 해석 규약 호환성)의 경계를 칼같이 그어 두면, 우회 실행은 막연한 비상 탈출구가 아니라 언제든 정합성과 성능을 검증할 수 있는 단단한 제2차선이 된다.
 
-K70을 좁힌 핵심은 같은 fixture를 graph/eager×reference/new matrix에 놓고 final token에서 first divergent tensor로 거슬러 올라간 것이다. Dispatch, replay, launch, value와 lifetime 원장을 동일 execution generation에 묶자 stale-but-valid address와 kernel 내부 산술을 구분할 수 있었다.
+## 70.12 참조 소스 좌표 노트와 독자 제출 산출물
 
-안전한 수정은 모든 요청을 영원히 eager로 보내는 것이 아니다. Unsupported combination은 launch 전에 명시적 fallback하고, 지원 path는 current metadata generation과 producer-consumer happens-before를 지킨다. Boundary shapes, quant·adapter 전환, cancel/reuse, device specialization과 cold graph update를 correctness matrix에 남긴다.
-
-사건은 오답이 사라졌을 때만 닫히지 않는다. Injected stale generation이 실제 거부되고 old producer가 new slot을 쓰지 않으며, graph artifact와 quarantine이 bounded하고, fallback rate와 latency·goodput이 합의된 budget 안이어야 한다. Correctness와 performance terminal은 서로를 대신하지 않는다.
-
-## 70.12 Reference/source note와 제출 artifact
-
-### 70.12.1 독자 제출 artifact
+### 70.12.1 독자 제출용 증거 산출물 양식
 
 ```yaml
 dispatch:
@@ -777,42 +506,16 @@ hypotheses: []
 closure: {correctness_matrix: [], performance_budget: {}, supported_devices: [], rollback: null}
 ```
 
-Artifact는 failing execution 하나와 최소 하나의 passing near-neighbor를 포함한다. B8 L2049 fail만 저장하고 B8 L2048, B7/B9 control을 잃으면 boundary 원인을 반증할 수 없다. Logical fixture와 derived pages/tail/bucket을 함께 둔다.
+제출 산출물에는 반드시 실패한 실행(`B8 L2049`) 한 건과 바로 옆에서 성공한 이웃 대조군(`B8 L2048`, `B7 / B9`)을 나란히 담아 경계 조건 반증이 가능하게 한다. 설정 희망값이 아닌 실제 유효 백엔드와 특수화 심볼, 모든 정적 버퍼의 소비 세대, 격자 각 차원의 물리적 의미, 그리고 최종 토큰이 아닌 최초 검증 분기 텐서 좌표를 기록하며, 아직 19–20번 층 범위까지만 좁혔다면 정확한 척 꾸미지 않고 현재 상하한 범위를 정직하게 적는다.
 
-Dispatch에는 configuration request가 아니라 effective backend/specialization을 기록한다. Replay에는 key string뿐 아니라 captured capacity, active extent와 each consumed static buffer generation을 넣는다. Launch field에는 grid 숫자와 dimension meaning, workspace active end/capacity/plan generation과 stream dependency가 필요하다.
+### 70.12.2 참조 및 소스 노트 — 실제 유효 경로를 다시 추적하는 고정 좌표
 
-최초 오답 value는 final token이 아니다. Earliest verified layer/tensor/logical index, physical offset, expected/observed, dtype와 tolerance를 둔다. Producer launch ID와 input generation을 연결한다. 아직 layer 19~20 범위만 안다면 exact라고 가장하지 않고 current bound를 적는다.
+사건을 인계하거나 종결하기 직전에는 안전 우회 경로 자체가 또 다른 정합성 구멍이나 이웃 집단 퇴행을 만들지 않았는지 확인하고, 분기 선택기·메타데이터 생산자·그래프 산출물 관리자·백엔드 계획기·슬롯 할당기·커널 실행기 여섯 주체 각각의 종료 증거와 실제 수정된 그래프 경로 실행 횟수를 분모로 검증한다(모든 요청이 우회 차선으로 빠져 수정된 그래프가 단 한 번도 안 돌았는데 오류 `0`건이라고 통과시키는 거짓 합격을 막는다).
 
-Hypothesis는 claim, predicts, falsifiers, result와 evidence link를 가진다. `graph bug`처럼 넓은 claim 대신 `page table generation stale`처럼 owner transition을 쓴다. Falsifier를 실행하지 못했다면 unresolved다. Result를 pass/fail/unknown으로 구분한다.
+이 장에서 참조한 고정 소스 좌표는 다음과 같다(유동적인 `main` 브랜치 대신 40자리 고정 커밋과 줄 범위를 사용한다).
+- **vLLM v0.36.0** (커밋 `770a0d5eab903ce8c34f7fd24334cb190dabae94`): `vllm/v1/worker/gpu/cudagraph_utils.py:77-161`의 `BatchExecutionDescriptor` 및 `CudaGraphManager` 모드·열쇠 계약, `285-427`의 `_init_candidates` 후보 초기화, `459-550` 포착, `557-602`의 `dispatch` 런타임 분기와 `572-622`의 `run_fullgraph` 재생 및 영속 기술자; `vllm/model_executor/layers/quantization/auto_awq.py:322-341`, `411-475` 양자화 백엔드 선택. 정적 버퍼에 값을 채우는 실제 생산자는 `vllm/v1/worker/gpu/model_runner.py`의 입력 준비 호출부까지 이어 읽어야 한다.
+- **SGLang v1.0.1** (커밋 `48602b700b00aab999a28a1925c8012bec4c604a`): `python/sglang/srt/model_executor/runner/base_cuda_graph_runner.py:76-133`, `131-219`의 추상 `BaseCudaGraphRunner`, 버킷 정렬 및 `_pad_to_bucket` 단언 계약. 실제 포착·재생과 버퍼 복사는 유효 디코드·프리필 하위 클래스와 `BaseCudaGraphBackend` 호출부에서 추가로 확인한다.
+- **llama.cpp** (커밋 `bb4caa7540188872173c44d161602d9271386413`): `ggml/src/ggml-cuda/ggml-cuda.cu:2610-2652`의 그래프 실행체 갱신 결과 검사와 안전한 재생성 경계.
+- **FlashInfer** (커밋 `a0a6b019b9b27d49d209f85d028a1ae5a9b347d7`): `flashinfer/decode.py:211-284` 래퍼·작업 공간 경계, `1239-1515` `plan`, `1766-1830` `run`에서 네이티브 모듈 분기로 이어지는 경로.
 
-Closure에는 correctness matrix와 performance budget이 함께 있다. Rollback이 broad eager라면 affected capacity와 duration, graph artifact cleanup을 적는다. Supported device는 GPU 이름 목록보다 검증된 specialization/resource limit tuple로 관리한다.
-
-### 70.12.2 Reference/source note — effective path를 재검색하는 좌표
-
-인계 직전에는 safe fallback이 다른 correctness 경로를 훼손하지 않았는지 확인한다. Graph-new를 reference-eager로 보낼 때 reference backend가 동일 KV layout과 adapter generation을 소비하는지, 실패 replay가 남긴 workspace와 output을 재사용하지 않는지 본다. Fallback 재실행은 새 execution generation과 깨끗한 destination buffer를 받아야 한다. 기존 output 위에 다시 쓰고 최종 token만 비교하면 중간 stale value를 숨길 수 있다.
-
-또한 fallback cohort가 scheduler batch를 바꾸면서 control request의 effective path까지 달라질 수 있다. K70 shape를 fence한 뒤 B7/B9와 L2048의 backend, graph hit와 latency가 baseline인지 비교한다. Unaffected cohort가 graph bucket을 잃거나 capture churn을 겪으면 collateral regression이다. 사건 scope 밖이라고 버리지 않고 rollback capacity와 함께 기록한다.
-
-소유권 closure는 dispatcher, metadata producer, graph artifact manager, backend planner, slot allocator와 kernel launcher로 나눈다. Dispatcher는 unsupported 조합을 차단하고, producer는 current content generation을 보장하며, artifact manager는 stale executable을 quarantine하고, planner는 workspace extent를 검증하며, slot allocator는 late writer를 fence한다. Kernel launcher는 selector dimensions와 device resource predicate를 일치시킨다.
-
-각 owner의 terminal evidence가 없으면 오답률 0만으로 닫지 않는다. 특히 failing traffic이 fallback으로 모두 빠져 fixed graph path가 한 번도 실행되지 않았다면 regression matrix가 거짓 pass다. Canary가 의도한 fixed specialization과 graph generation을 실제로 선택했음을 dispatch ledger로 증명한다.
-
-vLLM v0.27.1 commit `6e448d0ea9bf3d88d898b65449ca6dc2aec170ac` — `vllm/v1/cudagraph_dispatcher.py:15-31` mode/key contract, `158-227` key initialization, `235-285` runtime dispatch; `vllm/v1/worker/gpu/cudagraph_utils.py:360-410` replay와 persistent descriptor를 사용했다. Static buffer content producer는 wrapper 밖 effective caller까지 이어 읽어야 한다.
-
-SGLang v0.5.18 commit `71de97b264b04dcd514cf904003028aefe9775c8` — `python/sglang/srt/model_executor/runner/base_cuda_graph_runner.py:105-160`의 abstract `BaseCudaGraphRunner`, bucket assertion과 phase별 owner 계약을 사용했다. 이 abstract base를 capture/replay 구현으로 설명하지 않았으며 effective decode/prefill subclass와 `BaseCudaGraphBackend` call site를 runtime/source ledger에서 추가 확인해야 한다.
-
-llama.cpp commit `bb4caa7540188872173c44d161602d9271386413` — `ggml/src/ggml-cuda/ggml-cuda.cu:2610-2652` graph executable update result와 safe reinstantiate 경계를 사용했다.
-
-FlashInfer commit `a0a6b019b9b27d49d209f85d028a1ae5a9b347d7` — `flashinfer/decode.py:211-284` wrapper/workspace 경계, `1239-1515` plan, `1766-1830` run에서 generated/native dispatch로 이어지는 경로를 사용했다. Wrapper validation을 CUDA kernel correctness로 확대하지 않는다. 이 장은 정적 source contract이며 CUDA runtime, sanitizer와 model을 실행한 제품 수치를 주장하지 않는다.
-
-부분 source를 읽을 때 입력 object, predicate, mutation, 반환과 cleanup을 설명했다. Code가 보여 주지 않는 설계 의도는 단정하지 않고 관측되는 effect로 한정한다. 고정 link는 가능한 경로를 증명하고 K70 effective path는 execution ledger가 증명한다.
-
-소스 범위 사이의 공백도 artifact에 남긴다. Dispatcher는 graph mode를 고르고 wrapper는 replay하지만, 현재 request metadata를 static buffer에 쓰는 call site와 effective attention backend 선택은 별 파일과 subclass에 있을 수 있다. 그 공백을 “framework가 처리한다”로 덮지 않는다. Runtime stack 또는 bounded trace로 실제 caller를 식별하고 동일 40자리 revision의 line span을 추가한다.
-
-SGLang abstract runner의 `_pad_to_bucket` assertion은 raw size가 largest bucket을 넘으면 caller `can_run_graph`가 먼저 거부해야 한다는 contract를 보여 준다. 그러나 어떤 decode/prefill subclass가 K70을 받을지, backend가 capture artifact를 어떻게 replay할지는 abstract method 밖이다. 독자는 effective subclass의 `load_batch/execute`와 backend call을 따라 static buffers, attention metadata와 output slicing owner를 확인한다.
-
-FlashInfer plan/run span은 logical metadata와 execution의 분리를 보여 주는 anchor다. Exact generated/native module은 dtype, head dimension, page layout와 device에 따라 달라질 수 있으므로 K70 dispatch event에서 module URI 또는 kernel symbol을 얻어 pinned source까지 내려간다. Wrapper file만 인용하고 tail predicate를 설명하지 않는다.
-
-llama.cpp update span은 다른 stack의 비교점이다. Update 실패를 검사하고 safe reinstantiate하는 branch가 존재한다는 사실은 vLLM/SGLang도 같은 구현을 쓴다는 뜻이 아니다. 공통 교훈은 executable generation 전환의 결과를 확인하고 incompatible old state를 replay하지 않는다는 불변식이다.
-
-이 source note의 line은 독자가 predicate를 다시 찾기 위한 좌표다. Mutable main branch나 파일 root link를 사용하지 않고 commit과 line range를 고정한다. 성능 숫자는 K70 fixture의 상대 조건이며 hardware/model/workload를 갖춘 benchmark claim으로 제시하지 않는다.
+이 장은 정적 소스 계약과 조사 방법론을 다루며, 실제 CUDA 런타임이나 메모리 검사기, 상용 모델을 구동한 제품 벤치마크 수치를 주장하지 않는다. 소스와 소스 사이에 놓인 프레임워크 호출 공백은 `"알아서 처리해 주겠지"`로 덮지 않고 런타임 호출 스택과 실행 원장으로 끝까지 메워 확인한다.

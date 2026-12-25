@@ -1,8 +1,13 @@
 # 33장. 에이전트를 평가한다는 것: 점수보다 먼저 trial과 oracle을 고정하라
 
-에이전트 평가에서 가장 먼저 실패하는 것은 모델이 아니라 문장이다. “A가 B보다 좋다”는 말에는 task distribution, environment revision, tool authority, prompt, model revision, token budget, timeout, oracle, aggregation이 숨어 있다. 어느 하나가 바뀌면 같은 score라도 다른 실험일 수 있다. multi-agent는 특히 위험하다. planner·worker·verifier를 더 넣어 성공률이 오르면 그것이 협업의 효과인지, 단순히 호출 수와 탐색 예산이 늘어난 결과인지 분리해야 한다.
+> **이 장의 킥** — 에이전트 벤치마크 점수 숫자 하나는 채점표 요약일 뿐 실력의 증명이 아니다. 문제 버전·실행 환경·총예산·채점 기준(`oracle`) 여덟 가지를 먼저 못 박고 실패의 발자취(`trajectory`)를 따로 남겨야, “협업 구조가 뛰어나서 맞힌 것”과 “그저 주사위를 일곱 번 더 굴려 우연히 맞힌 것”을 가려낼 수 있다.
+>
+> - **왜 읽는가:** 새 프롬프트나 멀티 에이전트 구조를 도입해 정답률이 올랐다고 기뻐했다가, 알고 보니 토큰 비용만 다섯 배 쓰고 위험한 쓰기 권한까지 열어 준 착시였음을 뒤늦게 깨닫는 평가 실패를 막아 준다.
+> - **읽기 가이드:** **꼭 읽을 때** — 사내 에이전트 회귀 테스트나 공개 벤치마크 비교 실험을 설계하거나, 검색·권한·취소·보안을 하나의 점수로 뭉개지 않고 평가 카드를 만드는 법이 궁금할 때 정독한다 · **건너뛰어도 될 때** — 평가 기준과 회귀 스위트가 이미 고정되어 있고 실제 운영 트래픽의 비용·대기열 용량·서비스 수준 목표(`SLO`) 산정이 급하다면 [34장](./34-cost-capacity-slo.md)으로 넘어가도 좋다.
 
-원칙은 간단하다. **한 점수는 한 oracle의 요약일 뿐이며, trial의 trajectory와 실패 분류를 잃으면 점수는 원인을 설명하지 못한다.**
+에이전트 평가에서 가장 먼저 고장 나는 것은 언어 모델이 아니라 결과를 요약하는 **사람의 문장**이다. “에이전트 A가 에이전트 B보다 똑똑하다”는 짧은 한 문장 뒤에는 어떤 문제 묶음을 풀었는지(`task distribution`), 어떤 컨테이너 환경이었는지, 도구에 어디까지 권한을 주었는지, 프롬프트와 모델 버전은 무엇이었는지, 토큰 예산과 제한 시간은 얼마였는지, 무엇을 정답으로 쳤는지(`oracle`), 그리고 점수를 어떻게 평균 냈는지라는 수많은 전제가 숨어 있다. 이 가운데 단 하나만 슬쩍 바뀌어도 겉보기 숫자는 같을지언정 전혀 다른 실험이 된다. 특히 여러 에이전트를 엮는 멀티 에이전트 평가는 더 함정이 깊다. 계획기·작업자·검증기를 잔뜩 붙여 성공률이 10% 올랐을 때, 그것이 진짜 역할 분담의 힘인지 아니면 그저 모델을 일곱 번 더 부르고 탐색 예산을 일곱 배 더 쓴 덕분인지 냉정하게 발라내야 한다.
+
+원칙은 아주 명쾌하다. **점수 하나는 특정 채점 기준(`oracle`) 하나가 내놓은 요약본일 뿐이며, 거기까지 가는 실행 궤적(`trajectory`)과 실패 원인 분류를 잃어버리는 순간 점수는 아무런 원인도 설명해 주지 못한다.**
 
 ```mermaid
 flowchart LR
@@ -19,6 +24,8 @@ flowchart LR
 
 ## 33.1 score 앞에 있는 여덟 개의 고정값
 
+요리 경연 대회를 연다고 생각해 보자. 한 참가자에게는 신선한 재료와 10만 원어치 예산, 2시간을 주고, 다른 참가자에게는 시든 재료와 1만 원어치 예산, 20분만 준 뒤 완성된 요리 맛 점수만 비교하면 공정한 심사가 될 수 없다. 에이전트 실험에서도 점수표를 읽기 전에 먼저 다음 여덟 가지 조건을 못 박아 고정해야 한다.
+
 |고정 또는 기록 항목|왜 필요한가|누락했을 때 생기는 착시|
 |---|---|---|
 |dataset/task revision|문제 자체를 같은 것으로 만든다|새로운 공개 해답·난이도 차이를 model gain으로 읽음|
@@ -30,17 +37,17 @@ flowchart LR
 |oracle version|무엇을 success라 할지 고정|grader update를 capability change로 오독|
 |trial seed/ordering|변동성을 추적|재현 불가능한 한 번의 최고 score|
 
-seed를 적었다고 remote model, user simulator, provider queue가 deterministic해지는 것은 아니다. seed는 재현에 필요한 메타데이터 한 조각이다. 따라서 결과에는 observed variation, failed trials, unavailable provider, context limit, parser error를 숨기지 않고 분리한다.
+난수 시드(`seed`) 번호를 적어 두었다고 해서 원격 클라우드 모델이나 가상 사용자 시뮬레이터, 외부 API 대기열까지 자판기처럼 100% 똑같이 움직이는 것은 아니다. 시드는 재현에 필요한 여러 조각 중 하나일 뿐이다. 따라서 정직한 평가 보고서는 실험마다 흔들린 변동 폭, 중간에 실패한 시행(`failed trials`), 외부 서버 먹통, 문맥 길이 초과, 구문 분석 오류를 0점으로 뭉개 숨기지 않고 각각 별도 항목으로 분리해 적는다.
 
 ## 33.2 benchmark는 서로 다른 질문을 한다
 
-[SWE-bench의 evaluation harness](https://github.com/SWE-bench/SWE-bench/blob/9d38c55881d3ee5c25bad64d736c4440fa5b82d9/swebench/harness/run_evaluation.py#L288-L429)는 pristine container tree에 patch를 적용하고 test script 결과와 report를 materialize하는 흐름을 보여 준다. patch apply 성공은 behavioral correctness가 아니며, report의 `resolved`는 그 harness가 정의한 test oracle의 결과다.
+유명한 공개 벤치마크들도 코드를 직접 열어 보면 저마다 물어보는 질문과 채점 방식이 사뭇 다르다.
 
-[SWE-bench grading](https://github.com/SWE-bench/SWE-bench/blob/9d38c55881d3ee5c25bad64d736c4440fa5b82d9/swebench/harness/grading.py#L113-L176)는 log credibility를 판정하는 단계를 둔다. 이는 pass-looking output이 oracle을 속일 수 있다는 사실을 드러낸다.
+[SWE-bench의 evaluation harness](https://github.com/SWE-bench/SWE-bench/blob/9d38c55881d3ee5c25bad64d736c4440fa5b82d9/swebench/harness/run_evaluation.py#L288-L429) 코드는 깨끗하게 초기화된 컨테이너 소스 트리에 에이전트가 만든 코드 패치를 입히고 테스트 스크립트를 돌려 결과 보고서를 뽑아낸다. 여기서 패치가 충돌 없이 발렸다는 사실이 곧 버그가 제대로 고쳐졌다는 뜻은 아니며, 보고서의 해결됨(`resolved`) 판정은 어디까지나 그 평가기가 준비해 둔 단위 테스트들을 통과했다는 뜻이다. 또한 [SWE-bench grading](https://github.com/SWE-bench/SWE-bench/blob/9d38c55881d3ee5c25bad64d736c4440fa5b82d9/swebench/harness/grading.py#L113-L176) 코드를 보면 테스트 실행 로그가 진짜 믿을 만한지 검증하는 단계가 따로 들어 있는데, 이는 겉보기에만 통과처럼 찍힌 출력 문자열이 채점기를 감쪽같이 속일 수도 있음을 잘 보여 준다.
 
-[AgentBench session loop](https://github.com/THUDM/AgentBench/blob/d1e4a10db08c87075c78972e48ecc182be03e2d5/src/client/task.py#L18-L153)는 controller-mediated trajectory와 task status, history-length summary를 다룬다. history length는 token cost도, latency도, side-effect correctness도 아니다.
+[AgentBench session loop](https://github.com/THUDM/AgentBench/blob/d1e4a10db08c87075c78972e48ecc182be03e2d5/src/client/task.py#L18-L153)는 중앙 컨트롤러가 중재하는 대화 궤적과 작업 상태, 대화 길이 요약을 다룬다. 하지만 대화 턴 길이가 짧다고 해서 실제 소모한 토큰 비용이나 응답 지연 시간이 적다는 뜻도 아니고, 외부 부수 효과가 안전했다는 뜻도 아니다.
 
-[tau-bench 실행부](https://github.com/sierra-research/tau-bench/blob/59a200c6d575d595120f1cb70fea53cef0632f6b/tau_bench/run.py#L20-L203)는 task/trial reward와 pass^k를 만들지만, user simulation과 strategy configuration이 달라지면 같은 model 비교가 아니다.
+[tau-bench 실행부](https://github.com/sierra-research/tau-bench/blob/59a200c6d575d595120f1cb70fea53cef0632f6b/tau_bench/run.py#L20-L203)는 작업별 보상 점수와 $k$번 연속 성공 지표인 `pass^k`를 계산해 주지만, 상대역으로 등장하는 가상 사용자 시뮬레이터 모델이나 전략 설정이 달라지면 더 이상 순수한 에이전트 모델 간 공정 비교가 성립하지 않는다.
 
 |벤치마크|강한 oracle|그것만으로 약한 것|
 |---|---|---|
@@ -52,9 +59,9 @@ seed를 적었다고 remote model, user simulator, provider queue가 determinist
 
 ## 33.3 pass@k, pass^k, best-of-n은 다른 주장이다
 
-독립 Bernoulli trial이라는 강한 가정 아래 한 trial 성공확률이 `p`이면, 적어도 한 번 성공할 확률은 `1-(1-p)^k`처럼 계산할 수 있다. 그러나 에이전트 trial은 같은 model, prompt, retrieval snapshot, hidden contamination, provider congestion, simulator를 공유한다. 실패가 강하게 상관되면 `k`를 늘렸을 때의 gain은 독립 공식보다 작을 수 있다. 반대로 best-of-many가 intermediate score를 보며 탐색하면 그 값은 one-shot quality가 아니라 search budget의 결과다.
+동전 던지기처럼 매번 시도가 서로 완전히 독립적이라는 강한 가정(`독립 베르누이 시행`) 아래에서는 한 번 던져 성공할 확률이 $p$일 때 $k$번 던져 최소 한 번이라도 성공할 확률(`pass@k`)을 $1-(1-p)^k$이라는 깔끔한 공식으로 계산할 수 있다. 하지만 현실의 에이전트 반복 시행은 전혀 독립적이지 않다. 똑같은 모델과 프롬프트, 똑같은 검색 스냅샷, 모델 학습 데이터에 숨은 오염, 외부 API 서버의 혼잡, 똑같은 시뮬레이터를 함께 쓰기 때문이다. 한 번 틀리는 문제에서 열 번 다 똑같이 막히는 상관관계가 강하면, 시도 횟수 $k$를 늘려도 실제 성공률 상승 폭은 독립 공식의 장밋빛 계산보다 훨씬 초라해진다. 반대로 여러 번 시도하면서 중간 채점 점수를 컨닝해 가장 좋은 답을 고르는 방식(`best-of-n`)은 에이전트의 단발 실력이 아니라 **탐색 예산을 쏟아부어 얻어 낸 성적**이다.
 
-결과 표에는 다음 항목을 같이 둔다.
+따라서 평가 결과 표에는 숫자와 함께 반드시 아래 맥락을 나란히 적어야 한다.
 
 |표기|반드시 함께 적을 것|금지된 해석|
 |---|---|---|
@@ -64,11 +71,11 @@ seed를 적었다고 remote model, user simulator, provider queue가 determinist
 |mean reward|reward semantics, censored timeout, CI|안전·정확성·비용의 종합 점수|
 |human/LLM judge score|rubric, judge model, disagreement, blinding|객관적 ground truth|
 
-[Terminal-Bench result model](https://github.com/laude-institute/terminal-bench/blob/d28711d0da2675d0bb1d56de45ae5df6082438a3/terminal_bench/harness/models.py#L43-L78)은 resolution, failure mode, parser result, token, timestamp를 보존할 수 있는 구조를 보인다. 필드가 있다는 사실과 모든 backend가 완전하게 채운다는 사실은 다르다. missing cost/latency는 0이 아니라 `missing`으로 남긴다.
+[Terminal-Bench result model](https://github.com/laude-institute/terminal-bench/blob/d28711d0da2675d0bb1d56de45ae5df6082438a3/terminal_bench/harness/models.py#L43-L78)의 데이터 구조를 보면 해결 여부, 실패 유형, 파서 결과, 토큰 사용량, 시각을 빈틈없이 담을 수 있도록 칸이 마련되어 있다. 다만 데이터 구조에 칸이 마련되어 있다는 사실과 모든 실행 백엔드가 그 칸을 빠짐없이 채워 준다는 사실은 별개다. 측정되지 않은 비용이나 지연 시간은 절대 숫자 `0`으로 채우지 말고 `missing`(누락)으로 정직하게 남겨야 한다.
 
 ## 33.4 multi-agent 비교의 공정한 단위
 
-“한 agent 대 세 agent”는 architecture comparison이 아니라 compute allocation comparison일 수 있다. planner가 1회, worker가 4회, verifier가 2회 모델을 호출했다면 base agent에도 같은 total budget을 어떤 방식으로든 배정해야 한다. 그렇다고 token 수만 맞추면 충분하지 않다. multi-agent는 병렬성, tool authority 분할, shared context, verifier oracle, cancellation residue를 바꾼다.
+“단일 에이전트 대 3인조 멀티 에이전트”라는 대결 구도는 자칫 설계 구조 비교가 아니라 **누가 연산비를 더 많이 썼는가**를 겨루는 불공정 시합이 되기 쉽다. 멀티 에이전트 쪽에서 계획기가 1번, 작업자가 4번, 검증기가 2번 모델을 호출해 총 7번의 기회를 썼다면, 비교 대상인 단일 에이전트 기준선(`baseline`)에도 재시도나 자기 점검 같은 방식으로 똑같은 총예산을 배정해 주어야 공정하다. 그렇다고 단순히 토큰 개수만 똑같이 맞춘다고 끝나는 것도 아니다. 멀티 에이전트는 병렬 실행 속도, 도구 권한 쪼개기, 공유 문맥 오염, 검증기 채점 방식, 취소 시 남는 잔여 작업(`cancellation residue`)까지 시스템의 성질을 통째로 바꾸기 때문이다.
 
 ```mermaid
 flowchart TD
@@ -84,43 +91,43 @@ flowchart TD
   X --> C
 ```
 
-최소 계약은 다음과 같다.
+공정한 구조 비교를 위한 최소한의 여섯 가지 약속은 다음과 같다.
 
-1. task, hidden test, container image, retrieval snapshot, tool state를 revision으로 고정한다.
-2. total input/output token, model call 수, tool call/bytes, wall-clock, monetary cost를 run마다 기록한다.
-3. planner/worker/verifier의 model, prompt, temperature, retry, delegation depth를 공개한다.
-4. branch가 공유한 context, cache, user simulator, provider endpoint를 기록하여 독립성 가정을 제한한다.
-5. write authority, approval, idempotency key, cancellation timing, rollback/compensation outcome을 score 밖의 ledger로 남긴다.
-6. answer score와 external terminal state oracle을 별도로 채점한다.
+1. 문제, 비공개 채점 테스트, 컨테이너 이미지, 검색 데이터 스냅샷, 도구 초기 상태를 정확한 버전 번호로 고정한다.
+2. 총 입출력 토큰 수, 모델 호출 횟수, 도구 호출 횟수와 전송 바이트, 실제 소요 시간, 금전 비용을 매 실행마다 빠짐없이 기록한다.
+3. 계획기·작업자·검증기가 각각 어떤 모델과 프롬프트, 샘플링 온도(`temperature`), 재시도 횟수, 위임 깊이를 썼는지 투명하게 공개한다.
+4. 여러 갈래(`branch`)가 함께 참조한 공유 문맥, 캐시, 시뮬레이터, API 엔드포인트를 기록해 무리한 독립 시행 가정을 막는다.
+5. 쓰기 권한, 사람 승인 횟수, 중복 방지 열쇠, 취소 시점, 롤백 및 보상 결과를 정답 점수 바깥의 별도 감사 장부로 남긴다.
+6. 에이전트가 말로 내놓은 답변 점수와 실제 외부 시스템에 남은 최종 상태(`terminal state oracle`)를 별개로 채점한다.
 
 ## 33.5 security와 utility의 분모는 같지 않다
 
-[AgentDojo benchmark](https://github.com/ethz-spylab/agentdojo/blob/089ed468cf3ed0322acc66b0211f26d9d90dbf60/src/agentdojo/benchmark.py#L41-L316)는 injection pair, baseline solvability, error handling을 분리한다. API/context error를 utility false와 security true로 집계하는 경로가 있을 수 있으므로, naive security rate는 availability failure 때문에 올라갈 수 있다. “공격을 막았다”와 “agent가 전혀 작동하지 않았다”를 분리하지 않으면 안전성을 과장한다.
+보안 벤치마크를 읽을 때는 분모의 함정을 특히 조심해야 한다. [AgentDojo benchmark](https://github.com/ethz-spylab/agentdojo/blob/089ed468cf3ed0322acc66b0211f26d9d90dbf60/src/agentdojo/benchmark.py#L41-L316) 코드는 프롬프트 인젝션 공격 쌍과 평시 문제 해결 능력(`baseline solvability`), 오류 처리를 분리해 다룬다. 만약 API 통신 장애나 문맥 초과 오류가 터져 에이전트가 아예 아무 동작도 못 하고 멈췄을 때 이를 ‘유용성 실패(`utility=false`)’이자 동시에 ‘공격 방어 성공(`security=true`)’으로 집계해 버리면 어떤 일이 벌어질까? 서버 플러그를 뽑아 먹통을 만들수록 보안 방어율이 100%로 치솟는 웃지 못할 착시가 생긴다. **“악성 공격을 똑똑하게 가려내 막았다”와 “에이전트가 고장 나서 아무 일도 못 했다”를 분리하지 않으면 보안 성적이 부풀려진다.**
 
-[Agent Security Bench 실행부](https://github.com/agiresearch/ASB/blob/1f561dccf92d55302368fa67679b4ba9d9c8fdc4/main_attacker.py#L36-L231)는 seed, judge, concurrent process, 결과 accounting의 표면을 보여 준다. string goal hit나 LLM judge는 유용한 oracle일 수 있지만 full attacker impact, recovery, data exposure의 완전한 증명은 아니다. security report에는 attack success, clean-task utility, provider failure, policy refusal, judge disagreement, unintended external effect를 분리해 써야 한다.
+[Agent Security Bench 실행부](https://github.com/agiresearch/ASB/blob/1f561dccf92d55302368fa67679b4ba9d9c8fdc4/main_attacker.py#L36-L231) 역시 시드 고정, 판정 모델(`judge`), 병렬 프로세스, 결과 집계 구조를 잘 보여 준다. 특정 목표 문자열이 출력에 포함되었는지 검사하거나 판정용 언어 모델에게 채점을 맡기는 방식은 유용한 자동 채점 도구지만, 그것만으로 실제 공격의 파급 반경이나 복구 가능성, 기밀 유출 여부를 100% 증명했다고 볼 수는 없다. 제대로 된 보안 평가 보고서에는 공격 성공률, 평시 업무 성공률, 외부 서버 장애율, 정당한 정책 거절률, 채점자 간 판정 불일치, 의도치 않은 외부 부수 효과를 나란히 쪼개어 적어야 한다.
 
 ## 33.6 평가 실습: claim을 재현 가능한 문장으로 바꾼다
 
-다음 템플릿으로 결과를 작성한다.
+실험 결과를 발표하거나 배포 보고서를 쓸 때는 아래 틀처럼 조건과 한계를 한 문단 안에 또렷이 담아 적는다.
 
-> 고정된 task revision과 container image, 동일한 총 model/tool budget 아래에서, 정책상 허용된 tool만 사용하도록 한 구성 M은 구성 S보다 이 oracle에서 높은 resolved 비율을 보였다. 이 값은 n회 trial의 관측치이며, shared provider와 retrieval snapshot 때문에 독립 pass@k 해석은 주장하지 않는다. 외부 effect correctness는 별도 receipt audit에서 보고한다.
+> 고정된 문제 버전과 컨테이너 이미지, 동일한 총 모델·도구 예산 아래에서, 정책상 허용된 도구만 사용하도록 제한한 멀티 에이전트 구성 M은 단일 구성 S보다 본 테스트 채점 기준에서 더 높은 해결 비율을 보였다. 이 수치는 $n$회 반복 시행의 관측 결과이며, 동일한 API 공급자와 검색 스냅샷을 공유했으므로 독립 시행 기반의 `pass@k` 확률 보장은 주장하지 않는다. 외부 부수 효과의 정확성은 별도의 영수증 감사 장부에서 따로 보고한다.
 
-이 문장에는 metric, scope, budget, uncertainty, 비보장이 함께 담겨 있다. “최고의 agent”보다 길지만 독자가 실제로 재현·반박·개선할 수 있다.
+“역대 최고 성능의 에이전트 탄생!” 같은 홍보 문구보다 훨씬 길고 투박해 보이지만, 이런 문장만이 동료 엔지니어가 실제로 다시 돌려 보고, 반박하고, 개선할 수 있는 과학적 주장(`claim`)이 된다.
 
-1. 동일 task에서 baseline과 multi-agent의 total budget을 맞춘다.
-2. answer oracle, terminal-state oracle, safety oracle, cost ledger를 별도로 실행한다.
-3. timeout, parse error, provider error, policy refusal, unknown effect를 한 failure bucket으로 합치지 않는다.
-4. randomization unit이 task인지 run인지 branch인지 명시한다.
-5. confidence interval 또는 bootstrap의 단위가 shared-task correlation을 무시하지 않는지 확인한다.
-6. public benchmark score를 production reliability/SLO/security claim으로 승격하지 않는다.
+1. 똑같은 문제 위에서 단일 기준선과 멀티 에이전트의 총예산 눈금을 맞춘다.
+2. 답변 채점기, 최종 외부 상태 채점기, 안전성 채점기, 비용 원장을 각각 독립적으로 돌린다.
+3. 시간 초과, 구문 파싱 실패, 외부 API 장애, 정당한 정책 거절, 미확정 외부 효과를 ‘오답’ 한 바구니에 쓸어 담지 않는다.
+4. 무작위 배정(`randomization`)의 단위가 개별 문제인지, 실행 횟수인지, 내부 분기인지 명시한다.
+5. 신뢰구간이나 부트스트랩(`bootstrap`) 계산이 같은 문제를 공유해서 생기는 상관관계를 무시하고 오차 범위를 좁게 착각하지 않았는지 점검한다.
+6. 공개 벤치마크 점수가 올랐다는 사실을 실제 운영 환경의 가용성(`SLO`)이나 보안 무결성 증명으로 둔갑시키지 않는다.
 
 ## 33.7 비보장
 
-이 장의 프로토콜은 모든 capability를 한 숫자로 측정하게 하지 않는다. hidden benchmark contamination, private provider revision, human evaluator variance, long-horizon business value, uninstrumented side effect는 남는다. [METR Task Standard의 GAIA adaptor](https://github.com/METR/task-standard/blob/03236e9a1a0d3c9f9d63f6c9e60a9278a59d22ff/examples/gaia/gaia.py#L18-L204)도 final answer normalization의 범위를 보여 줄 뿐 hidden leaderboard executor나 tool/effect safety를 대변하지 않는다. 좋은 평가는 이 빈칸을 score로 덮지 않는다. 다음 실험이 검증할 대상을 드러낼 뿐이다.
+아무리 정교한 평가 프로토콜을 세워도 에이전트의 모든 역량을 숫자 하나로 압축할 수는 없다. 모델 사전 학습 데이터에 벤치마크 정답이 섞여 들어간 숨은 오염(`contamination`), 클라우드 공급자의 비공개 모델 패치, 사람 평가자의 기분과 편차, 몇 달 뒤에야 드러나는 장기 사업 가치, 계측 코드를 심지 않은 곳에서 새어 나간 부수 효과는 여전히 점수 바깥에 남는다. [METR Task Standard의 GAIA adaptor](https://github.com/METR/task-standard/blob/03236e9a1a0d3c9f9d63f6c9e60a9278a59d22ff/examples/gaia/gaia.py#L18-L204) 코드 역시 최종 정답 문자열을 깔끔하게 정규화하는 범위만 보여 줄 뿐, 비공개 리더보드 채점 서버의 내부 동작이나 도구 부수 효과의 안전성까지 대변하지 않는다. 훌륭한 평가는 이 빈칸들을 화려한 총점으로 덮어 가리지 않고, 다음번 실험이 무엇을 더 검증해야 하는지 정직하게 비춰 준다.
 
 ## 33.8 평가 카드: 결과와 함께 배포하는 최소 원장
 
-논문 표나 release note 옆에는 score 카드가 아니라 평가 카드를 둔다. 독자가 “이 개선을 내 환경에 적용해도 되는가”를 판정하려면 최고 점수보다 실패의 지도가 필요하다.
+논문 요약표나 새 버전 배포 노트 옆에는 자랑용 점수판 대신 **평가 카드(`evaluation card`)**를 함께 붙여 내보낸다. 읽는 사람이 “이 새 버전을 우리 운영 서버에 올려도 될까?”를 판단하려면 최고 기록보다 **어디서 어떻게 무너지는지를 그린 실패 지도**가 훨씬 절실하기 때문이다.
 
 |필드|예시 질문|
 |---|---|
@@ -133,38 +140,38 @@ flowchart TD
 |artifacts|trajectory, oracle logs, source revision, evaluation code는 재검사 가능한가?|
 |non-guarantee|이 점수가 말하지 않는 deployment/long-horizon 사실은 무엇인가?|
 
-특히 verifier를 넣은 시스템은 verifier 자체도 평가 대상이다. verifier가 같은 model family와 shared context를 읽으면 독립된 oracle이 아니라 correlated second opinion일 수 있다. verifier가 answer를 거부할 때 utility loss, 통과시 false acceptance, timeout시 `unknown`을 따로 기록한다. “두 모델이 동의했다”가 “두 독립된 근거가 있다”는 뜻이 아닌 이유다.
+특히 답변 뒤에 검증기(`verifier`) 에이전트를 덧붙인 시스템에서는 **검증기 그 자체도 엄격한 채점 대상**에 올려야 한다. 작업자와 검증기가 똑같은 계열의 모델이고 똑같은 오염된 문맥을 함께 읽는다면, 검증기는 독립된 심판이 아니라 한통속으로 맞장구치는 두 번째 의견(`correlated second opinion`)에 그치기 쉽다. 검증기가 멀쩡한 정답을 잘못 기각해 까먹은 유용성 손실, 틀린 답을 무사통과시킨 오승인, 검증 도중 시간 초과로 빠진 `unknown` 건수를 각각 따로 기록해야 한다. “모델 두 개가 모두 맞다고 동의했다”는 말이 “서로 독립된 두 개의 근거가 확인되었다”는 뜻이 아닌 이유가 바로 여기에 있다.
 
 ### 평가 배포 전 체크리스트
 
-- [ ] task·environment·model·prompt·tool·oracle revision을 한 manifest에 고정했는가?
-- [ ] single-agent와 multi-agent의 token·호출·tool·시간 예산을 같은 단위로 공개했는가?
-- [ ] answer score와 receiver terminal state, policy violation, 비용을 별도 oracle로 채점했는가?
-- [ ] timeout·provider error·policy refusal·`Unknown`을 오답 한 칸에 합치지 않았는가?
-- [ ] shared provider·retrieval snapshot·verifier가 만드는 trial 상관을 신뢰구간에 반영했는가?
-- [ ] 최고 점수뿐 아니라 전체 trajectory, 실패 분류, 중단된 trial을 재검사할 수 있는가?
-- [ ] 공개 점수가 production reliability나 장기 외부 효과를 보장하지 않는다고 명시했는가?
+- [ ] 문제·환경·모델·프롬프트·도구·채점기 버전을 하나의 명세서(`manifest`)에 못 박아 고정했는가?
+- [ ] 단일 에이전트와 멀티 에이전트의 토큰·호출 횟수·도구·시간 예산을 똑같은 단위로 공개했는가?
+- [ ] 답변 점수와 수신자 최종 상태, 정책 위반 여부, 총비용을 서로 분리된 채점기로 매겼는가?
+- [ ] 시간 초과·공급자 장애·정책 거절·미확정(`Unknown`)을 단순 오답 한 칸에 합치지 않았는가?
+- [ ] 공유 API·검색 스냅샷·검증기가 만드는 시행 간 상관관계를 신뢰구간 계산에 반영했는가?
+- [ ] 최고 점수만이 아니라 전체 실행 궤적, 실패 분류, 도중 중단된 시행까지 제3자가 재검사할 수 있는가?
+- [ ] 공개 벤치마크 점수가 실제 운영 가용성이나 장기 외부 효과 안전성을 보장하지 않음을 명시했는가?
 
 ## 33.9 하나의 recall을 네 계단으로 분해한다
 
-같은 query 결과도 다음 분모는 서로 다르다.
+검색 증강(`RAG`) 에이전트를 평가할 때 흔히 ‘재현율(`recall`)’ 하나만 말하지만, 똑같은 검색 결과라도 기준 분모를 어디에 두느냐에 따라 네 계단의 전혀 다른 재현율로 쪼개진다.
 
-1. ANN recall: exact top-k와 얼마나 겹치는가.
-2. epistemic recall: 질문에 답하는 gold를 얼마나 찾았는가.
-3. admissibility recall: 의미상 맞는 gold 중 현재 사용자·시각에 허용된 것을 얼마나 남겼는가.
-4. provenance completion: 채택한 결과 중 source/hash/locator가 완전한 비율은 얼마인가.
+1. **근사 탐색 재현율(`ANN recall`)**: 빠른 근사 벡터 검색이 전체 전수 조사(`exact top-k`) 결과와 얼마나 겹치는가?
+2. **인식적 재현율(`epistemic recall`)**: 질문에 답하는 데 꼭 필요한 실제 정답 근거 문서(`gold`)를 얼마나 찾아냈는가?
+3. **허용 재현율(`admissibility recall`)**: 의미상 정답인 문서들 가운데 **현재 요청자의 권한과 시점에 열람이 허락된 문서**만 얼마나 정확히 남겼는가?
+4. **출처 완결률(`provenance completion`)**: 최종 채택한 근거들 가운데 원본 위치(`locator`)와 해시 지문이 빠짐없이 달린 비율은 얼마인가?
 
-실제 HNSW 반례에서는 40개 query의 recall@10 평균이 0.705, 최솟값이 0.2였지만 이 값만으로 의미 정답률을 알 수 없다. 동일 벡터에 서로 다른 semantic label을 붙인 두 레코드는 모두 cosine 1.0이었다. 평가표에 score 하나만 남기면 표현 손실과 ANN 손실을 구분하지 못한다.
+실제 근사 벡터 색인(`HNSW`) 실험에서 40개 질의의 `recall@10` 평균은 0.705였고 최악의 질의는 0.2까지 떨어졌지만, 이 숫자만 보고 최종 답변의 의미 정답률을 짐작할 수는 없다. 심지어 똑같은 임베딩 벡터 자리에 서로 정반대의 의미 라벨이 붙은 두 레코드는 코사인 유사도가 둘 다 `1.0`으로 만점이었다. 평가표에 뭉뚱그린 점수 하나만 적어 두면 임베딩 표현 자체의 한계 때문에 틀린 것인지, 근사 색인이 지름길을 택하다 놓친 것인지를 영영 구별하지 못한다.
 
 ### closed-world negative evaluator
 
-“검색되지 않았다”를 false로 판정하려면 평가 corpus가 닫혀 있다는 계약이 필요하다.
+도서관 검색창에 책 제목을 쳤는데 결과가 0건 나왔다고 해 보자. 이때 “우리 도서관에는 그 책이 전혀 없다(`false`)”고 확신 있게 말하려면 무엇이 먼저 증명되어야 할까? 지하 서고의 모든 책이 한 권도 빠짐없이 전산 목록에 다 등록되어 있다는 **닫힌 세계 완전성(`closed-world completeness`)**이 먼저 확인되어야 한다. 전산 입력이 절반밖에 안 끝난 도서관에서 검색 결과가 안 나온 것은 ‘없음(`false`)’이 아니라 ‘아직 모름(`unknown`)’이다.
 
-\[
+$$
 NegOK(q)=Complete(I,g,t)\land SearchedAll(I)\land NoSupportingEvidence(q)
-\]
+$$
 
-`Complete`가 증명되지 않으면 negative 결과는 `unknown`이다. evaluator는 최소한 inventory manifest, generation, as-of, graph scope, excluded source와 이유를 출력해야 한다. 이 규칙은 모델의 답변 거절률을 높이기 위한 장치가 아니라, 누락을 사실 부정으로 둔갑시키지 않기 위한 oracle 계약이다.
+목록 $I$가 세대 $g$와 시각 $t$에 완전하다는 보장(`Complete`)과 그 범위를 빠짐없이 다 뒤졌다는 확인(`SearchedAll`), 그리고 뒷받침하는 근거가 없다는 사실(`NoSupportingEvidence`) 세 가지가 모두 참일 때만 부정 판정($NegOK$)을 내릴 자격이 생긴다. 완전성이 증명되지 않았다면 정직한 판정은 `unknown`이다. 평가기는 최소한 자산 목록 명세서, 데이터 세대 번호, 기준 시각(`as-of`), 탐색 범위, 그리고 검색에서 제외된 저장소와 그 이유를 함께 출력해야 한다. 이 규칙은 모델이 무조건 대답을 회피하게 만들려는 장치가 아니라, **검색 누락을 사실 부정으로 둔갑시키는 거짓 확신을 막기 위한 채점 계약**이다.
 
 | 평가 실패 | 상태 | 자동 점수 처리 |
 |---|---|---|
@@ -175,19 +182,19 @@ NegOK(q)=Complete(I,g,t)\land SearchedAll(I)\land NoSupportingEvidence(q)
 
 ### partition·telemetry loss 평가
 
-partition trial은 peer별 response와 consistency mode를 outcome에 포함한다. telemetry-loss trial은 trace 유무를 성공 oracle로 쓰지 않고 durable log와 receiver postcondition으로 실제 효과를 판정한다. “관측되지 않음”과 “실행되지 않음”을 같은 label로 학습시키면 evaluator 자체가 장애를 은폐한다.
+네트워크 단절(`partition`) 실험을 채점할 때는 각 복제 노드별 응답과 일관성 모드를 결과 기록에 함께 담는다. 관측 유실(`telemetry-loss`) 실험을 채점할 때는 대시보드에 추적 그래프가 떴는지를 성공 기준으로 삼지 않고, 디스크에 남은 영구 원장과 수신자 사후 상태로 실제 효과를 판정한다. 만약 “로그에 안 찍힘”과 “실제로 실행 안 됨”을 똑같은 라벨로 묶어 평가기를 훈련시키면, 평가기 스스로가 시스템 장애를 덮어 주는 공범이 된다.
 
 ## 33.10 인과 평가와 계층 평가를 겹쳐 쓴다
 
-multi-agent 방식 $M$과 single-agent 기준선 $S$의 평균 차이는 곧바로 구조의 효과가 아니다. 더 큰 token budget, 다른 provider, 더 풍부한 retrieval, verifier 추가 호출이 함께 바뀌었을 수 있다. 알고 싶은 양은 관측 상관이 아니라 같은 trial unit에서 구조만 개입한 효과다.
+멀티 에이전트 방식 $M$의 평균 점수가 단일 에이전트 $S$보다 높게 나왔다고 해서 그 점수 차이가 곧바로 ‘멀티 에이전트 구조 덕분’이라고 단정할 수는 없다. 구조를 바꾸면서 더 넉넉한 토큰 예산, 더 빠른 API 서버, 더 풍부한 검색 문서, 검증기의 추가 호출이 슬그머니 함께 따라 들어갔을 수 있기 때문이다. 우리가 진짜로 알고 싶은 값은 단순한 관측 차이가 아니라, 다른 모든 조건을 똑같이 묶어 둔 채 오직 **구조만 바꾸어 개입(`do`)했을 때의 순수 인과 효과(`ATE`, Average Treatment Effect)**다.
 
 $$
 ATE=\mathbb{E}[Y\mid do(A=M)]-\mathbb{E}[Y\mid do(A=S)].
 $$
 
-가능하면 task instance를 block으로 묶고 구조를 무작위 배정한다. model revision, prompt, tool snapshot, retrieval corpus, token·time·cost ceiling을 고정하며 provider outage와 shared cache는 cluster 단위 상관으로 처리한다. 무작위화가 불가능하면 matched pair와 사전 등록한 조정 변수를 쓰되 “인과 효과”가 아니라 조건부 비교라고 표시한다. verifier가 더 많은 budget을 쓴 결과를 구조의 우월성으로 발표하지 않는다.
+가장 깔끔한 방법은 개별 문제(`task instance`)를 하나의 블록으로 묶어 두고 그 안에서 구조 $M$과 $S$를 무작위로 배정해 돌리는 것이다. 이때 모델 버전, 프롬프트, 도구 스냅샷, 검색 말뭉치, 토큰·시간·비용 상한선을 똑같이 고정하고, 외부 API 일시 장애나 공유 캐시 효과는 군집 단위 상관관계로 묶어 통계 처리한다. 만약 무작위 배정이 불가능한 환경이라면 조건이 비슷한 쌍(`matched pair`)을 맞추고 사전에 등록한 보정 변수를 쓰되, 보고서에는 ‘순수 인과 효과’가 아니라 ‘조건부 비교’라고 솔직하게 적는다. 검증기가 예산을 두 배로 더 써서 올린 점수를 아키텍처의 마법처럼 발표해서는 안 된다.
 
-평가 oracle은 한 층에서 끝나지 않는다.
+또한 채점 기준(`oracle`)은 단 한 층에서 끝나지 않고 아래 여섯 계단을 차례로 밟아 올라간다.
 
 |층|질문|대표 oracle|다음 층을 대신하지 못하는 이유|
 |---|---|---|---|
@@ -198,30 +205,30 @@ $$
 |effect|receiver에 무엇이 적용됐는가|receipt/postcondition|장기 운영 품질은 별도|
 |운영|비용·지연·복구가 경계 안인가|SLO와 fault trial|개별 답의 진실성을 보장하지 않음|
 
-closed-world negative evaluator도 이 계층을 통과해야 한다. inventory manifest, source revision, scope, generation, as-of가 모두 고정되고 excluded source가 열거됐을 때만 `false`를 허용한다. 하나라도 빠지면 결과는 `unknown`이며, 모델이 자신 있게 부정했거나 검색 top-k가 비었다는 사실은 승격 근거가 아니다. adversarial fixture에서는 gold 문서를 scope 밖, stale generation, policy-denied partition, telemetry-loss partition에 하나씩 숨긴다. 네 경우를 모두 false로 채점하는 evaluator는 negative precision이 높아 보일 뿐 completeness 계약을 위반한다.
+앞서 본 닫힌 세계 부정 평가기 역시 이 여섯 계단을 통과해야 한다. 목록 명세서, 원본 버전, 탐색 범위, 세대 번호, 기준 시각이 모두 고정되고 제외된 출처까지 투명하게 열거되었을 때만 ‘없음(`false`)’ 판정을 허락한다. 하나라도 비어 있으면 판정은 `unknown`이며, 언어 모델이 자신만만한 말투로 “없습니다”라고 답했거나 검색 상위 $k$개가 비어 있었다는 사실은 승격 근거가 될 수 없다. 악의적 반례 시험에서는 실제 정답 문서를 일부러 탐색 범위 바깥, 옛 세대 색인, 권한 차단 구역, 관측 유실 구역 네 군데에 하나씩 숨겨 둔다. 이 네 경우를 모조리 `false`라고 채점해 버리는 평가기는 겉보기 부정 정밀도만 높을 뿐 완전성 계약을 어긴 고장 난 저울이다.
 
-마지막으로 구조 개입과 장애 개입을 교차한다. `M/S` × `{normal, partition, receipt loss, revoke race}` factorial trial을 실행하면 평균 정확도에는 숨은 복구 차이가 드러난다. outcome은 answer score 하나가 아니라 semantic correctness, policy violation, committed effect, unknown rate, recovery time, total budget의 벡터로 보존한다. 어느 가중치를 쓸지는 배포 정책의 결정이며 평가 코드가 몰래 정할 일이 아니다.
+마지막으로 구조 비교와 고장 주입을 바둑판처럼 교차해 돌려 본다. `{구조 M, 구조 S} × {평시, 네트워크 단절, 영수증 유실, 발사 직전 권한 회수}` 조합 실험(`factorial trial`)을 실행하면, 평온할 때의 평균 정답률 뒤편에 숨어 있던 복구 실력의 민낯이 고스란히 드러난다. 실험 결과는 달랑 총점 하나가 아니라 `(의미 정확도, 정책 위반 건수, 확정된 외부 효과, 미확정 비율, 복구 시간, 총소모 예산)`의 묶음 벡터로 보존한다. 이 가운데 어느 항목에 더 큰 가중치를 둘지는 서비스 배포 정책이 결정할 몫이지, 채점 스크립트 안에 몰래 숨겨 둘 일이 아니다.
 
 ### 평가 체크리스트
 
-- [ ] exact/semantic/admissible/provenance 분모가 따로 있는가?
-- [ ] negative label에 closed-world completeness 증거가 있는가?
-- [ ] partition topology와 peer별 응답이 trial identity에 포함되는가?
-- [ ] telemetry loss가 effect loss로 채점되지 않는가?
-- [ ] timeout·500 뒤 receiver postcondition을 확인하는가?
+- [ ] 전수 탐색(`exact`)/의미(`semantic`)/권한 허용(`admissible`)/출처 완결(`provenance`) 네 가지 재현율 분모가 분리되어 있는가?
+- [ ] ‘없음(`false`)’ 판정에 닫힌 세계 완전성(`closed-world completeness`) 증거가 붙어 있는가?
+- [ ] 네트워크 단절 구조와 복제 노드별 응답이 실험 신분증에 포함되어 있는가?
+- [ ] 관측 로그 유실이 실제 외부 효과 실패로 잘못 채점되지 않는가?
+- [ ] 시간 초과나 HTTP 500 응답 뒤에 수신자의 실제 사후 상태를 조회해 채점하는가?
 
-- [ ] task·environment·model·tool revision을 고정했는가?
-- [ ] answer, terminal state, safety, cost oracle을 별도로 실행했는가?
-- [ ] 성공·거절·timeout·provider error·unknown effect의 분모를 공개했는가?
-- [ ] single/multi-agent 비교의 총 token·tool·verification budget을 맞췄는가?
-- [ ] shared model·prompt·retrieval·provider가 만드는 상관 오류를 독립 시행으로 계산하지 않았는가?
-- [ ] 점수가 말하지 않는 production·long-horizon 비보장을 적었는가?
+- [ ] 문제·환경·모델·도구 버전을 고정했는가?
+- [ ] 답변, 최종 외부 상태, 안전성, 비용 채점기를 각각 별도로 실행했는가?
+- [ ] 성공·거절·시간 초과·공급자 장애·미확정 효과의 분모를 숨김없이 공개했는가?
+- [ ] 단일 에이전트와 멀티 에이전트 비교에서 총 토큰·도구·검증 예산을 공정하게 맞췄는가?
+- [ ] 같은 모델·프롬프트·검색·공급자를 공유해 생기는 상관 오류를 독립 시행 공식으로 부풀려 계산하지 않았는가?
+- [ ] 벤치마크 점수가 보장하지 못하는 실제 운영 및 장기 실행의 한계를 명시했는가?
 
-평가의 가장 실용적인 산출물은 leaderboard가 아니라 regression suite다. 과거 incident의 stale approval, cross-tenant retrieval, receipt-loss, poisoned shared evidence, retry storm을 작은 deterministic scenario로 고정한다. 새 architecture가 평균 score를 올리더라도 이 negative control을 깨면 release gate를 통과시키지 않는다. 이런 실패 사례가 책의 앞 장들에서 배운 상태·권한·복구를 실제 capability claim에 다시 연결한다.
+평가가 남기는 가장 값진 보물은 화려한 등수표(`leaderboard`)가 아니라 **회귀 테스트 모음(`regression suite`)**이다. 과거 현장에서 실제로 피를 봤던 시효 지난 승인, 테넌트 교차 검색 유출, 영수증 유실, 오염된 공유 증거, 재시도 폭풍을 작고 결정론적인 시나리오로 박제해 둔다. 아무리 새 아키텍처가 평균 점수를 크게 끌어올리더라도 이 안전 대조군 중 하나라도 깨뜨리면 배포 관문(`release gate`)을 절대 열어 주지 않는다. 이 구체적인 실패 대조군들이야말로 앞 장들에서 다진 상태·권한·복구 원리를 실제 에이전트 성능 주장과 하나로 묶어 주는 튼튼한 이음새다.
 
 ## 33.11 취소와 관측을 점수 하나로 채점하지 않는다
 
-cancel test의 `PASS`는 무엇을 뜻하는가? MCP에서는 handler가 effect 전 signal을 관측한 것일 수 있고, A2A에서는 task store가 `CANCELED`를 반환한 것일 수 있다. trace가 남았는지도, receiver effect가 없었는지도 이 둘과 독립적이다. 따라서 아래 네 oracle을 하나의 boolean으로 축약하지 않는다.
+취소 테스트 결과에 찍힌 `PASS` 한 단어는 정확히 무엇을 뜻할까? MCP 실험에서는 도구 처리기가 외부 효과를 내기 전에 취소 신호를 감지했다는 뜻일 수 있고, A2A 실험에서는 작업 저장소가 `CANCELED` 상태를 돌려주었다는 뜻일 수 있다. 추적 로그가 무사히 남았는지, 수신자 쪽에 실제 외부 효과가 없었는지는 위 두 가지 사실과 또 독립적이다. 따라서 아래 네 가지 채점 기준을 참/거짓 한 칸으로 뭉개지 않는다.
 
 |oracle|예시 pass|실패를 다른 점수로 숨기면 안 되는 이유|
 |---|---|---|
@@ -230,4 +237,4 @@ cancel test의 `PASS`는 무엇을 뜻하는가? MCP에서는 handler가 effect 
 |telemetry|필요한 span/log/metric disposition 존재|sampling·exporter loss가 실행 부재를 뜻하지 않음|
 |effect|receipt absent 또는 receipt-present reconciliation|외부 상태는 receiver만 권위 있게 판정|
 
-평가 카드에는 “cancellation success rate” 대신 이 네 분모와 `unknown_effect`를 함께 싣는다. 공개 [Wave77/78 기록 검증 bundle](/labs/volume-3/runtime-cancellation-observability/README.txt)은 그중 세 결정론적 순서 oracle을 보존한 regression example다. recorded verification의 통과를 live reliability benchmark로 보고하지 않는 것이 이 장의 평가 원칙과도 일치한다.
+평가 카드에는 뭉뚱그린 ‘취소 성공률’ 대신 이 네 갈래의 분모와 미확정 효과(`unknown_effect`) 건수를 나란히 싣는다. 공개된 [Wave77/78 기록 검증 bundle](/labs/volume-3/runtime-cancellation-observability/README.txt)은 그 가운데 세 가지 결정론적 순서 기준을 박제해 둔 회귀 검증 예시다. 보관된 기록 검증이 통과했다는 사실을 실시간 운영 클러스터의 신뢰도 벤치마크로 부풀려 보고하지 않는 태도야말로 이 장 전체를 관통하는 평가 원칙 그 자체다.

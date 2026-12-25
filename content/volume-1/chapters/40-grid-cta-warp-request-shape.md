@@ -1,16 +1,26 @@
 # 40장. 요청의 모양이 grid·CTA·warp가 되기까지
 
-한 사용자가 128개 토큰으로 된 프롬프트를 보냈고, 다른 여덟 사용자는 각자 다음 토큰 하나를 기다린다고 하자. HTTP 계층에서 두 사건은 각각 “요청 한 건”과 “요청 여덟 건”으로 보인다. 모델 실행기가 두 사건을 모으면 첫 사건은 보통 128개의 query row를 가진 prefill이 되고, 둘째 사건은 여덟 개의 query row를 가진 decode batch가 된다. 그런데 GPU는 HTTP 요청도, 문장도, prefill이라는 이름도 실행하지 않는다. GPU가 받는 것은 어느 stream에서 어떤 kernel을 `gridDim`, `blockDim`, dynamic shared-memory 크기로 launch하라는 명령이다. kernel 안의 thread는 `blockIdx`와 `threadIdx`를 이용해 자신이 맡을 tile과 원소를 계산한다.
+> **이 장의 킥** — GPU는 'HTTP 요청 8건'이나 '디코드 배치'라는 말을 알지 못한다. 오직 그리드(전체 작업반 대열), CTA(공유 작업대를 쓰는 한 분대), 워프(32명이 한 구령에 움직이는 행진 조)라는 기하 좌표로 번역된 일감만 실행할 뿐이다.
+>
+> - **왜 읽는가:** "`M=8`이니 스레드 8개만 일한다"거나 "CTA가 적어 점유율이 낮으니 무조건 느리다"는 흔한 착각을 깨고, 타일 자투리(tail)·Split-KV·상주 워프 한계를 정확히 읽어 내게 해 준다.
+> - **읽기 가이드:** **꼭 읽을 때** — 파이썬 텐서 모양(`[M, H, D]`)이 FlashAttention·FlashInfer 런처를 거쳐 실제 CUDA 그리드와 스레드 역할로 매핑되는 전 과정을 처음부터 잡고 싶을 때 · **건너뛰어도 될 때** — 실행 계층과 타일 스케줄러에 이미 익숙하고 레지스터·공유 메모리·L2·HBM 사이의 실제 바이트 이동 경로가 궁금하다면 41장으로 넘어가도 된다.
 
-이 번역을 건너뛰면 흔한 오진이 생긴다. `M=8`이므로 thread 여덟 개만 일한다고 말하거나, CTA가 하나뿐이므로 occupancy가 낮다고 단정하거나, grid의 `y`축을 언제나 head라고 읽는다. 셋 다 그럴듯하지만 kernel 구현을 보기 전에는 참이 아니다. logical row가 kernel thread와 일대일로 대응한다는 보장이 없고, occupancy는 launch된 CTA 수가 아니라 SM에 상주할 수 있는 active warp의 비율이며, grid 축의 의미는 launcher와 tile scheduler가 정한다.
+한 사용자는 128개 토큰짜리 긴 질문을 막 보냈고, 다른 여덟 명의 사용자는 각자 다음 글자 한 토큰씩을 실시간으로 기다리고 있다고 하자. 웹 서버(HTTP 계층)의 눈에는 앞의 일이 "요청 1건", 뒤의 일이 "요청 8건"으로 보인다. 모델 실행기가 이들을 모아 행렬로 펼치면 첫 사건은 계산할 쿼리 줄이 128줄(`M=128`)인 프리필이 되고, 둘째 사건은 쿼리 줄이 8줄(`M=8`)인 디코드 배치가 된다. 그런데 정작 계산을 수행할 GPU 하드웨어는 'HTTP 요청'도, '문장'도, '프리필'이라는 단어도 전혀 알지 못한다. GPU가 건네받는 명령서는 오직 **"몇 번 스트림에서, 어느 커널 함수를, 몇 개의 작업 분대(`gridDim`)와 분대당 몇 명의 작업자(`blockDim`), 그리고 얼마만큼의 공유 작업대(`dynamic shared memory`)로 출동(launch)시켜라"**라는 숫자 묶음뿐이다. 출동한 각 스레드는 자기 명찰에 적힌 분대 번호(`blockIdx`)와 분대 내 번호(`threadIdx`)만으로 자신이 맡을 타일과 행렬 칸을 스스로 계산해 찾아간다.
 
-이 장의 목표는 요청 하나를 다음 사슬로 끝까지 추적하는 것이다.
+이 번역 과정을 한눈에 떠올리려면 대규모 조리 현장의 조직도를 생각하면 쉽다.
+- **Grid(그리드)**: 이번 커널 호출 한 번에 투입된 전체 작업 분대들의 대열이다.
+- **CTA(Cooperative Thread Array, 스레드 블록)**: 한 작업실(SM) 안에서 똑같은 공유 작업대(Shared Memory)와 합동 신호등(barrier)을 함께 쓰며 손발을 맞추는 한 분대(예: 스레드 128명)다.
+- **Warp(워프)**: 분대 안에서 **32명씩 한 줄로 묶여 똑같은 명령 구령에 발을 맞춰 움직이는 최소 실행 조(SIMT 32 lanes)**다. 분대원이 128명이면 32명짜리 워프 4개 조로 나뉜다.
+
+이 중간 번역을 건너뛰고 짐작으로만 말하면 세 가지 흔한 오진이 생긴다. 첫째, "`M=8`이니까 스레드 8명만 일하고 나머지는 논다"고 말하거나, 둘째, "출동한 분대(CTA)가 1개뿐이니 점유율(occupancy)이 바닥이다"라고 단정하거나, 셋째, "그리드의 `y`축은 언제나 어텐션 헤드 번호다"라고 넘겨짚는 것이다. 셋 다 언뜻 그럴듯해 보이지만 실제 커널 코드를 열어 보기 전에는 틀린 말이다. 쿼리 한 줄을 스레드 한 명이 전담한다는 법이 없고(오히려 128명이 8줄의 긴 과거 K/V를 나눠 읽고 합산하며 분업하는 경우가 흔하다), 점유율(occupancy)은 전체 출동 분대 수가 아니라 한 작업실(SM)이 동시에 품을 수 있는 최대 워프 정원 대비 실제 상주 워프의 비율이며, 그리드 `x, y, z` 세 축에 무슨 의미를 담을지는 순전히 커널 런처와 타일 스케줄러가 정하기 때문이다.
+
+그래서 이 장의 목표는 요청 하나가 아래 다섯 단계를 거쳐 하드웨어 실행 단위로 변신하는 사슬을 처음부터 끝까지 끊김 없이 추적하는 것이다.
 
 `HTTP request → token rows M → kernel work tiles → grid/CTA → warp와 thread 역할 → tail predicate`
 
-중심 예제는 교육용으로 고정한다. row tile은 `BLOCK_M=64`, CTA당 thread는 128개, 즉 NVIDIA GPU에서 네 warp이며, static launch라면 `grid.x=ceil_div(M,64)`라고 하자. prefill `M=128`과 decode `M=8`을 손으로 계산한 뒤, 이 단순식이 실제 vLLM FlashAttention과 SGLang·FlashInfer에서 어디까지 유지되고 어디서 깨지는지 읽는다. 실제 kernel을 실행하거나 성능을 측정하지 않는다. 여기서 제시하는 수치는 shape 산술이며, 실측 latency·occupancy·throughput이 아니다.
+기준 연습 예제는 손계산이 쉽도록 고정한다. 행 타일 크기는 `BLOCK_M=64`, 분대(CTA) 하나당 스레드는 128개(NVIDIA GPU 기준 32명짜리 워프 4개)이고, 정적 런처라면 `grid.x = ceil_div(M, 64)`로 분대 수를 잡는다고 하자. 먼저 프리필 `M=128`과 디코드 `M=8`을 종이 위에서 손으로 계산해 본 뒤, 이 단순한 공식이 실제 vLLM FlashAttention과 SGLang·FlashInfer 코드에서는 어디까지 맞고 어디서 깨지는지 직접 확인한다. 여기서 다루는 숫자는 모양과 비율을 따지는 기하 산술이지 실측 지연 시간이나 점유율 벤치마크가 아니다.
 
-공식 실행 계약은 NVIDIA CUDA C++ Programming Guide 12.9.1의 §5.2와 CUDA Programming Guide 13.3.0의 §1.2.2.1–1.2.2.2에 고정한다. 두 문서 사이에 목차와 설명 방식은 달라졌지만 grid, thread block, thread, warp라는 기본 실행 계층은 이어진다. 구현 산책은 vLLM v0.27.1 commit `6e448d0ea9bf3d88d898b65449ca6dc2aec170ac`, vLLM의 FlashAttention fork commit `caaa4eb59845388a20b1f435ecaafb4bd9517ad8`, SGLang v0.5.18 commit `71de97b264b04dcd514cf904003028aefe9775c8`, FlashInfer v0.6.17 snapshot commit `a0a6b019b9b27d49d209f85d028a1ae5a9b347d7`만 사용한다.
+공식 실행 계약은 NVIDIA CUDA C++ Programming Guide 12.9.1의 §5.2와 CUDA Programming Guide 13.3.0의 §1.2.2.1–1.2.2.2에 고정한다. 두 문서 사이에 목차와 설명 방식은 달라졌지만 grid, thread block, thread, warp라는 기본 실행 계층은 이어진다. 구현 산책은 vLLM v0.36.0 commit `770a0d5eab903ce8c34f7fd24334cb190dabae94`, vLLM의 FlashAttention fork commit `caaa4eb59845388a20b1f435ecaafb4bd9517ad8`, SGLang v1.0.1 commit `48602b700b00aab999a28a1925c8012bec4c604a`, FlashInfer v0.6.17 snapshot commit `a0a6b019b9b27d49d209f85d028a1ae5a9b347d7`만 사용한다.
 
 ## 40.1 HTTP 요청 수와 GPU의 일감 수는 왜 다른가
 
@@ -588,10 +598,10 @@ Python의 `M`이나 CUDA version만 보고 grid 축을 추측하게 될 때는 �
 
 Query rows, head/KV shape 또는 cumulative lengths가 native call 전에 이미 어긋날 때는 여기서 시작한다. Backend 생성자의 capability 계약에서 `forward`와 varlen call까지 같은 request의 shape가 보존되는지 읽는다.
 
-- vLLM v0.27.1·`6e448d0ea9bf3d88d898b65449ca6dc2aec170ac` — `vllm/v1/attention/backends/flash_attn.py:743-838` — `FlashAttentionImpl.__init__` — https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/v1/attention/backends/flash_attn.py#L743-L838
-- vLLM v0.27.1·`6e448d0ea9bf3d88d898b65449ca6dc2aec170ac` — `vllm/v1/attention/backends/flash_attn.py:838-900` — `FlashAttentionImpl.forward` — https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/v1/attention/backends/flash_attn.py#L838-L900
-- vLLM v0.27.1·`6e448d0ea9bf3d88d898b65449ca6dc2aec170ac` — `vllm/v1/attention/backends/flash_attn.py:1000-1065` — varlen native call — https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/v1/attention/backends/flash_attn.py#L1000-L1065
-- vLLM v0.27.1·`6e448d0ea9bf3d88d898b65449ca6dc2aec170ac` — `vllm/v1/attention/backends/fa_utils.py:24-60,350-370` — CUDA extension import boundary — https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/v1/attention/backends/fa_utils.py#L24-L60 — https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/v1/attention/backends/fa_utils.py#L350-L370
+- vLLM v0.36.0·`770a0d5eab903ce8c34f7fd24334cb190dabae94` — `vllm/v1/attention/backends/flash_attn.py:743-838` — `FlashAttentionImpl.__init__` — https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/v1/attention/backends/flash_attn.py#L1247-L1355
+- vLLM v0.36.0·`770a0d5eab903ce8c34f7fd24334cb190dabae94` — `vllm/v1/attention/backends/flash_attn.py:838-900` — `FlashAttentionImpl.forward` — https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/v1/attention/backends/flash_attn.py#L1378-L1448
+- vLLM v0.36.0·`770a0d5eab903ce8c34f7fd24334cb190dabae94` — `vllm/v1/attention/backends/flash_attn.py:1000-1065` — varlen native call — https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/v1/attention/backends/flash_attn.py#L1545-L1618
+- vLLM v0.36.0·`770a0d5eab903ce8c34f7fd24334cb190dabae94` — `vllm/v1/attention/backends/fa_utils.py:24-60,350-370` — CUDA extension import boundary — https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/v1/attention/backends/fa_utils.py#L26-L62 — https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/v1/attention/backends/fa_utils.py#L299-L320
 
 ### 40.9.3 Occupancy가 낮은 이유는 무엇인가
 
@@ -605,8 +615,8 @@ Logical rows는 맞는데 resident CTA나 active warp가 기대보다 적을 때
 
 M 또는 KV length의 경계에서 마지막 CTA만 느리거나 빈 work가 보일 때는 여기서 시작한다. Plan metadata, prefill grid-axis indexing과 persistent scheduler를 이어 읽어 static tail, split/chunk tail과 worker 재배분을 구별한다.
 
-- SGLang v0.5.18·`71de97b264b04dcd514cf904003028aefe9775c8` — `python/sglang/srt/layers/attention/flashinfer_mla_backend.py:830-879` — wrapper plan metadata — https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/layers/attention/flashinfer_mla_backend.py#L830-L879
-- SGLang v0.5.18·`71de97b264b04dcd514cf904003028aefe9775c8` — `python/sglang/srt/layers/attention/flashinfer_backend.py:1244-1465` — extend/decode wrapper calls — https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/layers/attention/flashinfer_backend.py#L1244-L1404 — https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/layers/attention/flashinfer_backend.py#L1405-L1465
+- SGLang v1.0.1·`48602b700b00aab999a28a1925c8012bec4c604a` — `python/sglang/srt/layers/attention/flashinfer_mla_backend.py:830-879` — wrapper plan metadata — https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/layers/attention/flashinfer_mla_backend.py#L994-L1031
+- SGLang v1.0.1·`48602b700b00aab999a28a1925c8012bec4c604a` — `python/sglang/srt/layers/attention/flashinfer_backend.py:1244-1465` — extend/decode wrapper calls — https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/layers/attention/flashinfer_backend.py#L1609-L1769 — https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/layers/attention/flashinfer_backend.py#L1763-L1820
 - FlashInfer v0.6.17 snapshot·`a0a6b019b9b27d49d209f85d028a1ae5a9b347d7` — `flashinfer/attention/_core.py:94-213` — Python plan contract — https://github.com/flashinfer-ai/flashinfer/blob/a0a6b019b9b27d49d209f85d028a1ae5a9b347d7/flashinfer/attention/_core.py#L94-L213
 - FlashInfer v0.6.17 snapshot·`a0a6b019b9b27d49d209f85d028a1ae5a9b347d7` — `include/flashinfer/attention/prefill.cuh:2068-2084` — prefill grid-axis indexing — https://github.com/flashinfer-ai/flashinfer/blob/a0a6b019b9b27d49d209f85d028a1ae5a9b347d7/include/flashinfer/attention/prefill.cuh#L2068-L2084
 - FlashInfer v0.6.17 snapshot·`a0a6b019b9b27d49d209f85d028a1ae5a9b347d7` — `include/flashinfer/attention/blackwell/device/fmha.hpp:180-214` — Blackwell launcher — https://github.com/flashinfer-ai/flashinfer/blob/a0a6b019b9b27d49d209f85d028a1ae5a9b347d7/include/flashinfer/attention/blackwell/device/fmha.hpp#L180-L214
@@ -625,7 +635,7 @@ canonical fixture의 request 수, scheduled rows, capacity와 head/KV shape가 d
 
 ### 40.9.6 Python backend는 query shape와 kernel 세대를 함께 고른다
 
-vLLM v0.27.1의 `FlashAttentionImpl.__init__`은 query head 수, KV head 수, head size, scale, dtype, sliding window와 선택된 FlashAttention version을 객체 상태로 만든다. 여기서 중요한 것은 이 생성자가 단순 wrapper가 아니라 이후 모든 forward에 적용할 shape·capability 계약을 고정한다는 점이다. 지원하지 않는 head size나 dtype을 native kernel에 보낸 뒤 실패시키는 것이 아니라 backend 구성 단계에서 가능한 경로를 좁힌다.
+vLLM v0.36.0의 `FlashAttentionImpl.__init__`은 query head 수, KV head 수, head size, scale, dtype, sliding window와 선택된 FlashAttention version을 객체 상태로 만든다. 여기서 중요한 것은 이 생성자가 단순 wrapper가 아니라 이후 모든 forward에 적용할 shape·capability 계약을 고정한다는 점이다. 지원하지 않는 head size나 dtype을 native kernel에 보낸 뒤 실패시키는 것이 아니라 backend 구성 단계에서 가능한 경로를 좁힌다.
 
 `forward`가 받는 query는 `[num_tokens,num_heads,head_size]` 형태다. 이 `num_tokens`가 우리 원장의 `M`에 해당하지만, KV cache에는 이전 context가 이미 있고 attention metadata에는 실제 token 수와 sequence 경계가 따로 있다. query의 첫 차원이 곧 sequence count가 아니며, KV length도 아니다. forward는 cache write와 attention 호출에 필요한 metadata를 결합하고 encoder/decoder 조건에 따라 경로를 나눈다.
 
@@ -671,7 +681,7 @@ work tile은 valid flag와 coordinates를 함께 가질 수 있다. grid를 rect
 
 ### 40.9.11 plan은 실행 전에 shape와 workspace를 계약한다
 
-SGLang v0.5.18의 FlashInfer MLA backend는 batch indptr, lengths, head 수, head dimension, dtype 같은 metadata를 wrapper의 `plan`에 전달한다. plan은 단순 캐시 힌트가 아니다. 이후 run이 사용할 schedule와 workspace를 현재 batch shape에 맞춰 준비하는 경계다. plan에 들어간 indptr와 실제 query tensor rows가 어긋나면 launch arithmetic 이전에 logical mapping이 깨진다.
+SGLang v1.0.1의 FlashInfer MLA backend는 batch indptr, lengths, head 수, head dimension, dtype 같은 metadata를 wrapper의 `plan`에 전달한다. plan은 단순 캐시 힌트가 아니다. 이후 run이 사용할 schedule와 workspace를 현재 batch shape에 맞춰 준비하는 경계다. plan에 들어간 indptr와 실제 query tensor rows가 어긋나면 launch arithmetic 이전에 logical mapping이 깨진다.
 
 FlashInfer v0.6.17 snapshot의 Python `_core.py`에 있는 plan 경로는 head/dtype을 검증하고 host indptr를 다루며 native module plan으로 내려간다. host metadata copy와 synchronization가 나타나는 이유는 device kernel이 사용할 schedule를 안전한 시점에 만들기 위해서다. plan/run 분리는 launch 횟수만의 문제가 아니라 metadata lifetime와 workspace ownership 문제다.
 

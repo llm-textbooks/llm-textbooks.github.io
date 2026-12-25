@@ -1,10 +1,18 @@
 # 39장. cache가 이상하다는 말을 세 사건으로 분해하는 법
 
-같은 2,048-token prompt를 세 번 보냈다. 첫 번째 환경에서는 cached-token counter가 0이고 TTFT가 길지만 답은 맞다. 두 번째에서는 답과 TTFT가 정상인데 요청이 끝날 때마다 available blocks가 조금씩 줄어 결국 OOM이 난다. 세 번째에서는 hit counter가 높고 TTFT도 짧지만 특정 tenant의 첫 output token부터 달라진다.
+> **이 장의 킥** — "캐시가 이상하다"는 모호한 신고를 기억 상실(느리지만 답은 맞는 Miss), 열쇠 미반납(서서히 말라 죽는 Leak), 남의 공책 베끼기(빠르지만 첫 글자부터 틀리는 Wrong Answer)라는 세 개의 독립된 사건과 세 권의 원장으로 단번에 갈라낸다.
+>
+> - **왜 읽는가:** 통계 분모 착시 때문에 멀쩡한 캐시 설정을 건드려 실제 장애를 내거나, 조용한 교차 테넌트 오답 사고 앞에서 적중률 그래프만 바라보며 시간을 허비하는 일을 막아 준다.
+> - **읽기 가이드:** **꼭 읽을 때** — 운영 중인 서빙 클러스터에서 캐시 적중률 급락, 점진적 OOM, 캐시 활성화 시의 답변 변질 중 하나라도 겪고 있을 때 · **건너뛰어도 될 때** — KV 캐시 파트(6부) 정리가 끝났으니 이제 요청 행렬이 실제 GPU 하드웨어의 그리드와 워프로 바뀌는 커널 세계로 들어가려면 40장으로 직행해도 좋다.
 
-셋을 “cache 문제”로 묶으면 조사 순서가 무너진다. 첫 사건은 lookup identity·eligibility·eviction 또는 metric 분모의 문제다. 두 번째는 release 뒤 남은 owner·pin·pending job 또는 allocator accounting 문제다. 세 번째는 key isolation·position·physical generation·copy completion의 correctness 문제다. miss는 느리지만 맞을 수 있고 leak은 한동안 맞으며, hit가 높아도 오답일 수 있다.
+똑같은 2,048토큰짜리 프롬프트를 서로 다른 세 환경에 세 번씩 연달아 보냈더니 세 가지 기묘한 증상이 나타났다고 해 보자.
+- **환경 1(기억 상실 — Miss)**: 캐시 적중 카운터(`cached-token counter`)가 계속 0에 머물고 첫 글자가 나오기까지(TTFT) 한참 걸리지만, 나오는 답변 자체는 정확하다.
+- **환경 2(열쇠 미반납 — Leak)**: 답변도 정확하고 TTFT도 빠르지만, 요청이 하나씩 끝날 때마다 사용 가능한 빈 블록 수가 야금야금 줄어들더니 결국 메모리 부족(OOM)으로 서버가 멈춘다.
+- **환경 3(남의 공책 베끼기 — Wrong Answer)**: 적중률도 높고 TTFT도 눈부시게 짧은데, 특정 고객(tenant)의 답변이 첫 출력 토큰부터 엉뚱한 내용으로 바뀌어 나온다.
 
-이 장은 6편의 incident workbook이다. 앞 장의 KV byte, block table, hash, sliding/hybrid address, allocation 수명을 다시 설명하지 않는다. 대신 사건을 `lookup → reserve → write/load → compute read → release → metric` 여섯 경계에 놓고 첫 divergence를 찾는다. vLLM `6e448d0ea9bf3d88d898b65449ca6dc2aec170ac`, SGLang `71de97b264b04dcd514cf904003028aefe9775c8`, Transformers `550d7b3834670483a4df436541272c055dc364bf`, llama.cpp `bb4caa7540188872173c44d161602d9271386413`를 고정 source로 쓴다.
+현장에서는 이 세 가지를 모두 뭉뚱그려 "캐시 버그가 터졌다"고 신고하곤 하지만, 셋을 한 바구니에 담는 순간 조사 순서가 완전히 꼬인다. 첫 번째 사건은 **조회 열쇠(lookup identity)·자격 조건·조기 축출 또는 통계 지표의 분모 착시** 문제다. 두 번째 사건은 **요청이 끝난 뒤에도 풀리지 않고 남은 소유권·잠금(pin/lock)·미완료 전송 작업 또는 할당자 장부 불일치** 문제다. 세 번째 사건은 **이름공간 격리 실패·위치 번호표 착오·낡은 물리 세대 재사용·복사 완료 전 성급한 읽기**가 빚어낸 가장 위험한 정확성 사고다. 요컨대 미스(miss)는 느려도 정답은 맞고, 누수(leak)도 서버가 죽기 전까지는 정답을 내지만, 잘못된 적중(hit)은 대시보드 성능 지표가 온통 초록불인 채로 조용히 오답을 흘려보낸다.
+
+이 장은 6부 전체를 마무리하는 실전 장애 진단 워크북(incident workbook)이다. 앞 장들에서 다룬 KV 바이트 계산, 블록 테이블, 사슬 해시, 슬라이딩·하이브리드 주소, 할당 수명 주기를 처음부터 다시 강의하지 않는다. 대신 하나의 요청을 `조회(lookup) → 예약(reserve) → 쓰기·복원(write/load) → 커널 읽기(compute read) → 반납(release) → 지표 집계(metric)`라는 여섯 검문소 위에 올려놓고, 최초로 기대와 어긋난 지점(first divergence)을 찾아낸다. 기준 소스는 vLLM `770a0d5eab903ce8c34f7fd24334cb190dabae94`, SGLang `48602b700b00aab999a28a1925c8012bec4c604a`, Transformers `550d7b3834670483a4df436541272c055dc364bf`, llama.cpp `bb4caa7540188872173c44d161602d9271386413`로 고정한다.
 
 ## 39.1 세 증상은 어느 질문에서 갈라지는가
 
@@ -134,8 +142,8 @@ physical trace에는 key/hash, block/cell ID와 generation, absolute position, v
 
 | 원장 | 반드시 닫을 등식·질문 | source |
 |---|---|---|
-| 분모 | eligible·queried·local hit·valid external load·recompute가 실제 computed frontier와 합의하는가 | [vLLM lookup·통계](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/v1/core/kv_cache_manager.py#L202-L337), [SGLang cache metric](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/observability/metrics_collector.py#L285-L370) |
-| owner | active·locked/pinned·cached-evictable·uninitialized·reserved·special partition와 generation별 inverse mutation이 닫히는가 | [vLLM allocation transaction](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/v1/core/kv_cache_manager.py#L338-L489), [SGLang allocation 전 eviction](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/mem_cache/common.py#L110-L145) |
+| 분모 | eligible·queried·local hit·valid external load·recompute가 실제 computed frontier와 합의하는가 | [vLLM lookup·통계](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/v1/core/kv_cache_manager.py#L306-L423), [SGLang cache metric](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/observability/metrics_collector.py#L404-L507) |
+| owner | active·locked/pinned·cached-evictable·uninitialized·reserved·special partition와 generation별 inverse mutation이 닫히는가 | [vLLM allocation transaction](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/v1/core/kv_cache_manager.py#L424-L608), [SGLang allocation 전 eviction](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/mem_cache/common.py#L302-L384) |
 | correctness | normalized identity·position·physical generation·copy completion이 reference의 최초 일치/불일치 tensor와 합의하는가 | [Transformers continuous cache update](https://github.com/huggingface/transformers/blob/550d7b3834670483a4df436541272c055dc364bf/src/transformers/generation/continuous_batching/cache.py#L525-L598), [llama.cpp KV cell 상태](https://github.com/ggml-org/llama.cpp/blob/bb4caa7540188872173c44d161602d9271386413/src/llama-kv-cache.cpp#L681-L700) |
 
 ### 39.3.4 세 원장을 하나의 2,048-token timeline에 맞춘다
@@ -170,13 +178,13 @@ metric denominator 오류는 운영자가 cache option를 바꾸게 해 실제 m
 
 **vLLM: lookup predicate와 세 token 합계를 함께 읽는다**
 
-vLLM `KVCacheManager`는 prefix lookup enable predicate와 stats recording를 분리하고, prompt 전체 hit여도 logits를 위해 마지막 token을 재계산하는 상한을 둔다. [`get_computed_blocks()` 경계](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/v1/core/kv_cache_manager.py#L202-L337)를 읽으면 prompt length를 그대로 hit denominator로 쓰면 안 되는 이유가 보인다.
+vLLM `KVCacheManager`는 prefix lookup enable predicate와 stats recording를 분리하고, prompt 전체 hit여도 logits를 위해 마지막 token을 재계산하는 상한을 둔다. [`get_computed_blocks()` 경계](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/v1/core/kv_cache_manager.py#L306-L423)를 읽으면 prompt length를 그대로 hit denominator로 쓰면 안 되는 이유가 보인다.
 
-hybrid coordinator는 groups가 공통으로 제공할 수 있는 longest hit, alignment와 uncached common prefix를 조정한다. 한 group hit가 2,048이어도 다른 group이 1,024이면 실행 computed frontier는 제한될 수 있다. [hybrid lookup 조정](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/v1/core/kv_cache_coordinator.py#L685-L842)을 group별 ledger에 연결한다.
+hybrid coordinator는 groups가 공통으로 제공할 수 있는 longest hit, alignment와 uncached common prefix를 조정한다. 한 group hit가 2,048이어도 다른 group이 1,024이면 실행 computed frontier는 제한될 수 있다. [hybrid lookup 조정](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/v1/core/kv_cache_coordinator.py#L734-L884)을 group별 ledger에 연결한다.
 
-vLLM stats는 local hit, external transfer, computed token 관계를 별 필드로 가진다. [`PrefixCacheStats`](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/v1/metrics/stats.py#L255-L343)의 update invariant와 logger consumer를 함께 읽는다. 대시보드의 prefix hit 하나로 remote load와 recompute를 합치지 않는다.
+vLLM stats는 local hit, external transfer, computed token 관계를 별 필드로 가진다. [`PrefixCacheStats`](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/v1/metrics/stats.py#L320-L369)의 update invariant와 logger consumer를 함께 읽는다. 대시보드의 prefix hit 하나로 remote load와 recompute를 합치지 않는다.
 
-logger는 stats를 Prometheus-facing counters/gauges로 옮기는 또 하나의 semantic boundary다. [usage와 prefix metric 소비](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/v1/metrics/loggers.py#L978-L1045)에서 누적 counter인지 interval sample인지, local/external labels가 어디서 갈리는지 본다. manager trace는 맞는데 dashboard가 틀리면 이 consumer에서 first divergence를 찾는다.
+logger는 stats를 Prometheus-facing counters/gauges로 옮기는 또 하나의 semantic boundary다. [usage와 prefix metric 소비](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/v1/metrics/loggers.py#L1050-L1097)에서 누적 counter인지 interval sample인지, local/external labels가 어디서 갈리는지 본다. manager trace는 맞는데 dashboard가 틀리면 이 consumer에서 first divergence를 찾는다.
 
 residency sample은 request hit와 다른 질문에 답한다. physical cached content가 얼마나 오래 남았는지 sampled distribution를 cache hit numerator처럼 해석하지 않는다. cache pressure가 낮아 residency는 길어도 identity mismatch 때문에 R hit는 0일 수 있다. 반대로 churn가 커도 hot prefix가 반복 touch되어 hit rate는 높을 수 있다.
 
@@ -198,9 +206,9 @@ wrong-answer source walk는 key generation에서 lookup block ID, request table 
 
 **SGLang: full·SWA·Mamba pool 분모를 나눈다**
 
-SGLang metrics collector는 cache hit와 available/evictable/used를 cache 종류별로 다룰 수 있다. [metric 수집 경계](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/observability/metrics_collector.py#L285-L370)에서 full pool shortage를 SWA pool available로 상쇄하지 않는다.
+SGLang metrics collector는 cache hit와 available/evictable/used를 cache 종류별로 다룰 수 있다. [metric 수집 경계](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/observability/metrics_collector.py#L404-L507)에서 full pool shortage를 SWA pool available로 상쇄하지 않는다.
 
-allocation 공통 경로는 available가 부족한 만큼 eviction를 요청한다. [allocation 전 eviction](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/mem_cache/common.py#L110-L145)은 total eviction count보다 어느 pool 부족분을 채웠는지 보게 한다. lock leak이면 evictable가 낮아 eviction 호출이 capacity를 못 만든다.
+allocation 공통 경로는 available가 부족한 만큼 eviction를 요청한다. [allocation 전 eviction](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/mem_cache/common.py#L302-L384)은 total eviction count보다 어느 pool 부족분을 채웠는지 보게 한다. lock leak이면 evictable가 낮아 eviction 호출이 capacity를 못 만든다.
 
 allocation failure 진단은 request row, full/SWA/Mamba 요구량과 각 pool availability를 같이 남겨야 한다. 한 pool의 “available=100” 로그만 보면 다른 pool 0 때문에 실패한 사실을 놓친다. request가 실제로 요구한 group set과 allocation result를 같은 transaction ID로 잇는다.
 

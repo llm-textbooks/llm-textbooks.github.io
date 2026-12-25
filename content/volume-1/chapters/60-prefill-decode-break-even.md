@@ -1,799 +1,463 @@
-# 60장. GPU를 둘로 나누면 언제 이기는가: prefill/decode 분리의 손익분기
+# 60장. GPU를 둘로 나누면 언제 이기는가: 프리필·디코드 분리의 손익분기
 
-긴 prompt가 들어올 때마다 이미 생성 중인 요청의 token 간격이 튄다. 그래서 prefill 전용 GPU와 decode 전용 GPU를 두었더니 그래프의 평균 TTFT가 좋아졌다. 이 결과만으로 분리가 성공했다고 말할 수 있을까. GPU 수가 늘었거나, 전송 완료가 아니라 submit 시각을 재었거나, 긴 output 요청이 timeout되어 표본에서 사라졌다면 개선은 측정이 만든 환상이다.
+> **이 장의 킥** — GPU를 프리필 전담팀(`P`)과 디코드 전담팀(`D`)으로 나누면 한 지붕 아래서 부딪히던 연산 간섭은 사라지지만, 그 자리에 거대한 KV 캐시를 실어 나르는 운반비와 전달 대기줄이라는 새 청구서가 날아든다. 줄어든 간섭 이득이 운반비와 대기줄 비용의 합을 넘어서고, 타임아웃으로 탈락한 요청까지 분모에 넣은 유효 처리량(`SLO goodput`)이 올라갈 때만 분리가 진짜 승리를 거둔다.
+>
+> - **왜 읽는가:** “분리 서빙을 켰더니 평균 응답은 18 ms 빨라졌는데 왜 짧은 요청의 `p99` 지연은 140 ms나 느려지고 긴 요청은 줄줄이 타임아웃이 날까?”라는 현장 역설을 풀고, 어떤 요청만 분리 차선으로 보내야 비용 대비 효율이 극대화되는지 정확한 손익분기 계산표를 제공해 준다.
+> - **읽기 가이드:** **꼭 읽을 때** — 긴 프롬프트가 들어올 때마다 생성 중인 토큰 간격(`ITL`)이 출렁여 `vLLM`이나 `SGLang`에서 프리필·디코드 분리(`P/D disaggregation`) 도입을 검토하거나 적정 GPU 배분 비율(`P:D`)을 계산해야 할 때 · **건너뛰어도 될 때** — 분리 여부의 경제성 판단과 용량 산정은 이미 끝났고 프리필에서 디코드로 요청 신원과 KV 소유권을 안전하게 넘기는 세부 커밋·재시도 프로토콜이 당장 궁금하다면 61장으로 바로 넘어가도 좋다.
 
-이 장에서는 장애가 정리된 8-GPU generation G18에서 같은 요청 trace를 두 번 흘린다. 첫 배치는 각 replica가 prefill과 decode를 함께 수행하는 monolithic 구성이다. 두 번째는 같은 GPU 예산을 P와 D로 나눈 구성이다. 짧고 긴 prompt와 output을 A~D 네 종류로 고정하고, client arrival부터 마지막 token까지 같은 원장으로 잇는다. 목표는 “분리가 빠르다”가 아니라 어떤 부하·길이·전송 대역폭에서 간섭 감소가 routing과 KV 이동 비용보다 커지는지 찾는 것이다.
+긴 프롬프트 요청이 들어올 때마다 이미 답변을 한 글자씩 내보내고 있던 기존 손님들의 토큰 간격(`ITL`)이 덜컥거리며 튄다고 해 보자. 그래서 프리필(prefill) 전용 GPU와 디코드(decode) 전용 GPU를 나누어 두었더니 대시보드 그래프의 평균 첫 토큰 지연 시간(`TTFT`)이 눈에 띄게 좋아졌다. 이 결과만으로 분리 전환이 성공했다고 말할 수 있을까? 만약 전체 GPU 대수가 은근슬쩍 늘었거나, 네트워크 전송이 완전히 끝난 시각이 아니라 제출(`submit`) 시각만 재었거나, 긴 출력 요청들이 시간 초과(timeout)로 탈락해 완료 표본에서 사라진 덕분이라면 그 개선 숫자는 측정이 빚어낸 환상일 뿐이다.
 
-## 60.1 TAIL-60: 평균은 18ms 이겼지만 p99는 140ms 졌다
+바쁜 식당 주방에 비유하면 이치와 함정이 단번에 보인다. 한 주방장이 대량 재료 손질(프롬프트 전체를 한꺼번에 읽는 프리필)과 손님 식탁으로 접시 하나씩 고명 얹어 내보내기(토큰을 한 글자씩 만드는 디코드)를 혼자 번갈아 맡는 통합 주방(모놀리식, `monolithic`)에서는, 대형 단체 주문 재료가 들어오는 순간 이미 식사 중이던 손님들의 다음 요리 간격이 늦어진다. 그래서 재료 손질 전담 주방(`P`)과 접시 담기 전담 카운터(`D`)를 두 공간으로 나누었다. 주방 안의 혼선은 확 줄어들지만, 이제 손질이 끝난 무거운 육수 냄비(거대한 `KV 캐시`)를 복도를 통해 옆 카운터로 날라야 하는 운반 시간과 복도 앞 전달 대기줄이라는 새로운 비용이 생긴다.
 
-workload를 네 classes로 고정한다. A는 prompt128/output32 비중40%, B는 prompt2K/output64 비중30%, C는 prompt8K/output128 비중20%, D는 prompt32K/output256 비중10%다. 평균 prompt 하나로 줄이지 않는다. 각 class의 prefill compute, KV bytes, decode service와 arrival burst를 따로 둔다.
+이 장에서는 바로 앞 59장에서 집합 통신 장애가 깨끗이 정리된 8-GPU 세대 `G18` 위에서 똑같은 고객 요청 흔적(trace)을 두 번 흘려보낸다. 첫 번째 배치는 각 복제본이 프리필과 디코드를 한 몸에서 함께 수행하는 통합형 구성이다. 두 번째 배치는 똑같은 8장의 GPU 예산을 `P`와 `D`로 나눈 분리형 구성이다. 짧고 긴 프롬프트와 짧고 긴 출력을 조합한 `A`–`D` 네 종류의 요청군을 고정하고, 고객 도착부터 마지막 토큰까지 단 하나의 원장으로 잇는다. 우리의 목표는 “분리가 무조건 빠르다”는 선언이 아니라, 어떤 부하·문맥 길이·전송 대역폭에서 간섭 감소 이득이 라우팅과 KV 이동 비용보다 커지는지 찾는 것이다.
 
-co-located baseline의 class별 TTFT/ITL SLO와 service를 fixture로 둔다. A prefill4ms, B35ms, C120ms, D480ms다. decode service는 active sequence/context 영향를 포함한 measured distributions로 두되 여기서는 one-request critical contribution을 A20, B45, C90, D180ms라고 단순화한다.
+## 60.1 TAIL-60 사건: 평균은 18 ms 이겼지만 p99 꼬리 지연은 140 ms 졌다
 
-분리 path는 prefill queue+compute, KV handoff queue+transfer, decode queue+service로 나뉜다. protocol identity/commit/retry는61장에 맡기고 여기서는 completion latency와 queue occupancy만 입력으로 쓴다. transfer submit 시각을 ready로 쓰지 않는다.
+먼저 유입 부하(workload)를 네 가지 등급(class)으로 고정한다. `A` 등급은 프롬프트 128토큰 / 출력 32토큰으로 전체의 `40%` 비중, `B` 등급은 프롬프트 2K / 출력 64로 `30%` 비중, `C` 등급은 프롬프트 8K / 출력 128로 `20%` 비중, `D` 등급은 프롬프트 32K / 출력 256으로 `10%` 비중을 차지한다. 이를 어설프게 ‘평균 프롬프트 길이’ 하나로 뭉뚱그리지 않는다. 등급마다 프리필 연산량, 생성되는 KV 바이트 크기, 디코드 서비스 시간과 순간 폭주(arrival burst) 특성을 따로 기록한다.
 
-logical KV가 token당512KiB인 large model fixture라면 B2K는1GiB, C8K는4GiB, D32K는16GiB다. A128은64MiB다. effective link payload40GB/s면 no-queue transfer lower bound는 A1.6ms, B25ms, C100ms, D400ms다. metadata/setup와 contention는 더해진다.
+한 지붕에서 함께 돌리는 통합형(co-located) 기준선의 등급별 `TTFT`·`ITL` 목표(`SLO`)와 서비스 시간을 실험 모형으로 잡아 두자. 프리필 소요 시간은 `A 4 ms`, `B 35 ms`, `C 120 ms`, `D 480 ms`다. 디코드 서비스 시간은 동시 활성 시퀀스와 문맥 길이의 영향을 포함한 실측 분포로 두되, 여기서는 요청 하나가 핵심 경로에 보태는 기여 시간을 `A 20 ms`, `B 45 ms`, `C 90 ms`, `D 180 ms`로 단순화한다.
 
-분리 compute 이득을 co-location interference 제거로 A2, B15, C70, D260ms라고 측정했다고 하자. transfer만 비교하면 A/B는 가능성이 있지만 C는70ms 이득보다100ms transfer가 크고 D는260ms보다400ms가 크다. 모든 requests를 분리하는 정책은 workload tail에서 손해다.
+이를 분리 경로로 옮기면 요청은 ① `프리필 대기열 + 프리필 연산`, ② `KV 인계 대기열 + 네트워크 전송`, ③ `디코드 대기열 + 디코드 서비스`의 세 구간으로 나뉜다. 요청 신원 확정과 커밋·재시도 프로토콜의 세부 규칙은 다음 61장에 맡기고, 이 장에서는 오직 실제 전송 완료 지연과 대기열 점유량만 경제성 입력으로 쓴다. 전송 제출(`submit`) 함수가 반환된 시각을 절대 준비 완료 시각으로 쓰지 않는다.
 
-초기 benchmark는 class 비중 가중 평균으로 compute 이득 `0.4×2+0.3×15+0.2×70+0.1×260=45.3ms`를 보고했다. transfer lower bound 평균은 `0.4×1.6+0.3×25+0.2×100+0.1×400=68.14ms`다. queue가 없어도 이 fixture에서는 전체 평균조차 불리하다.
+토큰 1개당 논리 KV 크기가 `512 KiB`인 대형 모델 실험 모형이라면 옮겨야 할 KV 용량은 `A(128) = 64 MiB`, `B(2K) = 1 GiB`, `C(8K) = 4 GiB`, `D(32K) = 16 GiB`에 이른다. 두 풀을 잇는 링크의 실효 페이로드 대역폭이 `40 GB/s`라면, 앞뒤 대기열이 하나도 없는 이상적인 무대기 전송 하한선(lower bound)만 잡아도 `A 1.6 ms`, `B 25 ms`, `C 100 ms`, `D 400 ms`가 걸린다. 실제 운영에서는 여기에 메타데이터 준비(setup)와 선로 경합 시간이 추가로 더해진다.
 
-incident team은 KV bytes를 compressed/selected-layer estimate로 잘못12ms 평균이라 계산해 33ms 이득을 주장했다. 실제 connector consumer가 full required layers/blocks를 전송했고 measured completion 평균27ms만 보였다. completed survivors에서 D timeouts가 빠져 평균이 낮아졌다.
+통합 실행에서 겪던 간섭을 걷어내 얻은 분리 연산 절감 시간을 실측했더니 `A 2 ms`, `B 15 ms`, `C 70 ms`, `D 260 ms`였다고 하자. 순수 무대기 전송 시간만 맞대어 비교해도 `A`는 약간의 여지가 있지만 `B`는 `15 ms` 이득보다 `25 ms` 전송이 크고, `C`는 `70 ms` 이득보다 `100 ms` 전송이 크며, `D`는 `260 ms` 이득보다 `400 ms` 전송이 훨씬 크다. 모든 요청을 무조건 분리 차선으로 보내는 정책은 장문 꼬리 구간에서 명백한 손해다.
 
-open-loop burst에서 transfer queue는 더 나빠졌다. 1초 동안 A20,B12,C8,D4 requests가 도착하면 bytes는 A1.25GiB+B12GiB+C32GiB+D64GiB, 총109.25GiB다. 40GB/s link가 1초에 약40GB를 처리하므로 queue는 약69GB 이상 늘어난다. 안정 조건이 깨졌다.
+당시 초기 벤치마크 보고서는 등급 비중을 곱한 가중 평균으로 연산 절감 이득 `0.4×2 + 0.3×15 + 0.2×70 + 0.1×260 = 45.3 ms`를 내세웠다. 하지만 같은 가중치로 계산한 무대기 전송 하한선 평균은 `0.4×1.6 + 0.3×25 + 0.2×100 + 0.1×400 = 68.14 ms`다. 대기열이 전혀 없어도 이 모형에서는 전체 평균조차 분리 쪽이 불리하다.
 
-평균 arrival가 낮아도 C/D가 동시에 들어오는 burst는 head-of-line blocking를 만든다. FIFO transfer queue에서 D 16GiB 하나는 400ms service를 점유한다. 뒤 A64MiB가1.6ms work여도 wait400ms 가까이 생길 수 있다. class-aware scheduling/chunk fairness 여부가 tail를 바꾼다.
+그런데 당시 사건 대응팀은 사전 계산에서 일부 선택 레이어나 압축된 크기만 보낼 것이라 잘못 어림잡아 평균 전송을 `12 ms`로 계산하고 `33 ms` 이득을 주장했다. 실제로는 커넥터 소비자가 필수 레이어와 블록 전체를 다 전송하고 있었는데도, 실측 완료 평균 전송 시간에는 `27 ms`만 찍혔다. 무거운 `D` 요청들이 대거 타임아웃으로 탈락해 살아남은 완료 표본(completed survivors)에서 빠지면서 평균이 인위적으로 낮아졌던 것이다.
 
-TAIL-60 rollout 결과 aggregate throughput는8% 올랐지만 A TTFT p99가65→205ms, C/D completion timeout가 늘었다. 평균 transfer completion는 survivors 기준 좋아 보였다. submit-only metric와 timeout exclusion가 false win을 만들었다.
+오픈 루프 순간 폭주(open-loop burst) 구간에서는 전송 대기열이 한층 더 참담하게 무너졌다. 단 1초 동안 `A 20개`, `B 12개`, `C 8개`, `D 4개` 요청이 한꺼번에 도착하자 생성된 KV 총량은 `A 1.25 GiB + B 12 GiB + C 32 GiB + D 64 GiB = 109.25 GiB`에 달했다. `40 GB/s` 링크는 1초에 약 `40 GB`밖에 처리하지 못하므로 단 1초 만에 대기열 적체가 약 `69 GB` 이상 불어났다. 대기행렬의 기본 안정 조건 자체가 깨진 것이다.
 
-first divergence는 protocol corruption가 아니다. admission/router가 request prompt length와 projected KV bytes, current transfer workload를 보지 않고 all-to-P/D policy를 적용한 순간이다. transfer queue service demand가 capacity를 넘는데 prefill admission가 계속됐다.
+평균 도착률이 낮은 평상시라도 `C`나 `D` 요청이 나란히 들어오는 작은 폭주만 생기면 곧바로 **앞차 막힘(head-of-line blocking, 앞선 초대형 작업 때문에 뒤따르는 작은 작업이 줄지어 기다리는 현상)**이 터진다. 선입선출(`FIFO`) 전송 대기열 맨 앞에 `D` 요청(`16 GiB`) 하나가 들어서면 혼자 `400 ms` 동안 선로를 점유한다. 바로 뒤에 도착한 가벼운 `A` 요청(`64 MiB`)은 제 전송 일감은 고작 `1.6 ms`뿐인데도 앞차가 빠져나갈 때까지 `400 ms` 가까이를 꼼짝없이 기다려야 한다. 등급 인식 스케줄링이나 청크 단위 공정 분할 여부가 꼬리 지연을 통째로 좌우하는 이유다.
 
-break-even inequality는 class i에 대해 `saved_interference_i > transfer_i + boundary_queue_i + extra_compute_i + failure/retry_expected_i`로 쓴다. queue는 고정 상수가 아니라 current workload state다. no-queue microbenchmark verdict를 overload에 적용하지 않는다.
+결국 `TAIL-60` 전면 배포 결과 전체 합산 처리량(aggregate throughput) 숫자는 `8%` 올랐지만, 단문 `A` 요청의 `TTFT p99`가 `65 ms`에서 `205 ms`로 `140 ms`나 악화됐고 `C`·`D` 요청의 완료 타임아웃이 급증했다. 살아남은 생존자 기준 평균 전송 완료 시간만 멀쩡해 보였을 뿐, 제출(`submit`) 기준 지표와 타임아웃 제외 집계가 가짜 승리를 만들어 낸 것이다.
 
-P/D ratio도 devices count가 아니라 service rates로 본다. P queue가 빠르게 D/transfer보다 일을 생산하면 upstream utilization가 높아 보여도 boundary queue가 폭증한다. D backpressure가 P admission/router에 전파돼야 한다. queues를 독립 autoscale하지 않는다.
+이 사고의 최초 분기점(first divergence)은 하위 프로토콜 데이터 손상이 아니었다. 앞단 수락 제어기·라우터가 요청의 프롬프트 길이와 예상 KV 바이트, 현재 전송 대기열의 적체 작업량을 전혀 살피지 않은 채 모든 트래픽을 분리 차선으로 밀어 넣는 정책(all-to-P/D policy)을 적용한 바로 그 순간이었다. 전송 대기열의 서비스 요구량이 선로 용량을 이미 훌쩍 넘겼는데도 프리필 입구에서는 새 요청 수락이 멈추지 않고 계속됐다.
 
-vLLM source walk는 P/D option/config normalization, connector selection, proxy/router example, prefill output/handoff initiation, decode consumer ready/requeue boundary를 잇는다. option declaration에서 멈추지 않고 actual request가 어느 lane을 탔고 completion timestamp가 어디서 기록되는지 본다.
+따라서 등급 `i` 요청 하나에 대한 올바른 손익분기 부등식은 다음과 같이 적는다.
 
-tokenization reuse/double tokenization가 compute savings를 바꿀 수 있으므로 source path를 기록한다. 그러나 protocol payload semantics는61장으로 넘긴다. 이 장에서는 CPU/queue time가 comparison denominator에 포함되는지만 본다.
+`절감한_간섭_i > 전송_시간_i + 경계_대기열_i + 추가_연산_i + 기대_실패_및_재시도_비용_i`
 
-SGLang source walk는 prefill/decode scheduler processes, request routing, prefill completion frontier, transfer completion→decode ready, decode preallocation/requeue와 queue metrics를 잇는다. recipe의 process count를 production stability 증거로 쓰지 않는다.
+여기서 대기열 항은 고정된 상수가 아니라 지금 이 순간의 실시간 부하 상태다. 한산할 때 찍은 무대기 마이크로벤치마크 판정을 과부하 구간에 그대로 끌어다 쓰지 않는다.
 
-connector가 multiple backends를 지원하면 effective bandwidth/queue behavior를 backend별로 측정한다. option 이름이 같아도 local NVLink, RDMA, host staging paths가 service distribution를 바꾼다. 57/58장의 physical evidence를 input으로 받고 여기서 queue economics를 계산한다.
+프리필과 디코드의 배분 비율(`P/D ratio`) 역시 단순 장비 대수가 아니라 **단계별 서비스 처리 속도(service rate)**로 읽어야 한다. `P`가 전송 선로나 `D`의 소화 속도보다 빠르게 일을 찍어 내면 앞단 `P` 사용률은 높아 보여도 중간 경계 대기열만 폭발한다. 반드시 `D`와 경계의 역압력(backpressure)이 `P` 수락 제어기와 라우터까지 전파되어야 하며 두 대기열을 서로 남남처럼 독립 오토스케일링하지 않는다.
 
-반증 A는 arrival trace와 hardware를 고정하고 all-disaggregate vs class-conditioned routing를 비교한다. A/B만 분리하고 C/D를 co-locate하는 policy가 SLO goodput를 높이는지 본다. model/resource constraints가 허용하는 comparison만 한다.
+`vLLM` 소스 추적에서는 분리 옵션·설정 정규화, 커넥터 선택, 프록시·라우터 예제, 프리필 출력 및 인계 시작, 디코드 소비자 준비 완료와 재대기열 경계를 한 줄로 잇는다. 설정 선언문만 보고 멈추지 않고 실제 요청이 어느 차선을 탔으며 완료 타임스탬프가 코드 어디서 찍히는지 끝까지 확인한다.
 
-반증 B는 no-queue replay와 open-loop burst를 비교한다. same request histogram인데 burst에서만 tail가 악화되면 queue stability/HoL 가설을 지지한다. average closed-loop benchmark만 사용하지 않는다.
+토큰화 결과 재사용이나 이중 토크나이징 여부가 CPU 연산 절감치를 바꿀 수 있으므로 해당 소스 경로도 함께 기록한다. 다만 토큰 페이로드의 세부 프로토콜 의미는 61장으로 넘기고, 이 장에서는 CPU 전처리와 대기열 시간이 양쪽 비교 분모에 공평하게 포함됐는지만 검증한다.
 
-반증 C는 transfer scheduler FIFO와 bounded fair/chunk policy를 비교한다. protocol를 바꾸지 않고 queue discipline만 바꾼다. D starvation와 A tail를 모두 보고 objective를 명시한다.
+`SGLang` 소스 추적 역시 프리필·디코드 스케줄러 프로세스, 요청 라우팅, 프리필 완료 경계선, `전송 완료 → 디코드 준비 완료` 전이, 디코드 사전 할당·재대기열과 대기열 메트릭을 한 줄로 잇는다. 공식 가이드에 적힌 기본 프로세스 개수를 상용 안정성의 보증서로 삼지 않는다.
 
-반증 D는 survivor-only와 all-arrivals denominator를 비교한다. timeouts/cancellations/retries를 goodput failure로 포함한다. completed request latency가 좋아도 offered-load SLO goodput가 떨어지면 승리가 아니다.
+커넥터가 여러 전송 백엔드를 지원한다면 실효 대역폭과 대기열 거동을 백엔드별로 따로 측정한다. 옵션 문자열이 같아도 노드 내부 NVLink, 노드 간 RDMA, 호스트 메모리 우회 경로에 따라 서비스 시간 분포가 완전히 달라진다. 57장과 58장에서 확보한 물리 경로 증거를 그대로 입력으로 받아 여기서 대기열 경제성을 계산한다.
 
-rollback는 all-disaggregate routing를 끄고 known-good co-located lane로 new admissions를 보낸다. in-flight P/D requests는 protocol-safe completion/abort path로 drain한다. queue entries를 단순 drop해 resources를 leak하지 않지만 protocol 세부는 61장에 맡긴다.
+원인 확정을 위한 **반증 A**는 유입 흔적과 하드웨어를 고정한 채 ‘전면 무차별 분리’ 대 ‘등급 조건부 라우팅’을 맞비교하는 것이다. 가벼운 `A`·`B`만 조건부로 분리하고 무거운 `C`·`D`는 통합 차선에 두는 정책이 시간 내 유효 처리량(`SLO goodput`)을 실제로 끌어올리는지 확인한다.
 
-다음 단계는 class/queue-conditioned canary다. projected transfer bytes, current boundary workload seconds, D queue/service headroom가 threshold 안인 requests만 분리한다. threshold는 measured distributions와 sensitivity sheet에서 나온다. prompt length alone를 policy로 쓰지 않는다.
+**반증 B**는 무대기 단독 재현과 오픈 루프 순간 폭주 재현을 비교한다. 요청 길이 비율(히스토그램)은 똑같은데 오직 폭주 구간에서만 꼬리 지연이 무너진다면 대기열 불안정과 앞차 막힘 가설이 강력히 뒷받침된다. 평균만 보여 주는 클로즈드 루프 벤치마크 하나에 의존하지 않는다.
 
-90분 soak는 A–D mixture, steady/burst, timeouts, P/D ratio, connector backend를 섞는다. per-class offered/completed/SLO-good requests, transfer queued bytes/age, P/D queue, TTFT/ITL p50/p99를 본다. aggregate 평균만으로 승인하지 않는다.
+**반증 C**는 전송 스케줄러의 단순 선입선출(`FIFO`)과 제한된 공정·청크 분할 정책을 비교한다. 하위 전송 프로토콜은 손대지 않고 오직 대기열 통행 규칙(queue discipline)만 바꾸어 장문 `D`의 기아 현상(starvation)과 단문 `A`의 꼬리 지연을 동시에 살피고 목표 함수를 명시한다.
 
-terminal 문장은 “분리 serving이 느렸다”가 아니다. “all-disaggregate admission가 1s burst109.25GiB를 40GB/s boundary에 넣어 queue를 불안정하게 했고 survivor 평균이 D timeouts를 숨겼다. class/queue-conditioned routing와 backpressure가 SLO goodput를 회복했다.” 이렇게 쓴다.
+**반증 D**는 완료 생존자만 센 분모와 전체 유입 요청을 다 넣은 분모를 비교한다. 타임아웃, 취소, 재시도를 모두 유효 처리량 실패로 포함시킨다. 완료된 요청들의 평균 지연이 아무리 짧아 보여도 유입 부하 대비 유효 처리량이 떨어졌다면 결코 승리가 아니다.
 
-break-even workbook 첫 sheet는 request-class input이다. class, prompt/output histogram, arrival rate/burst, co-located P/D compute distributions, disaggregated P/D compute distributions, KV logical/physical transferred bytes, boundary service distribution, SLO를 columns로 둔다. 평균 prompt 한 cell로 축약하지 않는다.
+비상 되돌리기(rollback)는 전면 분리 라우팅 스위치를 끄고 이미 검증된 통합형 차선으로 신규 유입 요청을 돌리는 것이다. 이미 분리 경로에 들어와 달리고 있는 진행 중 요청들은 프로토콜에 안전한 완료·중단 경로로 차분히 비워 내며(drain), 대기열 항목을 무작정 버려 메모리 자원이 새지 않게 한다(세부 해제 프로토콜은 61장 참조).
 
-physical transferred bytes는 logical KV estimate와 다를 수 있다. padding, page/block granularity, layer selection, compression, metadata/setup를 measured completion bytes와 함께 둔다. 어느 blocks를 전송해야 하는지는 connector/protocol contract의 입력이고 이 장은 actual bytes와 latency를 economics에 사용한다.
+그다음 단계는 **등급·대기열 조건부 카나리(canary)**다. 예상 전송 바이트, 현재 경계 대기열에 쌓인 작업 초(workload seconds), 디코드 대기열·서비스 여유분이 모두 안전 임계치 안쪽인 요청만 선별해 분리 차선으로 보낸다. 이때 임계치는 실측 분포와 민감도 시트에서 뽑아내며 단순히 프롬프트 글자 수 하나만 정책 기준으로 삼지 않는다.
 
-둘째 sheet는 no-queue critical path다. class i의 co-located latency `Lco_i`와 separated `Lsep0_i=Pqueue0+Pcompute+boundary0+Dqueue0+Dservice`를 계산한다. overlap가 있으면 max/critical intervals로 표현하고 단순 합에서 뺀다. submit timestamp가 아니라 completion dependency trace로 overlap를 증명한다.
+90분 내구성 시험(soak test)에는 `A`–`D` 혼합, 평상시와 폭주 교차, 타임아웃 상황, 다양한 `P:D` 비율과 커넥터 백엔드를 섞어 넣는다. 등급별 유입·완료·`SLO` 성공 요청 수, 전송 대기 바이트와 대기 나이, `P`·`D` 대기열, `TTFT`·`ITL`의 `p50`·`p99`를 모두 펼쳐 보며 전체 평균 숫자 하나만으로 승인 도장을 찍지 않는다.
 
-fixture A는 compute saved2ms, transfer1.6ms라 boundary setup/queue가 작으면 positive0.4ms다. B는 saved15ms, transfer25ms로 already -10ms다. C -30ms, D -140ms다. 이 수치만 보면 A만 분리 후보이고 B도 다른 interference saving가 더 크다는 evidence가 있어야 한다.
+사건을 닫는 최종 문장은 막연한 “분리 서빙이 느렸다”가 아니다. **“전면 무차별 분리 수락 정책이 1초 109.25 GiB 폭주를 40 GB/s 경계에 밀어 넣어 대기열을 불안정하게 만들었고, 생존자 평균 지표가 `D` 등급 타임아웃을 가렸다. 등급·대기열 조건부 라우팅과 역압력 도입으로 `SLO` 유효 처리량을 회복했다”**라고 적는다.
 
-셋째 sheet는 queues다. P, boundary, D 각각 arrival work와 service capacity를 같은 units로 둔다. boundary는 requests/s보다 bytes/s 또는 service seconds가 유용하다. A request1.6ms, D400ms는 같은 count1이 아니다. queue length requests 하나로 pressure를 측정하지 않는다.
+이제 이 판단을 뒷받침하는 **손익분기 워크북의 여섯 장 시트**를 차례로 살펴보자. **첫째 시트**는 요청 등급별 입력표다. 등급, 프롬프트·출력 히스토그램, 도착률과 폭주 계수, 통합형 연산 분포, 분리형 연산 분포, 논리 KV 및 실제 물리 전송 바이트, 경계 서비스 분포, 목표 `SLO`를 열로 세운다. 평균 프롬프트 한 칸으로 압축하지 않는다.
 
-boundary workload seconds는 queued bytes/effective bandwidth에 setup/copy concurrency model을 보정한다. 예를 들어 queued20GiB/40GB/s≈0.5s lower bound다. new A가 tail에 들어가면 FIFO wait0.5s가 될 수 있다. class-aware queue면 expected wait가 다르므로 scheduler discipline와 state를 기록한다.
+여기서 물리 전송 바이트는 논리 KV 추정치와 다를 수 있다. 정렬 패딩, 페이지·블록 단위 올림, 레이어 선택, 압축, 메타데이터와 초기 준비 바이트를 실측 완료 바이트와 나란히 적는다. 정확히 어느 블록을 보내야 하는지는 커넥터 계약이 정해 주는 입력이고, 이 장은 실제 오간 바이트와 소요 시간을 경제성 계산에 그대로 반영한다.
 
-D queue도 output length/active context에 따라 remaining work가 다르다. decode requests count10이 모두 short32 tokens인지 long256인지 구분한다. router는 P queue만 보고 destination lane를 고르지 않는다. boundary+D workload를 함께 본다.
+**둘째 시트**는 무대기 핵심 경로(no-queue critical path) 비교표다. 등급 `i`의 통합형 지연 `L_co(i)`와 무대기 분리형 지연 `L_sep0(i) = P_무대기 + P_연산 + 경계_무대기 + D_무대기 + D_서비스`를 계산한다. 파이프라인 겹침(overlap)이 있다면 단순 덧셈 대신 최댓값·핵심 구간으로 표현해 겹친 만큼 빼 주되, 반드시 제출 시각이 아닌 완료 의존성 트레이스로 실제 겹침을 증명한다.
 
-넷째 sheet는 offered-load goodput다. arrivals N, SLO successes G, timeouts/cancels/retries F를 세고 `G/N`과 good tokens/cost를 계산한다. completed survivors만 denominator로 두지 않는다. retry는 new offered work와 resource cost를 포함한다.
+앞서 본 실험 모형 수치로 검산하면 `A`는 연산 절감 `2 ms`, 전송 `1.6 ms`라 준비·대기 비용이 아주 작을 때만 `+0.4 ms` 양수 마진이 남는다. 반면 `B`는 절감 `15 ms`, 전송 `25 ms`로 출발부터 `-10 ms` 적자고, `C`는 `-30 ms`, `D`는 `-140 ms` 적자다. 이 숫자만 놓고 보면 현재 대역폭에서는 `A`만 분리 후보가 될 수 있고, `B`조차 다른 간섭 절감 효과가 더 크다는 추가 실측 증거가 있어야만 후보에 오를 수 있다.
 
-TAIL-60 before 결과를 A arrivals1000/success900, B600/500, C400/260, D200/60이라고 하자. SLO successes1720/arrivals2200=78.2%다. survivor latency average가 좋아도 D success30%다. workload/SLO objective가 허용하는지 class별 본다.
+**셋째 시트**는 대기열(queues) 시트다. `P`, 전송 경계, `D` 세 곳의 유입 일감과 처리 용량을 똑같은 단위로 맞춘다. 특히 전송 경계는 초당 요청 개수가 아니라 **초당 바이트 또는 남은 작업 초(service seconds)** 단위가 훨씬 정확하다. `1.6 ms`짜리 `A` 요청 1개와 `400 ms`짜리 `D` 요청 1개는 결코 똑같은 ‘대기 요청 1건’이 아니기 때문이다.
 
-class-conditioned after가 A950, B520, C320, D150 successes면1940/2200=88.2%다. average separated share가 낮아져도 SLO goodput는 높다. “disaggregation percentage”를 목표로 삼지 않는다.
+경계 대기 작업 초는 `대기 중인 바이트 / 실효 대역폭`에 준비·복사 동시성 보정을 더해 구한다. 예를 들어 지금 경계에 `20 GiB`가 밀려 있고 실효 대역폭이 `40 GB/s`라면 하한 대기 시간만 약 `0.5초(500 ms)`다. 선입선출(`FIFO`) 줄 맨 끝에 새 `A` 요청이 서면 고스란히 `0.5초`를 기다리게 되며, 등급 인식 큐라면 스케줄링 규칙에 맞춰 예상 대기 시간을 계산한다.
 
-다섯째 sheet는 cost envelope다. P/D nodes, co-located nodes, GPUs, link/NIC capacity, CPU/proxy resources, reserved headroom를 같은 budget로 맞춘다. separated run이 더 많은 GPUs/link를 써 throughput가 오른 것을 architecture 이득으로 쓰지 않는다.
+디코드(`D`) 대기열 역시 남은 출력 길이와 활성 문맥 크기에 따라 일감의 무게가 전혀 다르다. 대기 중인 디코드 요청 10개가 모두 32토큰짜리 단문인지 256토큰짜리 장문인지 구분해야 하며, 라우터는 앞단 `P` 대기열만 흘끗 보고 차선을 고르지 않고 반드시 `전송 경계 + D`의 남은 일감을 한 묶음으로 본다.
 
-idle capacity도 cost다. P:D ratio가 workload phase에 맞지 않으면 one side queues while other idles. autoscaling reaction delay와 cold/model state 준비 시간을 포함한다. instant perfect rebalancing를 가정하지 않는다.
+**넷째 시트**는 전체 유입 대비 유효 처리량(offered-load goodput) 시트다. 총 유입 요청 수 `N`, 시간 내 성공 수 `G`, 타임아웃·취소·재시도 실패 수 `F`를 세어 `G / N` 비율과 비용당 유효 토큰 수를 계산한다. 완료된 생존자만 분모로 삼지 않으며 재시도가 소모한 추가 자원 비용도 빠짐없이 더한다.
 
-여섯째 sheet는 sensitivity다. effective bandwidth20/40/80GB/s, KV bytes multiplier0.5/1/2, burst factor1/2/4, P:D ratios, queue discipline, output length distributions를 바꾼다. verdict가 flip하는 경계를 표시한다.
+`TAIL-60` 수정 전 성적표를 넣어 보자. `A` 유입 `1,000` 중 성공 `900`, `B` `600` 중 `500`, `C` `400` 중 `260`, `D` `200` 중 `60`이 성공했다면 전체 `SLO` 성공률은 `1,720 / 2,200 = 78.2%`다. 생존자 평균 지연이 아무리 매끈해 보여도 `D` 등급 성공률은 고작 `30%`로 참담하게 무너져 있었다.
 
-D 16GiB at80GB/s도200ms다. saved260ms라 no-queue margin60ms가 생길 수 있지만 burst queue가 더해지면 사라진다. link upgrade 하나로 universal yes가 되지 않는다. workload-conditioned region를 그린다.
+반면 등급·대기열 조건부 라우팅을 적용한 수정 후 성적표가 `A 950`, `B 520`, `C 320`, `D 150` 성공이라면 전체 유효 성공률은 `1,940 / 2,200 = 88.2%`로 `10%포인트`나 껑충 뛴다. 비록 분리 차선을 탄 요청 비율 자체는 낮아졌더라도 고객이 체감하는 유효 처리량은 훨씬 높아진 것이다. 절대 ‘분리 차선 이용률 몇 % 달성’ 같은 수단을 목표로 삼지 않는다.
 
-KV compression0.5가 compute/decompression20ms를 추가한다면 D transfer200ms+20과 saved260으로 margin40ms다. C50+20 vs70은 zero margin다. compression ratio만 보고 승리하지 않고 extra compute와 kernel queue를 넣는다.
+**다섯째 시트**는 비용 봉투(cost envelope) 시트다. 분리형 노드, 통합형 노드, 총 GPU 대수, 링크·NIC 대역폭, CPU·프록시 자원, 예약 여유분을 완전히 똑같은 예산 위에 올려놓는다. 분리 실험에만 GPU나 링크를 더 많이 투입해 처리량이 오른 것을 아키텍처의 승리라고 적어서는 안 된다.
 
-router policy는 predicted prompt/KV bytes와 actual current state를 사용한다. class thresholds를 static prompt length로만 두면 output/context/model layers/connector path 변화에 약하다. conservative estimated transfer service와 queue age를 둔다.
+한쪽이 놀고 있는 유휴 용량(idle capacity) 역시 엄연한 비용이다. `P:D` 비율이 현재 부하 국면과 어긋나면 한쪽은 줄이 밀리고 반대쪽은 텅 비어 논다. 오토스케일링 반응 지연과 콜드 모델 적재 시간까지 비용에 반영하며 마법 같은 즉시 재조정을 가정하지 않는다.
 
-admission predicate 예시는 `estimated_boundary_finish + estimated_D_finish < class_deadline - safety_margin`다. estimate가 unknown이면 co-located safe lane 또는 reject/defer policy를 쓴다. queue capacity가 비어 보이는 request count보다 workload seconds를 본다.
+**여섯째 시트**는 민감도(sensitivity) 시트다. 실효 대역폭(`20 / 40 / 80 GB/s`), KV 크기 배율(`0.5 / 1 / 2배`), 폭주 배율(`1 / 2 / 4배`), `P:D` 비율, 대기열 규칙, 출력 길이 분포를 차례로 흔들어 보며 승패 판정이 뒤집히는 경계선(flip boundary)을 지도에 표시한다.
 
-backpressure는 D/boundary high watermark에서 new P work를 제한한다. 이미 P compute가 끝난 request는 KV bytes owner를 가져 queue를 더 늘린다. prefill admission 시 projected bytes reservation를 만들고 completion/abort 뒤 release한다. protocol reservation details가 아니라 queue accounting owner를 기록한다.
+예컨대 링크를 `80 GB/s`로 두 배 업그레이드하더라도 `D` 요청(`16 GiB`)의 순수 전송에는 여전히 `200 ms`가 걸린다. 절감 시간 `260 ms`와 비교해 무대기 상태에서는 `+60 ms` 여유가 생기지만, 폭주 대기열이 조금만 얹혀도 금세 적자로 돌아선다. 링크 증설 하나로 모든 요청에 만능 합격증이 나오지는 않는 것이다.
 
-reservation 합과 actual bytes 차이를 보정한다. underestimated requests가 반복되면 estimator/safety margin를 갱신한다. overestimation은 utilization를 낮춘다. p50 error보다 tail underprediction를 본다.
+KV 캐시를 절반(`0.5배`)으로 줄여 주는 압축 기법이 압축·복원 연산에 `20 ms`를 추가로 쓴다면 어떨까? `80 GB/s` 기준 `D` 요청은 전송 `100 ms`(또는 `40 GB/s` 기준 `200 ms`) + 연산 `20 ms = 220 ms` 대 절감 `260 ms`로 `+40 ms` 마진이 남지만, `C` 요청(`40 GB/s` 기준 압축 전송 `50 ms + 20 ms = 70 ms`)은 절감 `70 ms`와 정확히 비겨 마진이 `0`이 된다. 압축률 숫자만 보고 환호하지 않고 추가 연산과 커널 대기열까지 함께 넣어야 정확한 손익이 나온다.
 
-vLLM source consumer 표는 config raw/effective, connector/P-D role, request routing/proxy, prefill runner completion, connector handoff future, decode ready queue, output completion를 rows로 둔다. 각 row의 timestamp와 queue mutation owner를 찾는다.
+실시간 라우터 정책은 이 예상 프롬프트·KV 바이트와 현재 대기열의 실제 상태를 결합해 움직인다. 정적인 프롬프트 글자 수 문턱값 하나만 걸어 두면 모델 레이어나 커넥터 경로가 바뀔 때 쉽게 무너지므로 보수적인 예상 전송 시간과 대기 나이를 함께 사용한다.
 
-vLLM example proxy가 round-robin/static endpoints라면 queue-aware production policy가 구현돼 있다고 쓰지 않는다. example intent와 current code capability를 분리한다. missing backpressure는 unsupported gap로 기록하고 deployment router에서 보완하는지 source를 pin한다.
+구체적인 수락 조건식(admission predicate)은 `예상_경계_완료_시각 + 예상_D_완료_시각 < 등급별_마감_시각 - 안전_여유분` 형태로 쓴다. 추정치가 불확실할 때는 안전한 통합형 차선으로 보내거나 지연·거절 정책을 택하며, 겉보기 요청 개수보다 작업 초(workload seconds)를 기준으로 판단한다.
 
-vLLM token reuse path가 tokenizer work를 줄이면 separated CPU cost에 반영한다. reuse가 optional/config-dependent라면 enabled state와 fallback를 기록한다. tokenization 차이를 GPU disaggregation 이득으로 혼합하지 않는다.
+역압력(backpressure)은 `D`나 전송 경계가 높은 수위(high watermark)에 닿는 순간 앞단 `P`에 새 작업이 들어가는 것 자체를 조인다. 이미 `P` 연산을 끝내 버린 요청은 거대한 KV 바이트를 품은 채 경계 대기열을 더 부풀릴 수밖에 없기 때문이다. 따라서 **프리필 수락 시점에 예상 바이트를 미리 예약(reservation)**해 두었다가 최종 완료나 중단이 확정된 뒤에 해제하며, 예약 추정치와 실제 바이트 사이의 오차를 상시 보정한다(중앙값 오차보다 위험한 꼬리 과소추정을 기준으로 안전 여유분을 갱신한다).
 
-SGLang source consumer 표는 bootstrap/role args, tokenizer/router, prefill scheduler queue, forward completion, transfer task queue, decode preallocation/ready/requeue, output를 잇는다. request가 P에서 끝났다는 status와 D ready status를 구분한다.
+프레임워크 소스와 대조할 때도 `vLLM` 소비자 표(`원본·적용 설정 → 역할·커넥터 → 라우팅 프록시 → 프리필 완료 → 인계 Future → 디코드 준비 큐 → 최종 출력`)와 `SGLang` 소비자 표(`부트스트랩 인자 → 토크나이저·라우터 → 프리필 큐 → 포워드 완료 → 전송 태스크 큐 → 디코드 사전 할당·재대기열 → 최종 출력`)의 각 행마다 누가 타임스탬프를 찍고 대기열 숫자를 바꾸는지 주인을 명시한다. 예제 프록시의 단순 라운드로빈과 상용 대기열 제어기를 혼동하지 않고, 토큰 재사용 CPU 절감이나 디코드 사전 할당 예약 묶임, 백엔드별 실효 대역폭 분포를 사실 그대로 반영한다.
 
-SGLang decode preallocation가 transfer 전에 destination resources를 reserve하면 D headroom/queue cost에 포함한다. reservation가 오래 기다리면 capacity가 묶일 수 있다. completion/abort에서 release되는지 경제성 owner로 본다.
+다시 `TAIL-60`의 코드 속 최초 분기점을 한 줄로 짚으면 `disaggregate_enabled` 불리언 하나로 모든 요청을 `P` 차선에 밀어 넣은 라우터 분기문이었다. 이를 `요청 추정기 → 경계 작업량 사전 예약 → P 수락 → 완료 시 실측 보정 → D 준비 및 역압력 → 라우터 피드백` 고리로 고친 뒤 다섯 가지 모의 장애 시험(① `D 16 GiB` 앞차 막힘 속 단문 보호, ② 완료 지연 속 제출 지표 착시 방어, ③ `D` 타임아웃 증가 시 생존자 평균 함정 차단, ④ 대역폭 `40 → 20 GB/s` 감속 자동 적응, ⑤ `P` 단독 증설 시 역압력 억제)과 4단계 복구 사다리(`통합 복귀 → 5% A 전용 → A+B 조건부 확대 → 동적 점수기`), 오픈 루프 원본 흔적 재현 및 90분 내구성 검증으로 닫는다.
 
-connector choice가 option normalization 뒤 실제 transfer backend와 endpoints를 어떻게 바꾸는지 확인한다. effective bandwidth distribution는 backend/current topology 측정으로 입력한다. option string을40GB/s assumption로 대체하지 않는다.
+운영 중 추정기를 돌릴 때도 확정값(프롬프트 토큰 수, 레이어 수, 캐시 자료형)과 예측값(출력 길이, 캐시 재사용률, 압축률, 동시 경쟁 대역폭)을 구분해 불확실성 안전 분위수를 붙인다. 예측 `4 GiB` 대 실측 `5 GiB`가 반복되면 해당 모델·백엔드 조합에 `1.25배` 보정 계수를 곱하고, 대역폭 역시 고정 `40 GB/s`가 아니라 최근 분포(`p50 = 40`, `p10 = 25`라면 보수적인 `25 GB/s` 활용)와 진동 방지 히스테리시스를 적용한다. 경계 서비스 추정식 `바이트 / 대역폭 + 준비비 + 대기_중_미완료_작업 + 경합_여유분`에서 완료 콜백이 오기 전에는 절대 예약을 미리 빼지 않으며, `P` 연산 절감치 역시 `P` 차선 자체가 밀리면 깎인다는 점을 반영해 단순 평균 밀리초가 아닌 **`P(SLO | 분리) - P(SLO | 통합) > 0` 확률 이득과 비용 한도**로 차선을 고른다.
 
-TAIL-60 source first divergence는 router predicate `disaggregate_enabled` 하나로 all requests를 P lane에 보낸 branch다. predicted bytes/queue workload/D headroom consumers가 없었다. selector가 configuration intent만 소비하고 runtime economics를 소비하지 않았다.
+예를 들어 경계에 이미 `0.2초` 일감이 쌓인 상태에서 `C` 요청(`4 GiB / 100 ms`)을 예약하면 `0.3초`가 되어 바로 뒤 `A` 요청(`1.6 ms`)이 `FIFO`에서 마감 시간을 놓칠 수 있음을 점수기가 미리 계산하고, 취소 시 예약 즉시 해제·이중 해제 방지(음수 금지)·가장 오래 기다린 요청 나이(`queue age SLO`) 감시·공정 스케줄링에서의 `D` 기아 한도·파이프라인 최소 속도 기반 오토스케일링·통합 안전 차선의 대체 예비 용량(surge capacity) 예약·`8%` 단순 처리량 대신 전 등급 `SLO` 퇴행 즉시 롤백 관문·오픈 루프와 시간 순서 보존·실측 바이트 보정·제출/완료 미분리 지표의 보수적 처리·단조 시계 조인·타임아웃 및 재시도의 낭비 자원 비용 산입·동일 버전 대조군과 블록 부트스트랩 신뢰구간·6축 모의 장애 캠페인(대역폭 반토막·`D` 워커 손실·`P` 과증설·과소추정·생존자 편향·지표 유실 시 0 초기화 금지)·다중 컨트롤러 간 공유 용량 원장·실수로 전면 분리 플래그가 다시 켜져도 런타임 대기열 가드가 막아 내는 심층 방어까지 빈틈없이 맞물려 돌아가게 만든다.
 
-fix source path는 request estimator→boundary workload reservation→P admission→completion actual adjustment→D ready/backpressure→router feedback다. 각 mutation의 metric/trace를 연결한다. estimator implementation가 없다면 external controller/source를 명시한다.
+모델 아키텍처(`GQA`·`MLA`·하이브리드 상태 바이트는 33·52장 입력 활용), 가중치 양자화(빠른 프리필이 오히려 경계 대기열을 더 빨리 채울 수 있음!), 청크 프리필 인계 단위, 프리픽스 캐시 적중 위치(`P`에만 적중하고 `D`에 없으면 전송비는 그대로 남음), 디코드 출력 길이 불확실성, 멀티테넌트 우선순위, 라우터 진동 시험, 다중 `P/D` 풀의 국소 병목, 추가 링크 의존성에 따른 가용성 비용, 통합 기준선 튜닝 공정성, 요청 단위 대 토큰 단위 유효 처리량 구분, 높은 GPU 사용률의 착시(역압력으로 놀고 있는 `P`가 오히려 건강한 안정 상태일 수 있음), 낮은 링크 사용률 속 작은 청크 준비 병목과 100% 포화 시 대책, 롤백 직후 캐시 예열 과도기 분리, 프레임워크·커넥터·라우터·오토스케일러·벤치마크 5개 담당자 분담과 승인·금지 영역이 명시된 의사결정 기록(`A`는 조건부 분리, `B`는 카나리 양수 마진 시 분리, `C/D`는 현 `40 GB/s` 경로에서 통합 차선 유지)까지 고정하면 `TAIL-60` 같은 사고가 다시 발붙일 틈이 완전히 사라진다.
 
-fault test1은 D16GiB request를 FIFO head에 넣고 뒤 A를 보낸다. all policy에서 A tail≈400ms, fair/chunk/co-located route에서 SLO가 회복되는지 본다. protocol correctness를 바꾸지 않는다.
+## 60.2 TAIL-60에서 승리의 평균·꼬리 지연 정의를 바로잡는다
 
-fault test2는 transfer completion를 늦추고 submit-only metric를 유지한다. correct controller는 queued/inflight workload를 줄이지 않아 backpressure가 걸린다. submit count를 service completion로 쓰면 queue가 폭증해 test가 실패한다.
+### 60.2.1 단순 처리량보다 시간 내 유효 처리량(SLO goodput)을 본다
 
-fault test3은 D timeouts를 늘린다. all-arrivals goodput가 떨어지고 survivor average는 좋아질 수 있다. report gate가 goodput failure를 잡아야 한다. timeout request resources cleanup는61장 contract에 맡기되 accounting는 offered work에 남긴다.
+초당 완료 요청 수는 사용자가 기다릴 수 있는 시간 안에 끝났는지 말해 주지 않는다. 이 장의 유효 처리량(`goodput`)은 `TTFT`, `ITL`, 종단 간 마감 시간을 모두 만족한 요청 수다. 초당 `100 req/s`를 끝냈어도 `40개`가 마감 시간을 넘겼다면 유효 처리량은 `60 req/s`다. 타임아웃된 요청을 완료 분모에서 빼 버리면 시스템이 과부하일수록 성적이 더 좋아 보이므로 반드시 처음 제출된 요청(`submitted requests`)을 분모로 유지한다.
 
-fault test4는 bandwidth를40→20GB/s로 낮춘다. estimator가 service time를 update하거나 safety fallback로 전환해야 한다. fixed40 assumption로 admission을 계속하면 high watermark invariant가 실패한다.
+기본 문턱값은 `TTFT p99 2.5초`, `ITL p99 80 ms`이고 개별 요청 마감 시간은 `min(60초, 3초 + 0.12초 × 출력_토큰_수)`로 둔다. 이 숫자가 만고불변의 법칙은 아니며 동일한 원본 장부 위에 여러 `SLO` 기준선을 그어 손익 교차점을 보여 주기 위한 투명한 잣대다. 평균, `p95`, `p99`와 실패율을 함께 내고 테넌트와 길이 칸(cell)별 꼬리를 숨기지 않는다.
 
-fault test5는 P capacity를 늘리고 D/link를 고정한다. throughput가 아니라 boundary workload가 상승해 backpressure가 P utilization를 제한해야 정상이다. “P GPU idle”을 보고 더 admission하지 않는다.
+가령 30분(`1,800초`) 동안 `10,800개`를 제출해 `10,200개`를 완료했다고 하자(미완료 `600개`를 포함하거나 완료 집합 내 위반을 계산할 때 단순 덧셈으로 중복 차감해서는 안 된다). 만약 `TTFT` 위반 `240개`, `ITL` 위반 `180개`, 둘 다 위반한 교집합 `60개`, 마감 시간만 단독 위반 `120개`(또는 전체 미충족 합집합을 구할 때)라면 요청별 불리언 합집합(boolean union)을 구한다. 고유 위반 요청이 `1,080개`(또는 `10,200개` 중 고유 위반 `480개`와 미완료 `600개`, 혹은 유효 성공 요청이 `9,720개`)라면 유효 성공 요청은 `9,720개`이고 유효 처리량은 `9,720 / 1,800 = 5.4 req/s`다. 단순 완료율 `10,200 / 1,800 = 5.67 req/s`와 명확히 구분한다.
 
-rollback ladder1은 all-disaggregate flag/route를 co-located known-good로 돌린다. ladder2 A-only canary, ladder3 A+B when measured margins/queues permit, ladder4 dynamic estimator다. class expansion마다 SLO goodput/cost envelope를 재검증한다.
+`ITL` 역시 모든 토큰 간격을 한 주머니에 털어 넣으면 출력 토큰이 긴 `B`·`D` 요청이 표본 수로 통계를 지배해 버린다. 사용자 계약이 요청 단위라면 요청마다 꼬리 간격을 판정해 요청 단위 분포를 내고, 클러스터 진단용 전체 풀링 간격은 별도 이름으로 두어 둘을 똑같은 `ITL p99` 라벨로 내보내지 않는다.
 
-canary traffic는 open-loop original arrival trace를 replay한다. closed-loop client가 service slowdown에 맞춰 arrival를 줄이면 overload가 숨는다. offered load와 burst correlations를 보존한다. production shadow/live safety를 구분한다.
+유효 처리량 숫자가 똑같은 두 구성이라도 고객 체감과 운영 비용은 다를 수 있다. 분리 구성이 단문 `A`를 `15 ms` 늦추는 대신 장문 `D`의 `400 ms` 멈칫거림을 없애 줄 수도 있고, 반대로 모든 칸이 이미 `SLO` 아래인데 괜히 자원과 장애 표면만 넓힐 수도 있다. 따라서 판정은 단일 점수 줄 세우기가 아니라 수용 용량, 칸별 보호 가드레일, 운영 복잡성을 함께 담는다.
 
-90분 terminal는 estimator prediction error, reserved/actual bytes, boundary workload seconds/age, P/D queues, class routing fractions, per-class SLO goodput, cost/GPU를 본다. p99 one metric만으로 모든 classes를 승인하지 않는다.
+### 60.2.2 똑같은 비용 봉투 안에서 비교한다
 
-postmortem first sentence는 “link가 느렸다”가 아니다. actual transfer bytes/distribution와 service capacity에 비해 admission workload가 불안정했다는 것이다. second sentence는 survivor metric가 D failures를 제외했다는 것이다. third는 queue-conditioned router/backpressure fix다.
+통합형 2-GPU 서버와 `P2 + D2` 총 4-GPU 분리 구성을 비교하는 것은 아키텍처 대결이 아니라 자원 증설 실험이다. 총 GPU 대수, 카드 `SKU`, 전력 봉투, `TP` 크기와 물리 토폴로지를 똑같이 맞추고 모델 리비전, 자료형, 양자화, 어텐션 백엔드, CUDA와 드라이버 버전도 다이제스트로 묶는다. 분리 후보는 똑같은 8장의 GPU를 `4:4`, `2:6`, `6:2`로 나누어 어느 대기열이 먼저 발산하는지 살핀다.
 
-이 workbook이 있으면 model, link, workload가 바뀔 때 다시 계산할 수 있다. fixed “prompt N 이상 분리” recipe를 영구 법칙으로 만들지 않는다. measured class distributions와 current queues가 break-even verdict를 소유한다.
+비교 기준선인 통합형도 합리적으로 정성껏 튜닝한다. 청크 프리필과 프리픽스 캐시를 분리 구성에만 켜 주지 않으며 토크나이저, 채팅 템플릿, 샘플링과 출력 길이도 똑같이 맞춘다. 예열된 웜 캐시 실험과 콜드 캐시 실험은 별도 행으로 분리한다. 이 공정성 조건을 어긴 실험은 흥미로운 참고 관측일 수는 있어도 손익분기 증거는 될 수 없다.
 
-운영 estimator input은 request에서 확정된 값과 예측값을 구분한다. prompt tokens/model/layers/cache dtype는 비교적 확정적일 수 있고 output length, cache reuse, transfer compression, concurrent bandwidth는 예측이다. 각 estimate에 uncertainty/safety quantile를 붙인다.
+여덟 장의 GPU가 하나의 NVSwitch 도메인 안에 있는지 두 노드에 `4 + 4`로 나뉘어 있는지도 비용 봉투의 일부다. 통합형은 노드 내부에서 도는데 분리형만 노드 간 네트워크를 건너게 놓았다면 전송 손해가 아키텍처 본질인지 배치 선택 탓인지 구분해야 하며, 반대로 분리형에만 유독 빠른 NVLink 쌍을 몰아주어도 편향이다. 또한 `P(TP=4) / D(TP=2)`와 통합 `M(TP=2)` 비교는 실전 배포 후보 비교로는 유효하지만 ‘순수 분리만의 효과’를 발라내려면 동일 `TP` 대조 실험이 필요하고, 총 전력 한도가 같아도 `P` 연산 피크와 `D` 대역폭 피크가 겹쳐 스로틀링이 걸리지 않는지 시간별 클록과 스로틀 사유까지 확인한다.
 
-KV logical bytes는 model cache shape에서 계산하되 actual connector bytes와 calibration한다. predicted4GiB, actual5GiB가 반복되면 multiplier1.25를 model/backend signature에 적용한다. average ratio보다 p95 underprediction를 admission safety에 쓴다.
+### 60.2.3 깨끗이 정리된 G18 세대에서 출발한다
 
-effective bandwidth도 static40GB/s가 아니라 recent path distribution와 topology/connector health를 입력으로 쓴다. p50 40, p10 25라면 SLO admission는 conservative25 또는 risk budget를 사용할 수 있다. instantaneous noise로 route가 oscillate하지 않게 smoothing/hysteresis를 둔다.
+앞선 59장의 집합 통신 장애가 완전히 끝났다는 조건 역시 비용 봉투의 일부다. 전 랭크가 새 통신 그룹 `G18`에 합의하고 `랭크 → GPU UUID/BDF → NIC` 매핑과 RDMA 등록 세대가 일치해야 한다. 실패한 `G17`의 낡은 KV 명세표나 미완료 전송이 남아 있으면 첫 실행의 대기열과 메모리 압박이 오염된다.
 
-boundary service estimate는 `bytes/bandwidth + setup + queued_work + contention_margin`이다. queued_work는 submitted but incomplete transfers를 포함한다. completion callback 전 reservation을 빼지 않는다. submit throughput가 queue를 empty로 보이게 하지 않는다.
+실험 시작 스냅샷에는 클록, 전력, 링크 건강, 할당기 사용량과 프로세스 에포크를 기록하고 실행 사이에는 동일한 초기화·예열 규칙을 적용한다. 막연하게 “깨끗이 재시작했다”고 적는 대신 어떤 캐시와 컴파일 상태를 지우고 보존했는지 명시한다.
 
-D finish estimate는 current decode workload tokens/steps, scheduler policy, preallocated slots, expected output distribution를 반영한다. exact prediction는 불가능하므로 deadline slack와 fallback lane를 둔다. uncertainty가 큰 D request를 무조건 separated lane에 보내지 않는다.
+실제 현장 사례로 확인해 보자. 월요일 통합 실행 `M0`와 분리 실행 `D0`에 똑같이 `10,800개` 흔적 해시를 흘렸는데, 유독 `D0`의 첫 6분 동안만 `C` 칸 `TTFT`가 길게 튀었다. 분리 자체를 의심하기 전에 시작 스냅샷을 대조해 보니 `M0`는 그래프와 커널 컴파일 예열을 모두 마친 뒤 측정을 시작했고, `D0`는 `P` 프로세스만 예열을 마친 채 `D` 프로세스는 첫 실전 요청들에서 컴파일과 할당기 확장을 뒤집어쓰고 있었다. 앞 6분을 임의로 잘라 내면 `D0` 숫자는 살아나지만 공정하지 않으므로 “모든 역할 프로세스가 대표 모양을 `N`회 완료”라는 동일 예열 종료 조건으로 다시 측정한다.
 
-P compute saved estimate는 co-located interference baseline와 current P lane service를 비교한다. historical fixed saving가 아니라 class/model/hardware signature별 distribution다. P lane itself overloaded면 separated prefill queue가 savings를 먹는다.
+반대 방향의 오염도 흔하다. `D1` 실행 직후 프로세스를 내리지 않고 비율만 바꾼 `D2`를 연달아 돌리면 원격 KV와 프리픽스 항목이 남아 `D2`의 `C` 칸 연산량이 공짜로 줄어든다. 캐시 적중이 실제 운영 특성이라면 보존 상태를 부하 정의에 명시하고, 콜드 비교라면 키 네임스페이스와 할당기 세대가 새로워졌다는 직접 증거를 남긴다. 결국 판정표의 첫 열은 아키텍처 이름이 아니라 `부하_해시 + 상태_에포크 + 설정_다이제스트`의 결합이다.
 
-router score는 expected latency difference뿐 아니라 SLO success probability와 cost를 낸다. `P(SLO|sep)-P(SLO|co)`가 positive이고 cost envelope/queue reservations가 허용할 때 분리한다. 평균 milliseconds 하나로 tie-break하지 않는다.
+## 60.3 두 실행 경로의 비용과 대기열 타임스탬프를 겹친다
 
-reservation example은 B request predicted1GiB/25ms, C4GiB/100ms다. boundary workload0.2s 상태에서 C를 reserve하면0.3s, 다음 A predicted1.6ms는 FIFO라면 deadline를 놓칠 수 있다. scheduler discipline/co-located option를 score에 반영한다.
+### 60.3.1 통합형 구성에서는 연산 간섭이 한 몸 내부에 숨는다
 
-reservation에는 expiration와 owner가 있다. P admission 후 request cancel/precompute failure면 projected bytes를 release한다. actual transfer 시작 시 estimate reservation를 actual/inflight accounting로 handoff한다. duplicate release로 capacity가 음수가 되지 않는다.
-
-accounting correctness는 protocol state machine 세부가 아니라 economic resource ledger다. request ID/generation, predicted bytes/service, admitted lane, actual bytes/completion, released reason를 기록한다. late completion가 new retry generation accounting를 바꾸지 않는다.
-
-queue age는 oldest waiting와 class deadline slack를 함께 본다. bytes가 적어도 stalled transfer 하나가 old면 health 문제일 수 있다. high watermark bytes만으로 recovery를 선언하지 않는다. queue age SLO를 backpressure trigger에 넣는다.
-
-fair scheduling가 A tail를 낮추면서 D starvation를 만들 수 있다. class weight/deadline와 maximum chunk preemption delay를 정한다. objective는 all-class SLO goodput이며 short-only tail가 아니다. D timeout도 denominator에 남는다.
-
-P:D ratio sensitivity는 P service rate와 boundary/D service rate의 minimum pipeline capacity로 읽는다. P nodes를 늘려도 boundary가 bottleneck이면 throughput가 늘지 않고 queue만 생긴다. D nodes를 늘려도 link bytes ceiling가 남을 수 있다.
-
-autoscaler는 queue growth 원인을 구분한다. P queue high/D idle이면 P scale candidate, boundary bytes/age high면 link/route/admission, D workload high면 D scale/backpressure다. 모든 queue 상승에 P/D replicas를 동시에 늘리지 않는다.
-
-co-located lane도 무한 capacity가 아니다. fallback traffic가 몰리면 baseline SLO가 깨질 수 있다. router는 both lanes workload를 보고 reject/defer/load-shed policy를 포함한다. “안전 lane”은 correctness contract이지 free capacity가 아니다.
-
-cost sheet에는 fallback surge capacity를 예약한다. optimized separated lane failure 시 co-located replicas가 얼마나 traffic를 받을 수 있는지 계산한다. rollback가 SLO를 완전히 보존하지 못하면 degraded limits를 명시한다.
-
-TAIL-60 rollout는 first phase5% A only, second A+B only if B measured positive margin, third dynamic scoring이다. C/D는 sensitivity evidence가 positive일 때 별도 canary다. all traffic flag를 다시 사용하지 않는다.
-
-phase gate는 per-class arrivals/success/timeouts, TTFT/ITL, transfer bytes/service/wait, P/D queue, GPU/link cost다. aggregate throughput8% improvement를 gate로 쓰지 않는다. any class SLO regression budget를 넘으면 rollback한다.
-
-closed-loop load test는 user-perceived steady behavior를 볼 수 있지만 capacity stability를 숨길 수 있다. open-loop trace와 함께 실행한다. original burst correlations와 class mix를 versioned workload artifact로 남긴다.
-
-synthetic workload가 connector compression/cache reuse를 실제 production처럼 만들지 못할 수 있다. production shadow/canary actual bytes distribution로 calibration한다. synthetic estimate를 universal physical truth로 쓰지 않는다.
-
-vLLM fixed source evidence는 current role/connector config, example/proxy, token reuse, runner/connector boundary를 제공한다. external router/controller가 queue-aware economics를 구현한다면 그 source/config도 evidence에 포함한다. project source에 없는 policy를 vLLM 기능으로 쓰지 않는다.
-
-SGLang fixed source evidence는 three-process roles, P completion frontier, D preallocation/requeue를 제공한다. current version recipe/options가 달라지면 commit pin을 갱신한다. queue-aware controller가 deployment layer라면 framework와 분리해 설명한다.
-
-connector metrics가 submit/completion를 구분하지 않으면 controller에 필요한 observation gap를 명시한다. proxy metric로 추정할 때 uncertainty를 키우거나 safe fallback를 사용한다. missing data를0 queue로 해석하지 않는다.
-
-clock synchronization/trace join는 P request ID와 D continuation identity를 잇는다. protocol identity 정의를 반복하지 않고 economic timeline에서 same request의 P queue/compute, boundary wait/service, D queue/service를 조인한다. unmatched survivors를 latency sample에서 버리지 않는다.
-
-timeout가 P compute와 transfer resources를 이미 썼다면 failure cost에 포함한다. retry는 new resource demand다. user-level one success만 goodput numerator이고 attempts resources는 denominator/cost에 남는다. retry로 throughput counter를 부풀리지 않는다.
-
-failure expectation term은 observed timeout/retry probability×wasted work로 계산할 수 있다. boundary health가 나빠질수록 expected cost가 올라 break-even route가 co-located로 기울어야 한다. static latency sheet에 failure0을 영구 가정하지 않는다.
-
-post-rollout counterfactual는 same arrival trace를 co-located baseline와 matched-cost separated policy에 replay한다. hardware count, model/quant, tokenizer, batching knobs를 version한다. unmatched configs를 architecture verdict로 사용하지 않는다.
-
-statistical confidence는 request independence를 과장하지 않는다. bursts/time periods를 blocks로 bootstrap하거나 repeated windows를 비교한다. one lucky interval의 p99를 승리로 승인하지 않는다. workload cells별 sample counts를 공개한다.
-
-TAIL-60 fault campaign은 bandwidth degradation, D worker loss, P overscale, estimator underprediction, timeout survivor bias, queue metric loss를 한 축씩 넣는다. controller가 backpressure/fallback하고 correctness cleanup가 정상인지 본다. protocol fault injection 세부는 61장으로 연결한다.
-
-bandwidth40→20 fault에서 admitted separated bytes rate가 service capacity 아래로 수렴해야 한다. high queue가 계속 증가하면 controller failure다. recovery 뒤 hysteresis 없이 traffic가 즉시 몰려 재발하지 않게 한다.
-
-D worker loss fault는 D workload seconds/headroom를 갱신하고 P admission를 줄인다. P workers가 healthy하다는 이유로 P outputs를 계속 생산하지 않는다. in-flight boundary owners accounting를 유지한다.
-
-metric loss fault는 last-known queue를0으로 reset하지 않는다. stale observation age가 threshold를 넘으면 conservative route/backpressure한다. observability availability도 economics capability다.
-
-rollback terminal은 new admissions co-located, boundary/P queues drain, reservations0, orphan accounting0, class SLO baseline recovery다. in-flight protocol resources가 clean됐다는 evidence는61장 lifecycle를 참조한다. 여기서는 queue/cost state가 baseline로 돌아왔는지 본다.
-
-fix terminal은 A/B/C/D per-class verdict와 applicable workload region를 적는다. A yes under queue<qA, B conditional, C/D no in current40GB/s fixture처럼 명시한다. future80GB/s or compression scenario는 sensitivity candidate이지 current approval가 아니다.
-
-terminal source table은 option/config producer, normalized role/connector, request router consumer, P completion queue mutation, D ready/requeue, external controller/backpressure를 rows로 둔다. 각 row에 commit/source link와 runtime metric를 붙인다.
-
-terminal numeric table은 class share, prompt/output quantiles, compute saving, actual KV bytes, transfer p50/p99, queue wait p50/p99, co/sep SLO successes, cost를 둔다. average-only column는 없다.
-
-postmortem first divergence는 `all_disaggregate=true`가 runtime queue state 없이 router predicate 전체를 대체한 branch다. second divergence는 submit/survivor metrics가 completion/failures를 숨긴 observation design다. 두 fix를 별도 tests로 보존한다.
-
-마지막 승인 문장은 다음과 같다. “40GB/s boundary에서 A–D burst109.25GiB는 unstable했고 all policy의 SLO goodput78.2%였다. completion-based workload reservation와 class/queue-conditioned routing가88.2%를 만들고 90분 open-loop에서 queue age와 all-class p99를 닫았다.”
-
-이 판정은 분리 serving을 찬성하거나 반대하는 선언이 아니다. current model/cache/link/workload/queue 조건에서 어떤 requests가 비용 경계를 넘는지 계산한 결과다. 조건이 바뀌면 workbook를 다시 실행한다.
-
-workbook 재실행 trigger는 model architecture/cache dtype/layers, connector/backend, link/topology, P:D hardware ratio, scheduler policy, SLO/workload histogram 변화다. minor release라도 actual bytes/queue semantics가 달라지면 calibration를 확인한다. calendar 주기만 기다리지 않는다.
-
-model change는 token당 KV bytes와 prefill/decode compute balance를 함께 바꾼다. GQA/MLA/hybrid state를 generic KV formula 하나로 처리하지 않는다. 33/52장의 exact state bytes를 input으로 가져온다. 이 장은 그 bytes의 transfer economics만 계산한다.
-
-quantization change가 weight compute를 줄여 P/D service를 바꿔도 KV dtype/bytes는 별도일 수 있다. faster prefill이 boundary를 더 빨리 생산해 queue를 악화할 수도 있다. model throughput 향상을 P/D pipeline 안정성으로 자동 해석하지 않는다.
-
-chunked prefill는 P service와 handoff cadence를 바꾼다. 하나의 long request KV가 multiple chunks로 boundary에 들어오는지 final-only인지 current connector consumer를 확인한다. protocol semantics를 반복하지 않고 actual queue arrivals/bytes를 측정한다.
-
-prefix/cache hit는 required P compute와 transfer bytes를 동시에 또는 다르게 바꿀 수 있다. cache hit율 average가 아니라 class별 actual transferred bytes/completion를 workbook에 넣는다. hit가 P에서만 있고 D에 state가 없다면 boundary cost가 남는다.
-
-decode output uncertainty는 D workload tail를 만든다. requested max_tokens보다 actual distribution를 쓰되 safety quantile를 둔다. stop-heavy workload와 long generation workload를 같은 average로 합치지 않는다. class cell을 더 나눌 수 있다.
-
-multi-tenant priority가 있으면 deadline/value weights를 scheduler objective에 반영한다. low-priority D가 boundary를 오래 점유해 high-priority A를 막는 HoL를 본다. fairness와 priority starvation limits를 명시한다.
-
-admission reservation가 너무 conservative하면 separated capacity가 idle할 수 있다. prediction error calibration와 safety margin sensitivity로 goodput/cost를 비교한다. utilization 최대화가 correctness/SLO objective를 대신하지 않는다.
-
-controller oscillation test는 queue high→co-located shift→queue low→all separated shift 반복을 유도한다. hysteresis/min dwell/reservation drain가 안정화하는지 본다. traffic route churn 자체의 cache/state cost도 측정한다.
-
-multiple P/D pools가 있으면 pool별 boundary path/service와 D headroom를 따로 둔다. global average queue로 hot pool를 숨기지 않는다. router가 request compatibility와 local queue를 함께 본다.
-
-failure domain도 cost envelope에 포함한다. P/D split가 more services/link dependencies를 만들어 availability를 바꿀 수 있다. observed failures/wasted work를 expected term에 넣는다. protocol recovery mechanics는61/65장에 맡긴다.
-
-co-located baseline도 충분히 tune한다. batching/chunking/preemption/cache/backend knobs가 suboptimal이면 separated 이득이 과장된다. matched release/model/hardware budget에서 best reasonable baselines를 비교하고 config digest를 남긴다.
-
-separated system도 P/D components만 합산해 latency를 예측하지 않는다. queues와 correlations, simultaneous resource contention를 trace로 본다. independent p99들을 단순 더하거나 average components로 p99를 만들지 않는다.
-
-workload replay는 time order를 보존한다. histogram만 shuffle하면 bursts/long request clustering가 사라져 boundary queue tail가 낮아진다. privacy-safe class/bytes/timestamp trace를 version한다.
-
-router evaluation에는 counterfactual labels가 필요할 수 있다. canary lanes/shadow estimates로 co/sep outcomes를 비교하되 same request를 두 번 실제 실행한 비용을 accounting한다. sampled experiment로 제한한다.
-
-manual threshold와 learned estimator 모두 safety guards를 가진다. model가 queue saturation outside training range에서 aggressive route하지 않게 bounds/fallback를 둔다. explainable input snapshot를 trace에 남긴다.
-
-SLO goodput target가 TTFT와 ITL 둘을 포함하면 request success predicate를 명시한다. TTFT만 좋아지고 long output ITL가 나쁘면 success가 아닐 수 있다. class별 deadlines와 output length를 사용한다.
-
-tokens/s goodput는 request goodput와 다른 목적이다. many long outputs가 token count를 높여 short request failures를 숨길 수 있다. both를 보고 service product objective를 선택한다. denominator/cost를 공개한다.
-
-GPU utilization는 pipeline queue 불안정에서도 높을 수 있다. P가 boundary를 과생산하고 D가 포화면 total utilization가 좋아 보인다. queued work age와 SLO failures가 decisive다. idle P via backpressure가 correct stable behavior일 수 있다.
-
-link utilization가 낮아도 setup/small chunk/serialization가 service rate를 제한할 수 있다. bytes/bandwidth lower bound와 measured completion distribution 차이를 setup/queue fields로 보정한다. utilization 하나로 headroom를 계산하지 않는다.
-
-link utilization가100%면 adding P work가 throughput를 늘리지 않는다. compression/path upgrade/class routing candidates를 sensitivity에서 비교한다. current rollout rollback와 future architecture improvement를 분리한다.
-
-production incident 동안 temporary co-located rollback가 cache warmup/placement 차이를 만들 수 있다. baseline recovery time를 고려하고 immediate first minutes를 final comparison로 쓰지 않는다. steady and recovery windows를 구분한다.
-
-postmortem action owner는 framework option, connector observation, external router, autoscaler, benchmark/reporting로 나눈다. “P/D 팀” 하나에 몰지 않는다. first divergence branch와 missing metric의 owners를 각각 지정한다.
-
-regression suite는 numeric fixture A–D와 workload trace를 CI/offline에 보존한다. source change가 option normalization/queue mutation를 바꾸면 expected routing/goodput calculation를 재검토한다. latency golden만 blind update하지 않는다.
-
-release note는 verified region를 적는다. 예를 들어 model M, connector C, 40GB/s path, A/B mix와 queue workload<0.1s에서 P/D enabled; C/D or degraded path는 co-located. 독자는 자신의 workload가 범위 밖인지 알 수 있다.
-
-최종 runbook 질문은 네 개다. 이 request가 co-location에서 절약할 compute interference는 얼마인가. 전송할 actual bytes와 completion service는 얼마인가. boundary/D queue가 deadline에 더할 wait는 얼마인가. same cost envelope에서 SLO success가 실제 높아지는가.
-
-네 답을 completion-based source metrics와 class histogram로 채우지 못하면 분리 여부를 승인하지 않는다. 평균 compute 이득이나 `disaggregated=true` option은 답이 아니다. TAIL-60은 이 gate가 없을 때 벌어진 사건이다.
-
-최종 fault 위치별 expected state도 남긴다. router admission 전 실패면 reservation0이다. P admission 뒤 compute 실패면 reserved boundary work를 release한다. P complete 뒤 transfer queue에 있으면 queued/inflight accounting가 남고 co-located retry를 별도 attempt로 센다. D ready 뒤 failure는 already consumed boundary/P cost를 denominator에 남긴다.
-
-queue metric restart/reset는 outstanding owners에서 재구성되거나 conservative unknown 상태로 간다. process restart 뒤 gauge0을 empty evidence로 쓰지 않는다. controller가 current in-flight work를 모르면 separated admission를 잠시 막고 reconciliation를 수행한다.
-
-multiple controller replicas가 reservations를 분산 관리하면 consistent/shared accounting 또는 sharded ownership가 필요하다. 각 replica가 full link capacity40GB/s를 독립적으로 예약하면 aggregate oversubscription가 생긴다. routing control plane의 capacity owner를 명시한다.
-
-clock skew가 P/D timestamps를 왜곡할 수 있으므로 queue wait는 local monotonic spans와 request causal events로 조인한다. wall clocks만 빼 negative/false wait를 만들지 않는다. economics sheet의 p99가 observation error가 아닌지 검증한다.
-
-timeout policy를 바꾸면 survivor population와 offered goodput가 바뀐다. old/new timeout 값을 config digest에 넣는다. longer timeout로 completion rate가 올라 보여도 SLO failure는 그대로일 수 있다. success predicate를 고정한다.
-
-retry policy도 matched baseline 조건이다. separated run만 aggressive retry하면 resource demand와 survivor latency가 달라진다. attempt counts/bytes/GPU cost를 포함한다. one user success 뒤 여러 failed attempts를 지우지 않는다.
-
-final canary는 all-disaggregate flag가 accidentally re-enabled돼도 runtime queue guard가 reject/fallback하는 defense-in-depth를 본다. config intent와 economic admission predicate를 분리한다. unknown/overloaded state에서 permissive default를 쓰지 않는다.
-
-terminal artifact는 workload trace/hash, A–D workbook, source consumer map, config/cost digest, open-loop results, fault campaign, rollback timestamps를 포함한다. 다음 운영자가 40→80GB/s path나 model change를 넣어 sensitivity를 재계산할 수 있어야 한다.
-
-승인 뒤 controller thresholds와 estimator version을 배포 artifact로 pin한다. metrics/dashboard가 같은 version/dimensions를 말하는지 확인한다. code만 rollback하고 controller model/threshold가 남아 mixed policy가 되지 않게 한다.
-
-마지막으로 class-conditioned policy가 unfair access를 만들지 않는지 product 요구와 함께 검토한다. C/D를 항상 co-located로 보내 capacity가 부족하면 reject/scale plan를 명시한다. 경제성 판정은 사용자 중요도를 숨긴 자동 차별 규칙이 아니라 공개된 SLO/cost policy다.
-
-이 terminal까지 닫히면 분리 serving의 “왜”가 명확해진다. P/D 간섭을 줄여 얻는 compute 이득이 boundary와 queue 비용을 넘는 요청만 분리하고, 그렇지 않은 요청은 더 짧고 안정적인 경로를 쓴다. workload와 state가 바뀌면 verdict도 함께 바뀐다.
-
-운영 승인자는 마지막으로 burst window 하나를 골라 모든 arrivals를 재분류한다. 각 request의 estimated/actual bytes, admitted lane, boundary wait, D wait, SLO outcome을 합쳐 workbook 예측과 비교한다. timeouts와 cancels도 행에서 제거하지 않는다. aggregate reservations와 actual in-flight bytes가 link capacity 원장과 맞아야 한다.
-
-예측이 틀린 행은 estimator, observation, scheduler 중 first divergence로 분류한다. bytes가 틀리면 model/cache estimator, service가 틀리면 bandwidth/contention calibration, queue wait가 틀리면 discipline/accounting, outcome만 틀리면 deadline/D model을 본다. threshold를 무작정 보수적으로 낮추지 않는다.
-
-한 시간 평균은 정상인데 1초 burst windows가 반복 실패하면 stable average로 승인하지 않는다. maximum sustainable burst와 recovery drain 시간을 release 조건에 둔다. backpressure 뒤 queue가 유한 시간에 low watermark로 돌아와야 한다.
-
-controller가 separated fraction를 낮춰 goodput를 회복했으면 그것이 실패가 아니다. 목표는 분리 비율이 아니라 same-cost SLO work다. utilization dashboard도 이 objective를 설명하도록 수정한다.
-
-마지막 재현 문장은 “A/B/C/D trace를 40GB/s boundary에 open-loop replay했을 때 all policy는 queue+69GB와 goodput78.2%, conditioned policy는 bounded age와88.2%를 보였다”다. source map과 fault campaign가 같은 결과를 설명해야 최종 승인한다.
-
-decision record에는 현재 승인 영역과 금지 영역을 함께 쓴다. A는 boundary workload와 D slack 조건 아래 분리, B는 canary evidence가 positive일 때만 분리, C/D는 current path에서 co-located다. observation stale, bandwidth degraded, reservation 불일치에는 safe fallback한다.
-
-이 record의 estimator·controller·config versions와 cost envelope를 pin한다. 다음 release가 어느 condition를 바꾸었는지 diff할 수 있어야 한다. 조건 없는 “P/D enabled” 표시는 다시 허용하지 않는다.
-
-운영자는 매 rollout 뒤 all-class offered-load goodput와 queue recovery를 재확인한다. approved region 밖 traffic가 들어오면 자동 확대하지 않고 sensitivity workbook를 다시 실행한다. 이것이 TAIL-60 재발을 막는 최종 경제성 gate다.
-## 60.2 TAIL-60에서 승리의 평균·tail 정의를 고친다
-
-### 60.2.1 throughput보다 SLO goodput를 본다
-
-초당 완료 요청 수는 사용자가 기다릴 수 있는 시간 안에 끝났는지 말하지 않는다. 이 장의 goodput는 TTFT, ITL, end-to-end deadline을 모두 만족한 요청 수다. 100 req/s를 끝냈어도 40개가 deadline을 넘었다면 goodput는 60 req/s다. timeout된 요청을 완료 분모에서 빼면 시스템이 과부하일수록 더 좋아 보이므로 submitted request를 분모로 유지한다.
-
-기본 경계는 TTFT p99 2.5초, ITL p99 80ms다. 요청 deadline은 `min(60초, 3초+0.12초×output tokens)`로 둔다. 이 숫자가 보편 법칙은 아니다. 동일 raw ledger에 여러 SLO threshold를 적용해 교차점을 보여 주기 위한 기준선이다. 평균, p95, p99와 실패율을 함께 내고 tenant와 길이 cell별 tail을 숨기지 않는다.
-
-30분 동안 10,800개를 제출하고 10,200개를 완료했다고 하자. TTFT 위반 240, ITL 위반 180, 둘 다 위반 60, deadline만 위반 120이면 단순 합으로 빼서는 안 된다. request별 boolean union을 구한다. unique violation이 480이면 good requests는 9,720, goodput는 5.4 req/s다. completed rate 5.67 req/s와 구분한다.
-
-ITL도 모든 token gap을 한 pool에 넣으면 긴 output B/D가 표본 수로 지배한다. 사용자 계약이 request 단위라면 request마다 tail gap을 판정하고 request distribution을 낸다. fleet 진단용 pooled gap은 별 이름으로 둔다. 둘을 같은 `ITL p99` label로 내보내지 않는다.
-
-goodput가 같은 구성도 경험과 비용이 다르다. PD가 A를 15ms 늦추는 대신 D의 400ms stall을 없앨 수 있다. 반대로 모든 cell이 SLO 아래인데 자원과 failure surface만 늘 수 있다. verdict는 scalar ranking이 아니라 capacity, cell guardrail과 운영 비용을 함께 가진다.
-
-### 60.2.2 같은 비용 봉투에서 비교한다
-
-monolithic 2 GPU와 P2+D2 네 GPU를 비교하는 것은 architecture 비교가 아니라 자원 증설 실험이다. 총 GPU 수, SKU, power envelope, TP 크기와 물리 topology를 맞춘다. 모델 revision, dtype, quantization, attention backend, CUDA와 driver도 digest로 묶는다. P/D 후보는 같은 8 GPU를 4:4, 2:6, 6:2로 나눠 어느 queue가 먼저 발산하는지 본다.
-
-baseline도 합리적으로 튜닝한다. chunked prefill과 prefix cache를 P/D에만 켜지 않는다. tokenizer, chat template, sampling과 output 길이도 같다. warm cache 실험과 cold cache 실험은 별 행이다. 이 공정성 조건을 만족하지 못한 결과는 흥미로운 관측일 수는 있어도 손익분기 증거는 아니다.
-
-8 GPU가 한 NVSwitch domain인지 두 node의 4+4인지도 봉투의 일부다. M은 node-local인데 P/D만 cross-node라면 transfer penalty가 architecture의 필연인지 placement 선택인지 분리한다. 반대로 P/D만 빠른 NVLink pair에 놓여도 편향이다. configuration마다 rank/BDF/NIC mapping을 보존한다.
-
-TP가 달라지면 collective, weight memory와 replica 수도 달라진다. P TP4/D TP2와 M TP2 비교의 end-to-end 결과는 배포 후보로 유효하지만 “분리만의 효과”에는 동일 TP ablation이 필요하다. power cap 합이 같아도 P compute peak와 D bandwidth peak가 겹쳐 throttle될 수 있으므로 시간별 clocks와 throttle reason도 본다.
-
-### 60.2.3 G18에서 출발한다
-
-이전 장의 collective 장애가 끝났다는 조건도 비용 봉투의 일부다. 모든 rank가 새 communicator G18을 합의했고 rank→GPU UUID/BDF→NIC mapping과 registration generation이 일치해야 한다. 실패한 G17의 KV descriptor나 미완료 transfer가 남아 있으면 첫 run의 queue와 memory pressure가 오염된다.
-
-실험 시작 snapshot에는 clocks, power, link health, allocator usage와 process epoch를 넣는다. run 사이에는 동일 reset/warm-up 규칙을 적용한다. 재시작 자체가 cache를 지우거나 compilation을 다시 일으키므로 “깨끗하게 시작했다”는 문장 대신 어떤 상태를 보존하고 지웠는지 적는다.
-
-이 원칙을 실제 사건에 적용해 보자. 월요일 run M0의 제출 수는 10,800개였고 P/D run D0도 같은 trace hash를 가졌다. 그런데 D0의 첫 6분에서만 C cell TTFT가 유난히 길었다. 분리 자체를 의심하기 전에 시작 snapshot을 비교했더니 M0은 graph와 kernel compilation warm-up을 끝낸 뒤 측정을 시작했고 D0은 P process만 warm-up을 마쳤다. D process의 첫 요청들은 compilation과 allocator 확장을 함께 부담했다. 이 구간을 임의로 삭제하면 D0를 구할 수 있지만 공정하지 않다. 두 구성을 동일한 “모든 실행 역할이 N회 representative shape를 완료”라는 warm-up 종료 조건으로 다시 측정해야 한다.
-
-반대 방향의 오염도 있다. D1을 먼저 실행한 뒤 process를 내리지 않고 D2의 ratio만 바꾸면 remote KV와 prefix entry가 남아 D2의 C cell 계산량이 줄 수 있다. cache hit가 실제 운영 특성이라면 보존한 상태를 workload의 일부로 선언한다. cold 비교라면 key namespace와 allocator generation이 새롭다는 증거가 필요하다. 단순히 GPU memory used가 낮아졌다는 관측은 stale descriptor가 없다는 증거가 아니다.
-
-이렇게 보면 “동일 GPU”는 필요한 조건일 뿐 충분한 조건은 아니다. 시간에 따라 바뀌는 compilation, cache, clock, thermal과 link state까지 실험 봉투에 들어간다. 판정표의 첫 열은 architecture가 아니라 `workload_hash + state_epoch + configuration_digest`다. 이 셋 가운데 하나라도 다르면 같은 점의 재측정이 아니라 다른 점이다.
-
-## 60.3 두 실행 경로의 cost와 queue timestamp를 겹친다
-
-### 60.3.1 monolithic에서는 간섭이 내부에 숨는다
-
-monolithic worker는 prompt를 읽어 KV를 만든 뒤 같은 cache를 사용해 token을 생성한다. 별도 network handoff가 없다는 장점이 있다. 그러나 긴 prefill batch가 decode iteration 사이에 들어오면 이미 streaming 중인 요청의 다음 token이 늦어진다. chunked prefill은 이 점유를 작은 조각으로 나누지만 chunk 크기와 scheduler policy에 따라 tail이 달라진다.
+통합형 워커는 프롬프트를 읽어 KV를 만든 뒤 같은 캐시를 그대로 써서 토큰을 생성하므로 별도의 네트워크 인계가 없다는 장점이 있다. 그러나 긴 프리필 배치가 디코드 반복 사이에 끼어들면 이미 스트리밍 중인 요청의 다음 토큰이 늦어진다. 청크 프리필이 이 점유를 작은 조각으로 썰어 주지만 청크 크기와 스케줄러 정책에 따라 꼬리 지연이 달라진다.
 
 ```mermaid
 sequenceDiagram
-    participant C as client
-    participant M as monolithic GPU
+    participant C as 고객 (Client)
+    participant M as 통합형 GPU (Monolithic)
     C->>M: A 또는 C 요청
-    M->>M: queue → prefill
-    M->>M: decode step 1..N
-    M-->>C: token stream
-    Note over M: 긴 prefill이 decode step 사이에 끼면 ITL tail 증가
+    M->>M: 대기열 → 프리필(prefill)
+    M->>M: 디코드 스텝 1..N
+    M-->>C: 토큰 스트림
+    Note over M: 긴 프리필이 디코드 스텝 사이에 끼면 ITL 꼬리 지연 증가
 ```
 
-따라서 baseline에서 `prefill service`와 `decode step` 시간을 분리해 기록한다. 단지 GPU utilization이 높았다는 사실로 compute efficiency를 결론내리지 않는다. 높은 utilization이 deadline을 넘긴 긴 batch를 뜻할 수도 있다.
+따라서 기준선에서도 `프리필 서비스`와 `디코드 스텝` 시간을 분리해 기록하며, 단순히 GPU 사용률이 높았다는 사실만으로 효율을 단정하지 않는다.
 
-M-burst-3에서 B-31이 43번째 token을 낸 뒤 C-88의 8K prefill chunk가 들어오고 다음 token까지 126ms가 비었다고 하자. B-31의 평상시 gap 42~55ms보다 큰 71ms를 interference 후보로 표시한다. 같은 interval의 collective, allocator와 host scheduling을 확인하기 전 C-88을 root cause로 확정하지 않는다.
+가령 `M-burst-3` 구간에서 요청 `B-31`이 43번째 토큰을 내보낸 직후 `C-88`의 8K 프리필 청크가 들어와 다음 토큰까지 `126 ms`가 비었다고 하자. `B-31`의 평소 간격 `42–55 ms`보다 훌쩍 불어난 `71 ms`를 간섭 후보로 표시하되, 같은 구간의 집합 통신·할당기·호스트 스케줄링을 함께 확인한 뒤 원인으로 확정한다.
 
-chunk size를 512에서 256으로 줄이면 worst gap이 91ms로 내려가지만 scheduler 호출과 작은 batch가 늘어 output tokens/s가 4% 줄 수 있다. chunking도 isolation과 efficiency의 교환이다. M frontier에는 chunk별 TTFT, ITL, goodput와 batch mixture가 있어야 한다.
+청크 크기를 `512`에서 `256`으로 줄이면 최악 간격이 `91 ms`로 내려가지만 스케줄러 호출과 작은 배치가 늘어 초당 출력 토큰이 `4%` 줄어들 수 있다. 이처럼 청크 분할도 격리와 효율의 맞교환이므로 청크 크기별 `TTFT`, `ITL`, 유효 처리량과 배치 구성을 함께 남긴다. 또한 원본 8K인 `C-89`가 `7.5K` 프리픽스 적중으로 실제 `512토큰`만 계산했다면 간섭이 작으므로 반드시 원본 길이가 아닌 실제 계산 토큰 수를 기록한다.
 
-prompt 8K인 C-89가 7.5K prefix hit라면 scheduled prefill은 512 tokens뿐이어서 간섭이 작다. original prompt가 아니라 computed tokens를 사용한다. scheduler batch마다 prefill tokens, decode sequences와 duration을 남기면 어느 mixture가 tail gap을 만들었는지 matched cohort로 비교할 수 있다.
+### 60.3.2 분리하면 내부 간섭 대신 경계 통과 비용이 생긴다
 
-### 60.3.2 분리하면 간섭 대신 경계 비용이 생긴다
-
-P/D에서는 P worker가 prompt KV를 만들고 D worker가 이를 획득한 뒤 생성한다. P와 D의 parallel strategy와 replica 수를 따로 정할 수 있고, 긴 prefill이 D의 iteration에 직접 끼지 않는다. 대신 router hop, KV publication, byte transfer, D-side allocation과 requeue가 생긴다.
+분리형(`P/D`)에서는 `P` 워커가 프롬프트 KV를 만들고 `D` 워커가 이를 넘겨받아 생성한다. 두 단계의 병렬화 전략과 복제본 수를 따로 정할 수 있고 긴 프리필이 `D`의 반복 박자에 직접 끼지 못한다. 대신 라우터 홉, KV 공개, 바이트 전송, `D` 측 메모리 할당과 재대기열이 새로 생긴다.
 
 ```mermaid
 sequenceDiagram
-    participant C as client
-    participant R as router
-    participant P as prefill replica
-    participant D as decode replica
-    C->>R: arrival
-    R->>P: admit
-    P->>P: queue + prefill
-    P-->>D: KV transfer
-    D->>D: acquire + queue + decode
-    D-->>C: token stream
+    participant C as 고객 (Client)
+    participant R as 라우터 (Router)
+    participant P as 프리필 복제본 (Prefill)
+    participant D as 디코드 복제본 (Decode)
+    C->>R: 도착 (arrival)
+    R->>P: 수락 (admit)
+    P->>P: 대기열 + 프리필
+    P-->>D: KV 캐시 전송
+    D->>D: 공간 획득 + 대기열 + 디코드
+    D-->>C: 토큰 스트림
 ```
 
-분리가 이기는 가장 단순한 조건은 `제거된 간섭 > 추가 routing + 겹치지 못한 transfer + D 재대기 + 기대 실패 비용`이다. 전송이 비동기라는 말만으로 왼쪽이 커지지 않는다. decode가 KV completion 전에 시작할 수 없다면 critical path에 남은 부분을 직접 재야 한다.
+분리가 이기는 가장 단순하고 명확한 조건은 `제거된 간섭 > 추가 라우팅 + 겹치지 못한 전송 + D 재대기 + 기대 실패 비용`이다. 전송이 비동기라는 말만으로 왼쪽이 저절로 커지지 않으며 디코드가 KV 완료 전에 출발할 수 없다면 핵심 경로에 남은 몫을 직접 재야 한다.
 
-P/D-burst-3에서는 B-31에 대응하는 decode request가 C-88의 P compute와 다른 GPU에서 진행돼 gap이 58ms로 유지될 수 있다. 대신 C-88은 P 310ms 뒤 1GiB transfer 32ms와 D wait 24ms를 낸다. 분리는 B-31에서 68ms를 절약하고 C-88에 56ms 경계 비용을 더한 셈이다. 두 요청의 deadline과 cell 비중이 최종 goodput를 정한다.
+같은 폭주 구간 `P/D-burst-3`에서는 `B-31`에 대응하는 디코드 요청이 `C-88`의 프리필과 다른 GPU에서 돌아 토큰 간격이 `58 ms`로 지켜진다(`68 ms` 절약). 대신 `C-88`은 `P` 연산 `310 ms` 뒤 1 GiB 전송 `32 ms`와 `D` 대기 `24 ms`(`56 ms` 경계 비용)를 치른다. 두 요청의 마감 여유와 비중이 최종 유효 처리량을 결정하며, `P`와 `D` 사용률을 단순 덧셈해 “160%”처럼 읽지 않고 유휴 원인이 비율 불균형인지 역압력인지 전송 정체인지 시간선으로 나눈다.
 
-P와 D utilization을 더해 “전체 160%”처럼 읽지 않는다. 서로 다른 역할과 denominator다. P idle은 D overload 상황에서 낭비일 수 있고, D headroom은 burst isolation을 위한 reservation일 수 있다. idle 원인이 ratio, admission backpressure, transfer stall인지 timeline으로 나눈다.
+### 60.3.3 타임스탬프는 반드시 하나의 요청 신원으로 이어야 한다
 
-### 60.3.3 timestamp는 하나의 요청으로 이어야 한다
+필수 기록 시각은 `고객 도착, 라우터 수락, P 대기/시작/종료, KV 공개, 전송 제출/완료, D 획득/재대기, 첫 토큰, 각 토큰, 최종 종료`다. 서로 다른 호스트의 단조 시계는 시계 오차 보정치나 인과 메시지 간선과 함께 묶어야 하며 `P` 응답과 `D` 요청의 신원 고리가 끊어져 빠른 요청 두 개로 잘못 세어지지 않게 조인한다(세부 커밋·재시도 상태 기계는 61장 참조).
 
-필수 시각은 arrival, router admit, P queue/start/end, KV publish, D acquire/queue, first token, 각 token과 terminal이다. transfer submit과 completion은 다른 사건이다. 서로 다른 host의 monotonic clock은 직접 비교할 수 없으므로 clock offset과 uncertainty 또는 causal message edge를 함께 둔다.
+요청 `C-1842`를 숫자로 꿰어 보면 라우터 `3 ms`, `P` 대기 `41 ms`, 프리필 `312 ms`, 공개 준비 `2 ms`, 전송 제출–완료 `18 ms`, `D` 대기 `27 ms`, 첫 디코드 스텝 `14 ms`로 단순 합은 `417 ms`인데 실제 고객 `TTFT`가 `398 ms`라면 `19 ms`가 파이프라인으로 겹쳤거나 시계 오차가 낀 것이다. 인과 트레이스에서 핵심 경로에 남은 진짜 몫을 구하고, 동일 모양 통합 요청(`430 ms`) 대비 한 건의 `32 ms` 승리를 성급히 전체 모집단의 승리로 부풀리지 않으며, 첫·마지막 토큰뿐 아니라 인접 토큰 간격 분포와 클라이언트 소켓 수신 대 서버 생성 시각 차이까지 나누어 게이트웨이 역압력을 분리한다.
 
-P가 반환한 응답과 D가 받은 요청의 identity가 끊기면 두 개의 빠른 요청처럼 보일 수 있다. 이 장에서는 동일 request로 join할 관측이 필요하다고만 말한다. identity publication과 retry의 정확한 상태 순서는 다음 장에서 다룬다.
+## 60.4 평균 길이를 버리고 A–D 히스토그램을 고정한다
 
-사건 C-1842를 숫자로 쓰면 경계의 가치가 선명하다. client arrival 뒤 router 3ms, P queue 41ms, prefill 312ms, publish 준비 2ms, transfer submit에서 complete까지 18ms, D queue 27ms, 첫 decode step 14ms가 걸렸다. 단순 합은 417ms인데 실제 TTFT가 398ms라면 19ms가 겹쳤거나 clock 오차가 섞였다. “전송은 18ms이므로 모두 더한다”도, “비동기이므로 0ms다”도 결론이 아니다. causal edge와 synchronized trace에서 critical path에 남은 부분을 구한다.
-
-같은 shape의 monolithic 요청이 430ms였다고 해도 한 요청의 32ms 승리는 population goodput를 말하지 않는다. monolithic 요청은 긴 prefill과 겹쳤고 P/D 요청은 빈 D에 도착했을 수 있다. paired trace는 shape를 맞추지만 scheduler가 만든 환경까지 같게 만들지는 않는다. arrival cohort와 queue-state 구간별 분포를 함께 비교한다.
-
-token 시각도 first와 last만 남기지 않는다. 인접 token 간격의 분포가 있어야 중간의 400ms stall을 평균 ITL이 숨기지 않는다. client socket 수신 시각과 server token-ready 시각을 가능하면 나눈다. 둘의 차이가 커지면 P/D scheduler가 아니라 gateway나 client backpressure를 먼저 조사한다.
-
-## 60.4 평균 길이를 버리고 A~D histogram을 고정한다
-
-### 60.4.1 네 cell은 서로 다른 병목을 만든다
+### 60.4.1 네 개의 칸(cell)은 서로 다른 병목을 만든다
 
 | cell | 비중 | prompt p50/p95 | output p50/p95 | 예상 압력 |
 |---|---:|---:|---:|---|
-| A 짧/짧 | 50% | 256/512 | 64/128 | routing·전송 고정비 |
-| B 짧/긴 | 20% | 256/512 | 1,024/2,048 | D residency와 imbalance |
-| C 긴/짧 | 20% | 8,192/16,384 | 64/128 | P compute와 큰 KV 이동 |
-| D 긴/긴 | 10% | 8,192/16,384 | 1,024/2,048 | 두 queue 동시 압력 |
+| A 짧/짧 | 50% | 256/512 | 64/128 | 라우팅·전송 고정비 |
+| B 짧/긴 | 20% | 256/512 | 1,024/2,048 | D 장기 체류와 불균형 |
+| C 긴/짧 | 20% | 8,192/16,384 | 64/128 | P 연산과 대용량 KV 이동 |
+| D 긴/긴 | 10% | 8,192/16,384 | 1,024/2,048 | 두 대기열 동시 압박 |
 
-A는 전송할 bytes가 작아도 hop의 고정 latency가 service time에 비해 크다. B는 P를 빨리 빠져나가지만 D slot을 오래 쓴다. C는 decode tail을 보호할 가능성이 가장 크지만 KV bytes도 크다. D는 P와 D 양쪽에서 긴 작업이어서 단순 least-request routing을 쉽게 속인다.
+`A`는 옮길 바이트가 작아도 원래 서비스 시간이 짧아 홉 고정 지연이 크게 느껴진다. `B`는 `P`를 금세 빠져나가지만 `D` 슬롯을 오래 붙든다. `C`는 디코드 꼬리를 보호할 잠재력이 가장 크지만 옮길 KV 바이트도 크다. `D`는 `P`와 `D` 양쪽 모두에서 무거운 작업이어서 단순 최소 요청 수(`least-request`) 라우팅을 쉽게 속인다.
 
-네 cell은 설명용 이름이면서 stratification key다. A 결과를 B에 일반화하지 않고 C의 TTFT 이득으로 D의 ITL을 예측하지 않는다. p50과 p95 사이 길이도 버리지 않고 원 histogram을 저장한다. 표의 대표점은 손계산에 쓰고 실제 aggregate는 request별 tokens를 쓴다.
+이 네 칸은 설명용 별명이자 계층화(stratification) 열쇠다. `A`의 결과를 `B`에 일반화하지 않고 `C`의 `TTFT` 이득으로 `D`의 `ITL`을 예단하지 않으며 원본 길이 분포를 그대로 보존한다. 대표 요청 `A-101(240/72)`, `B-202(300/1,800)`, `C-303(9,000/80)`, `D-404(12,000/1,500)`가 동시에 들어올 때 `D`는 요청 개수로는 `10%`지만 실제 토큰 일감에서는 훨씬 큰 몫을 차지하므로 용량 계획에서는 `도착률 × 예상_일감`으로 `P`와 `D` 유입 부하를 따로 계산하고 출력 길이 예측 오분류 비용까지 함께 남긴다.
 
-A-101은 prompt 240/output 72, B-202는 300/1,800, C-303은 9,000/80, D-404는 12,000/1,500인 대표 사건이다. 네 요청이 동시에 도착하면 M scheduler는 prefill/decode work를 한 capacity에서 조정한다. P/D는 A/C/D의 prompt가 P queue를, B/D output이 D residency를 만든다. 어느 구조든 D-404가 두 단계에서 heavy라는 사실은 사라지지 않는다.
+### 60.4.2 오픈 루프 유입으로 실제 과부하를 보존한다
 
-cell 비율은 token work 비율이 아니다. D는 요청의 10%지만 prompt와 output 양쪽 work에서 훨씬 큰 몫을 차지한다. request goodput와 token goodput가 다른 이유다. capacity planner는 각 cell의 `arrival_rate×expected_service_work`를 계산해 P와 D offered load를 따로 추정한다.
+기본 도착률은 `6 req/s`로 10분 예열 뒤 30분 측정하며, 매 5분마다 30초 동안 `18 req/s` 순간 폭주를 넣는다. 응답이 돌아온 뒤에야 다음 요청을 보내는 클로즈드 루프 방식은 서버가 느려질수록 유입 부하를 알아서 낮추어 과부하를 감추어 버리므로, 예정된 도착 시각표대로 요청을 제출하고 거절과 타임아웃까지 모두 기록하는 오픈 루프를 기준으로 삼는다.
 
-output은 사전에 완전히 알려지지 않는다. captured trace에서는 재현을 위해 길이를 고정하지만 production router는 prediction을 사용한다. 실험의 actual histogram과 router가 본 predicted bucket을 모두 남겨 misclassification 비용을 측정한다.
+매번 똑같은 2,000토큰짜리 평균 프롬프트를 찍어 보내는 대신 각 칸 내부의 실제 길이 분포와 도착 순서를 그대로 재생하고 출력 역시 캡처된 길이 또는 고정 토큰 예산을 써서 조기 종료 착시를 막는다. 부하 생성기 자체의 제출 지연(`client_lag`)이 허용치를 넘은 실행은 폐기하며, `C`·`D`가 폭주 첫 2초에 뭉쳐 들어오는 악조건 순서도 민감도로 추가하고 양방향 대화형 제품이라면 클로즈드 루프 결과를 다른 이름으로 병기한다.
 
-### 60.4.2 open-loop arrival로 overload를 보존한다
+### 60.4.3 폭주 구간과 정상 회복 구간을 섞지 않는다
 
-base arrival은 6 req/s, 10분 warm-up 뒤 30분 측정한다. 매 5분마다 30초 동안 18 req/s burst를 넣는다. client가 응답을 기다린 뒤 다음 요청을 보내는 closed-loop 방식은 server가 느려질수록 offered load를 낮춰 과부하를 감춘다. 그래서 미리 정한 arrival 시각대로 제출하고 reject와 timeout도 기록한다.
+전체 30분 `p99` 하나만 보면 30초 폭주 뒤 쌓인 적체의 회복 시간이 사라진다. 정상·폭주·회복 창을 나누어 대기 나이가 원래 수준으로 돌아오는 시간을 재고 측정 종료 시점에 아직 돌고 있는 요청은 중도 관측(`in-flight`)으로 남긴다.
 
-각 cell 내부의 실제 histogram과 ordering을 replay한다. 평균 2,000-token prompt를 매번 생성하는 것은 256과 8,192가 섞인 workload와 다르다. output도 동일 captured length 또는 고정 token budget을 사용해 한 구성이 조기 종료된 덕분에 빨라지는 일을 막는다.
+세 번째 폭주에 `540개`(`A 270, B 108, C 108, D 54`)가 제출될 때 라우터가 거절한 요청도 원래 칸과 마감 시간을 그대로 유지해 채점해야 어려운 `D`만 거절하고 쉬운 요청만 남겨 승리하는 반칙을 막을 수 있다. `P` 대기열은 폭주 뒤 `12초` 만에 비어도 `D` 대기열이 `94초` 동안 `B`·`D`를 품고 있을 수 있으므로 `P 회복 시간`과 `D 회복 시간`을 따로 재고, `8,192토큰` 중 `7,680토큰` 프리픽스를 재사용해 `512토큰`만 새로 계산·이동한 캐시 내역도 원본 길이와 분리해 적는다.
 
-open-loop generator 자체가 deadline 전에 요청을 포기하지 않도록 submission과 response collection을 분리한다. client connection pool이나 CPU가 18 req/s burst를 못 내면 measured offered load가 달라진다. planned arrival와 actual socket write의 차이를 `client_lag`로 기록하고 lag가 정한 tolerance를 넘은 run은 server capacity 판정에서 제외한다.
+## 60.5 공정한 비교 기준선은 하나가 아니다
 
-trace ordering도 중요하다. C/D가 burst 첫 2초에 몰린 trace와 고르게 섞인 trace는 같은 histogram이지만 queue trajectory가 다르다. canonical ordering을 본 실험 뒤 adversarial clustered ordering을 sensitivity로 추가한다. random seed 평균 하나가 locality와 burst correlation을 지워서는 안 된다.
+### 60.5.1 통합형 튜닝 경계선(monolithic tuning envelope)
 
-closed-loop 결과가 쓸모없는 것은 아니다. 실제 interactive client concurrency가 고정된 제품이라면 사용자 체감 실험으로 병기할 수 있다. 다만 sustainable capacity와 분리 손익분기의 주 대조는 offered load가 server latency에 의해 줄지 않는 open-loop다. 두 결과에 다른 이름을 붙인다.
+통합형에도 청크 프리필 켜기·끄기, 합리적인 청크 크기(`128 / 256 / 512 / 1024`)와 동일한 프리픽스 캐시 정책을 공평하게 적용한다. `vLLM` 공식 문서 역시 분리가 처리량을 자동 개선하지 않으며 청크 프리필만으로도 꼬리 `ITL`을 통제할 수 있음을 분명히 밝힌다.
 
-### 60.4.3 burst와 정상 구간을 섞지 않는다
+사전 파일럿에서 안전한 후보 범위를 고른 뒤 본 실험에 고정하고 결과를 본 뒤 유리한 한 점만 사후 선택했다면 홀드아웃 흔적으로 재검증한다. 저부하에서는 `M-chunk512`가 빠르고 폭주에서는 `M-chunk256`이 `ITL`을 더 잘 지킬 수 있으므로 실제 배포 가능한 설정끼리 겨루며, 프리픽스 캐시 예열 조건도 양쪽에 똑같이 맞추고 캐시 정합성이 깨진 실행은 속도와 무관하게 즉시 기각한다.
 
-전체 p99만 보면 30초 burst 뒤 쌓인 backlog의 회복 시간이 사라진다. steady, burst, recovery window를 나누고 queue age가 원래 수준으로 돌아오는 시간을 잰다. cell별 arrival와 completion cohort도 구분한다. 측정 window 끝에 아직 실행 중인 요청은 성공 표본에서 빠지는 것이 아니라 censored/in-flight로 남는다.
+### 60.5.2 P:D 비율은 대기열 안정성 문제다
 
-세 번째 burst에 540개가 제출된다면 A 270, B 108, C 108, D 54의 순서까지 고정해 replay한다. router가 거절한 요청도 원래 cell과 deadline을 유지한다. 그렇지 않으면 어려운 D를 먼저 거절한 구성이 더 쉬운 completion population만 남겨 스스로 승리할 수 있다.
-
-P queue는 burst 뒤 12초 만에 비어도 D queue가 94초 동안 B/D를 품을 수 있다. `recovery_time_P`, `recovery_time_D`, oldest age와 SLO-goodput가 steady band로 돌아온 시각을 따로 잰다. 반복 burst 사이에 D backlog가 회복되지 않으면 다음 burst는 같은 초기 상태가 아니다.
-
-cache hit도 prompt 길이와 분리한다. 8,192-token C가 7,680-token prefix를 재사용하면 새 compute와 이동은 512 tokens일 수 있다. original, matched, computed, transferred tokens가 있어야 long-prompt sensitivity가 실제 byte work와 연결된다.
-
-## 60.5 공정한 baseline은 하나가 아니다
-
-### 60.5.1 monolithic tuning envelope
-
-monolithic에는 chunked prefill on/off, 합리적인 chunk size와 동일 prefix-cache 정책을 적용한다. 분리의 경쟁자는 아무 최적화도 하지 않은 서버가 아니다. vLLM 공식 문서도 분리가 throughput을 자동 개선한다고 하지 않으며, chunked prefill 역시 tail ITL을 통제할 수 있다고 설명한다.
-
-각 tuning point의 scheduler overhead와 batch composition을 기록한다. 가장 좋은 평균점이 아니라 같은 SLO에서 가장 높은 goodput를 내는 point를 baseline frontier로 삼는다. 후보를 많이 탐색했다면 P/D에도 동등한 tuning budget을 준다.
-
-chunk size 128/256/512/1024와 disabled를 모두 무차별 조합하면 tuning 비용과 multiple-comparison bias가 커진다. 사전 pilot에서 안전·memory 조건을 만족한 범위를 정하고 main trace에는 후보를 고정한다. 최종 trace 결과를 본 뒤 유리한 한 점만 고르면 holdout trace로 재확인한다.
-
-M-chunk256이 낮은 load에서는 overhead 때문에 M-chunk512보다 느리지만 burst에서는 ITL을 보호할 수 있다. baseline frontier는 모든 load에 같은 config 하나일 필요가 없다. 실제 운영이 load-aware config 전환을 할 수 있다면 transition 비용을 포함하고, 그렇지 않으면 deployable static config끼리 비교한다.
-
-prefix caching은 hit lookup과 eviction을 가져온다. P/D만 remote cache hit를 쓰고 M은 cold라면 cache architecture 비교가 섞인다. 동일 prefix population과 warm-up requests를 주고 matched/computed tokens를 검증한다. hit correctness failure는 속도와 무관하게 run을 기각한다.
-
-### 60.5.2 P:D ratio는 queue 안정성 문제다
-
-4:4가 대칭이라서 정답인 것은 아니다. C가 많으면 P queue가, B가 많으면 D queue가 먼저 발산한다. 요청 수 대신 남은 prompt/decode tokens와 관측 service rate로 offered work를 환산한다. P idle과 D overload가 동시에 보이면 connector를 빠르게 하는 것만으로 해결되지 않는다.
+`4:4`가 대칭이라서 정답인 것은 아니다. `C`가 많으면 `P` 대기열이, `B`가 많으면 `D` 대기열이 먼저 발산한다. 요청 개수 대신 남은 프롬프트·디코드 토큰과 실측 처리 속도로 일감을 환산한다.
 
 ```mermaid
 flowchart LR
-    A[arrival A~D] --> QP[P queue]
-    QP --> P[P service]
-    P --> X[KV transfer]
-    X --> QD[D queue]
-    QD --> D[D service]
-    D --> O[completed or timeout]
-    QD -. backpressure .-> A
-    X -. failure budget .-> A
+    A["도착 (A–D)"] --> QP["P 대기열"]
+    QP --> P["P 서비스"]
+    P --> X["KV 캐시 전송"]
+    X --> QD["D 대기열"]
+    QD --> D["D 서비스"]
+    D --> O["완료 또는 타임아웃"]
+    QD -. "역압력 (backpressure)" .-> A
+    X -. "실패 예산" .-> A
 ```
 
-간단한 capacity estimate를 해 보자. P 한 GPU가 평균 20K prompt tokens/s, D 한 GPU가 workload mix에서 800 output tokens/s를 안정적으로 처리한다고 가정한다. base workload의 prompt offered tokens가 11K/s, output이 4K/s라면 최소 연속 자원은 P 0.55 GPU, D 5 GPU다. 실제 deployment는 replica/TP 단위로 반올림하고 burst headroom을 더한다. 대칭 4:4가 D 부족인 이유가 드러난다.
+간단한 용량 추정을 해 보자. `P` GPU 1장이 초당 평균 `20K` 프롬프트 토큰, `D` GPU 1장이 현재 혼합에서 초당 `800` 출력 토큰을 안정 처리하는데 기본 유입량이 프롬프트 `11K/s`, 출력 `4K/s`라면 최소 연속 자원은 `P 0.55 GPU`, `D 5 GPU`다. 왜 대칭 `4:4`에서 `D`가 부족해 무너지는지 한눈에 드러난다. 여기에 `16K` 동시 폭주 대기열과 장문 KV 메모리 상주 한도, 그리고 측정 종료 적체가 시작보다 불어나지 않는 안정성 여유분(100% 사용률 대신 폭주 흡수 헤드룸 유지)을 모두 통과한 비율만 후보로 올린다.
 
-그러나 이 평균식은 C/D burst와 memory residency를 숨긴다. P 1개가 평균을 감당해도 16K prompt 두 개가 동시에 들어오면 TTFT queue가 열린다. D 5개가 token rate를 감당해도 long context KV가 capacity를 채울 수 있다. service-rate estimate, tail queue와 memory constraint를 모두 만족하는 ratio만 후보로 둔다.
+### 60.5.3 설정 다이제스트가 공정 비교의 열쇠다
 
-queue 안정성은 관측 window 끝 backlog가 시작보다 커지지 않는다는 최소 조건을 가진다. `arrival work < service work` 평균만 맞아도 variance가 큰 D에서는 deadline miss가 생긴다. load별 oldest age, drain time와 utilization을 같이 본다. 100% utilization을 목표로 하면 burst 흡수 headroom이 사라진다.
-
-### 60.5.3 configuration digest가 비교의 열쇠다
-
-command line만 저장해서는 부족하다. model/tokenizer revision, template hash, container, environment, kernel backend, GPU topology, cache warmness와 router policy를 포함한다. 동적으로 바뀐 replica membership과 health도 epoch로 남긴다. 두 run의 digest 차이를 표로 보여 주면 숨은 변수가 드러난다.
-
-workbook은 `M-chunk256`, `M-chunk512`, `PD-2:6`, `PD-4:4`, `PD-6:2`를 행으로 두고 P/D TP, max batch tokens, max sequences, memory utilization, cache block와 backend를 열로 둔다. 한 행에서 여러 변수를 바꾸면 원인 분해용 ablation 행을 만든다.
-
-ratio를 바꾸며 placement도 달라질 수 있다. P 2개가 같은 PCIe root와 NIC rail을 공유하면 2:6 결과에는 ratio와 topology가 함께 들어간다. logical ratio와 placement ID를 verdict key에 모두 넣는다. 연속 run을 독립 표본처럼 세지 않고 burst phase, thermal과 background traffic을 run block으로 보존한다.
+명령줄 옵션뿐 아니라 모델·토크나이저 리비전, 템플릿 해시, 컨테이너, 커널 백엔드, GPU 토폴로지, 캐시 예열 상태와 라우터 정책을 모두 설정 다이제스트로 묶는다. 워크북은 `M-chunk256`, `M-chunk512`, `PD-2:6`, `PD-4:4`, `PD-6:2`를 행으로 두고 한 번에 여러 변수가 바뀌면 원인 분해용 중간 대조 행을 두며, 비율 변경 시 `P` 두 장이 같은 PCIe 루트·NIC 레일을 공유하게 된 물리 배치 ID까지 판정 키에 함께 넣는다.
 
 ## 60.6 vLLM에서 분리의 의도를 코드 경계로 읽는다
 
 ### 60.6.1 공식 문서가 약속하는 것과 하지 않는 것
 
-vLLM v0.27.1의 [공식 설명](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/docs/features/disagg_prefill.md#L8-L17)은 TTFT와 ITL을 별도 parallel strategy로 조절하고 tail ITL을 통제하는 것을 이유로 든다. 바로 이어 “throughput을 개선하지 않는다”고 경고한다. 그러므로 이 장의 가설은 throughput 승리가 아니라 interference isolation이 SLO goodput를 올리는 조건이다.
+`vLLM` v0.36.0의 [공식 기능 설명](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/docs/features/disagg_prefill.md#L8-L17)은 `TTFT`와 `ITL`을 별도의 병렬화 전략으로 조절하고 꼬리 `ITL`을 통제하는 것을 분리 도입의 핵심 이유로 든다. 그리고 바로 이어 “전체 처리량(throughput)을 개선하지는 않는다”고 분명히 경고한다. 그러므로 이 장이 시험하는 핵심 가설은 단순 처리량 승리가 아니라 간섭 격리가 시간 내 유효 처리량(`SLO goodput`)을 끌어올리는 조건이다.
 
-두 instance와 connector라는 [개발 경계](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/docs/features/disagg_prefill.md#L80-L90), scheduler connector와 worker connector의 [책임 분리](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/docs/features/disagg_prefill.md#L99-L116)는 어느 timestamp를 어느 process에서 수집할지 알려 준다. 문서의 diagram을 latency 보장으로 확대하지 않는다.
+두 인스턴스와 커넥터라는 [아키텍처 경계](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/docs/features/disagg_prefill.md#L158-L168), 스케줄러 커넥터와 워커 커넥터의 [책임 분리](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/docs/features/disagg_prefill.md#L177-L194)는 어느 타임스탬프를 어느 프로세스에서 수집해야 하는지 알려 준다. 문서에 실린 개념도를 지연 시간 보증서로 확대 해석하지 않는다.
 
-문서의 두 이유를 운영 질문으로 번역하면 서로 다른 실험이 된다. “TTFT와 ITL을 따로 조정한다”는 말은 P와 D의 parallelism·batch limit를 독립 변수로 둘 수 있다는 뜻이지 두 지표가 동시에 좋아진다는 뜻이 아니다. P에 더 많은 GPU를 주면 C의 TTFT는 내려가지만 B/D가 머무는 D의 ITL은 악화될 수 있다. “tail ITL을 통제한다”는 말도 P/D 구성의 D가 deadline을 넘긴 요청을 조용히 버리는 경우에는 성립하지 않는다. submitted cohort의 D-side token gaps를 보아야 한다.
+공식 문서가 든 두 가지 이유를 운영 질문으로 번역하면 각각 서로 다른 실험이 된다. “`TTFT`와 `ITL`을 따로 조정한다”는 말은 `P`와 `D`의 병렬화 차수와 배치 한도를 독립 변수로 둘 수 있다는 뜻이지 두 지표가 동시에 저절로 좋아진다는 뜻이 아니다. `P`에 더 많은 GPU를 떼어 주면 `C`의 `TTFT`는 내려가지만 `B`·`D`가 오래 머무는 `D`의 `ITL`은 오히려 악화될 수 있다. “꼬리 `ITL`을 통제한다”는 말 역시 분리 구성의 `D`가 마감 시간을 넘긴 요청을 조용히 버리는 상황에서는 성립하지 않으므로 반드시 전체 제출 집단의 `D` 측 토큰 간격을 들여다보아야 한다.
 
-M-chunk512에서 세 번째 burst의 C prefill이 decode iteration을 11번 밀어 ITL p99가 124ms가 됐다고 하자. PD-4:4에서는 같은 C가 P에서 처리되어 D ITL p99가 67ms로 내려갔다. 대신 C TTFT는 1 GiB KV 이동과 D queue 때문에 1.72초에서 1.89초로 늘었다. 두 값 모두 기본 SLO 안이라면 C는 good request로 남고 이미 streaming 중인 B/D가 더 많이 SLO를 만족해 overall goodput가 증가할 수 있다. 이것이 문서의 의도를 숫자로 시험하는 방식이다.
+통합형 `M-chunk512`에서 세 번째 폭주의 `C` 프리필이 디코드 반복을 11번 밀어내어 `ITL p99`가 `124 ms`가 됐다고 하자. 분리형 `PD-4:4`에서는 똑같은 `C`가 `P`에서만 처리되어 `D`의 `ITL p99`가 `67 ms`로 내려갔다. 대신 `C` 자신의 `TTFT`는 1 GiB KV 이동과 `D` 대기 때문에 `1.72초`에서 `1.89초`로 조금 늘었다. 두 값 모두 기본 `SLO`(`2.5초`와 `80 ms`) 안쪽이므로 `C`도 유효 요청으로 살아남고 이미 스트리밍 중이던 `B`·`D`가 대거 `SLO`를 만족해 전체 유효 처리량이 증가할 수 있다. 공식 문서의 설계 의도를 숫자로 검증하는 정석 방식이 바로 이것이다.
 
-반대로 load 0.25×에서는 M의 decode 간섭이 거의 없고 A 요청 TTFT가 42ms라고 하자. P/D의 router 3ms, bootstrap 2ms, transfer 1ms, D requeue 5ms가 추가되어 53ms가 된다. 둘 다 SLO를 넉넉히 만족하므로 goodput는 같고 latency만 11ms 악화된다. 이 점에서 분리는 “패배”라기보다 이득이 없는 추가 복잡성이다. 운영 정책은 낮은 load에서 monolithic lane을 유지할 근거를 얻는다.
+반대로 한산한 `0.25배` 저부하에서는 통합형의 디코드 간섭이 거의 없어 `A` 요청 `TTFT`가 `42 ms`라고 하자. 분리형에서는 라우터 `3 ms`, 부트스트랩 `2 ms`, 전송 `1 ms`, `D` 재대기 `5 ms`가 추가되어 `53 ms`가 된다. 둘 다 `SLO`를 넉넉히 만족하므로 유효 처리량은 똑같고 지연만 `11 ms` 손해 본다. 이 구간에서 분리는 패배라기보다 아무 실익 없이 덧씌운 복잡성일 뿐이며, 운영 정책은 저부하에서 통합형 차선을 유지할 명확한 근거를 얻는다.
 
-소스 설명과 측정 주장을 구분하는 습관이 중요하다. 공식 문서는 기능의 의도와 추상 경계를 말한다. 현재 cluster에서 어느 ratio가 이기는지는 문서가 아니라 trace가 답한다. 문서의 throughput 경고를 무시한 채 높은 token/s 한 점을 홍보하는 것도, 경고를 “절대 throughput이 늘 수 없다”는 수학 법칙으로 읽는 것도 잘못이다. workload와 SLO 아래에서 관측한 결과의 적용 범위를 정확히 적는다.
+소스 설명과 실측 주장을 구분하는 습관이 무엇보다 중요하다. 공식 문서는 기능의 설계 의도와 추상 경계를 말할 뿐, 우리 클러스터에서 어느 비율이 이기는지는 오직 실측 흔적만이 답해 준다. 문서의 처리량 경고를 무시한 채 높은 초당 토큰 한 점을 홍보하는 것도, 반대로 그 경고를 “어떤 조건에서도 유효 처리량이 절대 늘 수 없다”는 물리 법칙으로 읽는 것도 모두 잘못이다.
 
-### 60.6.2 proxy example은 출발점이지 production 판정기가 아니다
+### 60.6.2 프록시 예제는 학습용 출발점이지 상용 판정기가 아니다
 
-[`disagg_proxy_demo.py`](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/examples/disaggregated/disaggregated_serving/disagg_proxy_demo.py#L250-L325)는 prefill과 decode 요청을 연결하는 흐름을 보여 준다. 그러나 round-robin example이 token-aware admission, deadline fairness와 connector circuit breaker를 자동 제공한다고 볼 수 없다.
+[`disagg_proxy_demo.py`](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/examples/disaggregated/disaggregated_serving/disagg_proxy_demo.py#L249-L324) 예제는 프리필과 디코드 요청을 이어 주는 기본 흐름을 보여 준다. 그러나 이 순환 배분(round-robin) 예제가 토큰 일감 인식 수락 제어, 마감 시간 공정성, 커넥터 서킷 브레이커까지 자동으로 제공한다고 볼 수는 없다.
 
-독자는 example에서 request body가 어느 시점에 바뀌고 response가 어떻게 전달되는지 읽은 뒤, production router에 빠진 queue work·health·retry 관측을 목록화해야 한다. 실행 예제를 그대로 배포 recipe로 복사하는 대신 그것이 의도적으로 생략한 정책을 찾는 연습이다.
+독자는 예제에서 요청 본문이 어느 시점에 수정되고 응답이 어떻게 중계되는지 읽은 뒤, 상용 라우터에 빠져 있는 대기열 일감·건강·재시도 관측 항목을 스스로 목록화해야 한다. 학습용 예제를 상용 배포 레시피로 그대로 베껴 쓰는 대신 예제가 의도적으로 생략한 운영 정책을 찾아내는 훈련이다.
 
-source walk는 route decorator부터 시작하지 않고 한 요청의 `create_completion` 또는 `create_chat_completion`에서 시작한다. prefill endpoint 선택, 첫 stage forwarding, 반환된 transfer parameter, decode endpoint 선택과 streaming response 반환의 순서에 표시한다. 각 network call 전후에 request ID, selected replica와 local monotonic time이 없다면 어느 대기가 router 내부인지 upstream인지 알 수 없다. 예제에 metric이 없다는 사실은 기능 결함이라는 뜻이 아니라 production 관측 책임이 별도라는 뜻이다.
+코드를 따라갈 때는 데코레이터 선언이 아니라 요청 하나가 들어오는 `create_completion` 또는 `create_chat_completion` 진입점에서 시작해 프리필 엔드포인트 선택, 1단계 전달, 반환된 전송 매개변수, 디코드 엔드포인트 선택, 스트리밍 응답 반환 순서를 짚는다. 각 네트워크 호출 앞뒤에 요청 ID와 선택된 복제본, 로컬 단조 시각을 찍어 두지 않으면 어느 대기가 라우터 내부 지연이고 어느 대기가 뒷단 서버 지연인지 가려낼 수 없다.
 
-round-robin은 A와 D를 같은 한 표로 센다. P0가 D 요청의 16K prompt를 처리하는 동안 P1이 A 여러 개를 비웠어도 다음 선택은 token work를 반영하지 않을 수 있다. decode도 B의 예상 2,048 tokens와 A의 64 tokens를 같은 request 하나로 본다. 실험에서는 example policy 그대로인 행과 token-work-aware policy 행을 분리한다. 후자가 좋아져도 connector가 좋아졌다고 쓰지 않고 routing policy 효과라고 쓴다.
+순환 배분은 단문 `A`와 초장문 `D`를 똑같은 한 표로 센다. `P0`가 `D` 요청의 16K 프롬프트를 낑낑대며 처리하는 동안 `P1`이 가벼운 `A` 여러 개를 후딱 비웠더라도 다음 순번 선택은 남은 토큰 일감을 반영하지 않는다. 디코드 역시 `B`의 예상 2,048토큰과 `A`의 64토큰을 똑같은 요청 1개로 취급한다. 실험에서는 예제 정책 그대로인 행과 토큰 일감 인식 라우팅 행을 분리해, 후자가 좋아졌을 때 커넥터가 빨라졌다고 오해하지 않고 라우팅 정책 효과로 정확히 기록한다.
 
-instance health check 역시 성공/실패 boolean만으로 충분하지 않다. endpoint가 HTTP에 응답해도 queue age가 deadline보다 길거나 transfer path가 degraded될 수 있다. 반대로 일시적 health probe 실패가 in-flight KV 소유권을 즉시 무효로 만들지는 않는다. 60장은 health, queue와 path capacity가 admission 입력이어야 한다는 결과만 낸다. endpoint removal 중 진행 요청의 상태 전이는 다음 장의 책임이다.
+인스턴스 헬스 체크 역시 단순 생존 불리언 하나만으로는 부족하다. 엔드포인트가 HTTP 200 응답을 돌려주더라도 내부 대기 나이가 이미 마감 시간을 넘겼거나 전송 경로가 열화됐을 수 있다. 반대로 일시적인 헬스 체크 한 번 실패가 지금 진행 중인 KV 소유권을 즉시 무효로 만들지도 않는다. 이 장에서는 건강 상태와 대기열, 경로 용량이 수락 제어의 필수 입력이어야 한다는 결론만 내리고 진행 중 요청의 세부 상태 전이는 다음 61장으로 넘긴다.
 
-### 60.6.3 double tokenization을 숨은 변수로 남기지 않는다
+### 60.6.3 이중 토크나이징을 숨은 변수로 방치하지 않는다
 
-분리된 두 stage가 chat template와 tokenization을 각각 수행하면 routing overhead에 CPU preprocessing까지 섞인다. v0.27.1 문서는 prefill token IDs를 decode 요청의 `kv_transfer_params`로 재사용하는 [경로](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/docs/features/disagg_prefill.md#L52-L78)를 설명한다. serving code도 [`do_remote_prefill` 분기](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/entrypoints/generate/base/serving.py#L219-L249)를 둔다.
+분리된 두 단계가 채팅 템플릿 렌더링과 토크나이징을 각각 두 번 수행하면 순수 라우팅 오버헤드에 CPU 전처리 비용까지 뒤섞인다. `vLLM` v0.36.0 공식 문서는 프리필에서 만든 토큰 ID를 디코드 요청의 `kv_transfer_params`로 넘겨 재사용하는 [경로](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/docs/features/disagg_prefill.md#L93-L119)를 설명하며, 서빙 엔트리포인트 코드에도 [`do_remote_prefill` 분기](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/entrypoints/generate/base/serving.py#L256-L288)가 자리 잡고 있다.
 
-비교표에는 tokenizer CPU time, reused token IDs 여부와 template hash를 넣는다. 재사용은 성능 변수일 뿐 아니라 두 stage가 같은 prompt identity를 사용한다는 정확성 조건이다. 구체적인 검증 순서는 다음 장의 protocol 문제다.
+따라서 비교표에는 토크나이저 CPU 소요 시간, 토큰 ID 재사용 활성화 여부, 템플릿 해시를 함께 적는다. 토큰 재사용은 성능 변수일 뿐 아니라 프리필과 디코드 두 단계가 완벽히 똑같은 프롬프트 신원을 썼음을 보장하는 정확성 조건이기도 하다.
 
-A cell의 GPU service가 짧을수록 이 CPU 경로는 크게 보인다. prefill에서 template 0.7ms와 tokenization 0.8ms, decode에서 같은 일을 다시 1.5ms 했다면 P/D 고정비 가운데 1.5ms는 필수가 아니다. token IDs 재사용 행에서 이 비용이 사라지는지 측정한다. 반면 C의 16K prompt에서는 tokenizer 시간이 더 커질 수 있어 router CPU saturation과 GPU transfer를 동시에 보아야 한다.
+단문 `A` 칸처럼 GPU 연산 시간이 짧을수록 이 CPU 전처리 경로는 상대적으로 크게 도드라진다. 프리필에서 템플릿 `0.7 ms`와 토크나이징 `0.8 ms`를 쓰고 디코드에서 똑같은 일을 다시 `1.5 ms` 반복했다면 분리 고정비 가운데 `1.5 ms`는 아예 안 내도 될 비용이다. 반면 `C` 칸의 16K 장문 프롬프트에서는 토크나이저 시간이 훨씬 길어져 라우터 CPU 포화와 GPU 전송을 함께 살펴야 한다.
 
-동일 token count만 확인해서도 안 된다. 서로 다른 template revision이 우연히 같은 길이를 만들 수 있다. prompt token digest, tokenizer/template revision과 special-token policy를 configuration에 넣는다. raw prompt나 tenant content를 metric label에 넣지 않고 bounded digest와 length를 쓴다. digest mismatch request는 latency sample에서 조용히 빼지 말고 correctness failure로 terminal 처리한다.
+단순히 토큰 개수가 같다는 확인만으로도 안심할 수 없다. 서로 다른 템플릿 리비전이 우연히 같은 길이를 만들 수도 있으므로 프롬프트 토큰 해시와 토크나이저·템플릿 리비전, 특수 토큰 정책을 설정 다이제스트에 넣고 해시 불일치 요청은 지연 표본에서 조용히 빼는 대신 명확한 정확성 실패로 기록한다. 실험표에는 `통합 기본, 통합 렌더러 최적화, 분리 이중 토크나이징, 분리 토큰 재사용` 네 줄을 나란히 두어 전처리 최적화 효과와 순수 아키텍처 분리 효과를 깨끗이 발라낸다.
 
-reuse가 켜진 run과 꺼진 run을 합치면 P/D 분리와 preprocessing 최적화의 효과가 섞인다. 네 개의 비교, 즉 M 기본, M renderer 최적화, PD double-tokenize, PD reuse를 두면 차이를 분해할 수 있다. monolithic에 동일 최적화가 적용 불가능하면 그 이유를 적고 사용자 경로 전체의 결과와 architecture 고유 비용을 별 열로 둔다.
+## 60.7 SGLang에서 두 스케줄러의 대기열을 읽는다
 
-## 60.7 SGLang에서 두 scheduler의 queue를 읽는다
+### 60.7.1 공식 가이드의 세 프로세스 구조
 
-### 60.7.1 공식 recipe의 세 process
+`SGLang` v1.0.1의 [프리필·디코드 분리 공식 가이드](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/docs/docs/advanced_features/pd_disaggregation.mdx#L214-L285)는 프리필 서버, 디코드 서버, 라우터를 세 개의 별도 프로세스로 띄운다. 이는 측정을 시작하는 기본 구성일 뿐 그 자체로 최적 비율이나 특정 전송 백엔드의 우월성을 증명하지 않으며 백엔드가 바뀌면 별개 구성으로 취급한다.
 
-SGLang v0.5.18의 [PD recipe](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/docs/docs/advanced_features/pd_disaggregation.mdx#L35-L127)는 prefill server, decode server와 router를 별 process로 띄운다. 이것은 측정 시작 구성이지 최적 ratio나 transport의 우월성을 증명하지 않는다. backend가 달라지면 별 configuration으로 취급한다.
+각 프로세스의 대기열과 서비스 시각을 따로 수집해 고유 요청 ID로 묶어 조인한다. 라우터에서 본 짧은 대기와 디코드 내부의 긴 사전 할당 대기를 하나로 뭉뚱그리지 않으며 프로파일러 역시 `P`와 `D`를 따로 찍은 뒤 고객 타임라인 위에 정렬한다.
 
-각 process의 queue와 service timestamp를 따로 가져와 request ID로 join한다. router에서 본 짧은 대기와 decode 내부의 긴 preallocation 대기를 하나로 합치지 않는다. profiler도 P와 D를 별도로 수집한 뒤 client timeline에 맞춘다.
+가이드를 단순 실행 명령어 모음으로만 읽으면 `--disaggregation-mode`가 바꾸어 놓은 스케줄러의 본질적 역할 차이를 놓치게 된다. 프리필 프로세스는 마지막 토큰까지 스트리밍하는 일반 복제본이 아니고, 디코드 프로세스는 원문 프롬프트를 처음부터 계산하는 일반 복제본이 아니다. 따라서 양쪽의 `실행 중 요청 수(requests running)` 지표는 단위가 전혀 다르다. `P`는 프롬프트 토큰과 진행 중 전송을, `D`는 상주 시퀀스와 남은 출력 일감을 함께 보아야 한다.
 
-recipe를 실행 명령 모음으로만 읽으면 `--disaggregation-mode`가 바꾼 scheduler 역할을 놓친다. prefill process는 token stream을 끝까지 생성하는 일반 replica가 아니고 decode process는 원 prompt를 처음부터 계산하는 일반 replica가 아니다. 따라서 두 process의 “requests running” metric은 같은 단위를 뜻하지 않는다. P는 prompt tokens와 transfer in-flight를, D는 resident sequences와 remaining output work를 함께 보아야 한다.
+관측 워크북에 라우터·`P`·`D`의 프로세스 에포크를 박아 두는 이유도 여기에 있다. 측정 도중 `P1`이 재시작해 새 에포크의 카운터가 `0`으로 돌아갔는데 이를 하나의 누적 시계열로 이어 붙이면 겉보기 처리 속도가 비정상적으로 치솟는 착시가 생긴다. 또한 `NIXL` 백엔드 실행과 `Mooncake` 백엔드 실행은 바이트·준비·등록·장애 표면이 다를 수 있으므로 백엔드 이름·버전·설정 해시와 경로 `BDF`를 판정 키에 넣고 두 결과를 “`SGLang` 분리 평균” 하나로 섞지 않는다.
 
-관측 workbook에서 router, P, D의 process epoch를 저장하는 이유도 여기에 있다. P1이 측정 중 재시작하면 새 epoch의 queue counter가 0으로 돌아간다. 이를 동일 cumulative series로 이어 붙이면 apparent service rate가 비정상적으로 커질 수 있다. request ledger에서는 old epoch의 in-flight를 terminal/fallback/unknown으로 남기고 새 epoch admission을 분리한다.
+### 60.7.2 프리필은 연산 커널이 끝났다고 끝난 것이 아니다
 
-recipe의 backend 옵션도 category label이 아니라 configuration이다. NIXL run과 Mooncake run의 bytes, setup, registration과 failure surface가 다를 수 있다. 이 장은 어느 구현이 내부에서 어떻게 전송하는지 설명하지 않지만, 적어도 backend name/version/config digest와 path BDF를 verdict key에 포함한다. 서로 다른 backend 결과를 “SGLang P/D” 평균 하나로 합치지 않는다.
+[`PrefillBootstrapQueue`](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/disaggregation/prefill.py#L355-L459)는 초기 부트스트랩을 독립된 대기열과 수명주기로 드러내 주고, [`process_disagg_prefill_inflight_queue`](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/disaggregation/prefill.py#L1680-L1854)는 포워드 연산이 끝난 뒤에도 진행 중 전송 전진(in-flight transfer progress)이 남아 있음을 보여 주는 핵심 관측점이다.
 
-### 60.7.2 prefill은 계산이 끝났다고 끝난 것이 아니다
+따라서 `P 연산 종료`, `전송 제출`, `인계 준비 완료(handoff ready)` 세 시각을 명확히 분리한다. `P` GPU가 한가해졌다는 이유만으로 요청이 곧장 `D`에서 실행 가능하다고 기록하지 않는다.
 
-[`PrefillBootstrapQueue`](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/disaggregation/prefill.py#L119-L191)는 bootstrap을 별 queue/lifecycle로 드러낸다. [`process_disagg_prefill_inflight_queue`](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/disaggregation/prefill.py#L830-L936)는 계산 뒤에도 in-flight transfer progress가 남는다는 관측점을 제공한다.
+사건 `SG-C77`을 보자. `P` 커널 종료가 `410 ms`, 전송 제출이 `412 ms`, 첫 바이트 전진이 `419 ms`, 최종 전송 완료가 `447 ms`다. GPU 사용률 그래프만 보면 `410 ms`에 요청이 끝난 듯 보이지만 `D`가 쓸 수 있는 가장 이른 시각은 `447 ms` 이후다. 그사이 `37 ms`를 `P 유휴`로 지워 버리면 `TTFT` 회계가 틀어진다. 설령 `P`가 `411 ms`에 다음 요청 연산을 시작해 클러스터 처리량 관점에서는 `36 ms`가 겹쳤더라도 `SG-C77` 당사자의 지연 핵심 경로에는 그대로 남는다.
 
-따라서 P service end, transfer submit과 handoff ready를 분리한다. P GPU가 idle해졌다는 이유로 요청이 D에서 실행 가능하다고 기록하지 않는다. transfer 실패 처리의 내부 순서는 여기서 재구성하지 않고 failure count와 wasted work만 비용식에 넣는다.
+진행 중 전송 대기열은 개수와 나이를 함께 본다. 대기 4개가 모두 단문 `A`라면 바이트는 작고 부트스트랩 지연이 주원인일 수 있는 반면, 대기 1개가 16K 장문 `C`라면 2 GiB 가까운 논리 KV가 선로를 꽉 잡고 있는 상태다. 또한 `SG-C77`이 `430 ms`까지 연산하고 `1.8 GiB`를 보낸 뒤 실패해 재시도됐다면 두 번째 성공 지연뿐 아니라 첫 시도가 소모한 `낭비된 프리필 시간`과 `재시도 물리 바이트`를 유효 처리량 시트에 남기고 새 요청 ID로 둔갑시키지 않는다.
 
-사건 SG-C77은 P kernel end가 410ms, transfer submit이 412ms, first progress가 419ms, complete가 447ms다. P utilization graph만 보면 410ms에 요청이 끝났지만 D가 사용할 수 있는 가장 이른 시각은 447ms 이후다. 37ms를 `P idle`로 지우면 TTFT accounting이 틀린다. 반대로 P가 다음 요청을 411ms에 계산했다면 36ms의 일부는 cluster throughput 관점에서 overlap됐지만 SG-C77의 latency critical path에는 남는다.
+### 60.7.3 디코드 사전 할당 역시 대기열 비용이다
 
-in-flight queue age와 count를 함께 본다. count 4가 모두 A라면 bytes는 작지만 bootstrap latency가 문제일 수 있고, count 1이 C 16K라면 2 GiB에 가까운 logical KV가 path를 차지한다. queue metric label에 request ID를 넣지 않고 cell, size bucket, backend와 replica epoch를 쓴다. 상세 join은 trace에 둔다.
+디코드 쪽 [`DecodePreallocQueue`](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/disaggregation/decode.py#L513-L641)는 KV 도착 전후의 메모리 공간 예약이 단순 네트워크 대기와 다름을 보여 주며, [`process_prebuilt`](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/disaggregation/decode_schedule_batch_mixin.py#L123-L169)는 준비를 마친 요청이 실제 디코드 실행 배치로 편입되는 스케줄러 경계 좌표다.
 
-실패 비용도 완료 request에만 배분하지 않는다. SG-C77이 430ms까지 compute하고 1.8GiB를 보낸 뒤 실패해 retry됐다면 두 번째 성공 latency 외에 첫 compute와 bytes가 capacity를 소비했다. `wasted_prefill_ms`, `retry_physical_bytes`, final outcome을 goodput sheet에 넣는다. 실패 요청을 새 request ID로 세면 submitted denominator와 p_fail이 모두 왜곡된다.
+`D` 측 공간 획득이 빨랐더라도 실제 실행 배치 편입이 늦어질 수 있으므로 `전송 완료 → D 첫 스케줄` 구간을 **`D` 재대기(`D requeue`)**로 따로 계측해야 커넥터 네트워크 성능과 디코드 스케줄러 용량 문제를 헷갈리지 않는다.
 
-### 60.7.3 decode preallocation도 queue 비용이다
+사건 `SG-B91`에서는 전송 완료가 `88 ms`인데 첫 디코드 배치 편입은 `146 ms`였다. 커넥터만 보면 `88 ms`에 제 임무를 완수했지만 `D` KV 풀의 빈 블록 부족이나 선행 요청 우선순위, 배치 토큰 한도 때문에 `58 ms`가 추가된 것이다. 여기서 커넥터 타임아웃을 늘려 봐야 `58 ms` 대기열은 조금도 줄지 않는다. 또한 미래 출력 길이를 과대 예측하면 `D`가 지나치게 보수적으로 수락을 늦추고 과소 예측하면 뒤늦은 메모리 회수·재할당 압박이 생기므로 예측 대 실제 출력 분포를 함께 남기며, `P`와 `D` 대기열 비교도 단순 개수 차가 아닌 일감 기반 예상 비움 시간으로 환산해 대조한다.
 
-decode 쪽 [`DecodePreallocQueue`](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/disaggregation/decode.py#L295-L379)는 KV 도착 전후의 capacity reservation이 단순 network wait와 다름을 보여 준다. [`process_prebuilt`](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/disaggregation/decode_schedule_batch_mixin.py#L113-L158)는 준비된 요청이 decode batch로 들어가는 scheduler 경계를 찾는 anchor다.
+## 60.8 KV 바이트가 분리 이득을 집어삼키는 지점을 계산한다
 
-D acquire가 빨라도 batch admission이 늦을 수 있다. `transfer complete→D scheduled`를 D requeue로 별도 계측해야 connector 성능과 scheduler capacity를 혼동하지 않는다.
+### 60.8.1 토큰당 논리 KV 크기를 손으로 계산한다
 
-사건 SG-B91에서 transfer complete는 88ms인데 first decode schedule은 146ms다. connector만 보면 88ms에 성공했지만 58ms는 D capacity와 batching 경계에서 생겼다. D KV pool의 available blocks가 부족했는지, 더 오래 기다린 request가 우선됐는지, batch token limit에 걸렸는지를 scheduler counter와 맞춘다. 여기서 connector timeout을 늘리면 58ms queue는 줄지 않는다.
+밀집 어텐션(dense attention)의 기본 논리 크기는 `프롬프트_토큰_수 × 레이어_수 × 2(K, V) × KV_헤드_수 × 헤드_차원 × 원소_바이트`다. 32개 레이어, 8개 KV 헤드, 헤드 차원 128, `BF16`(2바이트) 모델이라면 토큰 1개당 `32 × 2 × 8 × 128 × 2 = 131,072 bytes`, 정확히 `128 KiB`다. 따라서 8,192토큰짜리 `C` 프롬프트는 `128 KiB × 8,192 = 1 GiB`가 된다.
 
-preallocation은 미래 output 전체 길이를 정확히 아는 예약과 같지 않다. predicted output이 실제보다 크면 D가 과잉 보수적으로 admission을 늦출 수 있고, 작으면 later growth/retraction 압력이 생길 수 있다. B/D의 predicted와 actual output histogram, reserved tokens, retraction 또는 allocation wait를 남긴다. 이 차이는 P:D ratio sensitivity에서 D service capacity의 uncertainty로 들어간다.
+이는 순수 논리 페이로드일 뿐 블록 패딩, 메타데이터, 단편화, 복제, 재전송과 프로토콜 헤더 바이트는 포함하지 않는다. 그래서 요청마다 논리 바이트와 실제 물리 제출·완료 바이트를 나란히 기록하며 두 값의 비율이 갑자기 튀면 캐시 정책 변화나 재전송이 숨어 있는지 확인한다.
 
-P와 D queue의 skew를 단순 길이 차 `len(P)-len(D)`로 쓰지 않는다. `queued_prompt_token_ms`, `queued_predicted_decode_token_ms`처럼 work 단위와 oldest age를 함께 사용한다. 서로 단위가 다른 두 queue를 하나의 숫자로 빼는 대신 각 queue의 예상 drain time을 service-rate estimate로 환산해 비교한다.
+같은 모델에서 `A`의 중앙값 256토큰은 `32 MiB`, `C`의 중앙값 8,192토큰은 `1 GiB`, `p95`인 16,384토큰은 `2 GiB`다. 기본 `6 req/s` 유입에서 장문(`C + D`) 비중이 `30%`이고 모두 중앙값 장문이라고만 단순화해도 장문 논리 유입률만 `6 × 0.3 × 1 GiB = 1.8 GiB/s`, `18 req/s` 폭주에서는 `5.4 GiB/s`가 나온다. 단문 `A`와 `B`(`32 MiB`)까지 합친 전체 혼합의 중앙값 기준 평균은 요청당 `0.5×32 + 0.2×32 + 0.2×1024 + 0.1×1024 = 329.6 MiB`로 기본 약 `1.93 GiB/s`, 폭주 시 약 `5.79 GiB/s`의 최소 하한선이 도출된다.
 
-## 60.8 KV bytes가 이득을 삼키는 지점을 계산한다
+물론 `GQA`가 아닌 `MHA` 모델이나 레이어 수가 다른 모델, `FP8` KV 양자화, 슬라이딩 윈도우 어텐션에서는 토큰당 바이트가 달라지므로 모델 설정에서 정확한 수치를 가져와 실제 할당기 블록 모양과 대조한다. 또한 프리픽스 적중이 일어난 `C-1842`(원본 `8,192`, 적중 `6,144`, 신규 계산 `2,048`토큰)에서 커넥터가 새 꼬리만 보내 `256 MiB`를 옮기는지 조립된 전체 `1 GiB`를 보내는지에 따라 전송량이 네 배 달라지므로 프롬프트 글자 수만으로 추정하지 않고 실제 전송 토큰 구간을 기록한다.
 
-### 60.8.1 token당 logical KV를 손으로 계산한다
+### 60.8.2 대역폭을 지연 시간으로 환산할 때의 함정
 
-dense attention의 단순 bound는 `prompt tokens×layers×2(K,V)×kv heads×head dim×element bytes`다. 32 layers, 8 KV heads, head dimension 128, BF16이면 token당 `32×2×8×128×2=131,072 bytes`, 정확히 128 KiB다. 8,192-token C prompt는 `128 KiB×8,192=1 GiB`다.
+`1 GiB`를 실효 `100 GB/s`로 옮기는 이상적 하한은 약 `10.7 ms`고 `25 GB/s`라면 약 `42.9 ms`다. 하지만 여기에는 초기 준비, 대기열, 동기화 시간이 모두 빠져 있다. 실측된 `제출 → 완료 p99`가 `70 ms`인데 “100 GB/s 링크니까 10 ms”라고 비용식에 넣어서는 안 된다.
 
-이는 logical payload다. block padding, metadata, fragmentation, replication, retransmission과 protocol bytes는 포함하지 않는다. 그래서 request별 logical bytes와 physical submitted/completed bytes를 모두 기록한다. 둘의 비율이 갑자기 변하면 cache policy나 retry가 숨어 있을 수 있다.
+단위 혼동부터 막아야 한다. `1 GiB`는 `1,073,741,824 bytes`이고 `100 GB/s`는 초당 `100,000,000,000 bytes`이므로 십진 선로 속도 기준으로는 `10.74 ms`이며, `100 GiB/s`여야 정확히 `10 ms`다. 보고서에서 `GB`와 `GiB`를 섞어 쓰면 약 `7.4%` 오차가 난다.
 
-A의 p50 256 tokens는 같은 모델에서 32 MiB, C의 p50 8,192 tokens는 1 GiB다. p95 16,384 tokens는 2 GiB다. base 6 req/s에서 C와 D의 합이 30%이고 모두 p50 long prompt라고 단순화하면 long-prompt logical offered rate만 `6×0.3×1 GiB=1.8 GiB/s`다. 18 req/s burst에서는 5.4 GiB/s다. 이 값은 link가 감당할 수 있다는 결론이 아니라 sanity lower bound다.
+또한 `SG-C77`의 물리 전송량이 `1.12 GiB`이고 `제출 → 완료`가 `35 ms`라면 개별 요청 체감 속도는 약 `32 GiB/s`인데, 같은 구간 물리 NIC 포트 카운터에는 다른 요청과 프로토콜 트래픽이 합쳐져 `70 GiB/s`가 찍힐 수 있다. 두 숫자를 모순으로 보지 않고 분자와 주인을 구분하며, 크기 버킷별 전송 시간을 고정 절편 `α`와 기울기 `1/β`(`T(size) = α + size / β`)로 맞추어 고정비 `α`가 단문 `A`를, 기울기 `β`와 대기열이 장문 `C`·`D`를 지배하는 구조를 설명한다.
 
-B와 A도 256-token prompt라면 각각 32 MiB를 이동한다. 전체 mix의 p50-based 평균은 `0.5×32+0.2×32+0.2×1024+0.1×1024=329.6 MiB/request`다. base logical rate는 약 1.93 GiB/s, burst는 약 5.79 GiB/s다. p95를 모두 동시에 적용한 극단값은 workload percentile의 결합이 아니므로 capacity upper scenario로만 표시한다.
+### 60.8.3 연산·전송 겹침(overlap)은 완료 대기 간선으로 증명한다
 
-GQA가 아닌 MHA 모델, layer 수가 다른 모델, FP8 KV 또는 sliding-window attention에서는 token당 값이 바뀐다. formula 입력을 model config에서 가져오고 실제 allocator block shape와 대조한다. 일부 layer만 local window를 보관하거나 head dimension padding이 있다면 단순 dense 식을 “예상 bound”로 표시한다. measured logical blocks와 차이가 나는 이유를 설명하지 못한 채 BW를 계산하지 않는다.
+`P`의 마지막 레이어 계산과 앞선 레이어의 KV 전송이 일부 겹칠 수 있더라도 `D`가 첫 토큰을 뽑기 전에는 필요한 모든 KV가 준비되어야 한다. 따라서 비용식에 넣을 `비겹침 전송 시간(T_transfer_nonoverlap)`은 전체 전송 시간이 아니라 핵심 경로 위에 가려지지 않고 남은 부분이며, 프로파일러 막대가 나란히 겹쳐 보이는 그림보다 `D` 소비자가 실제로 기다린 완료 간선이 직접 증거다.
 
-prefix hit가 있는 C-1842는 original 8,192, matched 6,144, newly computed 2,048 tokens일 수 있다. connector가 새 suffix만 보내는지 full assembled KV를 보내는지에 따라 logical transfer가 256 MiB 또는 1 GiB가 된다. 이 선택의 내부 구현은 뒤 장에서 보더라도, 60장의 실험은 실제 transferred token range를 기록해야 한다. prompt length만으로 bytes를 추정하면 cache hit sensitivity를 거꾸로 읽을 수 있다.
+예를 들어 프리필 `300 ms`와 전송 `40 ms`가 시간선에서 `25 ms` 겹쳤다면 비겹침 잔여분은 최소 `15 ms`다. 그사이 `D` 메모리 할당이 전송과 동시에 `10 ms` 진행됐다면 고객 핵심 경로 순증가는 `5 ms`로 줄지만, 완료 통지가 스케줄러에 `8 ms` 늦게 전달되면 `23 ms`로 불어난다. 따라서 `데이터 도착 완료, 통지 관측, D 실행 자격 획득, D 실제 스케줄` 네 사건을 분리해 찍는다.
 
-### 60.8.2 bandwidth를 latency로 바꿀 때의 함정
+아울러 `TP` 병렬 랭크들 가운데 가장 늦게 끝난 마지막 랭크가 소비자 실행 자격을 결정하므로 평균 랭크 `14 ms`가 아니라 최장 랭크 `31 ms`(rank max)를 비용식에 넣어야 하며, 무리한 겹침 최적화가 복사 엔진·메모리 대역폭·PCIe 구간을 빼앗아 본래의 프리필 커널 시간을 늘리지 않았는지 겹침 전후 커널 시간과 HBM 활동을 함께 대조한다.
 
-1 GiB를 effective 100 GB/s로 옮기는 이상적 하한은 약 10.7ms다. 25 GB/s라면 약 42.9ms다. 여기에는 setup, queue와 synchronization이 없다. 관측 submit→complete p99가 70ms라면 “100 GB/s link니까 10ms”라고 비용식에 넣어서는 안 된다.
+## 60.9 TAIL-60의 비용·대기열·손익분기 시트를 닫는다
 
-effective bandwidth는 completed physical bytes를 active transfer interval로 나눈 값과 request critical-path interval을 함께 제시한다. 여러 transfer가 overlap하면 개별 BW 합이 line rate를 넘을 수 있으므로 shared edge counter와 혼동하지 않는다.
+### 60.9.1 칸별 가중 유효 처리량
 
-단위부터 고정한다. 1 GiB는 1,073,741,824 bytes이고 100 GB/s는 초당 100,000,000,000 bytes다. 따라서 decimal line-rate 표현을 쓰면 10.74ms다. 100 GiB/s라면 정확히 10ms다. 보고서에서 GB와 GiB를 바꾸면 약 7.4% 차이가 생긴다. payload bytes, counter 단위와 시간 구간을 표 머리에 쓴다.
+각 칸 `c`와 부하 `λ`에서 통합형 `G_mono(c, λ)`와 비율 `r`의 분리형 `G_pd(c, λ, r)`를 구해 `A 0.5, B 0.2, C 0.2, D 0.1` 실제 비중으로 가중 합산한다. 분리 승리는 전체 `ΔG`가 양수이고 GPU·전력 예산이 같으며 어느 칸도 사전 합의한 `p99` 보호 가드레일을 넘지 않고 커넥터 실패 예산 안에 들 때만 선언한다.
 
-SG-C77의 physical bytes가 1.12GiB, submit→complete 35ms라면 request-level rate는 약 32GiB/s다. NIC counter가 같은 구간 70GiB/s를 보일 수 있다. 다른 요청과 protocol traffic이 공유 edge에 있었기 때문이다. 반대로 GPU staging copy와 network가 pipeline되면 NIC active interval과 end-to-end interval이 다르다. 두 수치를 모순으로 보지 않고 numerator와 owner를 확인한다.
+가상의 기본 부하 측정표를 채워 보자. 통합형 `M`은 `A/B/C/D`에서 `2.95 / 1.10 / 0.82 / 0.40 good req/s`로 합계 `5.27`이고, 분리형 `PD-4:4`는 `2.88 / 1.14 / 1.02 / 0.46`으로 합계 `5.50`이다. 전체 `ΔG`는 `+0.23 req/s` 이겼지만 `A` 칸은 `-0.07` 줄었고 `A`의 `TTFT p99`가 `44 ms`에서 `54 ms`로 `22.7%` 늘었다. 만약 `A`의 상대 퇴행 가드레일을 “기준선 대비 15% 이내”로 못 박아 두었다면 전체 합계가 이겼어도 판정은 `조건부 불합격(conditional fail)`이 된다.
 
-transfer p50 12ms, p99 80ms인 path를 평균 15ms 하나로 비용식에 넣으면 tail SLO를 과대평가한다. size bucket별 setup intercept와 slope를 추정한다. 대략 `T(size)=α+size/β`로 맞추되 residual이 load와 replica pair에 따라 체계적으로 달라지는지 본다. α가 A를, β와 queue가 C/D를 지배한다. 이 모델은 설명 도구이지 retry와 congestion을 자동 예측하는 보장은 아니다.
+반면 절대 `SLO`(`2.5초`)만 걸었다면 `54 ms`는 기준보다 훨씬 빨라 여유 있게 통과한다. 어느 가드레일을 쓸지는 결과를 본 뒤 입맛대로 고르지 않고 실험 전에 미리 고정하되 두 판정을 나란히 보여 주어 트레이드오프를 투명하게 드러낸다. 또한 요청 단위 유효 처리량과 출력 토큰 단위 유효 처리량을 각각 다른 이름으로 병기하며, `1.05배` 과부하에서 두 구성 모두 대기열이 발산한다면 30분 완료율을 지속 가능 용량이라 부르지 않고 종료 적체가 안정된 구간만 지속 가능 경계선에 넣는다.
 
-### 60.8.3 overlap은 completion edge로 증명한다
+### 60.9.2 지연 시간 손익 부등식
 
-P의 마지막 layer 계산과 앞선 layer KV 전송이 겹칠 수 있어도 D가 첫 token을 만들기 전에 필요한 KV가 모두 준비돼야 한다. `T_transfer_nonoverlap`은 전체 transfer 시간이 아니라 critical path에 남은 부분이다. profiler bar가 겹쳐 보이는 것보다 D consumer가 기다린 completion edge가 직접 증거다.
+요청 칸마다 `ΔT_간섭_절감 > T_추가_라우팅 + T_비겹침_전송 + T_D_재대기 + T_기대_실패` 부등식을 계산한다. 기대 실패 비용은 `실패_확률 × (재시도_지연 + 낭비된_P_연산 + 낭비된_바이트_시간)`이며 평균을 넣은 낙관식과 `p99`를 넣은 보수식을 나란히 펼쳐 본다.
 
-prefill 300ms와 transfer 40ms가 timeline에서 25ms 겹쳤다면 non-overlap은 적어도 15ms다. 그러나 D allocation이 transfer와 동시에 10ms 진행됐다면 client critical path에 추가된 값은 5ms일 수 있다. 반대로 completion notification이 8ms 늦게 scheduler에 전달되면 23ms가 된다. `data complete`, `notification observed`, `D eligible`, `D scheduled`를 별 사건으로 둔다.
+`C` 폭주 요청에서 비겹침 대조군으로 추정한 통합형 간섭 손해가 `92 ms`라고 하자. 정상 분리 경로에서 라우팅 `3 ms`, 비겹침 전송 `22 ms`, `D` 재대기 `28 ms`, 기대 실패 `2 ms`(실패율 `0.1%`, 재시도 `600 ms` + 낭비 작업 환산 `1,400 ms` → `0.001 × 2,000 ms = 2 ms`)라면 오른쪽 합계는 `55 ms`이고 순마진은 `+37 ms`다. 그러나 열화된 경로에서 전송이 `74 ms`, 재대기가 `35 ms`로 뛰면 오른쪽이 `114 ms`가 되어 마진이 `-22 ms`로 뒤집힌다. 프롬프트 길이 하나만 보고 차선을 고정하면 이 역전을 놓칠 수밖에 없다(단순 합계식은 감사가 쉬운 1차 상한 근사로 쓰고, 비용 항들이 서로 겹칠 때는 동기화된 타임스탬프 방향성 비순환 그래프(`DAG`)의 최장 경로로 최종 판정한다).
 
-CUDA event나 host callback 하나의 timestamp는 모든 layer와 모든 rank의 readiness를 대표하지 않을 수 있다. TP ranks 가운데 마지막 completion가 consumer eligibility를 정한다면 rank max를 써야 한다. 평균 rank가 14ms이고 한 rank가 31ms이면 14ms를 비용식에 넣지 않는다. 59장의 rank imbalance가 정리됐더라도 runtime contention은 매 run 다시 관측한다.
+### 60.9.3 민감도 분석이 판정의 유효 적용 범위를 만든다
 
-overlap ratio를 높인 최적화가 goodput를 낮추는 경우도 있다. transfer가 P compute와 같은 copy engine, memory bandwidth 또는 PCIe edge를 다투어 prefill service를 늘릴 수 있다. overlap 전후 P kernel duration, HBM/copy-engine activity와 physical edge load를 비교한다. “겹침 비율 80%”는 자원 contention 비용을 빼기 전의 기하학적 지표다.
-
-## 60.9 TAIL-60의 cost·queue·break-even sheet를 닫는다
-
-### 60.9.1 cell 가중 goodput
-
-각 cell c와 load λ에서 `G_mono(c,λ)`와 `G_pd(c,λ,r)`를 계산한다. 전체 차이는 A 0.5, B 0.2, C 0.2, D 0.1의 실제 비중으로 가중한다. P/D win은 ΔG가 양수이고 GPU/power가 같으며 어느 cell도 정한 p99 guardrail을 넘지 않고 connector failure budget을 만족할 때만 선언한다.
-
-한 total goodput가 양수라도 A tenant가 심각하게 퇴행할 수 있다. 그래서 guardrail과 per-tenant fairness를 별 열에 둔다. business mix가 바뀌면 가중치도 바뀌므로 verdict key에 workload hash를 포함한다.
-
-가상의 base-load 결과를 채워 보자. M은 A/B/C/D에서 2.95/1.10/0.82/0.40 good req/s, 합 5.27이다. PD-4:4는 2.88/1.14/1.02/0.46, 합 5.50이다. 전체 ΔG는 +0.23 req/s지만 A는 -0.07이다. A p99 TTFT guardrail이 “baseline 대비 15% 이내”이고 44ms에서 54ms로 22.7% 늘었다면 overall gain에도 verdict는 `conditional fail`이다.
-
-반면 절대 SLO만 적용하면 A는 2.5초보다 훨씬 빨라 통과한다. 어느 guardrail을 쓸지는 결과를 본 뒤 고르지 않는다. 사용자 계약, fairness와 운영 비용에 따라 실험 전에 고정한다. 절대 SLO verdict와 relative-regression verdict를 함께 보여 주면 독자가 trade-off를 판단할 수 있다.
-
-output goodput도 병기한다. 두 구성 모두 5.5 good req/s지만 하나가 B/D를 더 많이 완료하면 useful output tokens/s가 다르다. request goodput, prompt tokens admitted, output tokens meeting token-level ITL을 별 지표로 둔다. 어느 하나를 “진짜 throughput”이라 부르지 않고 사용 목적을 적는다.
-
-load sweep에서 M은 0.75×까지, PD는 0.9×까지 SLO를 지킬 수 있다. 그러나 1.05×에서 둘 다 queue가 무한히 늘어난다면 30분 window의 completed rate를 capacity라 부르지 않는다. oldest age와 end backlog가 안정된 점만 sustainable goodput frontier에 넣는다.
-
-### 60.9.2 latency 부등식
-
-`ΔT_interference > T_route_extra + T_transfer_nonoverlap + T_D_requeue + T_failure_expected`를 요청 cell별로 계산한다. 실패 기대 비용은 `p_fail×(retry latency+wasted P compute+wasted bytes)`다. 평균값을 넣은 낙관식과 p99를 넣은 보수식을 나란히 보여 준다.
-
-C에서는 제거한 prefill 간섭이 클 수 있지만 1 GiB 이동이 오른쪽을 키운다. A에서는 bytes가 작아도 route/setup 고정비가 원래 service time에 비해 크다. 따라서 “long prompt면 항상 분리” 같은 규칙은 transfer path와 queue를 보지 않은 축약이다.
-
-C burst 요청에서 M의 interference penalty를 paired/no-interference counterfactual로 92ms 추정했다고 하자. PD의 route 3ms, non-overlap transfer 22ms, D requeue 28ms, failure expected 2ms면 오른쪽은 55ms이고 margin은 +37ms다. 같은 요청이 degraded path에서 transfer 74ms, requeue 35ms가 되면 오른쪽은 114ms, margin은 -22ms로 뒤집힌다. prompt 길이만으로 lane을 고르면 이 전환을 놓친다.
-
-failure expected 2ms의 내용도 펼친다. failure 0.1%, retry가 600ms이고 wasted work 환산이 1,400ms라면 `0.001×2,000ms=2ms`다. 평균에는 작아 보여도 failure가 특정 replica나 D cell에 몰리면 p99와 fairness는 크게 훼손된다. 독립 확률 가정과 burst-correlated failure scenario를 따로 계산한다.
-
-interference 절감은 직접 counter가 아니다. monolithic trace에서 긴 prefill과 겹친 decode token gap을 표시하고, chunk size와 queue state가 비슷한 비겹침 cohort를 대조한다. scheduler를 바꾸면 counterfactual 자체가 바뀐다. 추정 방법과 confidence interval을 sheet에 적고 92ms를 hardware 상수처럼 재사용하지 않는다.
-
-비용 항끼리 겹치면 단순 합이 상한일 수 있다. route 중 D reservation이 시작되거나 transfer와 D queue wait가 겹친다면 critical-path DAG에서 longest path를 계산한다. 합계식은 감사 가능한 1차 근사, timestamp DAG는 실제 판정으로 사용한다. 두 값의 차이가 크면 계측 정의를 다시 점검한다.
-
-### 60.9.3 sensitivity가 verdict의 적용 범위를 만든다
-
-load를 mono saturation의 0.25/0.5/0.75/0.9/1.05배, long-prompt와 long-output 비중을 0~70%, effective BW를 25/50/100/200 GB/s로 바꾼다. connector latency는 p50/p95/p99와 +0.1/+1/+10ms, failure는 0/0.01/0.1/1%를 본다.
-
-한 축 sweep 뒤 긴 prompt burst와 낮은 cache hit, 느린 D replica가 겹친 scenario도 둔다. 현실의 변수는 독립이 아니기 때문이다. saturation을 넘긴 점에서는 drop, timeout과 in-flight를 포함하지 않은 평균을 폐기한다.
+부하를 통합형 포화점의 `0.25 / 0.5 / 0.75 / 0.9 / 1.05배`, 장문 프롬프트와 장문 출력 비중을 `0–70%`, 실효 대역폭을 `25 / 50 / 100 / 200 GB/s`, 커넥터 추가 지연을 `+0.1 / +1 / +10 ms`, 실패율을 `0 / 0.01 / 0.1 / 1%`로 바꾸어 본 뒤 장문 폭주·낮은 캐시 적중·느린 `D` 복제본이 한꺼번에 겹친 복합 시나리오도 함께 시험한다.
 
 | scenario | long prompt | long output | BW | cache hit | D capacity | 예상 first divergence |
 |---|---:|---:|---:|---:|---:|---|
-| S0 chat-light | 10% | 10% | 100 GB/s | 50% | 정상 | A 고정비 때문에 mono 우세 가능 |
-| S1 prompt burst | 70% | 10% | 100 GB/s | 0% | 정상 | P queue 또는 shared transfer edge |
-| S2 generation heavy | 10% | 70% | 100 GB/s | 50% | 정상 | D residency와 replica skew |
-| S3 degraded pair | 40% | 40% | 25 GB/s | 0% | 0.8× | transfer와 D queue 동시 발산 |
+| S0 chat-light | 10% | 10% | 100 GB/s | 50% | 정상 | `A` 고정비 때문에 통합형 우세 가능 |
+| S1 prompt burst | 70% | 10% | 100 GB/s | 0% | 정상 | `P` 대기열 또는 공유 전송 구간 |
+| S2 generation heavy | 10% | 70% | 100 GB/s | 50% | 정상 | `D` 장기 체류와 복제본 쏠림 |
+| S3 degraded pair | 40% | 40% | 25 GB/s | 0% | 0.8× | 전송과 `D` 대기열 동시 발산 |
 
-S1에서 P queue가 먼저 늘면 P:D 6:2가 좋아 보이지만 long output 비중이 조금만 오르면 D가 무너질 수 있다. S2에서 D를 늘리면 P에서 생성한 KV가 더 많은 replica/path로 퍼져 cache affinity와 locality가 달라질 수 있다. ratio sweep은 resource count뿐 아니라 placement와 routing entropy 변화를 기록한다.
+`S1`처럼 프롬프트 폭주가 몰릴 때는 `P:D = 6:2`가 좋아 보이지만 장문 출력 비중이 조금만 올라도 `D`가 무너지며, `S2`에서 `D` 대수를 늘리면 `P`가 만든 KV가 더 많은 복제본으로 흩어져 캐시 친화성이 달라진다. 트래픽 제어기(shaper) 설정값을 그대로 실효 대역폭이라 적지 않고 실제 완료 바이트로 달성률을 검산하며 측정 오차가 마진보다 큰 경계 칸은 정직하게 `판정 유보(indeterminate)`로 표시한다.
 
-BW sweep은 traffic shaper 숫자를 그대로 effective BW라 부르지 않는다. 실제 request bytes/completion로 달성률을 재고 shared edge의 다른 traffic을 기록한다. connector latency +10ms sweep도 sleep을 어디에 넣었는지에 따라 의미가 다르다. submit 전, network progress, completion notification 지연을 별 scenario로 이름 붙인다.
+## 60.10 좋아 보이지만 틀린 세 번의 가짜 승리
 
-민감도 표의 최종 출력은 단일 heatmap 색이 아니다. 각 cell에 ΔG, TTFT/ITL guardrail, dominant queue, transfer p99와 failure budget을 tooltip 또는 companion table로 둔다. 경계 부근의 측정 오차가 verdict margin보다 크면 `indeterminate`라고 쓴다.
+### 60.10.1 GPU 대수를 늘려 거둔 승리
 
-## 60.10 좋아 보이지만 틀린 세 번의 승리
+통합형 2-GPU보다 분리형 `P2 + D2`(총 4-GPU)가 빠른 것은 조금도 놀랍지 않다. 반드시 똑같은 4-GPU 통합형 최선 경계선과 맞붙이고 전력·`TP`도 맞추어야 하며 비용 정규화 유효 처리량이 아니면 “분리 효과”라는 제목을 붙이지 않는다.
 
-### 60.10.1 GPU 수를 늘린 승리
+현장 검토표에서 가장 흔히 보는 착시는 `통합: 4×H100` 대 `분리: P4×H100 + D4×H100` 비교다. 분리형이 유효 처리량을 `1.6배`로 키웠더라도 투입 GPU는 `2배`가 들었으므로 **GPU 1장당 유효 처리량은 오히려 `20%` 낮아진 셈**이다. 클록·전력 제한 차이도 통제해 유효 요청당 GPU-초와 유효 출력 토큰당 줄(Joule) 에너지를 보조 지표로 두고, 전용으로 예약해 다른 작업이 못 쓴 유휴 `P` GPU를 비용에서 슬쩍 빼지도 않는다.
 
-mono 2 GPU보다 P2+D2가 빠른 것은 놀랍지 않다. 같은 네 GPU mono frontier와 비교하고 power·TP도 맞춘다. cost-normalized goodput가 아니면 “분리 효과”라는 제목을 붙이지 않는다.
+### 60.10.2 평균과 살아남은 생존자만 남긴 승리
 
-실제 검토표에서 자주 보이는 형태는 `M: 4×H100, PD: P4×H100 + D4×H100`다. PD가 goodput를 1.6배 올려도 GPU는 2배다. GPU당 goodput는 오히려 20% 낮다. 더구나 P와 D가 서로 다른 TP를 써 replica 수가 달라졌다면 parallelism 효과도 섞였다. 동일 8 GPU의 M8, M의 best replica partition, PD의 여러 ratio를 모두 frontier에 놓는다.
+예열된 평상시 평균 `TTFT`는 좋아졌는데 폭주 구간의 `C`·`D` `p99`와 `D` 대기열이 무너졌거나 타임아웃된 긴 요청을 표본에서 빼 버려 남은 단문 평균만 예뻐진 경우다. 전체 제출 집단 분모와 칸별 꼬리, 적체 회복 시간이 빠진 보고서는 기각한다.
 
-GPU 수만 같고 power cap이 다를 수도 있다. P/D run에서 clocks가 높거나 monolithic run이 thermal throttle을 겪으면 architecture 비교가 아니다. GPU-seconds/good request, joules/good output token과 peak memory headroom을 보조 비용으로 둔다. cloud price가 바뀌는 시점에는 금액보다 physical resource 단위를 먼저 보존한다.
+가령 `D0` 실행에서 평균 `TTFT`가 `310 ms`에서 `270 ms`로 줄었지만 `D` 칸 54개 중 14개가 마감 시간 전에 거절됐다면 완료 평균에는 애초에 어려운 문제가 빠져 있다. 또한 느린 `ITL`에 지쳐 고객이 먼저 연결을 끊은 스트리밍 이탈(`client-aborted`)을 짧은 성공 요청으로 잘못 세지 않도록 종료 사유 분류(`고객 중단, 서버 타임아웃, 라우터 거절, 커넥터 실패`)를 나누고 용량 비교에서는 동일한 캡처 출력 길이나 고정 토큰 예산을 사용해 조기 종료 착시를 막는다.
 
-일부 P GPU가 idle하다는 이유로 비용에서 빼서도 안 된다. dedicated capacity로 예약돼 다른 workload가 쓰지 못했다면 비용이다. 실제로 elastic하게 반환하고 다시 확보할 수 있다면 scale transition latency와 cold state를 포함한 별 실험이다. 이상적인 fractional GPU 계산을 배포 가능한 replica 수로 반올림하기 전후 모두 보여 준다.
+### 60.10.3 비동기 제출을 완료로 바꾼 승리
 
-### 60.10.2 평균과 survivor만 남긴 승리
+`P` 연산 종료 시각이나 비동기 전송 제출(`submit`) 반환 시각을 `TTFT` 기준점으로 잡으면 라우터, 바이트 이동, `D` 재대기 시간이 통째로 증발한다. 고객 도착부터 최종 종료까지 하나로 이어지지 않은 그래프는 부품 마이크로벤치마크일 뿐 사용자 손익분기표가 아니다.
 
-warm steady window의 평균 TTFT는 좋아졌지만 burst의 C/D p99와 D queue가 악화될 수 있다. timeout된 긴 요청을 빼면 남은 짧은 요청 평균은 더 좋아진다. submitted cohort와 cell별 tail, backlog 회복 시간이 없으면 기각한다.
+한 대시보드가 `프리필 312 ms + 디코드 첫 스텝 14 ms = 326 ms`를 표시했지만 실제 고객 `TTFT`는 `398 ms`였다. 사라진 `72 ms`는 `P` 대기 `20 ms`, 전송 핵심 경로 `17 ms`, `D` 대기 `27 ms`, 시계·직렬화 `8 ms`였다. 부품 합계와 고객 트레이스 대조(reconciliation) 열을 두어 오차가 시계 불확실성을 넘으면 판정에서 제외한다. 물리 전송량 역시 `1 GiB` 첫 시도가 `700 MiB`에서 실패하고 `1 GiB` 재시도가 성공했다면 논리 유용 바이트는 `1 GiB`지만 실제 선로를 쓴 물리 진행 바이트는 최소 `1.684 GiB`임을 그대로 기록하며, 완료 관측 전 버퍼 조기 재사용 같은 위험한 튜닝은 어떤 속도 이득이 있더라도 즉시 기각한다.
 
-D0 run은 평균 TTFT가 310ms에서 270ms로 좋아졌지만 D cell 54개 가운데 14개가 deadline 전에 거절됐다고 하자. completed-only 평균에는 어려운 요청이 없다. 거절을 무한 latency로 바꿔 평균내는 것도 해석이 어렵다. goodput 분자에는 성공만, submitted 분모에는 모두 넣고 reject/timeout reason을 별 count로 둔다.
+## 60.11 분석 결과를 실시간 수락 제어와 라우터 정책으로 돌려준다
 
-streaming disconnect도 survivor bias를 만든다. client가 느린 ITL 때문에 중간에 끊으면 server는 cancellation 뒤 slot을 빨리 비워 이후 요청을 돕는다. disconnect request를 짧은 성공처럼 세지 않는다. client-aborted, server-timeout, router-rejected와 connector-failed를 terminal taxonomy로 둔다. cancellation 이후 wasted decode tokens도 capacity 비용이다.
+### 60.11.1 요청 개수 대신 캐시를 반영한 남은 일감을 본다
 
-sampling output이 구성마다 달라진 경우 B/D survivor population은 더 미묘하다. 동일 seed라도 batching과 kernel 차이가 bitwise 결과를 보장하지 않을 수 있다. 이 장의 capacity 비교에서는 captured output length 또는 ignore-EOS token budget을 사용하고, 실제 품질 경로는 별 correctness run으로 둔다. 품질을 희생한 짧은 output을 latency 승리로 인정하지 않는다.
+라우터는 프롬프트 토큰 추정치, 예측 출력 길이, 캐시 친화성, `P`·`D` 대기 일감, 복제본 건강과 경로 용량을 함께 본다. `D` 복제본에 요청이 딱 두 개뿐이어도 둘 다 수천 토큰짜리 `B`·`D` 장문 출력이라면 결코 한가한 복제본이 아니다.
 
-### 60.10.3 submit을 completion으로 바꾼 승리
+구체적으로 `P0`에는 16K짜리 `C` 1개가, `P1`에는 256토큰짜리 `A` 8개가 줄 서 있다면 요청 개수는 `1 대 8`이라 `P0`를 고르기 쉽지만 실제 프롬프트 일감은 `16K 대 2K`로 `P1`이 훨씬 빨리 비워진다. 단, 프리픽스 캐시 적중 덕분에 `C`가 새로 계산할 토큰이 `512개`뿐이라면 다시 `P0`가 맞다. 마찬가지로 `D0`에 1,800토큰씩 남은 `B` 두 개, `D1`에 40토큰씩 남은 `A` 여섯 개가 있을 때 남은 일감은 `D1`이 적지만 `D1`의 가용 KV 블록이 바닥났다면 새 장문을 받을 수 없으므로 예상 비움 시간·빈 블록·마감 여유·전송 경로를 함께 점수화하고 출력 예측 오차의 `p95` 안전 여유분까지 민감도 시트에서 교정한다.
 
-P end 또는 async transfer submit을 TTFT 출발점으로 잡으면 router, byte 이동과 D requeue가 사라진다. client arrival에서 terminal까지 join되지 않은 그래프는 component microbenchmark이지 사용자 손익분기표가 아니다.
+### 60.11.2 부하 조건부 차선(workload-conditioned lane)을 만든다
 
-한 dashboard가 `prefill_latency=312ms`, `decode_first_step=14ms`를 더해 326ms를 표시했지만 client TTFT는 398ms였다. 누락된 72ms는 P queue 20ms, transfer critical path 17ms, D queue 27ms와 clock/serialization 8ms였다. component 합과 client trace의 reconciliation 열을 두고 오차가 clock uncertainty보다 크면 run을 판정에서 제외한다.
+단문 `A`는 통합 차선이, 장문 `C`는 분리 차선이 이길 수 있지만 부하와 캐시 적중, 경로 건강이 바뀌면 최적 선택도 바뀐다. 따라서 최종 산출물은 전역 스위치 하나가 아니라 `(요청 칸, 현재 부하, 캐시 상태, 경로 건강) → 차선 / P 복제본 / D 복제본 / 수락 여부` 결정표다.
 
-physical bytes도 submit bytes만 합하면 retry와 partial completion를 잘못 셀 수 있다. attempt별 submitted, progressed, completed와 request terminal을 분리한다. 1GiB attempt가 700MiB에서 실패하고 1GiB retry가 성공했다면 logical useful bytes는 1GiB, physical progressed는 최소 1.684GiB다. success attempt만 보면 path 비용을 40% 이상 낮춰 잡는다.
+예를 들어 `0.5배` 부하에서 프롬프트 `< 1K`, 통합 대기 `< 20 ms`인 `A`는 통합 차선으로 보내고, 장문이면서 `P` 비움 `< 200 ms`, 전송 `p99 < 40 ms`, `D` 예약 여유가 확보됐을 때만 분리 차선으로 보내며 조건이 불확실할 때는 수명주기 표면이 작고 단순한 통합 차선을 안전 기본값으로 택한다. 프리픽스가 `P0`에 있어 `7,680토큰`을 아껴 주더라도 `P0` 대기열이 `300 ms` 밀려 있다면 차가운 `P1`에서 `8,192토큰`을 새로 계산하는 총 예상 시간과 맞비교하며 인기 프리픽스 테넌트가 특정 쌍을 독점하지 못하도록 공정성 가드레일을 둔다.
 
-async API return은 buffer를 재사용해도 된다는 뜻과 같지 않을 수 있다. 이 장에서는 completion 관측 전 reuse가 정확성 위험이라는 guardrail만 둔다. 정확한 ownership과 release edge는 다음 장에서 정한다. performance sheet가 lifecycle 안전성을 우회하는 tuning 조언을 만들지 않도록 correctness failure는 어떤 latency gain보다 먼저 기각한다.
+### 60.11.3 D의 역압력을 P 수락 제어에 전파한다
 
-## 60.11 결과를 admission과 router 정책으로 돌려준다
+`D` 대기열이 발산하는데 `P`가 계속 새 요청을 받아 계산하면 절대 마감 시간을 맞출 수 없는 KV와 낭비된 연산만 쌓인다. `D`의 최고령 대기 나이가 이미 `1.8초`이고 `TTFT` 예산이 `2.5초`인데 예상 `P + 전송`이 `0.9초`라면 출발 전부터 예산 초과가 확정된 요청이므로 `P`가 놀고 있어도 수락을 늦추거나 통합 차선으로 돌린다.
 
-### 60.11.1 request count 대신 남은 일을 본다
-
-router는 prompt-token estimate, predicted output, cache affinity, P/D queue work, replica health와 path capacity를 본다. D에 요청이 두 개뿐이어도 둘 다 B/D long-output이면 빈 replica가 아니다. queue length와 token work를 함께 둔다.
-
-P0에는 C 1개 16K tokens, P1에는 A 8개 각 256 tokens가 대기한다고 하자. request count는 P0=1, P1=8이라 P0를 고르지만 prompt work는 16K 대 2K다. service-rate estimate가 같다면 P1이 더 빨리 비울 수 있다. 반대로 prefix hit로 C의 computed tokens가 512라면 P0가 맞다. original length가 아니라 cache-aware remaining work가 필요하다.
-
-D0에는 B 두 개가 각각 1,800 tokens 남았고 D1에는 A 여섯 개가 각각 40 tokens 남았다. least-request는 D0, remaining work는 D1을 고른다. 하지만 D1의 KV capacity가 거의 찼다면 새 long context를 못 받을 수 있다. estimated drain, free blocks, oldest deadline과 transfer path를 함께 score하고 각 항의 snapshot을 routing decision trace에 남긴다.
-
-prediction error도 정책 비용이다. output predictor가 B를 A로 오분류하면 D replica skew가 누적된다. predicted/actual ratio를 cell과 model별로 교정하고 p95 underprediction margin을 둔다. margin을 너무 키우면 admission이 보수적으로 변해 GPU가 idle해진다. accuracy와 utilization의 교차점도 sensitivity sheet에 포함한다.
-
-### 60.11.2 workload-conditioned lane을 만든다
-
-A는 monolithic lane, C는 P/D lane이 이길 수 있다. 하지만 load와 cache hit, path health가 바뀌면 선택도 바뀐다. 결과는 global enable이 아니라 `(cell, load, cache, path health)→lane/P replica/D replica/admit` 표다. 미확실한 output prediction에는 safety margin을 둔다.
-
-정책 예시는 규칙의 적용 범위를 드러내야 한다. load 0.5×, prompt<1K, mono queue<20ms이면 A를 mono로 보낸다. long prompt이고 P drain<200ms, transfer p99<40ms, D reserved capacity가 있으면 P/D로 보낸다. 어느 조건도 신뢰할 수 없으면 더 단순하고 lifecycle surface가 작은 mono를 안전 fallback으로 택한다. 이 숫자는 canonical fixture에서 도출한 예이지 다른 모델의 default가 아니다.
-
-cache affinity가 queue 최솟값과 충돌할 수 있다. prefix가 P0에 있어 7,680 tokens를 절약하지만 P0 queue가 300ms라면 P1 cold compute 8,192 tokens와 비교한다. 예상 `queue+compute+transfer+D wait`를 두 경로로 계산한다. hit ratio 하나로 affinity를 무조건 우선하지 않는다. cache lookup uncertainty와 stale health도 비용에 넣는다.
-
-tenant fairness는 인기 prefix tenant가 특정 P/D pair를 독점하지 않게 한다. per-tenant admitted work, queue age와 SLO miss budget을 둔다. 전체 goodput를 조금 낮추더라도 starvation guardrail을 지키는 정책을 선택할 수 있다. 이 trade-off를 숨기지 않고 Pareto frontier로 보여 준다.
-
-### 60.11.3 D backpressure를 P admission에 전파한다
-
-D queue가 발산하는데 P가 계속 받아 계산하면 완료 불가능 KV와 wasted work가 쌓인다. maximum in-flight handoffs, D capacity reservation, queue-age deadline, circuit breaker와 tenant fairness가 필요하다. 정확히 어떤 상태에서 retry하거나 descriptor를 폐기하는지는 다음 장에서 다룬다.
-
-D oldest age가 1.8초이고 TTFT budget이 2.5초인데 예상 P+transfer가 0.9초라면 새 요청은 시작하기 전부터 budget을 넘는다. P가 idle해도 admission을 늦추거나 mono/fallback lane으로 보낸다. utilization을 높이기 위해 불가능한 work를 만드는 것은 goodput 최적화가 아니다.
-
-maximum in-flight를 request count로만 정하면 C/D의 bytes 변동을 못 잡는다. `inflight_logical_bytes`, expected completion time과 D reserved blocks의 세 budget을 둔다. 32MiB A 열 개와 2GiB C 열 개는 같은 count 10이 아니다. shared path congestion에서 physical retry bytes가 늘면 logical budget이 정상이어도 circuit breaker 조건에 닿을 수 있다.
-
-backpressure 신호가 늦으면 oscillation이 생긴다. router가 D overload를 보고 P admission을 줄인 뒤 D가 비면 한꺼번에 다시 열어 burst를 만든다. hysteresis, minimum hold time와 smoothed drain estimate를 실험한다. smoothing이 실제 failure를 늦게 감추지 않도록 hard health/error 신호는 별 fast path로 둔다.
-
-P/D pair 하나의 connector failure를 전체 cluster disable로 확대할 필요는 없지만, unhealthy pair로 새 handoff를 보내서도 안 된다. pair/path health와 replica health를 분리하고 reroute가 새 bytes와 queue를 만드는 비용을 센다. 기존 in-flight 처리 순서는 여기서 추측하지 않고 다음 장에 넘긴다.
+이때 진행 중 인계 한도를 단순 요청 개수로만 잡지 않고 `진행 중 논리 바이트`, `예상 완료 시간`, `D 예약 블록` 세 가지 예산으로 함께 죄며(`32 MiB` `A` 열 개와 `2 GiB` `C` 열 개는 같은 10개가 아니다!), 역압력 신호가 늦어 문을 급히 닫았다 한꺼번에 여는 진동(oscillation)이 생기지 않도록 히스테리시스와 최소 유지 시간을 두되 심각한 하드웨어·전송 오류는 별도 고속 차단 경로로 즉시 격리한다.
 
 ## 60.12 한 장짜리 판정표로 돌아본다
 
-### 60.12.1 제출 전에 고정할 것
+### 60.12.1 실험 제출 전에 고정할 것
 
-workload/arrival hash, model과 tokenizer/template digest, output policy, GPU/topology/G18 health, mono/P:D configs, cache reset, clock uncertainty와 SLO를 고정한다. 바뀐 항목은 새 experiment key다.
+부하·도착 흔적 해시, 모델과 토크나이저·템플릿 다이제스트, 출력 길이 정책, GPU·토폴로지·`G18` 건강 상태, 통합형 및 `P:D` 설정, 캐시 초기화, 시계 불확실성과 목표 `SLO`를 모두 고정하며 한 항목이라도 바뀌면 새 실험 키를 부여한다.
 
-제출 manifest는 사람이 읽을 summary와 machine-readable digest를 함께 가진다. trace의 각 요청에는 cell, arrival offset, prompt tokens, matched tokens 예상, output budget, deadline class와 tenant pseudonym이 있다. manifest에는 random seed만 남기고 trace를 재생성하는 방식보다 실제 ordered trace hash를 우선한다. generator version이 같아도 library 변경으로 순서가 달라질 수 있기 때문이다.
+제출 매니페스트는 난수 시드(seed)만 적어 두고 매번 흔적을 다시 생성하는 방식 대신 라이브러리 변경에도 순서가 흔들리지 않는 **실제 정렬된 흔적 파일 해시**를 우선하고, 비밀 자격 증명과 고객 원문 프롬프트는 분리 보관한다. 시계 불확실성이 최소 측정 버킷보다 작고 필수 이벤트 수집률이 `99.9%` 이상이며 시작과 끝의 `G18` 토폴로지 건강이 동일한 실행만 유효 판정 대상으로 받아들인다.
 
-configuration에는 secret을 넣지 않는다. endpoint credential, raw prompt와 unique connector key는 별 안전 저장소에 두고 artifact에는 redacted reference를 쓴다. 재현 가능성과 민감정보 최소화를 동시에 지킨다. source revision과 option value는 남기되 ephemeral pointer와 process-local address를 비교 identity로 사용하지 않는다.
+### 60.12.2 실행 뒤 반드시 남길 것
 
-run acceptance checklist는 clock uncertainty가 가장 작은 metric bucket보다 작고, required event coverage가 99.9% 이상이며, G18 health와 topology가 시작·끝에 동일한지 확인한다. 중간 replica restart가 있으면 failure scenario로 이름 붙이지 않은 normal run과 합치지 않는다. telemetry drop이 특정 overload 구간에 몰리면 보간하지 않고 invalid/partial로 표시한다.
+전체 유입·완료·`SLO` 유효 처리량, `A`–`D` 칸별 `TTFT`·`ITL`·종단 간 지연, `P`·`D` 대기와 불균형, 논리·물리 KV 바이트, 전송 지연과 실효 대역폭, 복제본 간 변동 계수(`CV`)와 최대·최소(매 폭주마다 느린 복제본이 바뀌는지 항상 특정 `BDF` 경로에 고정되는지 확인), 그리고 세부 단계별 실패·타임아웃·재시도·고아 자원(`orphan`) 개수를 원본 타임스탬프 원장과 함께 남긴다.
 
-### 60.12.2 run 뒤 반드시 남길 것
-
-offered/completed/SLO goodput, A~D TTFT·ITL·E2E, P/D wait와 skew, logical/physical KV bytes, transfer latency/BW, replica imbalance, lookup/submit/transfer/timeout/retry/orphan을 남긴다. 0 denominator와 telemetry loss도 값이다.
-
-요약 한 줄은 원본을 대체하지 않는다. verdict key, raw ledger content hash, aggregation query/version, excluded count와 이유를 함께 둔다. 같은 ledger에 SLO를 다시 적용할 수 있도록 raw timestamps와 terminal outcome을 보존한다. histogram bucket만 남기면 request-level queue와 transfer correlation을 다시 계산할 수 없다.
-
-replica imbalance는 arrivals, prompt/computed/transferred tokens, output tokens, busy time와 queue age의 CV와 max/min을 낸다. CV는 평균이 0에 가까울 때 불안정하므로 raw values도 둔다. worst replica가 매 burst 바뀌는지 항상 같은 BDF/path인지 확인한다. 후자는 placement 또는 hardware edge 가설을 만든다.
-
-failure 표는 lookup, bootstrap, submit, progress timeout, completion error, D allocation, client timeout과 cleanup 관측을 나눈다. “connector error 17” 하나로 합치면 어느 비용 항이 커졌는지 모른다. orphan count 0도 관측 coverage와 cleanup window가 있을 때만 의미가 있다.
-
-마지막으로 결과를 세 독자에게 다르게 제공한다. capacity planner는 sustainable goodput와 GPU/power frontier를, router 개발자는 workload-conditioned decision table과 prediction error를, incident responder는 request timeline·pair health·first divergent queue를 본다. 같은 raw artifact에서 파생되므로 세 보고서의 숫자가 모순되지 않는다.
-
-최종 workbook의 첫 sheet는 `runs`다. 각 행에 M 또는 PD, ratio, placement, backend, load, repetition, start/end epoch와 acceptance를 둔다. 두 번째 `requests`는 A~D cell, phase timestamps, token/byte counts, selected replicas와 terminal을 가진다. 세 번째 `aggregates`는 사전 등록한 query로 p50/p95/p99와 goodput를 만든다. 네 번째 `break_even`은 interference와 route/transfer/requeue/failure 항, margin과 guardrail을 가진다. 다섯 번째 `audit`는 누락 event, clock reconciliation, excluded run과 false-win 검사를 남긴다.
-
-다음은 base load의 축약 판정 예다.
+이 하나의 원본 장부에서 용량 계획가는 지속 가능 유효 처리량과 GPU·전력 경계선을, 라우터 개발자는 조건부 차선 결정표와 예측 오차를, 장애 대응자는 요청 시간선과 최초 분기 대기열을 모순 없이 뽑아 본다. 최종 워크북의 다섯 시트(`runs`, `requests`, `aggregates`, `break_even`, `audit`)를 거친 기본 부하 축약 판정 예시는 다음과 같다.
 
 | config | good req/s | A TTFT p99 | D ITL p99 | transfer p99 | end backlog | verdict |
 |---|---:|---:|---:|---:|---:|---|
-| M-chunk512 | 5.27 | 44ms | 124ms | 없음 | 0 | ITL SLO 실패 |
-| M-chunk256 | 5.38 | 47ms | 88ms | 없음 | 0 | ITL 경계 실패 |
-| PD-2:6 | 5.44 | 55ms | 63ms | 47ms | P 증가 | 지속 불가 |
-| PD-4:4 | 5.50 | 54ms | 67ms | 39ms | 0 | 절대 SLO 통과, A 상대 guardrail 검토 |
-| PD-6:2 | 4.91 | 53ms | 142ms | 38ms | D 증가 | D capacity 실패 |
+| M-chunk512 | 5.27 | 44 ms | 124 ms | 없음 | 0 | `ITL SLO` 실패 |
+| M-chunk256 | 5.38 | 47 ms | 88 ms | 없음 | 0 | `ITL` 경계 실패 |
+| PD-2:6 | 5.44 | 55 ms | 63 ms | 47 ms | P 증가 | 지속 불가 |
+| PD-4:4 | 5.50 | 54 ms | 67 ms | 39 ms | 0 | 절대 `SLO` 통과, `A` 상대 가드레일 검토 |
+| PD-6:2 | 4.91 | 53 ms | 142 ms | 38 ms | D 증가 | `D` 용량 실패 |
 
-표는 PD-4:4가 무조건 정답이라고 말하지 않는다. M-chunk256의 ITL 88ms가 SLO 80ms를 넘었는지, measurement uncertainty와 threshold sweep에서 어떻게 바뀌는지 본다. PD-4:4의 A 54ms는 절대 SLO에는 넉넉하지만 relative guardrail에는 실패할 수 있다. workload mix에서 A latency가 중요한 정도에 따라 mono/PD dual lane이 다음 후보가 된다.
+이 표는 `PD-4:4`가 언제나 무조건 정답이라고 말하지 않는다. `M-chunk256`의 `88 ms`가 측정 불확실성과 기준선 스윕에서 어떻게 움직이는지, `PD-4:4`의 단문 `A`(`54 ms`)가 상대 가드레일에 걸릴 때 왜 단문은 통합 차선에 두고 장문만 분리하는 이중 차선(dual lane)이 자연스러운 해법이 되는지를 스스로 보여 준다.
 
-논문은 이 workbook의 질문을 날카롭게 하지만 답을 대신하지 않는다. [DistServe v3](https://arxiv.org/abs/2401.09670v3)는 goodput 중심의 phase resource allocation과 bandwidth-aware placement를 비교 기준으로 제공한다. [Splitwise v2](https://arxiv.org/abs/2311.18677v2)와 [DéjàVu v1](https://arxiv.org/abs/2406.12787v1)는 phase 분리와 KV 이동을 다른 system assumption에서 탐색한다. 논문마다 model, GPU, arrival, SLO와 network가 다르므로 현재 37ms margin의 근거로 숫자를 복사하지 않는다.
+선행 학술 논문들은 이 워크북의 질문을 날카롭게 다듬어 주지만 우리 클러스터의 실측 답을 대신하지는 않는다. [DistServe v3](https://arxiv.org/abs/2401.09670v3)는 유효 처리량(`goodput`) 중심의 단계별 자원 배분과 대역폭 인식 배치를 비교 기준으로 제시한다. [Splitwise v2](https://arxiv.org/abs/2311.18677v2)와 [DéjàVu v1](https://arxiv.org/abs/2406.12787v1)는 단계 분리와 KV 이동을 서로 다른 시스템 가정 아래서 탐색한다. 논문마다 모델, GPU, 유입 패턴, `SLO`와 네트워크가 다르므로 우리 모형의 `+37 ms` 마진 근거로 논문의 숫자를 베껴 쓰지 않는다.
 
-[Mooncake v4](https://arxiv.org/abs/2407.00079v4)는 KVCache 중심 architecture와 bandwidth-aware scheduling을, [MemServe v3](https://arxiv.org/abs/2406.17565v3)는 context caching과 elastic memory pool을 제안한다. 이들은 cache hit와 transfer capacity를 sensitivity 축에 넣어야 하는 이유를 준다. 하지만 현재 connector tag의 timeout, allocator ownership 또는 retry 보장을 논문에서 추론하지 않는다. 제품 내부와 protocol의 정확한 설명은 이어지는 장들의 source가 담당한다.
-
-논문 결과를 가져올 때는 `paper version, figure/table, model, hardware, workload, baseline, metric definition` 일곱 열을 채운다. 현재 fixture와 다른 열은 gap으로 표시한다. 방향이 일치하면 외적 타당성을 강화하지만, 다르면 곧바로 어느 한쪽이 틀렸다고 하지 않는다. workload와 implementation 차이가 새 sensitivity 가설이 된다.
+[Mooncake v4](https://arxiv.org/abs/2407.00079v4)는 KV 캐시 중심 아키텍처와 대역폭 인식 스케줄링을, [MemServe v3](https://arxiv.org/abs/2406.17565v3)는 문맥 캐싱과 탄력적 메모리 풀을 제안해 캐시 적중률과 전송 용량을 왜 민감도 핵심 축에 넣어야 하는지 일깨워 준다. 논문 결과를 인용할 때는 `논문 버전, 그림/표, 모델, 하드웨어, 부하, 기준선, 지표 정의` 일곱 열을 채워 우리 실험 모형과의 간극을 명시하며 현재 커넥터 버전의 타임아웃이나 소유권·재시도 보장을 논문에서 추론하지 않는다.
 
 ### 출처 메모
 
-구현 설명은 vLLM v0.27.1 commit `6e448d0e`와 SGLang v0.5.18 commit `71de97b2`의 위 immutable links에 고정했다. 설계 배경은 DistServe v3, Splitwise v2, DéjàVu v1, Mooncake v4, MemServe v3를 비교하되 각 논문의 hardware·workload·SLO가 현재 fixture와 다름을 전제로 했다. 논문 수치를 현재 구현의 보장으로 옮기지 않았다.
+구현 경계 설명은 `vLLM` v0.36.0 커밋 `770a0d5e`와 `SGLang` v1.0.1 커밋 `48602b70`의 고정 링크를 기준으로 삼았다. 설계 배경은 `DistServe v3`, `Splitwise v2`, `DéjàVu v1`, `Mooncake v4`, `MemServe v3`를 비교하되 각 논문의 하드웨어·부하·`SLO`가 현재 실험 모형과 다름을 전제로 두었으며 논문의 수치를 현재 구현의 보증값으로 옮기지 않았다.
 
 ### 60.12.3 마지막 질문
 
-분리는 GPU를 역할별로 전문화해 간섭을 줄이는 대신 새 queue와 byte boundary를 산다. 그러므로 답은 제품 이름이 아니라 workload-conditioned inequality다. 같은 비용과 같은 요청에서 제거한 tail 간섭이 routing·전송·재대기·실패 비용을 넘고, 모든 중요한 cell의 guardrail을 지킬 때만 이긴다. 이 원장을 갖추면 다음 장에서는 숫자를 흐리지 않은 채 request와 KV가 경계를 건너는 정확한 protocol을 물을 수 있다.
+분리 서빙은 GPU를 역할별로 전문화해 간섭을 줄이는 대신 새로운 대기열과 바이트 이동 경계를 돈 주고 사는 선택이다. 그러므로 정답은 유행하는 제품 이름이 아니라 **부하 조건부 손익 부등식**이다. 똑같은 비용과 똑같은 요청 위에서 제거한 꼬리 간섭이 라우팅·전송·재대기·실패 비용을 넘어서고 모든 핵심 칸의 가드레일을 지킬 때만 이긴다.
 
-운영자가 이 장을 읽고 남겨야 할 답은 세 문장이다. 첫째, 어느 A~D mix와 load 구간에서 어떤 mono 또는 P:D configuration이 sustainable goodput frontier였는가. 둘째, 그 승리를 뒤집는 transfer BW, queue skew, cache hit와 failure threshold는 어디인가. 셋째, router가 그 적용 범위를 벗어났음을 어떤 signal로 알아채고 어느 lane으로 admission을 바꿀 것인가.
+운영자가 이 장을 덮으며 남겨야 할 답은 세 문장이다. 첫째, 어느 `A`–`D` 조합과 부하 구간에서 어떤 통합형 또는 `P:D` 구성이 지속 가능한 유효 처리량 경계선이었는가? 둘째, 그 승리를 뒤집어 놓는 전송 대역폭, 대기열 쏠림, 캐시 적중률과 실패율 임계치는 어디인가? 셋째, 라우터가 그 안전 영토를 벗어났음을 어떤 신호로 알아채고 어느 차선으로 수락을 전환할 것인가?
 
-이 세 문장에 raw ledger와 계산 항을 연결할 수 없다면 결론은 아직 직관이다. 연결할 수 있다면 분리는 유행하는 topology가 아니라 검증 가능한 경제적 선택이 된다. 다음 장은 바로 그 선택이 의존하는 request identity, publication, completion과 failure transition을 다룬다. 경제성 verdict와 protocol correctness를 섞지 않되, correctness guardrail을 통과하지 못한 빠른 run은 경제성 후보에서 제거한다.
+마지막 아키텍처 판정 회의를 떠올려 보자. 용량 담당자는 `PD-4:4`가 기본 흔적에서 `+0.23 good req/s` 앞섰다고 말하고, 지연 담당자는 단문 `A` 상대 가드레일이 `22.7%` 후퇴했다고 짚으며, 네트워크 담당자는 `39 ms`이던 전송 `p99`가 `25 GB/s` 열화 시나리오에서 `110 ms`로 뛴다고 보고하고, 스케줄러 담당자는 출력 예측 오차가 커지면 `4:4`도 폭주 적체를 남긴다고 덧붙인다. 이 네 진술은 서로 싸우는 반박이 아니라 하나의 정교한 승인 조건을 이루는 네 기둥이다.
 
-마지막으로 판정 회의를 가정해 보자. capacity 담당자는 PD-4:4가 base trace에서 +0.23 good req/s였다고 말한다. latency 담당자는 A relative guardrail이 22.7% 악화됐다고 지적한다. network 담당자는 39ms transfer p99가 25GB/s degraded scenario에서 110ms로 뛴다고 말한다. scheduler 담당자는 D predicted-output 오차가 커지면 4:4도 burst에서 backlog를 남긴다고 덧붙인다. 네 진술은 서로 반박이 아니라 같은 verdict의 조건이다.
+따라서 회의의 잘못된 결론은 “평균적으로 분리형이 4% 빠르니 전면 전환”이고, 올바른 결론은 **“`G18` 기준 혼합 부하, 정상 경로, 기본 부하–0.9배 구간에서는 `PD-4:4`가 장문 디코드 꼬리를 지킨다. 단문 `A`는 통합 차선에 남기고, 전송 `p99`가 `60 ms`를 넘거나 예상 `D` 비움 시간이 `1.2초`를 넘으면 신규 분리 수락을 닫는다. 장문 출력 40% 시나리오는 `D` 6장 배치를 재측정한다”**다.
 
-회의의 잘못된 결론은 “평균적으로 PD가 4% 빠르므로 전면 전환”이다. 더 나은 결론은 “G18의 canonical mix, 정상 path, base~0.9× load에서는 PD-4:4가 D tail을 보호한다. A는 mono lane에 남기고, transfer p99 60ms 또는 predicted D drain 1.2초를 넘으면 새 P/D admission을 닫는다. 40% long-output scenario는 D 6개 후보를 재측정한다”다. 숫자마다 source run과 sensitivity cell이 연결된다.
-
-배포 뒤에도 break-even sheet는 끝난 문서가 아니다. workload histogram이 바뀌면 verdict key가 달라진다. 모델 revision이 layers, KV heads 또는 dtype을 바꾸면 token당 bytes를 다시 계산한다. CUDA/driver, connector와 scheduler revision이 바뀌면 source behavior와 latency intercept를 다시 측정한다. GPU 추가나 topology 이동도 새 cost envelope다.
-
-모니터링은 실험의 축약판을 운영에 유지한다. A~D 또는 더 세밀한 length buckets, phase queue age, computed/transferred tokens, transfer p99, D drain estimate, SLO goodput와 terminal failures를 low-cardinality metric으로 둔다. request-level join은 sampled trace와 incident ledger에 둔다. raw tenant ID와 request ID를 Prometheus label로 넣어 cardinality와 정보 노출을 만들지 않는다.
-
-운영 관측값이 sensitivity surface의 경계에 접근하면 즉시 architecture를 재배포하기보다 admission threshold를 조정하고 canary trace를 수집한다. transfer p99가 일시적으로 65ms가 된 것과 persistent path degradation을 구분한다. queue의 absolute length뿐 아니라 oldest age와 drain slope를 본다. circuit breaker가 닫힌 동안 실패한 request를 통계에서 지우지 않는다.
-
-분리가 맞지 않는다는 결론도 가치가 있다. A 중심 workload, 낮은 load, 작은 interference와 비싼 network에서는 monolithic이 단순하고 빠르다. 그 결과는 기술적 후퇴가 아니라 불필요한 router, connector와 failure surface를 사지 않는 최적화다. 반대로 C/D burst와 엄격한 ITL에서 분리가 이기면 어떤 비용을 치르고 무엇을 보호했는지 설명할 수 있다.
-
-결국 손익분기 분석의 핵심은 평균 숫자를 더 많이 수집하는 것이 아니다. request 하나의 causal timeline, workload 전체의 unbiased denominator, 같은 비용의 대조군, byte-accurate transfer와 queue-stability 조건을 동시에 만족하는 것이다. 이 네 축이 닫힐 때 “왜 분리하는가”는 긴 prompt가 느리다는 직감에서 SLO를 지키기 위한 검증 가능한 scheduler·network 선택으로 바뀐다.
-
-독자가 자신의 cluster에 이 절차를 옮길 때 canonical 숫자를 default로 복사해서는 안 된다. 먼저 일주일 이상의 production trace에서 prompt, matched/computed tokens, output, arrival burst와 deadline histogram을 익명화해 만든다. 다음으로 현재 monolithic frontier를 찾고, 같은 GPU/topology에서 가능한 P:D integer partitions를 열거한다. model config로 logical KV bound를 계산한 뒤 실제 physical bytes와 차이를 확인한다. 이 순서 없이 유명 논문의 ratio나 다른 회사의 4:4를 가져오면 문제를 풀기 전에 답을 정한 셈이다.
-
-측정 중 예상과 다른 결과가 나오면 가장 먼저 denominator와 causal join을 감사한다. goodput가 갑자기 늘었는데 submitted 수가 줄었는지, TTFT가 줄었는데 timeout D가 빠졌는지, transfer가 빨라졌는데 submit 시각으로 바뀌었는지, queue가 줄었는데 replica epoch가 reset됐는지를 본다. 그 다음 configuration과 topology 차이를 확인하고 마지막에 scheduler나 kernel 가설로 내려간다. 이 순서는 눈에 띄는 GPU graph만 따라가다 실험 설계 오류를 놓치는 일을 줄인다.
-
-반증 가능성도 결과물의 일부다. “PD-4:4가 이긴다” 옆에는 “long-output 40%, transfer p99 60ms, D drain 1.2초 가운데 하나를 넘으면 재검증한다”를 쓴다. 운영자는 성공 조건뿐 아니라 결론이 만료되는 조건을 알아야 한다. threshold는 alert, router guard와 다음 benchmark trigger로 각각 연결된다.
-
-마지막 산출물은 설치 명령이 아니라 의사결정의 기억이다. 왜 M-chunk256을 baseline으로 골랐는지, 왜 C를 P/D로 보냈는지, 어느 false win을 기각했는지, 어떤 uncertainty 때문에 한 cell을 indeterminate로 남겼는지가 보존된다. 몇 달 뒤 model과 traffic이 바뀌어도 같은 질문을 다시 계산할 수 있다. 그것이 특정 connector recipe보다 오래 남는 prefill/decode 분리의 실용 지식이다.
-
-재검토자는 한 요청에서 시작해 aggregate로 올라간다. C-1842의 arrival부터 terminal까지 사건이 닫히는지, logical 1GiB와 physical bytes가 설명되는지, 이 요청이 속한 C cohort의 tail과 failure가 submitted denominator에 남는지 확인한다. 그다음 동일 GPU M/PD 대조와 sensitivity 경계를 본다. 반대로 dashboard 평균에서 출발해 마음에 드는 trace 하나를 고르지 않는다.
-
-이 순서를 지키면 성능 회귀도 더 빨리 좁힌다. TTFT 악화가 P compute, transfer, D requeue 중 어디서 시작됐는지 먼저 나누고, 해당 owner의 source와 metric으로 내려간다. ITL 악화는 D batch, replica skew와 client backpressure를 분리한다. goodput 하락은 latency 분포뿐 아니라 admission, timeout과 failure union을 감사한다. 분리라는 큰 이름을 원인으로 쓰지 않고 처음 달라진 비용 항을 찾는다.
-
-판정에는 만료 시각과 책임자도 붙인다. workload drift, model 교체, connector revision, topology 이동 중 하나가 발생하면 기존 결론을 자동 재검토 대상으로 바꾼다. 아무 변화가 없어도 분기별 canonical trace를 replay해 sensitivity 경계가 이동하지 않았는지 확인한다. 재검증 전에는 과거 margin을 새 capacity 약속으로 확대하지 않는다.
+배포 뒤에도 이 손익분기 시트는 살아 숨 쉬는 문서로 남는다. 일주일 이상의 실제 익명화 상용 흔적에서 출발해 통합형 최선 경계선과 가능한 `P:D` 정수 분할을 나열하고 논리·물리 KV 바이트를 대조하며, 예상 밖의 숫자가 나오면 GPU 커널 그래프보다 **제출 분모와 인과 조인**(제출 수 감소, 타임아웃 탈락, 제출 시각 착시, 에포크 리셋)부터 먼저 감사한다. 단문 중심 저부하에서 통합형을 고수하는 결정 역시 불필요한 장애 표면을 사지 않는 훌륭한 최적화이며, 승리 조건 옆에는 늘 결론의 **만료 시각과 재검토 트리거**(부하 변화, 모델·레이어·자료형 교체, 커넥터·토폴로지 변경, 분기별 정기 재현) 및 담당자를 함께 박아 둔다. 이제 경제성 원장이 단단히 닫혔으니, 다음 61장에서는 요청 신원과 KV 캐시가 두 서버의 경계를 한 치의 오차도 없이 안전하게 건너가는 정확한 프로토콜을 물어볼 차례다.

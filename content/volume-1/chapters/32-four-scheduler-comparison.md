@@ -1,31 +1,26 @@
 # 32장. 네 scheduler를 같은 사건으로 비교하는 법
 
-기능표에는 네 칸 모두 “continuous batching”, “KV cache”, “cancel”이라고 적을 수 있다. 그러나 같은
-요청을 넣었을 때 누가 queue를 소유하고, 어떤 predicate에서 막히며, computed progress와 late output을
-어떻게 정리하는지는 다르다. 이름을 맞추는 비교는 바로 이 차이를 지운다.
+> **이 장의 킥** — 홍보 기능표에서는 네 엔진 모두 'continuous batching·KV cache·cancel 지원'에 똑같이 체크 표시가 들어가지만, 취소 직후 재시도와 메모리 부족이 겹치는 한 장면을 통과시켜 보면 상태를 쥔 주인(owner)과 복구 비용이 완전히 갈라진다.
+>
+> - **왜 읽는가:** 벤치마크의 겉보기 초당 토큰 수(재계산과 빈칸 패딩까지 합산된 허수 처리량)에 속아 우리 서비스의 실제 유효 완료량(goodput)에 가장 불리한 엔진을 고르는 실수를 막아 준다.
+> - **읽기 가이드:** **꼭 읽을 때** — vLLM, SGLang, Transformers, llama.cpp 중 서비스 요구사항에 맞는 엔진을 고르거나 버전 업그레이드 뒤 스케줄링 회귀를 역추적해야 할 때 · **건너뛰어도 될 때** — 스케줄링 비교를 마치고 곧장 GPU 메모리 위에서 KV 캐시가 몇 바이트를 차지하는지 계산하고 싶다면 33장으로 넘어가도 된다.
 
-이 장은 동일 workload I/D/P/C를 네 구현에 통과시킨다. I는 prompt 32, decode 16의 interactive
-요청이다. D는 prompt 128 뒤 최대 2,048 decode를 생성 중이다. P는 prompt 16,384, decode 32의 새
-long-prefill이다. C는 I를 취소한 뒤 같은 request ID로 retry한 요청이다. step query 상한은 512,
-active request 상한은 4, free KV는 P 전체를 한 번에 담지 못한다.
+네 개의 추론 엔진 홍보 표를 나란히 펼쳐 놓으면 네 칸 모두 "continuous batching 지원", "KV cache 지원", "cancel 지원"이라고 똑같이 체크 표시를 칠할 수 있다. 마치 네 식당이 모두 "예약 가능, 포장 가능, 취소 가능"이라고 간판을 내건 것과 같다. 그러나 막상 똑같은 손님 네 명이 붐비는 시간에 들이닥쳤을 때 누가 대기 명단을 쥐고 있는지, 어느 문턱(predicate)에서 입장이 막히는지, 도중에 취소된 주문의 잔여 작업과 뒤늦게 나온 결과물(late output)을 어떻게 치우는지는 엔진마다 완전히 다르다. 기능 이름만 일대일로 맞추는 비교표는 바로 이 결정적인 차이를 지워 버린다.
 
-각 구현에서 admission→budget→batch membership→KV transaction→model/output commit→finish/abort를
-세로로 완주한다. vLLM의 running과 llama.cpp slot을 같은 가상 enum으로 만들지 않는다. SGLang
-retraction과 Transformers offload를 같은 preemption box로 합치지 않는다. option 이름보다 owner,
-predicate, mutation과 resource effect를 비교한다.
+그래서 이 장은 체크박스 표 대신 **똑같은 네 요청 시나리오(`I`, `D`, `P`, `C`)를 네 구현(vLLM, SGLang, Transformers, llama.cpp)에 그대로 통과**시킨다.
+- `I`는 프롬프트 32토큰 뒤에 16토큰의 빠른 답변을 원하는 대화형(interactive) 요청이다.
+- `D`는 128토큰 프롬프트를 마친 뒤 최대 2,048토큰까지 긴 답변을 한창 이어 쓰고 있는 장기 디코드 요청이다.
+- `P`는 프롬프트만 16,384토큰에 달하고 답변 32토큰을 원하는 대형 프리필 요청이다.
+- `C`는 `I`를 도중에 취소한 직후 **똑같은 외부 `request ID`로 다시 보낸 재시도(retry) 요청**이다.
+여기에 한 단계의 쿼리 토큰 상한은 512, 동시 실행 요청 상한은 4, 남은 KV 캐시는 `P` 전체를 한 번에 다 담지 못하는 빡빡한 조건을 건다.
+
+우리는 각 엔진에서 `입장 접수(admission) → 예산 심사(budget) → 배치 편성(batch membership) → KV 메모리 거래(transaction) → 모델 실행 및 출력 확정(commit) → 종료·취소(finish/abort)`까지 위에서 아래로 세로줄을 끝까지 따라가며 완주할 것이다. vLLM의 `running` 목록과 `llama.cpp`의 고정 `slot`을 억지로 같은 가상 상태로 뭉뚱그리지 않고, SGLang의 철회(retraction)와 Transformers의 CPU 오프로드를 같은 '선점' 상자에 합치지 않는다. 옵션 이름표가 아니라 **실제 상태를 쥔 주인(owner), 통과 조건(predicate), 바뀌는 필드(mutation), 그리고 물리 자원 비용**을 비교하는 것이 이 종합장의 원칙이다.
 
 ## 32.1 표를 펴기 전에 I/D/P/C를 실제로 도착시킨다
 
-시계가 0을 가리킬 때 D만 실행 중이고 KV 128개와 지금까지 생성한 prefix를 소유한다. 곧바로 I가
-도착한다. 다음 차례에는 512-token 예산 안에서 D의 decode 한 토큰과 I의 32-token prompt를 함께 넣을
-수 있다. 이어 P가 도착하지만 16,384-token prompt 전체는 free KV에 들어가지 않는다. scheduler는 P를
-거절하는 대신 512-token 이하의 chunk로 잘라 앞으로 보낼 수 있는지 판단해야 한다.
+시계가 0을 가리킬 때 작업실 안에서는 `D` 혼자 실행 중이며, KV 슬롯 128개와 지금까지 생성한 앞부분을 쥐고 있다. 곧바로 짧은 질문 `I`가 도착한다. 다음 단계에서는 512토큰 예산 안에서 `D`의 디코드 1토큰과 `I`의 프롬프트 32토큰을 넉넉히 함께 태울 수 있다. 이어서 16,384토큰짜리 거대한 `P`가 도착하지만, 전체 프롬프트를 한꺼번에 담을 빈 KV 공간이 없다. 스케줄러는 `P`를 문전박대하는 대신 512토큰 이하의 조각(chunk)으로 잘라 조금씩 들여보낼 수 있는지 판정해야 한다.
 
-step 1 도중 I의 client가 연결을 끊는다. cancel 정리가 끝나기 전에 같은 request ID를 쓴 C가 다시
-도착한다. 바로 이 순간이 네 구현의 차이를 드러낸다. 이전 I의 device output과 cache free가 늦게
-도착해도 C의 output이나 새 KV를 건드리면 안 된다. 아래 네 절에서는 이 도착 순서와 숫자를 바꾸지
-않고 vLLM, SGLang, Transformers, llama.cpp에 차례로 통과시킨다. 요약 표는 네 이야기가 끝난 뒤에만
-펼친다.
+그러다 step 1이 한창 돌아가는 도중 `I`의 클라이언트가 연결을 끊는다. 그리고 서버 안에서 취소 뒷정리가 미처 다 끝나기도 전에, 똑같은 요청 번호(`request ID`)를 단 재시도 요청 `C`가 다시 문을 두드린다! 바로 이 찰나가 네 엔진의 설계 철학과 안전장치를 가장 극명하게 갈라놓는다. 취소된 옛 `I`에서 뒤늦게 돌아온 GPU 출력이나 캐시 반납 명령이 새로 들어온 `C`의 출력 통로나 새 KV 블록을 건드리는 순간 조용한 데이터 오염이 터지기 때문이다. 아래 절들에서는 이 도착 순서와 숫자를 조금도 바꾸지 않고 vLLM, SGLang, Transformers, llama.cpp에 차례로 통과시키며, 요약 대조표는 네 이야기를 모두 마친 뒤에야 펼친다.
 
 ### 열두 질문은 기능이 아니라 lifetime을 묻는다
 
@@ -197,7 +192,7 @@ API/engine ingress가 request object를 core scheduler에 보내면 scheduler의
 상태 queue가 lifetime을 소유한다. policy에 따라 FCFS deque 또는 priority queue semantics가 적용된다.
 running D는 `Scheduler.running`, new I/P는 waiting에서 시작한다.
 
-[`Scheduler.schedule`](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/v1/core/sched/scheduler.py#L448-L638)은
+[`Scheduler.schedule`](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/v1/core/sched/scheduler.py#L811-L1098)은
 running을 먼저 훑고 request별 need와 grant를 계산한다. D는 decode need, P는 computed frontier와
 desired frontier 차이로 chunk가 정해진다. waiting admission은 running limit, blocked status, LoRA,
 prefix/connector와 KV allocation을 더 본다.
@@ -229,7 +224,7 @@ P current chunk allocation이 실패하면 scheduler는 victim을 골라 blocks�
 priority policy victim semantics가 다르다. victim이 이번 step provisional scheduled였다면 token/new
 block/spec/encoder state를 rollback하고 budget을 환불한다.
 
-[`_preempt_request`](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/v1/core/sched/scheduler.py#L1274-L1310)는
+[`_preempt_request`](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/v1/core/sched/scheduler.py#L2048-L2084)는
 victim KV와 encoder cache를 free하고 status PREEMPTED, computed frontier 0으로 만든다. pause가 아니라
 recompute semantics다. prefix/remote cache로 회복되는 부분은 resume 시점에 달라질 수 있다.
 
@@ -265,8 +260,8 @@ caller를 하나의 call graph로 보존한다. queue implementation만 diff하�
 ## 32.3 SGLang에서 같은 사건은 Req·ScheduleBatch·chunk owner로 흐른다
 
 SGLang scheduler manager는 ingress에서 `Req`를 받아 waiting queue에 넣고 `running_batch`를 오래
-보존한다. [`SchedulePolicy`](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/managers/schedule_policy.py#L216-L330)가
-waiting order를 계산하고 PrefillAdder가 prefix, token/KV reserve와 running count를 교차한다. D는
+보존한다. [`SchedulePlanner`](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/managers/schedule_policies/planner.py#L72-L267)(그리고 `schedule_policies/rankers/`의 정책별 정렬기)가
+waiting order를 계산하고 `scheduler_components/prefill_admission.py`의 `PrefillAdder`가 prefix, token/KV reserve와 running count를 교차한다. D는
 running batch, I/P는 waiting Req로 시작한다.
 
 **I와 P의 waiting order**
@@ -289,14 +284,14 @@ parked chunk는 일반 waiting request와 같은 ordering만으로 설명되지 
 microbatch 경계를 넘어갈 때 running-request 상한을 기계적으로 적용하면 ownership을 잃을 수 있다는
 source 주석이 있다. native field를 보존한다.
 
-[`PrefillAdder` 생성](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/managers/scheduler.py#L3222-L3268)은
+[`PrefillAdder` 생성](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/managers/scheduler.py#L5426-L5460)은
 max prefill, chunk size, running size, max running requests, prefix/backend tile과 `new_token_ratio`를 받는다.
 batch membership은 policy order만 아니라 이 predicate 결과다.
 
 **KV 부족은 decode retraction과 reserve mutation을 만든다**
 
 running decode D와 I의 next token memory가 부족하면 batch `check_decode_mem`이 tree-cache eviction 후
-allocator capacity를 본다. [`retract_decode`](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/managers/schedule_batch.py#L2816-L2895)는
+allocator capacity를 본다. [`retract_decode`](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/managers/schedule_batch.py#L346-L425)는
 retraction order에서 least-preferred victim을 빼고 request/token resources를 release한다. 최소 하나도
 fit하지 않으면 마지막 request를 abort하는 경로가 있다.
 
@@ -357,12 +352,12 @@ old/new ingress와 native priority field가 같다면 1번 질문은 통과한�
 new에는 cache-local P first라면 2번에서 divergence다. SGLang active policy fallback/priority composition
 같은 source diff를 찾는다. queue order가 같다면 Q/S budget과 candidate predicate로 내려간다.
 
-SGLang 검토에서는 scheduler normal/overlap entry, `SchedulePolicy.calc_priority`, `PrefillAdder`,
-`ScheduleBatch.retract_decode`와 result processing을 잇는다. 이름이 같은 `Req`가 copy/original batch에서
+SGLang 검토에서는 scheduler normal/overlap entry, `SchedulePlanner.calc_priority`, `PrefillAdder`,
+`retract_decode`와 result processing을 잇는다. 이름이 같은 `Req`가 copy/original batch에서
 어떤 owner로 쓰이는지 확인한다. ratio tracker update가 moved되면 future admission behavior도 diff한다.
 
 비교 기록의 owner column은 최소 하나의 concrete object를 가져야 한다. “scheduler” 대신
-`Scheduler`, `SchedulePolicy/PrefillAdder`, `ContinuousBatchingManager/RequestState`, `server_context/slot`
+`Scheduler`, `SchedulePlanner/PrefillAdder`, `ContinuousBatchingManager/RequestState`, `server_context/slot`
 처럼 쓴다. 여러 owner가 인계하면 arrow와 commit condition을 쓴다.
 
 vLLM incident라면 C request object가 scheduler waiting에 들어간 시점, I finished/preempted/aborted state,
@@ -881,8 +876,8 @@ KV, output/cancel keyword가 모두 있는지 기계적으로 확인할 수 있�
 
 ## 32.8 선택 기준은 workload의 owner와 실패 비용에서 나온다
 
-이 비교의 source는 vLLM v0.27.1 `6e448d0ea9bf3d88d898b65449ca6dc2aec170ac`, SGLang
-v0.5.18 `71de97b264b04dcd514cf904003028aefe9775c8`, Transformers v5.15.1
+이 비교의 source는 vLLM v0.36.0 `770a0d5eab903ce8c34f7fd24334cb190dabae94`, SGLang
+v1.0.1 `48602b700b00aab999a28a1925c8012bec4c604a`, Transformers v5.15.1
 `550d7b3834670483a4df436541272c055dc364bf`, llama.cpp v0.2.0 계열
 `bb4caa7540188872173c44d161602d9271386413`에 고정했다. 이 장은 런타임을 실행하지 않았으므로
 source가 증명하는 가능한 경로와 실제 배포에서 확인해야 할 관측을 구분한다.
@@ -1140,9 +1135,9 @@ Transformers FIFO가 active decode D를 먼저 두고 I/P arrival order가 I,P�
 
 D cache 9, I prompt cache 4, P chunk를 추가하면 단순 합 17이라 아직 여유가 있다. 비교를 자극하려 D가 이전 fixture의 long resident prefix 16을 가진 상태라고 바꾼다. D decode 뒤 17, I 4로 21, P chunk 4는 25가 되어 한 칸 부족하다. 이 state override를 네 구현에 동일하게 준다.
 
-vLLM은 allocation failure에서 running victim을 preempt해 blocks와 provisional budget을 되돌릴 수 있다. priority policy라면 lowest-priority running victim key를 사용한다. [vLLM victim selection과 refund](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/v1/core/sched/scheduler.py#L571-L624)
+vLLM은 allocation failure에서 running victim을 preempt해 blocks와 provisional budget을 되돌릴 수 있다. priority policy라면 lowest-priority running victim key를 사용한다. [vLLM victim selection과 refund](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/v1/core/sched/scheduler.py#L1032-L1073)
 
-SGLang은 tree cache eviction으로 inactive reusable entries를 먼저 줄이고 decode memory check에서 running requests를 retract할 수 있다. exact victim과 new-token ratio update는 native source를 따른다. priority preemption threshold가 켜졌다면 priority difference branch도 개입한다. [SGLang priority preemption branch](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/managers/schedule_policy.py#L1432-L1475)
+SGLang은 tree cache eviction으로 inactive reusable entries를 먼저 줄이고 decode memory check에서 running requests를 retract할 수 있다. exact victim과 new-token ratio update는 native source를 따른다. priority preemption threshold가 켜졌다면 priority difference branch도 개입한다. [SGLang priority preemption branch](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/managers/scheduler_components/prefill_admission.py#L1659-L1707)
 
 Transformers continuous는 scheduler candidate processing과 block allocation capability, configured CPU offload가 있는지에 따라 candidate를 미루거나 active state를 offload할 수 있다. vLLM recompute와 같은 victim semantics라고 쓰지 않는다. [Transformers candidate scheduling 경계](https://github.com/huggingface/transformers/blob/550d7b3834670483a4df436541272c055dc364bf/src/transformers/generation/continuous_batching/scheduler.py#L22-L113)
 
@@ -1192,7 +1187,9 @@ capability matrix의 한 행은 `capability, option/default, source predicate, s
 
 ## 32.11 겉보기 throughput 1등이 useful goodput 꼴찌였던 사건
 
-benchmark가 vLLM 1,200 tok/s, SGLang 1,150, Transformers 900, llama.cpp 780을 보고했다고 하자. 결론은 vLLM 승리였다. 그러나 분모와 workload를 열어 보니 vLLM 수치는 recomputed prefill과 speculative/padding scheduled token을 포함했고, llama 수치는 delivered output token만 셌다. 또한 llama task 두 개는 context capacity 때문에 deferred되어 measurement window 안에 완료되지 않았다.
+택배 물류센터 네 곳의 실적을 비교하는데, 한 곳은 "창고 안에서 상자를 옮긴 총횟수(반품되어 다시 포장한 상자와 빈 자리 채우기용 빈 상자까지 모두 포함)"를 보고하고, 다른 곳은 "실제 고객 집 문 앞에 배달 완료된 택배 수"만 보고했다면 두 숫자를 나란히 놓고 1등을 뽑을 수 있을까? 추론 엔진 벤치마크에서도 똑같은 착시가 자주 일어난다.
+
+어떤 벤치마크가 vLLM 1,200 tok/s, SGLang 1,150, Transformers 900, llama.cpp 780을 기록해 "vLLM 압승"이라는 결론을 냈다고 하자. 그러나 분모와 분자의 계산식을 뜯어보니 vLLM 수치에는 선점으로 지워졌다가 다시 계산한 프리필 토큰과 추측 디코딩·패딩용 스케줄 토큰까지 모두 합산되어 있었고, `llama.cpp` 수치는 고객에게 실제 전달된 최종 출력 토큰만 세고 있었다. 게다가 `llama.cpp`의 작업 두 개는 컨텍스트 용량 부족으로 대기(deferred) 상태에 머물러 측정 시간 창(window) 안에 아예 끝나지도 않은 상태였다.
 
 **관측.**
 

@@ -1,30 +1,26 @@
 # 35장. prefix sharing의 정확한 경계: hash, full block과 partial COW
 
-두 요청의 앞 token이 같다고 KV를 바로 공유하면 안 된다. 같은 model과 adapter가 만들었는지,
-multimodal embedding이 같은지, 어느 cache group과 position인지, block이 완전히 계산됐는지와 physical
-owner가 아직 살아 있는지를 확인해야 한다. prefix sharing은 문자열 비교가 아니라 identity와 lifetime
-transaction이다.
+> **이 장의 킥** — 앞머리 토큰이 같다고 KV 캐시를 바로 나눠 쓰면 도로명만 같고 동·호수가 다른 집에 같은 우편함 열쇠를 주는 꼴이 된다. 직전 블록 해시를 사슬처럼 잇고 모델·어댑터·조향 프로필까지 열쇠 이름공간에 묶어야 비로소 안전한 공유가 성립한다.
+>
+> - **왜 읽는가:** 프리픽스 캐시 적중률 100%라는 초록불 뒤에서 한 고객사의 어댑터나 말투 조향 상태가 다른 고객사 답변으로 새어 나가는 치명적인 교차 오염 사고를 원천 차단한다.
+> - **읽기 가이드:** **꼭 읽을 때** — 사슬 해시, 꽉 찬 블록과 덜 찬 블록의 COW 경계, 기수 트리(RadixCache), 조향 프로필의 KV 이름공간 격리를 설계·검증할 때 · **건너뛰어도 될 때** — 프리픽스 공유보다 슬라이딩 윈도와 순환(SSM) 레이어가 섞인 하이브리드 모델의 물리 주소 규칙이 궁금하다면 36장으로 넘어가도 된다.
 
-이 장의 fixture는 block size 4다.
+두 요청의 앞머리 토큰 숫자열이 똑같다고 해서 아무 확인 없이 KV 캐시를 곧장 함께 쓰면 큰 사고가 난다. 도로명 주소만 같고 동·호수가 다른 두 집에 같은 우편함 열쇠를 내주는 꼴이기 때문이다. 똑같은 모델 버전과 LoRA 어댑터가 계산한 값인지, 멀티모달 이미지 임베딩이 같은지, 어느 캐시 그룹과 위치에서 만들어진 값인지, 블록 한 장이 끝까지 완전히 채워졌는지, 그리고 그 물리 블록의 주인이 아직 유효하게 살아 있는지를 모두 확인해야 한다. 즉 **프리픽스 공유(prefix sharing)는 단순한 문자열 앞부분 비교가 아니라 정체성(identity)과 수명 주기(lifetime)를 함께 검증하는 거래(transaction)**다.
+
+이 장 전체를 관통하는 기준 예제는 블록 크기가 4(`block size = 4`)인 두 요청 `A`와 `B`다.
 
 ```text
 A = [10,11,12,13,20,21]
 B = [10,11,12,13,30,31]
 ```
 
-첫 block `[10,11,12,13]`은 identity가 모두 같다면 공유할 수 있다. A의 두 번째 block에는 `[20,21]`
-KV가 있고 아직 두 slot이 비었다. B가 이 physical partial block을 참조한 채 `[30,31]`을 append하면
-A의 suffix를 덮는다. cached length는 4, prompt length는 6이며 두 값을 합치면 안 된다.
+네 칸이 꽉 찬 첫 번째 블록 `[10,11,12,13]`은 모델·어댑터 같은 부가 정체성까지 모두 일치한다면 두 요청이 안전하게 공유할 수 있다. 반면 `A`의 두 번째 블록에는 `[20,21]` 두 칸만 채워져 있고 아직 뒤에 빈자리 두 칸이 남아 있다. 만약 `B`가 이 덜 찬 물리 블록(partial block)을 그대로 함께 가리킨 채 자기 뒷부분 `[30,31]`을 이어 적어 버리면 `A`의 문맥과 정면으로 충돌한다. 여기서 안전하게 공유 가능한 캐시 길이는 `4`, 전체 프롬프트 길이는 `6`이며, 이 두 숫자를 하나로 뭉뚱그리면 안 된다.
 
 ## 35.1 A/B fixture로 full과 partial ownership을 계산한다
 
-block 0은 token range `[0,4)`, block 1은 `[4,8)`이다. A가 prompt 6 token을 prefill하면 block 0은 full,
-block 1은 occupancy 2다. prefix cache가 full block만 shareable로 commit한다면 A의 cached prefix length는
-4다. A request는 physical block 0과 private partial block 1을 소유한다.
+논리 블록 0은 토큰 구간 `[0,4)`, 블록 1은 `[4,8)`을 맡는다. 요청 `A`가 6토큰 프롬프트를 프리필하면 블록 0은 네 칸이 꽉 찬 상태(full)가 되고, 블록 1은 두 칸만 찬 상태(occupancy 2)가 된다. 프리픽스 캐시가 꽉 찬 블록만 공유 가능(shareable) 상태로 등록한다면 `A`가 남긴 공유 가능 길이는 `4`다. 이때 `A`는 물리 블록 0과 자신만의 전용 부분 블록 1을 소유한다.
 
-B lookup은 first block hit를 얻는다. B remaining prefill은 `[30,31]` 두 token이다. B는 shared block 0의
-refcount를 올리고 새 private block 2에 suffix를 쓴다. A block 1과 B block 2는 logical block index가
-둘 다 1이지만 physical ID가 달라야 한다.
+뒤이어 도착한 `B`가 캐시를 조회하면 첫 번째 블록이 적중(hit)한다. 이제 `B`가 새로 계산할 남은 프리필은 `[30,31]` 두 토큰뿐이다. `B`는 공유 블록 0의 참조 횟수(refcount)를 1 올리고, 새로 배정받은 전용 물리 블록 2에 `[30,31]`을 적는다. `A`의 블록 1과 `B`의 블록 2는 각자의 색인 카드에서 논리 블록 번호가 똑같이 `1`이지만, 실제 가리키는 물리 블록 ID는 반드시 서로 달라야 한다.
 
 ### COW가 필요한 정확한 조건
 
@@ -45,18 +41,14 @@ B의 correct suffix는 logical block `[30,31]`이므로 A partial 내용 `[20,21
 
 ### chained hash가 과거를 포함해야 한다
 
-block hash를 현재 block token만으로 만들면 `[10,11,12,13]` 뒤의 `[20,21,_,_]`과 전혀 다른 과거
-`[7,8,9,0]` 뒤 동일 full block `[10,11,12,13]`이 같은 key가 된다. attention KV는 이전 position/
-prefix와 model position transformation에 의존하므로 unsafe하다.
+왜 블록의 해시 열쇠를 만들 때 그 블록 안의 네 토큰만 넣으면 안 될까? 똑같은 네 단어 문장이라도 앞문단에 무엇이 있었느냐에 따라 셀프 어텐션과 위치 인코딩(RoPE)을 거친 K/V 벡터 값이 완전히 달라지기 때문이다. 만약 현재 블록 토큰만으로 해시를 만들면, 앞이 `[10,11,12,13]`이었던 문맥과 전혀 엉뚱한 `[7,8,9,0]` 뒤에 우연히 똑같은 네 토큰 `[10,11,12,13]`이 나온 문맥이 같은 열쇠로 충돌해 버린다.
 
 ```text
 h0 = H(namespace, [10,11,12,13], extra0)
 h1 = H(h0, [20,21,22,23], extra1)
 ```
 
-parent hash가 chain을 만든다. block index/position, cache group과 extra identity가 namespace에 어떻게
-반영되는지는 구현 source를 본다. hash equality는 candidate lookup일 뿐 physical content와 owner가
-유효하다는 보장은 아니다.
+그래서 블록체인의 사슬처럼 **직전 블록의 해시(`parent hash`, `h0`)를 다음 블록 해시(`h1`)의 재료로 함께 넣어 과거 내력 전체를 족보처럼 묶는다(chained hash)**. 블록 위치, 캐시 그룹, 부가 정체성(`extra identity`)이 이름공간(namespace)에 어떤 형식으로 녹아드는지는 엔진 소스를 직접 확인해야 한다. 또한 해시값이 같다는 사실은 어디까지나 '재사용 후보를 찾았다'는 뜻일 뿐, 그 물리 블록의 내용물과 소유권 세대가 지금도 유효하다는 보장까지는 아니므로 할당자 검증이 뒤따라야 한다.
 
 ### extra identity가 token equality를 제한한다
 
@@ -252,7 +244,7 @@ keys를 직렬화해 digest를 만든다. 이 pipeline 순서와 Python tuple �
 vLLM 고정 source에서 실제 tuple은 더 좁고 구체적이다. `generate_block_hash_extra_keys`는 LoRA name,
 multimodal `(identifier, relative offset)`, 첫 block의 cache salt, prompt-embedding digest 순서로 `extra_keys`를
 결합한다. 이어 `hash_block_tokens`는 `(parent_block_hash, curr_block_token_ids_tuple, extra_keys)`를 hash
-function에 넘긴다. [extra key와 chained tuple](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/v1/core/kv_cache_utils.py#L517-L623)
+function에 넘긴다. [extra key와 chained tuple](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/v1/core/kv_cache_utils.py#L629-L776)
 
 그래서 “model revision→tokenizer→template→adapter→position→tenant를 한 tuple에 순서대로 넣는다”라고
 쓰면 source 사실이 아니다. LoRA는 native extra key에 명시되지만 model revision은 이 함수의 tuple에
@@ -275,10 +267,10 @@ cache를 여러 deployment가 공유하거나 mutable alias가 hot reload되면 
 
 consumer 산책은 hash 생성에서 멈추지 않는다. request hasher는 full `hash_block_size`만 순회하며 이전
 block hash를 다음 parent로 넘긴다. KV manager의 `get_computed_blocks`는 request hashes를 coordinator의
-`find_longest_cache_hit`에 주고 모든 관련 group에서 가능한 longest prefix를 받는다. [longest hit consumer](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/v1/core/kv_cache_manager.py#L229-L295)
+`find_longest_cache_hit`에 주고 모든 관련 group에서 가능한 longest prefix를 받는다. [longest hit consumer](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/v1/core/kv_cache_manager.py#L317-L379)
 
 block pool의 `cache_full_blocks`는 resolved hash에 cache group ID를 결합하고 physical block map에 삽입한다.
-[full block commit consumer](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/v1/core/block_pool.py#L225-L341)
+[full block commit consumer](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/v1/core/block_pool.py#L216-L349)
 
 identity는 `request field → extra tuple → chained hash → longest lookup → group-qualified physical block →
 computed frontier`로 소비된다. 어느 화살표가 끊겨도 “key에 넣었다”는 말은 충분하지 않다.
@@ -317,7 +309,7 @@ wrong-hit 0, refs baseline 복귀가 먼저다.
 ## 35.2 vLLM은 chained full-block hash와 physical block map을 분리한다
 
 vLLM의 block hash utility는 internal/external hash, group identity와 extra keys를 다룬다.
-[`kv_cache_utils.py` hash 생성](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/v1/core/kv_cache_utils.py#L549-L748)은
+[`kv_cache_utils.py` hash 생성](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/v1/core/kv_cache_utils.py#L656-L890)은
 request token을 full hash-granularity chunks로 나누고 parent hash와 multimodal/prompt embedding extra를
 결합한다.
 
@@ -325,14 +317,14 @@ request token을 full hash-granularity chunks로 나누고 parent hash와 multim
 
 hash block size와 concrete cache-group block size가 다를 수 있다. source는 divisibility/compatibility를
 검증하고 lazy view에서 target granularity에 맞는 last chained hash를 고른다. 4-token hash가 두 개
-모여 8-token physical block을 나타내면 8-token boundary hash만 lookup key가 될 수 있다.
+모여 8-token physical block을 나타내면 표준 어텐션 그룹에서는 8-token boundary hash만 lookup key가 되며, `v0.36.0`의 [`partial_hash_hits_enabled`와 앞단 사전 해싱(`frontend_block_hashes`)](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/v1/core/kv_cache_utils.py#L823-L1125)은 Mamba 하이브리드 캐시 그룹에서 `hash_block_size`가 상태 체크포인트 정렬 폭보다 촘촘할 때 하위 정렬 단위 적중과 IPC 이전 해시 계산을 허용한다.
 
 granularity conversion을 무시하면 cached length를 4로 보고 실제 physical block 8을 share하거나 반대로
 hit를 놓친다. option→validation→resolved sizes→hash view→lookup length를 닫는다.
 
 ### longest computed prefix lookup
 
-[`KVCacheManager.get_computed_blocks`](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/v1/core/kv_cache_manager.py#L229-L274)는
+[`KVCacheManager.get_computed_blocks`](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/v1/core/kv_cache_manager.py#L317-L368)는
 request block hashes에서 cache groups가 모두 만족하는 longest prefix blocks와 token count를 찾는다.
 첫 miss 이후 뒤 hash가 우연히 존재해도 prefix chain을 건너뛰지 않는다.
 
@@ -341,7 +333,7 @@ A/B에서 h0 hit, h1은 full hash가 없으므로 cached tokens=4다. B schedule
 
 ### full block cache commit
 
-[`BlockPool.cache_full_blocks`](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/v1/core/block_pool.py#L225-L347)는
+[`BlockPool.cache_full_blocks`](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/v1/core/block_pool.py#L216-L369)는
 already-cached와 newly-full range를 구분하고 hash map에 full blocks를 넣는다. partial→full promotion이면
 old shorter hash metadata를 제거하고 새 token boundary hash를 삽입하는 경로가 있다.
 
@@ -406,7 +398,7 @@ SGLang prefix cache는 radix tree node/path로 token sequence prefix를 찾는�
 map과 같은 자료구조가 아니다. request token path, node value/KV indices, lock reference와 eviction
 ownership을 세로로 읽는다.
 
-[`RadixCache`](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/mem_cache/radix_cache.py#L1-L260) 계열의
+[`RadixCache`](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/mem_cache/radix_cache.py#L1-L345) 계열의
 match/insert/lock 흐름을 고정 revision에서 확인한다. page-aligned variant와 일반 radix의 partial key/value
 semantics를 동일시하지 않는다.
 
@@ -432,7 +424,7 @@ private이어야 한다. unlock이 너무 빠르면 B attention이 읽는 동안
 
 ### unfinished request cache
 
-`cache_unfinished_req`는 진행 중 request의 computed prefix를 tree/cache에 반영하는 경계다. finished
+[`mem_cache/common.py`의 `checkpoint_kv_cache`와 `release_kv_cache`](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/mem_cache/common.py#L284-L458)가 호출하는 미완료 요청 캐시 반영 경로(`insert`/체크포인트)는 진행 중 request의 computed prefix를 tree/cache에 반영하는 경계다. finished
 request cache와 달리 last partial suffix, request-to-token mapping과 lock owner가 아직 변할 수 있다.
 insert length와 cacheable aligned prefix를 확인한다.
 
@@ -1241,8 +1233,8 @@ reference를 돌려줬다.” 하나라도 source와 runtime trace로 채우지 
 
 ## 35.8 A/B/C/D를 새 버전에 다시 통과시키는 선택 기준
 
-이 장의 source는 vLLM v0.27.1 `6e448d0ea9bf3d88d898b65449ca6dc2aec170ac`, SGLang
-v0.5.18 `71de97b264b04dcd514cf904003028aefe9775c8`, Transformers v5.15.1
+이 장의 source는 vLLM v0.36.0 `770a0d5eab903ce8c34f7fd24334cb190dabae94`, SGLang
+v1.0.1 `48602b700b00aab999a28a1925c8012bec4c604a`, Transformers v5.15.1
 `550d7b3834670483a4df436541272c055dc364bf`, llama.cpp v0.2.0 계열
 `bb4caa7540188872173c44d161602d9271386413`에 고정했다. 다음 기록은 runtime 측정 결과를 가장하지
 않는다. source에서 확인한 mutation과 실제 배포에서 확인할 관측 계획을 분리한다.
@@ -1507,7 +1499,7 @@ $$
 K^{(l)}_t=W_K^{(l)}\,\mathrm{norm}\big(h^{(l)}_t\big),\qquad V^{(l)}_t=W_V^{(l)}\,\mathrm{norm}\big(h^{(l)}_t\big)
 $$
 
-층 $l_0$의 출구에 벡터를 더하면 처음 바뀌는 입력은 $h^{(l_0+1)}$이다. attention 출구든 MLP 출구든, 그 층의 K/V를 만든 뒤에 있기 때문이다. 따라서 0번부터 $l_0$번 층까지의 K/V는 그대로이고 $l_0+1$번부터 달라진다. 42층 모델에서 층 10을 고치면 11~41번, 모두 31개 층이다. 층마다 K/V를 따로 갖는 모델에서 센 값이므로, 앞 층의 K/V를 빌려 쓰는 층이 있으면 빌려주는 층을 기준으로 다시 센다.
+층 $l_0$의 출구에 벡터를 더하면 처음 바뀌는 입력은 $h^{(l_0+1)}$이다. attention 출구든 MLP 출구든, 그 층의 K/V를 만든 뒤에 있기 때문이다. 따라서 0번부터 $l_0$번 층까지의 K/V는 그대로이고 $l_0+1$번부터 달라진다. 42층 모델에서 층 10을 고치면 11–41번, 모두 31개 층이다. 층마다 K/V를 따로 갖는 모델에서 센 값이므로, 앞 층의 K/V를 빌려 쓰는 층이 있으면 빌려주는 층을 기준으로 다시 센다.
 
 이 경계는 사고를 조사할 때 좌표가 된다. cache를 끈 실행과 비교해 층 10까지 같고 층 11의 K에서 처음 갈라졌다면, 의심할 곳은 kernel보다 층 10을 고치는 프로필이다.
 
@@ -1871,7 +1863,7 @@ with tempfile.TemporaryDirectory() as d:
 
 ### 연습문제
 
-1. 42층 모델에서 프로필이 층 30의 MLP 출구만 고친다. K/V가 달라지는 층은 몇 개인가. 0~30번 층의 K/V만 나눠 쓰는 cache를 만들면 무엇이 절약되고 무엇이 어려워지는가. (답의 방향: 11개. 앞 층의 K/V만 있으면 층 31부터는 그 층에 들어오는 residual이 필요한데, cache에는 K/V만 있고 residual은 없다.)
+1. 42층 모델에서 프로필이 층 30의 MLP 출구만 고친다. K/V가 달라지는 층은 몇 개인가. 0–30번 층의 K/V만 나눠 쓰는 cache를 만들면 무엇이 절약되고 무엇이 어려워지는가. (답의 방향: 11개. 앞 층의 K/V만 있으면 층 31부터는 그 층에 들어오는 residual이 필요한데, cache에는 K/V만 있고 residual은 없다.)
 2. 요약을 32비트로 줄이고 프로필 버전을 1만 개 등록했다. 충돌 확률의 상한은 얼마인가. livectl처럼 이름을 함께 적으면 무엇이 달라지는가. (답의 방향: $10^8/2^{33}\approx0.0116$. 이름이 다르면 요약이 겹쳐도 공간이 나뉘므로 같은 이름의 버전끼리만 센다.)
 3. 보호를 끈 서버에서 3단계가 "통과"로 나왔다. 이 단계의 오염을 잡도록 판정식을 고치고, 실습 코드로 통과 수가 어떻게 바뀌는지 확인하라. (답의 방향: 적중 기대와 KL 0.01 미만을 함께 요구하면 8/14다.)
 4. 감시만 하는 프로필을 요청의 절반에 붙였더니 공용 접두사가 차지하는 메모리가 두 배가 됐다. livectl의 이름공간 규칙으로 까닭을 설명하고, 감시를 기술자에서 빼도 되는 조건을 적어라. (답의 방향: 프로필 없는 요청의 사본과 감시 프로필의 사본이 따로 생긴다. 어떤 규칙도 판독값으로 K/V를 바꾸지 않을 때만 뺄 수 있다.)

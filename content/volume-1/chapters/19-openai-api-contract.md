@@ -1,10 +1,15 @@
 # 19장. OpenAI 호환 API의 약속과 경계
 
-같은 JSON을 vLLM과 SGLang에 보냈는데 한 서버는 tool call을 만들고 다른 서버는 평문을 내놓았다고 하자. 둘 다 HTTP 200이고 응답에는 `choices`가 있다. 어느 쪽이 호환인가? endpoint 이름과 JSON key만 비교해서는 답할 수 없다. 메시지가 어느 chat template로 렌더됐는지, 어떤 token IDs와 stop 조건이 engine request가 됐는지, stream의 delta와 finish가 어떤 상태 전이를 나타내는지까지 따라가야 한다.
+> **이 장의 킥** — “OpenAI 호환 API”라는 말은 해외 여행용 **플러그 모양 어댑터(JSON 규격 호환)**가 맞는다는 뜻일 뿐, 콘센트 안쪽에 흐르는 전압과 배선(챗 템플릿 컴파일, 툴 파서, 로그 확률 계산 단계, 스트리밍 첫 청크 확정, 연결 종료 후 GPU 작업 취소)까지 똑같다고 보장해 주지 않는다.
+>
+> - **왜 읽는가:** 클라이언트 SDK 코드는 한 줄도 안 바꾸고 백엔드만 옮겼는데 툴 호출(`tool_calls`)이 평문으로 풀려 나오거나, 오타 난 옵션이 조용히 무시된 채 `HTTP 200`이 떨어지고, 사용자가 창을 닫았는데도 서버 GPU는 끝까지 토큰을 찍어내며 과금과 메모리를 태우는 사고를 5단계 계약으로 정확히 분리해 준다.
+> - **읽기 가이드:** **꼭 읽을 때** — 자체 호스팅 엔진(`vLLM`·`SGLang`·`llama.cpp`)으로 마이그레이션하거나, `SSE` 스트리밍 상태 기계·`tool_calls` 증분 파싱·클라이언트 연결 끊김(`disconnect`) 시 자원 회수 경로를 검증할 때 · **건너뛰어도 될 때** — 단일 서버의 API 계약은 이미 익숙하고 여러 서버 앞단 게이트웨이의 라우팅·재시도·예산 제어(`LiteLLM`)가 급하다면 20장으로 넘어가도 좋다.
 
-OpenAI 호환 API는 흔히 client SDK가 요청을 보내고 응답을 parse할 수 있다는 뜻으로 쓰인다. 그 말이 같은 tokenizer, prompt bytes, sampling order, tool grammar, logprob 의미, disconnect 이후 자원 수명까지 보장하지는 않는다. 호환성의 층을 분리하지 않으면 schema 호환을 모델 동작 동등성으로 과장한다.
+완전히 똑같은 JSON 요청을 `vLLM`과 `SGLang`에 나란히 보냈는데, 한 서버는 깔끔한 구조화 도구 호출(`tool_calls`)을 돌려주고 다른 서버는 일반 문자열 답변(`content`)으로 JSON 글자를 줄줄 내놓았다고 해 보자. 두 서버 모두 상태 코드는 `HTTP 200`이고 응답 봉투에는 똑같이 `choices` 배열이 들어 있다. 과연 어느 쪽이 진짜 ‘OpenAI 호환’일까? 엔드포인트 주소(`/v1/chat/completions`)와 JSON 키 이름만 대조해서는 영원히 답이 나오지 않는다. 사용자가 보낸 `messages` 배열이 어떤 챗 템플릿을 거쳐 어떤 토큰 번호열과 종료 조건으로 번역됐는지, 그리고 스트리밍 조각(`delta`)과 종료 신호(`finish_reason`)가 서버 안쪽의 어떤 상태 변화를 대변하는지 끝까지 따라가야만 원인이 보인다.
 
-이 장은 request schema에서 validation·normalization, rendered prompt, engine request, output collector, streaming chunks, finish·error·cancel까지 한 요청을 걷는다. 고정 source는 vLLM `v0.27.1` commit `6e448d0ea9bf3d88d898b65449ca6dc2aec170ac`, SGLang `v0.5.18` commit `71de97b264b04dcd514cf904003028aefe9775c8`, llama.cpp `v0.2.0` commit `bb4caa7540188872173c44d161602d9271386413`, Transformers `v5.15.1` commit `550d7b3834670483a4df436541272c055dc364bf`다. source만 읽고 실제 server나 model은 실행하지 않는다.
+현장에서 ‘OpenAI 호환 API’라는 표현은 대개 “기존 OpenAI 클라이언트 SDK 코드를 고치지 않고도 요청을 보내고 응답 봉투를 열어 볼 수 있다”는 뜻으로 쓰인다. 비유하자면 **택배 송장 양식과 상자 규격이 표준화되었다**는 뜻이다. 상자 규격이 같다고 해서 상자 안에 담긴 물건을 조립하는 공장의 토크나이저, 프롬프트 바이트, 샘플링 적용 순서, 도구 문법 제약, `logprobs` 계산 기준, 그리고 수취인이 주문을 취소했을 때 공장이 기계를 즉시 멈추는 수명 주기까지 저절로 같아지지는 않는다. 호환성의 다섯 층위(전송·스키마·프롬프트 정규화·엔진 실행·수명 주기)를 분리하지 않으면, 겉모양(스키마) 호환을 모델 동작 전체의 동등성으로 착각하는 함정에 빠진다.
+
+이 장은 요청 JSON이 서버 문턱을 넘는 순간부터 검증·기본값 정규화, 프롬프트 렌더링, 엔진 요청 제출, 출력 수집기, `SSE` 스트리밍 청크 방출, 그리고 정상 종료·에러·연결 끊김(`disconnect`) 뒤의 자원 정리에 이르기까지 한 요청의 전 생애를 해부한다. 고정 소스 기준점은 vLLM `v0.36.0` commit `770a0d5eab903ce8c34f7fd24334cb190dabae94`, SGLang `v1.0.1` commit `48602b700b00aab999a28a1925c8012bec4c604a`, llama.cpp `v0.2.0` commit `bb4caa7540188872173c44d161602d9271386413`, Transformers `v5.15.1` commit `550d7b3834670483a4df436541272c055dc364bf`이며, 실제 서버나 모델을 구동하지 않고 정적 소스 계약만으로 경계를 증명한다.
 
 ## 19.1 한 streaming request의 JSON에서 terminal까지 걷는다
 
@@ -40,9 +45,9 @@ client 관점에서는 두 가지 호환성이 특히 자주 섞인다. 코드 �
 
 사용자는 JSON 한 덩어리를 보지만 server는 typed request로 바꾼다. required field, union type, range, mutual exclusion과 server flags를 검사한다. route가 body를 받았다는 사실과 engine request가 생겼다는 사실은 다르다. 4xx는 GPU를 호출하지 않은 정상적인 거절일 수 있다.
 
-vLLM chat endpoint의 입구는 [`create_chat_completion`](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/entrypoints/openai/chat_completion/api_router.py#L53-L68)이다. 실제 validation·render·sampling conversion은 [`OpenAIServingChat._create_chat_completion`](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/entrypoints/openai/chat_completion/serving.py#L235-L388)에서 이어진다.
+vLLM chat endpoint의 입구는 [`create_chat_completion`](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/entrypoints/openai/chat_completion/api_router.py#L56-L71)이다. 실제 validation·render·sampling conversion은 [`OpenAIServingChat._create_chat_completion`](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/entrypoints/openai/chat_completion/serving.py#L305-L442)에서 이어진다.
 
-schema class는 data holder만이 아니다. validator와 conversion method가 default와 mutual exclusion을 정한다. vLLM request protocol과 sampling conversion은 [`protocol.py:350-850`](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/entrypoints/openai/chat_completion/protocol.py#L350-L850)에서 실제 symbol을 확인한다.
+schema class는 data holder만이 아니다. validator와 conversion method가 default와 mutual exclusion을 정한다. vLLM request protocol과 sampling conversion은 [`protocol.py:402-952`](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/entrypoints/openai/chat_completion/protocol.py#L402-L952)에서 실제 symbol을 확인한다.
 
 default는 생략에만 관계하지 않는다. `null`, empty list, zero가 생략과 같은지 다를 수 있다. `stop` 미지정, empty, null이 같은 engine state가 되는지 본다. `tools=[]`와 tools field 자체가 없는 경우 parser나 template selection이 달라질 수 있다.
 
@@ -54,7 +59,7 @@ unknown fields를 엄격 reject하면 typo를 빨리 찾지만 extension을 가�
 
 sampling fields도 일대일 복사가 아니다. temperature 0은 greedy branch가 될 수 있고 top-p, top-k, repetition penalty, seed, logit bias 적용 순서가 engine마다 다르다. field 이름이 같아도 processor order는 다를 수 있다.
 
-SGLang protocol과 chat serving은 [`protocol.py:1-300`](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/entrypoints/openai/protocol.py#L1-L300)과 [`serving_chat.py:1-360`](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/entrypoints/openai/serving_chat.py#L1-L360)에서 typed request와 generation conversion을 잇는다.
+SGLang protocol과 chat serving은 [`protocol.py:1-330`](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/entrypoints/openai/protocol.py#L1-L330)과 [`serving_chat.py:1-438`](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/entrypoints/openai/serving_chat.py#L1-L438)에서 typed request와 generation conversion을 잇는다.
 
 llama.cpp server는 C++ route와 JSON parser가 같은 역할을 나눠 갖는다. [`server-context.cpp:1-620`](https://github.com/ggml-org/llama.cpp/blob/bb4caa7540188872173c44d161602d9271386413/tools/server/server-context.cpp#L1-L620)과 endpoint literal에서 request parser와 task queue까지 잇는다.
 
@@ -90,7 +95,7 @@ vLLM route가 serving method 결과로 error response 또는 stream generator를
 
 두 server의 답이 다르면 model보다 rendered prompt를 먼저 비교한다. chat API는 structured messages를 model control-token sequence로 컴파일한다. role markers, BOS/EOS, assistant generation marker, tool schema와 multimodal placeholder가 모두 token program을 바꾼다.
 
-vLLM은 [`_effective_chat_template_kwargs`](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/entrypoints/openai/chat_completion/serving.py#L180-L191)에서 template kwargs를 정리하고 [`render_chat_request`](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/entrypoints/openai/chat_completion/serving.py#L192-L218)로 messages를 engine prompt로 바꾼다.
+vLLM은 [`_effective_chat_template_kwargs`](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/entrypoints/openai/chat_completion/serving.py#L190-L195)에서 template kwargs를 정리하고 [`render_chat_request`](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/entrypoints/openai/chat_completion/serving.py#L251-L277)로 messages를 engine prompt로 바꾼다.
 
 Transformers canonical template application은 [`apply_chat_template`](https://github.com/huggingface/transformers/blob/550d7b3834670483a4df436541272c055dc364bf/src/transformers/tokenization_utils_base.py#L1540-L1840)에서 conversation, tools, documents, tokenize, generation prompt와 assistant mask를 처리한다. 같은 template string도 kwargs와 special-token policy가 다르면 IDs가 달라진다.
 
@@ -102,7 +107,7 @@ tool calling은 tools JSON을 model이 자동으로 이해하는 기능이 아�
 
 `tool_choice=auto`, 특정 function 강제, none은 서로 다른 prompt와 constraint가 된다. parser plugin이 없으면 tools를 받아도 평문 JSON을 content로 낼 수 있다. schema acceptance를 tool semantic 지원으로 해석하지 않는다.
 
-SGLang chat path는 [`serving_chat.py`](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/entrypoints/openai/serving_chat.py#L1-L420), tokenize boundary는 [`serving_tokenize.py:20-154`](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/entrypoints/openai/serving_tokenize.py#L20-L154)에서 plain text와 chat을 나눈다.
+SGLang chat path는 [`serving_chat.py`](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/entrypoints/openai/serving_chat.py#L1-L406), tokenize boundary는 [`serving_tokenize.py:23-207`](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/entrypoints/openai/serving_tokenize.py#L23-L207)에서 plain text와 chat을 나눈다.
 
 llama.cpp는 [`llama-chat.cpp:1-320`](https://github.com/ggml-org/llama.cpp/blob/bb4caa7540188872173c44d161602d9271386413/src/llama-chat.cpp#L1-L320)에서 template detection·application과 tool formatting을 읽고 server adapter가 messages를 이 구조로 바꾸는 곳을 잇는다.
 
@@ -142,7 +147,7 @@ first divergence가 prompt라면 model/backend를 바꾸지 않는다. prompt는
 
 rendered IDs 뒤 serving layer는 request ID와 sampling/constraint params를 붙인다. API request 하나가 engine sequence 하나인지, `n`이나 best-of로 여러 candidates를 만드는지, prompt logprobs가 별도 work를 요구하는지 결정한다.
 
-vLLM conversion은 [고정 source `serving.py:235-388`](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/entrypoints/openai/chat_completion/serving.py#L235-L388)에서 request ID, priority, adapters, trace headers와 engine generate를 구분한다.
+vLLM conversion은 [고정 source `serving.py:305-442`](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/entrypoints/openai/chat_completion/serving.py#L305-L442)에서 request ID, priority, adapters, trace headers와 engine generate를 구분한다.
 
 stop에는 EOS ID, additional stop IDs, decoded stop strings, max tokens, grammar accept와 tool parser terminal이 있다. `stop` 문자열을 token matcher로 처리하는지 streaming text suffix로 처리하는지 확인한다. stop text를 response에 포함할지도 별도 policy다.
 
@@ -158,7 +163,7 @@ structured constraint는 automaton state를 request 또는 candidate별로 유�
 
 Transformers adapter는 fields를 logits processors, stopping criteria, generation config와 streamer로 바꾼다. [`generation/utils.py:2100-2500`](https://github.com/huggingface/transformers/blob/550d7b3834670483a4df436541272c055dc364bf/src/transformers/generation/utils.py#L2100-L2500)에서 config validation, processor preparation과 mode dispatch를 읽는다.
 
-SGLang은 [`serving_chat.py`](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/entrypoints/openai/serving_chat.py#L180-L420)와 [`tokenizer_manager.py:1-300`](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/managers/tokenizer_manager.py#L1-L300)에서 internal request와 output queue 경계를 찾는다.
+SGLang은 [`serving_chat.py`](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/entrypoints/openai/serving_chat.py#L641-L941)와 [`tokenizer_manager.py:1-480`](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/managers/tokenizer_manager.py#L1-L480)에서 internal request와 output queue 경계를 찾는다.
 
 llama.cpp는 parsed params를 task와 sampler chain으로 바꾼다. [`server-task.cpp:1-420`](https://github.com/ggml-org/llama.cpp/blob/bb4caa7540188872173c44d161602d9271386413/tools/server/server-task.cpp#L1-L420)에서 task ID, slot, stream과 cancel을 잇는다.
 
@@ -192,11 +197,11 @@ first divergence 순서는 prompt IDs, selected raw logits slice, processors 적
 
 ## 19.3 SSE frame은 한 choice의 commit state를 운반한다
 
-non-stream은 output을 모아 한 JSON을 만든다. stream은 append-only chunks를 client에 commit한다. 아직 확정되지 않은 UTF-8, stop prefix, tool JSON fragment를 얼마나 보류할지 결정해야 한다. chunk boundary는 token boundary와 같지 않다.
+일반 단발(`non-stream`) 응답은 서버가 끝까지 다 써서 퇴고를 마친 편지 한 통을 봉투에 넣어 보내는 방식이다. 중간에 오타나 에러가 나면 편지를 찢고 에러 코드(`HTTP 500`)만 보내면 그만이다. 반면 **`SSE`(Server-Sent Events) 스트리밍은 지우개 없는 만년필로 생방송 자막을 한 조각씩 실시간 송출하는 방식**이다. 첫 조각이 네트워크를 타고 나가는 순간 상태 코드 `HTTP 200`은 이미 확정되어 무를 수 없고, 아직 완성되지 않은 멀티바이트 `UTF-8` 조각이나 종료 문자열 후보(`stop prefix`), 닫히지 않은 도구 호출 JSON 조각을 어디까지 대기실에 붙잡아 둘지 매 순간 결정해야 한다. 그래서 네트워크로 나가는 프레임 경계(`chunk boundary`)와 모델이 뽑아낸 토큰 경계(`token boundary`)는 결코 일대일로 같지 않다.
 
 SSE event가 server generator에서 yield되어도 proxy buffering 때문에 client TTFT가 늦을 수 있다. generator yield, ASGI write, proxy flush, client read timestamps를 나눈다.
 
-vLLM [`chat_completion_stream_generator`](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/entrypoints/openai/chat_completion/serving.py#L422-L843)는 engine outputs를 deltas로 바꾼다. full generator는 [같은 파일 `:844-1010`](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/entrypoints/openai/chat_completion/serving.py#L844-L1010)에서 aggregate한다. 둘은 serializer만 다른 것이 아니라 partial commit과 error lifecycle이 다르다.
+vLLM [`chat_completion_stream_generator`](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/entrypoints/openai/chat_completion/serving.py#L489-L910)는 engine outputs를 deltas로 바꾼다. full generator는 [같은 파일 `:974-1075`](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/entrypoints/openai/chat_completion/serving.py#L974-L1075)에서 aggregate한다. 둘은 serializer만 다른 것이 아니라 partial commit과 error lifecycle이 다르다.
 
 첫 chunk는 role만 담고 content가 비어 있을 수 있다. protocol first chunk와 사용자가 읽을 first content를 나눈다. tool stream에서는 name과 arguments가 여러 deltas로 나뉜다.
 
@@ -210,7 +215,7 @@ finish reason은 empty delta와 함께 올 수 있다. content 없는 chunk를 �
 
 partial output 뒤 error는 HTTP status를 500으로 되돌릴 수 없다. error event나 connection close policy가 필요하다. retry하면 duplicate prefix가 생길 수 있다.
 
-SGLang stream conversion은 [`serving_chat.py:360-700`](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/entrypoints/openai/serving_chat.py#L360-L700)에서 delta, finish와 usage를 잇는다. llama.cpp는 [`server-context.cpp:620-1040`](https://github.com/ggml-org/llama.cpp/blob/bb4caa7540188872173c44d161602d9271386413/tools/server/server-context.cpp#L620-L1040)에서 result queue와 response formatter를 잇는다.
+SGLang stream conversion은 [`serving_chat.py:3020-3520`](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/entrypoints/openai/serving_chat.py#L3020-L3520)에서 delta, finish와 usage를 잇는다. llama.cpp는 [`server-context.cpp:620-1040`](https://github.com/ggml-org/llama.cpp/blob/bb4caa7540188872173c44d161602d9271386413/tools/server/server-context.cpp#L620-L1040)에서 result queue와 response formatter를 잇는다.
 
 Transformers [`TextIteratorStreamer`](https://github.com/huggingface/transformers/blob/550d7b3834670483a4df436541272c055dc364bf/src/transformers/generation/streamers.py#L160-L320)는 token outputs를 queue와 text chunks로 넘기지만 SSE, usage, finish, disconnect를 완성하지 않는다. server wrapper가 lifecycle adapter를 소유한다.
 
@@ -404,7 +409,7 @@ stop token 선택 뒤 engine finish, detokenize·trim·tool parse, final chunk �
 
 client disconnect도 GPU work를 즉시 멈추지 않는다. HTTP layer가 감지하고 request ID로 abort를 보내며 engine queue가 받고 scheduler가 request를 제거한다. 이미 enqueue된 step은 drain될 수 있고 KV는 safe point 뒤 반환된다.
 
-vLLM stream path와 async engine abort는 [stream generator](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/entrypoints/openai/chat_completion/serving.py#L422-L843)와 [`async_llm.py:200-420`](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/v1/engine/async_llm.py#L200-L420)에서 잇는다.
+vLLM stream path와 async engine abort는 [stream generator](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/entrypoints/openai/chat_completion/serving.py#L489-L910)와 [`async_llm.py:423-613`](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/v1/engine/async_llm.py#L423-L613)에서 잇는다.
 
 disconnect count, abort 발행, scheduler removal, in-flight drain, KV free를 별도 계수한다. access log의 close는 자원 반환 증거가 아니다.
 
@@ -416,7 +421,7 @@ error를 validation, admission, execution, output processing, transport로 나�
 
 public finish reason과 internal cause를 같이 기록한다. `length`가 model cap, requested cap, server cap을 합칠 수 있다. abort와 error를 stop으로 숨기지 않는다.
 
-SGLang abort는 [`tokenizer_manager.py:300-680`](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/managers/tokenizer_manager.py#L300-L680)에서 request state와 abort message를 보고 scheduler removal까지 잇는다.
+SGLang abort는 [`tokenizer_manager.py:772-1187`](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/managers/tokenizer_manager.py#L772-L1187)에서 request state와 abort message를 보고 scheduler removal까지 잇는다.
 
 llama.cpp는 task ID와 slot ID를 구분한다. slot 재사용 때 이전 callback/result가 섞이지 않도록 incarnation을 본다. [`server-task.cpp`](https://github.com/ggml-org/llama.cpp/blob/bb4caa7540188872173c44d161602d9271386413/tools/server/server-task.cpp#L1-L420)와 context routing을 잇는다.
 
@@ -428,7 +433,7 @@ clients가 100ms timeout 후 retry해 usage가 오르는 사건에서는 abort �
 
 구체적인 시간표를 만들자. 0ms에 request를 받고 40ms에 first content를 보냈다. 100ms에 client timeout으로 socket이 닫혔다. API process는 130ms에 disconnect를 관찰했고 135ms에 abort message를 enqueue했다. engine은 180ms에 message를 받았지만 current decode step이 210ms에 끝난 뒤 scheduler에서 제거했다. KV blocks는 215ms에 free됐다.
 
-이 요청의 cancel propagation은 115ms 걸렸고 100~210ms 사이 generated tokens는 delivered되지 않은 waste다. HTTP access log에는 100ms close만 보일 수 있고 engine metric에는 210ms finish만 보일 수 있다. 두 timestamp를 correlation ID로 연결하지 않으면 waste를 설명하지 못한다.
+이 요청의 cancel propagation은 115ms 걸렸고 100–210ms 사이 generated tokens는 delivered되지 않은 waste다. HTTP access log에는 100ms close만 보일 수 있고 engine metric에는 210ms finish만 보일 수 있다. 두 timestamp를 correlation ID로 연결하지 않으면 waste를 설명하지 못한다.
 
 client timeout이 100ms인데 정상 TTFT p99가 120ms라면 retry storm은 server 내부 cancel bug가 없어도 생긴다. 첫 attempt가 abort되기 전에 retry attempt가 admission된다. logical task 하나가 physical requests 둘이 되고 cache와 scheduler capacity를 차지한다. timeout policy와 service SLO를 함께 본다.
 
@@ -525,9 +530,9 @@ source walk는 route literal에서 시작해 request model, validators, renderin
 
 역할별 고정 좌표와 판정 범위는 다음과 같다.
 
-- vLLM 지도는 [route](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/entrypoints/openai/chat_completion/api_router.py#L53-L68), [render](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/entrypoints/openai/chat_completion/serving.py#L180-L218), [conversion](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/entrypoints/openai/chat_completion/serving.py#L219-L388), [stream](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/entrypoints/openai/chat_completion/serving.py#L422-L843), [full](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/entrypoints/openai/chat_completion/serving.py#L844-L1010), [engine](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/v1/engine/async_llm.py#L200-L420)다.
+- vLLM 지도는 [route](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/entrypoints/openai/chat_completion/api_router.py#L56-L71), [render](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/entrypoints/openai/chat_completion/serving.py#L247-L275), [conversion](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/entrypoints/openai/chat_completion/serving.py#L279-L443), [stream](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/entrypoints/openai/chat_completion/serving.py#L489-L910), [full](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/entrypoints/openai/chat_completion/serving.py#L974-L1075), [engine](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/v1/engine/async_llm.py#L423-L613)다.
 
-- SGLang은 [protocol](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/entrypoints/openai/protocol.py#L1-L300), [chat](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/entrypoints/openai/serving_chat.py#L1-L700), [tokenize](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/entrypoints/openai/serving_tokenize.py#L20-L154), [manager](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/managers/tokenizer_manager.py#L1-L680)을 잇는다.
+- SGLang은 [protocol](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/entrypoints/openai/protocol.py#L1-L330), [chat](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/entrypoints/openai/serving_chat.py#L1-L1202), [tokenize](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/entrypoints/openai/serving_tokenize.py#L23-L207), [manager](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/managers/tokenizer_manager.py#L1-L1220)을 잇는다.
 
 llama.cpp는 endpoint literal에서 JSON parser, [`llama-chat.cpp`](https://github.com/ggml-org/llama.cpp/blob/bb4caa7540188872173c44d161602d9271386413/src/llama-chat.cpp#L1-L320), [`server-task.cpp`](https://github.com/ggml-org/llama.cpp/blob/bb4caa7540188872173c44d161602d9271386413/tools/server/server-task.cpp#L1-L420), [`server-context.cpp`](https://github.com/ggml-org/llama.cpp/blob/bb4caa7540188872173c44d161602d9271386413/tools/server/server-context.cpp#L1-L1040)을 잇는다.
 
@@ -706,7 +711,7 @@ OpenAI 호환이라는 표지는 유용하다. 공통 client ecosystem과 익숙
 
 이 장을 빠져나갈 때 독자는 JSON이 어느 validator와 defaults를 지나고, messages가 어느 template/tokenizer로 IDs가 되며, stop·tools·logprobs가 어느 engine state가 되고, chunks가 어떤 commit을 나타내며, disconnect가 언제 scheduler와 KV cleanup으로 닫히는지 설명할 수 있어야 한다.
 
-20~25장에서 gateway와 각 engine의 ingress 수명을 비교한 뒤 scheduler로 내려갈 때 가져갈 것은
+20–25장에서 gateway와 각 engine의 ingress 수명을 비교한 뒤 scheduler로 내려갈 때 가져갈 것은
 normalized engine request와 lifecycle identity다. rendered IDs가 다르면 앞 장으로 돌아간다. raw
 outputs는 같고 chunks만 다르면 이 장에 남는다. engine request가 같고 latency가 다르면 scheduler
 owner로 넘어간다.

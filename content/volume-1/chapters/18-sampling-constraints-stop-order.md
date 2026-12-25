@@ -1,10 +1,15 @@
 # 18장. sampling·constraint·stop 조건의 정확한 순서
 
-16장이 vocabulary score의 producer를, 17장이 normalization과 logprob의 의미를 닫았다면 이 장은 그 score를 실제 선택과 visible output으로 바꾸는 정책을 소유한다. 앞 장의 작은 penalty·temperature 계산은 이 장의 입력 preview이며, 여기서는 processor 순서, constraint support, RNG 주소, reject와 stop commit까지 상태 수명을 완성한다.
+> **이 장의 킥** — 원시 로짓(`raw logits`)이 사용자 화면의 한 글자가 되기까지는 **순서를 절대 뒤바꿀 수 없는 단방향 조립 라인**(`페널티·바이어스 → 온도 → 문법 마스크 → top-k/top-p/min-p → 요청별 전용 난수 → 추측 검증 수락 → 종료 보류 버퍼 → 화면 방출`)을 통과한다. `top-k`와 `JSON 문법 마스크`의 순서만 바뀌어도 합법적인 후보가 전멸하고, 종료 문자열 앞조각(`</to`)을 성급히 네트워크로 내보내는 순간 이미 엎질러진 물이 되어 되돌릴 수 없다.
+>
+> - **왜 읽는가:** 같은 `seed`인데 동시 요청 순서에 따라 답이 매번 바뀌거나, `JSON schema` 모드에서 느닷없이 빈 후보(`NaN`/에러)가 터지고, 스트리밍 화면 끝에 숨겨야 할 종료 태그 조각이 깜빡 노출되는 실전 버그의 정확한 발생 지점을 짚어 준다.
+> - **읽기 가이드:** **꼭 읽을 때** — 샘플링 옵션 조합의 비가환성(순서 의존성), 구조화 출력(`structured output`) 비트마스크, 추측 디코딩(`speculative decoding`) 기각 시 상태 롤백, 혹은 스트리밍 `stop string`/멀티바이트 한글 `UTF-8` 보류 로직을 설계·검증할 때 · **건너뛰어도 될 때** — 토큰 선택과 스트리밍 방출 규칙이 이미 익숙하고 HTTP/SSE 레벨의 OpenAI 호환 API 계약을 바로 보고 싶다면 19장으로 넘어가도 좋다.
 
-모델이 마지막 hidden state에서 어휘 로짓 한 줄을 만들었다고 하자. 아직 사용자에게 보낼 token은 없다. repetition penalty가 history를 읽고 점수를 바꾸며, temperature와 후보 절단이 분포를 바꾸고, grammar가 허용 불가능한 token을 막고, 난수가 하나를 고른다. speculative decoding이라면 고른 후보도 아직 확정이 아니고, stop 문자열이라면 token을 decode한 뒤에도 일부 text를 보류해야 한다. 이 단계를 전부 “sampling”이라고 부르면 옵션의 실제 효과와 rollback 책임을 찾을 수 없다.
+16장이 어휘 점수를 만들어 내는 생산자(`LM head`)를, 17장이 확률 정규화와 `logprob`의 수학적 의미를 닫았다면, 이 장은 그 점수표를 받아 **실제 단어 하나를 뽑고 사용자 화면에 안전하게 내보내는 선택·확정 정책**을 완성한다.
 
-이 장은 17장이 정의한 raw logits를 입력으로 받는다. 질문은 하나다. **어느 상태가 어느 순서로 점수와 후보 집합을 바꾸고, 선택된 token이 언제 되돌릴 수 없는 출력이 되는가?** scheduler가 어느 request를 실행할지는 32장에 맡기고, KV page의 구체 rollback은 뒤 cache 장으로 넘긴다. 여기서는 generation 의미론의 accept/commit 경계만 고정한다.
+모델이 마지막 은닉 상태에서 15만 개 어휘 로짓 한 줄을 방금 뽑아냈다고 해 보자. 아직 사용자에게 보낼 수 있는 글자는 아무것도 없다. 오디션 심사장에 비유하면 이제 막 1차 서류 점수표가 나온 셈이다. 먼저 과거 출연 이력을 보고 중복 출연자에게 감점을 매기고(`repetition/frequency/presence penalty`), 온도(`temperature`)로 점수 격차를 벌리거나 좁히며, 이번 무대의 복장 규정(`JSON grammar`)에 어긋나는 참가자를 실격(`-inf`)시키고, 상위권 커트라인(`top-k`, `top-p`, `min-p`)으로 최종 결선 진출자를 추린 뒤에야 비로소 제비뽑기 난수(`RNG`)가 한 명을 호명한다. 게다가 추측 디코딩(`speculative decoding`) 중이라면 호명된 후보도 본심사에서 탈락(`reject`)해 기록을 말소당할 수 있고, 종료 문자열(`stop string`)이나 3바이트 한글 `UTF-8` 조각에 걸쳐 있다면 글자로 복원한 뒤에도 다음 조각이 확인될 때까지 대기실(`withheld buffer`)에 잠시 붙잡아 두어야 한다. 이 아홉 단계를 뭉뚱그려 전부 “샘플링(sampling)”이라는 한 단어로 부르면, 옵션이 왜 기대와 다르게 작동하는지도, 중간에 취소됐을 때 무엇을 되돌려야 하는지도 절대 찾을 수 없다.
+
+이 장은 17장이 건네준 원시 로짓을 입력으로 받아 단 하나의 핵심 질문에 답한다. **“어떤 상태가 정확히 어떤 순서로 점수와 후보 집합을 바꾸며, 뽑힌 토큰은 어느 순간부터 결코 되돌릴 수 없는 외부 출력(`visible commit`)이 되는가?”** 스케줄러가 어느 요청을 먼저 실행할지는 32장에, `KV page`의 물리적 해제는 캐시 장에 맡기고, 여기서는 생성 의미론의 수락(`accept`)과 확정(`commit`) 경계를 빈틈없이 고정한다.
 
 ## 18.1 score transforms가 후보 점수를 순서대로 바꾼다
 
@@ -86,7 +91,7 @@ repetition penalty의 흔한 구현은 양수 logit은 penalty로 나누고 음�
 
 presence penalty는 등장 여부, frequency penalty는 등장 횟수를 사용할 수 있다. prompt에 token A가 세 번, output에 한 번 있었다면 history policy에 따라 count가 4, 1, 또는 speculative accepted prefix 기준의 다른 값이 된다. API 호환이라는 이름만으로 동일 결과를 기대하지 않는다.
 
-Transformers repetition processor의 sign branch와 gather/scatter는 [Transformers v5.15.1 `logits_process.py:900-980`](https://github.com/huggingface/transformers/blob/550d7b3834670483a4df436541272c055dc364bf/src/transformers/generation/logits_process.py#L900-L980)에서 확인한다. vLLM sampler의 penalties 경로는 [vLLM v0.27.1 `sampler.py:180-310`](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/v1/sample/sampler.py#L180-L310)에서 request별 tensors와 적용 순서를 따라간다.
+Transformers repetition processor의 sign branch와 gather/scatter는 [Transformers v5.15.1 `logits_process.py:900-980`](https://github.com/huggingface/transformers/blob/550d7b3834670483a4df436541272c055dc364bf/src/transformers/generation/logits_process.py#L900-L980)에서 확인한다. vLLM sampler의 penalties 경로는 [vLLM v0.36.0 `sample/sampler.py:226-367`](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/v1/worker/gpu/sample/sampler.py#L226-L367)에서 request별 tensors와 적용 순서를 따라간다.
 
 옵션을 인과로 쓰면 이렇다. `frequency_penalty` field가 penalty-enabled branch를 켜고 request token counts tensor를 소비해 score row를 바꾼다. 기대 효과는 반복 억제지만 prompt 포함 정책과 sign 수식에 따라 강도가 달라진다. 반증 관측은 raw score, history token/count, transformed score다. 최종 text만 보면 tokenizer와 RNG 차이를 분리할 수 없다.
 
@@ -124,7 +129,7 @@ stop token도 accepted token이다. EOS를 감지해 loop를 끝내더라도 pen
 
 **장애 사건: request slot 교환 뒤 다른 사용자의 min-p가 적용된다**
 
-증상은 단독 요청에서는 재현되지 않고 한 request가 끝나 batch compaction이 일어난 직후 남은 request 출력만 달라지는 것이다. raw logits는 reference와 같다. processor 뒤 support가 다르며 남은 request가 종료된 request의 min-p 값을 받은다.
+증상은 단독 요청에서는 재현되지 않고 한 request가 끝나 batch compaction이 일어난 직후 남은 request 출력만 달라지는 것이다. raw logits는 reference와 같다. processor 뒤 support가 다르며 남은 request가 종료된 request의 min-p 값을 받는다.
 
 최초 divergence는 batch row→sampling param mapping이다. 함수 분기는 finished row 제거와 sampling batch info update다. input IDs와 history뿐 아니라 temperature, top-k, top-p, min-p, generator, grammar state를 같은 index_select/permutation으로 이동했는지 본다.
 
@@ -132,13 +137,13 @@ stop token도 accepted token이다. EOS를 감지해 loop를 끝내더라도 pen
 
 **같은 확률 벡터로 transform 순서를 검산한다.**
 
-후보 제한 옵션을 “낮을수록 보수적”이라는 한 줄로 설명하면 서로 다른 알고리즘의 의미가 사라진다. 여섯 token의 normalized probability를 `[0.40, 0.25, 0.15, 0.10, 0.06, 0.04]`라 하자. token ID는 0~5이고 이미 큰 값부터 정렬돼 있다. 이 작은 배열로 각 selector가 무엇을 보고 무엇을 버리는지 계산한다.
+후보 제한 옵션을 “낮을수록 보수적”이라는 한 줄로 설명하면 서로 다른 알고리즘의 의미가 사라진다. 여섯 token의 normalized probability를 `[0.40, 0.25, 0.15, 0.10, 0.06, 0.04]`라 하자. token ID는 0–5이고 이미 큰 값부터 정렬돼 있다. 이 작은 배열로 각 selector가 무엇을 보고 무엇을 버리는지 계산한다.
 
 `top_k=3`은 확률 크기 상위 세 token 0,1,2만 남긴다. 남은 질량은 0.80이므로 재정규화하면 `[0.50,0.3125,0.1875]`다. k는 확률 임계값이 아니라 후보 개수다. 분포가 뾰족해도 세 개, 평평해도 세 개를 남긴다. tie가 cutoff에 걸리면 어느 global ID가 남는지 deterministic policy가 필요하다.
 
 `top_p=0.70`은 큰 확률부터 누적해 threshold에 도달하는 최소 prefix를 남긴다고 가정하자. token 0까지 0.40, token 1까지 0.65, token 2까지 0.80이므로 0,1,2가 남는다. cutoff를 넘긴 token을 포함해야 누적 질량이 최소 p가 된다. 구현이 cutoff token을 shift해서 포함하는지 source와 fixture로 확인한다. 같은 벡터에서 p=0.65라면 floating rounding과 inclusive 규칙이 후보 수를 바꿀 수 있다.
 
-`min_p=0.20`을 최고 확률에 대한 상대 threshold로 정의하면 기준은 `0.40×0.20=0.08`이다. token 0~3은 남고 0.06과 0.04는 사라진다. top-p가 누적 질량을 보는 반면 min-p는 최고 후보 대비 각 후보의 상대 크기를 본다. 분포가 뾰족하면 threshold 자체가 커져 tail을 더 강하게 자르고, 최고 확률이 낮으면 더 많은 후보를 허용한다.
+`min_p=0.20`을 최고 확률에 대한 상대 threshold로 정의하면 기준은 `0.40×0.20=0.08`이다. token 0–3은 남고 0.06과 0.04는 사라진다. top-p가 누적 질량을 보는 반면 min-p는 최고 후보 대비 각 후보의 상대 크기를 본다. 분포가 뾰족하면 threshold 자체가 커져 tail을 더 강하게 자르고, 최고 확률이 낮으면 더 많은 후보를 허용한다.
 
 typical sampling은 각 token의 surprisal `-log p_i`가 entropy `H=-sum p log p`에서 얼마나 떨어졌는지를 본다. 확률 순위와 typicality 순위가 같지 않을 수 있다. 가장 높은 token이 평균 정보량에서 멀면 typical prefix에서 뒤로 갈 수 있다. 따라서 “top-p의 다른 구현”이라고 설명하면 안 된다. entropy 계산과 deviation sort, cumulative mass라는 추가 상태가 있다.
 
@@ -154,15 +159,15 @@ grammar가 허용 집합 `{1,3,4}`를 만든다고 하자. grammar를 먼저 적
 
 vLLM 고정 sampler는 temperature 뒤 argmax-invariant processor를 적용하고 top-k/top-p sampler를 호출한다. top-k/top-p 연산은 logprob 반환 mode에 따라 processed log-softmax도 만들 수 있다.
 
-실제 grammar processor가 어느 processor bucket에 들어오는지 metadata 구성까지 읽어야 한다. [vLLM sample ordering](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/v1/sample/sampler.py#L258-L306), [vLLM top-k/top-p sampler](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/v1/sample/ops/topk_topp_sampler.py#L119-L207)
+실제 grammar processor가 어느 processor bucket에 들어오는지 metadata 구성까지 읽어야 한다. [vLLM sample ordering](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/v1/worker/gpu/sample/sampler.py#L289-L367), [vLLM top-k/top-p sampler](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/v1/sample/ops/topk_topp_sampler.py#L211-L385)
 
 SGLang speculative utility는 top-k와 top-p probability renormalization helper를 구분하고, fallback top-k에서 `torch.topk` 뒤 rank mask와 합 normalization을 수행한다. 같은 파일이 grammar mask가 있으면 speculative 경로의 조건을 바꾸는 것도 보여 준다.
 
-이는 일반 sampler의 모든 순서를 증명하는 링크가 아니라, speculative fast path가 selector와 grammar capability를 별도로 판정한다는 증거다. [SGLang speculative top-k·top-p renormalization](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/speculative/dflash_utils.py#L107-L136), [SGLang grammar mask fast-path 조건](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/speculative/dflash_utils.py#L235-L266)
+이는 일반 sampler의 모든 순서를 증명하는 링크가 아니라, speculative fast path가 selector와 grammar capability를 별도로 판정한다는 증거다. [SGLang speculative top-k·top-p renormalization](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/speculative/dflash_utils.py#L114-L143), [SGLang grammar mask fast-path 조건](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/speculative/dflash_utils.py#L1248-L1344)
 
 **padded vocabulary와 bitmask word 경계를 시험한다**
 
-grammar bitmask가 32-bit word로 vocabulary를 표현한다고 하자. 실제 V=65이면 세 word가 필요하고 마지막 word의 bit 1~31은 padding이다. 마지막 유효 token 64만 허용했을 때 mask는 word 2의 bit 0만 1이어야 한다. padding bit가 1로 남고 그 score가 크면 invalid global ID가 선택될 수 있다. logits trim과 grammar mask padding이 같은 original vocabulary 계약을 써야 한다.
+grammar bitmask가 32-bit word로 vocabulary를 표현한다고 하자. 실제 V=65이면 세 word가 필요하고 마지막 word의 bit 1–31은 padding이다. 마지막 유효 token 64만 허용했을 때 mask는 word 2의 bit 0만 1이어야 한다. padding bit가 1로 남고 그 score가 크면 invalid global ID가 선택될 수 있다. logits trim과 grammar mask padding이 같은 original vocabulary 계약을 써야 한다.
 
 TP shard가 bitmask를 local slice로 받으면 global token 64의 owner와 local bit를 계산한다. word boundary와 shard boundary가 일치하지 않을 수 있다. global bitmask를 단순 word 단위로 나누면 한 word가 두 shard에 걸치는 경우가 생긴다. 구현이 global mask를 적용하는지 local mask를 재구성하는지 source를 읽고, V=31,32,33,63,64,65 fixture를 둔다.
 
@@ -184,8 +189,8 @@ grammar mask와 top-k 순서도 중요하다. top-k가 먼저 grammar-valid toke
 
 역할별 고정 좌표와 판정 범위는 다음과 같다.
 
-- SGLang constrained decoding backend와 mask update 경계는 [SGLang v0.5.18 `sampling_batch_info.py:220-390`](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/sampling/sampling_batch_info.py#L220-L390)에서 grammar object와 vocab mask lifecycle을 따라간다.
-- vLLM structured output state는 [vLLM v0.27.1 `structured_output/`](https://github.com/vllm-project/vllm/tree/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/v1/structured_output)에서 request grammar compile, bitmask, batch update owner를 나눠 읽는다.
+- SGLang constrained decoding backend와 mask update 경계는 [SGLang v1.0.1 `sampling_batch_info.py:161-256`](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/sampling/sampling_batch_info.py#L161-L256)에서 grammar object와 vocab mask lifecycle을 따라간다.
+- vLLM structured output state는 [vLLM v0.36.0 `structured_output/`](https://github.com/vllm-project/vllm/tree/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/v1/structured_output)에서 request grammar compile, bitmask, batch update owner를 나눠 읽는다.
 
 **JSON prefix를 token support로 바꾸는 손실 없는 질문**
 
@@ -235,13 +240,15 @@ llama.cpp의 apply와 accept가 별도 함수인 점은 이 의미를 잘 드러
 
 ## 18.3 RNG는 seed와 request별 draw 주소를 함께 소유한다
 
-같은 seed는 같은 난수 stream의 시작을 뜻할 수 있지만, 어느 request가 몇 개를 언제 소비하는지까지 같다는 뜻은 아니다. batch row 순서, finished row 제거, top-k tie, speculative draft 수, distributed rank가 RNG consumption order를 바꾼다.
+“똑같은 `seed=42`를 넣었는데 왜 동시 요청이 있을 때만 답변이 바뀌나요?” 현장에서 가장 자주 받는 질문 중 하나다. 비유하자면 `seed`는 번호표 기계에 끼워 넣은 **난수 두루마리의 첫 시작점**일 뿐이다. 만약 창구 전체가 번호표 기계 한 대(`batch-global generator`)를 공용으로 뽑아 쓴다면, 내 옆에 서 있던 다른 손님 B가 중간에 볼일을 마치고 나가거나 순서가 바뀌는 순간 내가 뽑게 될 번호표 차례까지 한 칸씩 밀려 버린다. 따라서 동시 배치 순서가 바뀌어도 내 결과를 그대로 재현하려면 **손님마다 전용 번호표 기계(`request-owned generator`)와 몇 번째 추첨인지 가리키는 정확한 주소**가 따로 있어야 한다.
+
+다시 말해 같은 seed는 같은 난수 stream의 시작을 뜻할 수 있지만, 어느 request가 몇 개를 언제 소비하는지까지 같다는 뜻은 아니다. batch row 순서, finished row 제거, top-k tie, speculative draft 수, distributed rank가 RNG consumption order를 바꾼다.
 
 두 request A와 B가 같은 generator를 공유해 난수 `u1,u2,u3...`를 소비한다고 하자. batch `[A,B]`에서는 A가 `u1`, B가 `u2`를 쓸 수 있다. row reorder 뒤 `[B,A]`인데 request generator가 아니라 batch generator라면 B가 `u1`을 받는다. request별 generator와 stable request identity가 필요한 이유다.
 
 분산 vocab에서 각 rank가 local top-1 또는 local sample을 고르고 나중 합치면 global distribution의 표본이 아니다. logits shard를 global selection 의미에 맞게 gather/reduce하거나 distributed sampling algorithm을 써야 한다. collective의 floating reduction과 tie ordering도 bitwise determinism에 영향을 줄 수 있다.
 
-vLLM sampler가 generators와 sampled output을 다루는 주 경계는 [vLLM v0.27.1 `sampler.py:90-180`](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/v1/sample/sampler.py#L90-L180)다. SGLang sampling batch state는 [SGLang v0.5.18 `sampling_batch_info.py:60-220`](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/sampling/sampling_batch_info.py#L60-L220)에서 request-row parameter tensor와 update를 읽는다.
+vLLM sampler가 generators와 sampled output을 다루는 주 경계는 [vLLM v0.36.0 `sample/sampler.py:133-224`](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/v1/worker/gpu/sample/sampler.py#L133-L224)다. SGLang sampling batch state는 [SGLang v1.0.1 `sampling_batch_info.py:101-256`](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/sampling/sampling_batch_info.py#L101-L256)에서 request-row parameter tensor와 update를 읽는다.
 
 determinism을 세 등급으로 나눈다. 동일 backend·batch shape에서 재현되는가, batch reorder에도 request별로 재현되는가, 다른 backend/TP size에서도 같은 token인가. 마지막은 floating tie와 algorithm 차이 때문에 더 강한 계약이다. seed가 같다는 한 문장으로 어느 등급도 자동 보장하지 않는다.
 
@@ -307,7 +314,7 @@ temperature가 epsilon 아래인 request는 greedy 결과를 사용한다. 구�
 
 fixture는 A=random, B=greedy로 시작해 B를 제거하거나 위치를 바꾼다. A의 processed distribution과 selected token, generator counter가 같은지 본다. B가 finished row로 남아 padding sample을 수행하는 경우도 넣는다. 최종 text만 같으면 우연일 수 있으므로 uniform 또는 counter digest를 비교한다.
 
-vLLM sampler metadata는 request별 generator collection을 top-k/top-p sampler에 넘긴다. `all_greedy`, `all_random`, mixed 조건에 따라 greedy 결과와 random 결과를 계산하고 request temperature로 최종 선택한다. source로 generator가 전달되는 사실을 확인하되 실제 reproducibility 범위는 backend sampler와 metadata lifecycle까지 읽어야 한다. [vLLM request generators와 mixed sampling](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/v1/sample/sampler.py#L258-L304)
+vLLM sampler metadata는 request별 generator collection을 top-k/top-p sampler에 넘긴다. `all_greedy`, `all_random`, mixed 조건에 따라 greedy 결과와 random 결과를 계산하고 request temperature로 최종 선택한다. source로 generator가 전달되는 사실을 확인하되 실제 reproducibility 범위는 backend sampler와 metadata lifecycle까지 읽어야 한다. [vLLM request generators와 mixed sampling](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/v1/worker/gpu/sample/sampler.py#L289-L367)
 
 **RNG observability와 보안 경계**
 
@@ -329,7 +336,7 @@ acceptance RNG가 sampling RNG와 같은 stream을 쓰는지 별도 generator인
 
 - Transformers assisted generation candidate/accept loop는 [Transformers v5.15.1 `candidate_generator.py:1-220`](https://github.com/huggingface/transformers/blob/550d7b3834670483a4df436541272c055dc364bf/src/transformers/generation/candidate_generator.py#L1-L220)와 generation loop [Transformers v5.15.1 `utils.py:3000-3350`](https://github.com/huggingface/transformers/blob/550d7b3834670483a4df436541272c055dc364bf/src/transformers/generation/utils.py#L3000-L3350)에서 candidate length, accepted count, model kwargs update를 잇는다.
 
-vLLM speculative rejection sampler는 [vLLM v0.27.1 `rejection_sampler.py:1-220`](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/v1/sample/rejection_sampler.py#L1-L220)에서 acceptance와 recovered token 생성 의미를 읽는다. acceptance 결과가 scheduler request state와 KV commit으로 넘어가는 경계는 32장 및 cache 장에 연결한다.
+vLLM speculative rejection sampler는 [vLLM v0.36.0 `rejection_sampler.py:157-489`](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/v1/worker/gpu/spec_decode/rejection_sampler.py#L157-L489)에서 acceptance와 recovered token 생성 의미를 읽는다. acceptance 결과가 scheduler request state와 KV commit으로 넘어가는 경계는 32장 및 cache 장에 연결한다.
 
 **ordinary decoding에서도 네 commit을 구별한다**
 
@@ -381,13 +388,13 @@ draft model이 token x를 확률 q(x)로 제안하고 target model이 p(x)를 �
 
 draft token이 target argmax와 같다는 사실만으로 stochastic acceptance가 완료되지 않는다. 반대로 greedy verification에서는 연속 일치 길이로 accept할 수 있다. 옵션이 rejection sampling을 켜는지 greedy verify를 쓰는지에 따라 필요한 draft probability, temperature, RNG와 state가 다르다.
 
-SGLang 고정 multi-layer EAGLE worker의 주석은 rejection mode에서 draft q를 verify로 운반하고 `coin*q < p` 조건과 residual resample을 사용한다고 명시한다. [SGLang speculative rejection 계약](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/speculative/multi_layer_eagle_worker_v2.py#L130-L142)
+SGLang 고정 multi-layer EAGLE worker의 주석은 rejection mode에서 draft q를 verify로 운반하고 `coin*q < p` 조건과 residual resample을 사용한다고 명시한다. [SGLang speculative rejection 계약](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/speculative/multi_layer_eagle_worker_v2.py#L133-L148)
 
 **세 draft token의 acceptance 원장**
 
 draft가 `[A,B,C]`를 제안하고 각 acceptance probability가 `[0.9,0.5,0.8]`, uniform이 `[0.2,0.7,...]`이라고 하자. A는 accept되고 B는 reject된다. C는 검증 tensor에 값이 있어도 logical prefix에는 도달하지 않는다. accepted draft 수는 1이다. reject 위치에서 recovered token R을 하나 sample하면 이번 verify가 commit하는 token은 `[A,R]` 두 개일 수 있다.
 
-여기서 `accept_len`이라는 필드가 accepted draft만 세는지 bonus/recovered token까지 포함하는지 반드시 확인한다. SGLang EAGLE worker 고정 소스는 `accept_lens`가 bonus token을 포함하고 correct drafts는 `accept_lens-1`이라고 주석으로 구분한다. metric 이름만 보고 acceptance rate 분모를 만들면 off-by-one이 생긴다. [SGLang accepted drafts와 bonus 구분](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/speculative/eagle_worker_v2.py#L855-L880)
+여기서 `accept_len`이라는 필드가 accepted draft만 세는지 bonus/recovered token까지 포함하는지 반드시 확인한다. SGLang EAGLE worker 고정 소스는 `accept_lens`가 bonus token을 포함하고 correct drafts는 `accept_lens-1`이라고 주석으로 구분한다. metric 이름만 보고 acceptance rate 분모를 만들면 off-by-one이 생긴다. [SGLang accepted drafts와 bonus 구분](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/speculative/eagle_worker_v2.py#L1411-L1436)
 
 history, grammar, stop, KV는 `[A,R]`만 commit해야 한다. proposal `[A,B,C]` 전체를 repetition count에 넣었다가 B,C를 제거하지 않으면 다음 distribution이 오염된다. grammar FSM을 A,B,C까지 advance한 뒤 accept prefix 길이만큼 되돌리는 구현은 rollback snapshot이 정확해야 한다. 더 안전한 의미 모델은 candidate state와 committed state를 분리하고 accepted prefix를 publish하는 것이다.
 
@@ -577,14 +584,14 @@ processed logits까지 같으면 penalty·warper 가설을 버리고 RNG로 간�
 
 ### 18.7.1 회수할 순서와 반증 기준
 
-조사의 주어는 설정 이름이 아니라 현재 checkpoint의 값이다. temperature, top-p, grammar, stop string은 각각 field·branch·state mutation·effect·falsifier로 남긴다. branch와 state가 관측되지 않으면 option이 실제 경로를 바꿘다고 쓰지 않는다.
+조사의 주어는 설정 이름이 아니라 현재 checkpoint의 값이다. temperature, top-p, grammar, stop string은 각각 field·branch·state mutation·effect·falsifier로 남긴다. branch와 state가 관측되지 않으면 option이 실제 경로를 바꾼다고 쓰지 않는다.
 
 ### 18.7.2 고정 source에서 각 branch의 owner를 찾는다
 
 이 장의 구현 관찰점은 Transformers v5.15.1 commit
-`550d7b3834670483a4df436541272c055dc364bf`, vLLM v0.27.1 commit
-`6e448d0ea9bf3d88d898b65449ca6dc2aec170ac`, SGLang v0.5.18 commit
-`71de97b264b04dcd514cf904003028aefe9775c8`, llama.cpp v0.2.0 commit
+`550d7b3834670483a4df436541272c055dc364bf`, vLLM v0.36.0 commit
+`770a0d5eab903ce8c34f7fd24334cb190dabae94`, SGLang v1.0.1 commit
+`48602b700b00aab999a28a1925c8012bec4c604a`, llama.cpp v0.2.0 commit
 `bb4caa7540188872173c44d161602d9271386413`에 고정했다. 다음 좌표와 검산은 source를 정적으로
 읽은 결과이며 모델이나 서버를 실행한 관측은 아니다.
 
@@ -610,7 +617,7 @@ structured-output bitmask가 sampler 전에 logits에 적용되는 실제 caller
 
 ### 18.8.3 SGLang의 sampling batch mutation을 잇는다
 
-SGLang `SamplingBatchInfo`는 request별 옵션을 tensor화하고 merge/filter/reorder lifecycle을 가질 수 있다. class constructor만 읽지 않고 batch가 축소·확장될 때 temperature/top-p/min-p와 grammar state가 어떤 index로 이동하는지 읽는다.
+SGLang은 불변 요약인 `SamplingFacts`와 배치별 텐서 상태인 `SamplingBatchInfo`를 나누고 실행 단계를 [`SamplingPipeline`](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/sampling/sampling_pipeline.py#L76-L280)으로 분리한다. `SamplingBatchInfo`는 request별 옵션을 tensor화하고 merge/filter/reorder lifecycle을 가질 수 있으므로, class constructor만 읽지 않고 batch가 축소·확장될 때 temperature/top-p/min-p와 grammar state가 어떤 index로 이동하는지 읽는다.
 
 sampler layer는 logits normalization과 selection을 맡지만 penalty가 다른 module에서 앞서 적용되거나 custom kernel에 fused될 수 있다. option field가 어느 object에서 tensor가 되고 어떤 kernel/function 인자로 들어가는지 역추적한다. Python source에 수식이 없다고 기능이 없는 것이 아니다.
 
@@ -638,7 +645,7 @@ grammar field는 compile backend와 per-step allowed mask state를 만들고 str
 
 - llama.cpp sampler chain의 apply/accept lifecycle은 [llama.cpp v0.2.0 `llama-sampler.cpp:665-920`](https://github.com/ggml-org/llama.cpp/blob/bb4caa7540188872173c44d161602d9271386413/src/llama-sampler.cpp#L665-L920), top-k/top-p/min-p primitives는 [같은 파일 `:1440-1815`](https://github.com/ggml-org/llama.cpp/blob/bb4caa7540188872173c44d161602d9271386413/src/llama-sampler.cpp#L1440-L1815), penalties는 [같은 파일 `:2856-3240`](https://github.com/ggml-org/llama.cpp/blob/bb4caa7540188872173c44d161602d9271386413/src/llama-sampler.cpp#L2856-L3240)에서 고정한다.
 
-SGLang sampler의 top-k/top-p/min-p entry는 [SGLang v0.5.18 `sampler.py:45-190`](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/layers/sampler.py#L45-L190), result와 logprob 처리 경계는 [같은 파일 `:190-360`](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/layers/sampler.py#L190-L360)에서 읽는다. 실제 path가 revision에서 다른 wrapper를 선택하는지는 caller를 따라 확인한다.
+SGLang sampler의 top-k/top-p/min-p entry는 [SGLang v1.0.1 `sampler.py:64-262`](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/layers/sampler.py#L64-L262), result와 logprob 처리 경계는 [같은 파일 `:262-533`](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/layers/sampler.py#L262-L533)에서 읽는다. 실제 path가 revision에서 다른 wrapper를 선택하는지는 caller를 따라 확인한다.
 
 이 장의 순서는 `raw logits → ordered transforms → allowed support → RNG selection → acceptance → state commit → stop 판단 → visible commit → terminal event`다. 어느 option도 이 전체를 혼자 소유하지 않는다. processed logits까지 같으면 penalty/warper 가설을 버리고 RNG로 간다. sampled token이 같고 output이 다르면 accept/stop/stream으로 간다. terminal event까지 같으면 generation 의미론은 닫힌다.
 
@@ -648,10 +655,10 @@ SGLang sampler의 top-k/top-p/min-p entry는 [SGLang v0.5.18 `sampler.py:45-190`
 - [Transformers processor construction](https://github.com/huggingface/transformers/blob/550d7b3834670483a4df436541272c055dc364bf/src/transformers/generation/utils.py#L1260-L1515)
 - [Transformers stopping criteria](https://github.com/huggingface/transformers/blob/550d7b3834670483a4df436541272c055dc364bf/src/transformers/generation/stopping_criteria.py#L40-L320)
 - [Transformers candidate generator](https://github.com/huggingface/transformers/blob/550d7b3834670483a4df436541272c055dc364bf/src/transformers/generation/candidate_generator.py#L1-L220)
-- [vLLM sampler](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/v1/sample/sampler.py#L90-L310)
-- [vLLM rejection sampler](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/v1/sample/rejection_sampler.py#L1-L220)
-- [SGLang sampling batch state](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/sampling/sampling_batch_info.py#L60-L390)
-- [SGLang sampler](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/layers/sampler.py#L45-L360)
+- [vLLM sampler](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/v1/worker/gpu/sample/sampler.py#L133-L367)
+- [vLLM rejection sampler](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/v1/worker/gpu/spec_decode/rejection_sampler.py#L157-L489)
+- [SGLang sampling batch state](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/sampling/sampling_batch_info.py#L39-L256)
+- [SGLang sampler](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/layers/sampler.py#L64-L372)
 - [llama.cpp sampling primitives](https://github.com/ggml-org/llama.cpp/blob/bb4caa7540188872173c44d161602d9271386413/src/llama-sampler.cpp#L1440-L1815)
 - [llama.cpp grammar apply와 accept](https://github.com/ggml-org/llama.cpp/blob/bb4caa7540188872173c44d161602d9271386413/src/llama-grammar.cpp#L1353-L1453)
 
@@ -661,11 +668,11 @@ SGLang sampler의 top-k/top-p/min-p entry는 [SGLang v0.5.18 `sampler.py:45-190`
 
 processor constructor validation과 `__call__` runtime을 분리한다. temperature 음수나 0을 constructor가 거부하는지, greedy 전환이 processor 생성 이전 higher-level branch에서 일어나는지 정확히 찾는다. line range가 class 전체를 포함해도 실제 조건문 위치를 확인한다. 이 구분이 field→branch 설명의 근거다.
 
-vLLM sampler에서는 forward entry의 인자에서 logits shape와 sampling metadata를 적고, penalties, temperature, top-k/top-p, random sampling, logprob 반환 순서를 call graph로 만든다. helper 이름만 나란히 쓰지 않고 실제 caller 순서를 확인한다. fused/custom op가 선택되면 Python reference와 actual branch를 구분한다.
+vLLM GPU 상주 `Sampler`(`gpu/sample/sampler.py`)에서는 `__call__` 진입 인자에서 logits shape와 sampling metadata를 적고, `apply_sampling_params`와 `sample`이 penalties, temperature, top-k/top-p, random sampling, logprob 반환을 어떤 순서로 잇는지 call graph로 만든다. helper 이름만 나란히 쓰지 않고 실제 caller 순서를 확인한다. fused/custom op가 선택되면 Python reference와 actual branch를 구분한다.
 
 structured-output 디렉터리는 compiler, request state, GPU bitmask가 나뉠 수 있다. schema compile 성공이 per-step mask 적용을 증명하지 않는다. grammar backend identity, bitmask update, sampler consumer, accepted token state update까지 네 개 owner를 연결한다. 하나가 비동기라면 readiness와 error propagation도 본다.
 
-SGLang에서는 `SamplingBatchInfo` field가 생성되는 constructor와 request filter/merge 함수를 함께 읽는다. static config 설명만으로 mixed-batch correctness를 알 수 없다. request row가 변할 때 temperature tensor, penalty state, generator, grammar가 모두 같은 mapping을 쓰는지 각 mutation을 확인한다.
+SGLang에서는 `SamplingFacts`·`SamplingBatchInfo`가 생성되는 경로와 `SamplingPipeline.sample`·`VerifyStep`, 그리고 request filter/merge 함수를 함께 읽는다. static config 설명만으로 mixed-batch correctness를 알 수 없다. request row가 변할 때 temperature tensor, penalty state, generator, grammar가 모두 같은 mapping을 쓰는지 각 mutation을 확인한다.
 
 llama.cpp에서는 sampler chain의 순서와 primitive 구현을 나눈다. top-k 함수가 정확해도 chain construction에서 top-p보다 앞인지 뒤인지에 따라 semantics가 달라진다. `apply` 뒤 candidate array의 sorted flag와 probability materialization state가 다음 sampler 기대와 맞는지 본다. stateful sampler의 `accept`가 언제 호출되는지도 caller까지 따라간다.
 

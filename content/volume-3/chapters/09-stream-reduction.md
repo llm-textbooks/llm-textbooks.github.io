@@ -1,10 +1,15 @@
 # 9장. 스트림을 줄인다는 것은 문장을 잇는 일이 아니다
 
+> **이 장의 킥** — 스포츠 생중계 자막이 화면 아래에 한 글자씩 흘러나오는 것과 심판이 공식 기록지에 서명해 경기가 종료되는 것은 전혀 다른 사건이다. 실시간 스트림 조립기(`stream reducer`)도 화면 표시용 글자판과 실제 도구 실행·영수증 장부를 철저히 갈라놓아야 덜 끝난 문장이나 취소 버튼을 ‘모든 작업 종료’로 위조하지 않는다.
+>
+> - **왜 읽는가:** 화면에 “배포가 완료되었습니”까지 찍히다 끊겼는데 UI가 멋대로 완료 말풍선으로 확정해 버리거나, 취소 버튼 한 번에 아직 원격 서버에서 돌고 있는 작업까지 다 멈췄다고 거짓 표시하는 버그를 잡는다.
+> - **읽기 가이드:** **꼭 읽을 때** — SSE·WebSocket 기반의 실시간 에이전트 스트리밍 UI나 서버 측 이벤트 조립(`reducer`) 모듈을 구현하고 있을 때 · **건너뛰어도 될 때** — 스트림 이벤트 정규화와 종료 판정은 이미 분리되어 있고 모델의 확률적 샘플링과 결정론적 정책 게이트의 관계가 궁금하다면 [10장](./10-stochastic-control.md)으로 넘어가도 좋다.
+
 > 선수 지식: [8장](./08-model-request-retry.md)의 request attempt와 EOF 경계. 여기서는 provider event를 transcript·도구 상태·외부 효과 원장으로 각각 투영하는 reducer를 설계한다.
 
 ## terminal은 하나가 아니다
 
-한 실행에는 최소 네 종류의 종결이 있다.
+한 번의 에이전트 실행 안에는 ‘끝났다(`terminal`)’고 부르는 마침표가 최소 네 군데에 따로 찍힌다.
 
 |종결|소유자|증명하는 것|증명하지 못하는 것|
 |---|---|---|---|
@@ -13,7 +18,7 @@
 |tool attempt terminal|executor|handler가 반환·실패·취소됨|수신자 적용 여부|
 |receipt observed|receiver/ledger|특정 key의 효과가 적용됨|사용자 의도가 옳았음|
 
-실제 실행에서는 승자가 준비된 뒤 두 loser에 취소를 요청했다. 요청과 acknowledgement는 별도 사건이었고 loser가 이미 수행한 work chunk도 남았다. 따라서 reducer가 cancel 버튼 하나를 받았다고 `all_terminal=true`를 만들면 안 된다.
+1장에서 살펴본 세 갈래 병렬 실행 기록을 떠올려 보자. 가장 먼저 검증을 마친 승자 갈래가 준비되자마자 실행기는 나머지 두 패자 갈래에 취소 요청을 보냈다. 이때 ‘취소를 요청한 시점’과 각 갈래가 ‘취소를 확인하고 멈춘 시점(`acknowledgement`)’은 분명히 다른 순번의 사건이었고, 멈추기 직전까지 패자 갈래가 이미 소비한 계산 조각도 기록에 남았다. 만약 스트림 조립기(`reducer`)가 사용자의 취소 클릭 이벤트 하나만 받아 보고 곧바로 `전체 종료됨(all_terminal=true)` 도장을 찍어 버리면, 아직 뒤에서 돌아가고 있는 잔여 작업을 눈감아 버리는 셈이 된다.
 
 ```python
 # 의사 코드: state와 event는 reducer가 받는 정규화 객체다.
@@ -27,17 +32,17 @@ def reduce_tool(state, event):
     return state
 ```
 
-receipt event가 stream 뒤에 도착해도 이미 terminal인 model item에 끼워 넣지 않는다. 동일한 `run_id` 아래 별도의 effect ledger와 join해야 partial transcript, 실행 종료, 외부 효과가 서로를 위조하지 않는다.
+상대방 서버의 완료 영수증(`receipt`) 이벤트가 모델 스트림이 다 끝난 뒤에 뒤늦게 도착하더라도, 이미 닫힌 모델 응답 말풍선 텍스트를 억지로 뜯어고쳐 끼워 넣지 않는다. 대신 같은 `run_id` 아래에 따로 마련된 외부 효과 장부(`effect ledger`)와 연결(`join`)해야 미완성 대화록, 실행기 종료, 실제 외부 변화가 서로의 상태를 위조하지 않는다.
 
-스트리밍 응답을 화면에 한 글자씩 붙이는 일은 쉬워 보인다. 하지만 AgentRun에서 stream은 text delta만이 아니다. reasoning item, tool call, tool output, refusal, usage, 완료 신호, 오류가 한 실행의 여러 상태를 밀어낸다. reducer가 이것들을 단순 문자열로 합치면 화면은 자연스러워도 실행 원장은 거짓이 될 수 있다.
+실시간 스트리밍 답변을 채팅창에 한 글자씩 이어 붙이는 코드는 언뜻 보기에 문자열 더하기(`+=`) 몇 줄이면 끝날 것처럼 쉬워 보인다. 하지만 `AgentRun`의 스트림 파이프 속에는 답변 글자 조각(`text delta`)만 흘러오지 않는다. 추론 요약 조각, 도구 호출 제안, 도구 반환 결과, 안전 거절 응답, 토큰 사용량, 스트림 완료 신호, 통신 오류가 한 파이프를 타고 쏟아져 들어오며 시스템의 여러 상태를 동시에 밀어 올린다. 조립기가 이 모든 신호를 화면 표시용 문자열 하나로 뭉뚱그려 합치는 순간, 사용자 눈에는 매끄러워 보여도 뒤단의 실행 장부는 거짓말투성이가 된다.
 
-이 장에서는 **보이는 transcript와 durable execution state를 분리한다**. reducer는 provider event를 사용자가 읽을 수 있는 상태로 투영하지만, 도구 호출의 실행 여부나 외부 효과의 완료를 스스로 결정하지 않는다.
+그래서 이 장의 핵심 원칙은 **화면에 보여 주는 대화록(`transcript`)과 저장소에 남기는 실행 상태(`durable execution state`)를 갈라놓는 것**이다. 조립기는 모델 제공자가 보내온 이벤트를 사람이 읽기 편한 화면 상태로 비추어 줄 뿐, 도구가 실제로 실행되었는지나 외부 효과가 확정되었는지를 제멋대로 선언할 권한이 없다.
 
 ## 9.1 실패 장면: 완료 전에 끝난 문장을 성공으로 인쇄하다
 
-“배포가 완료되었습니”라는 delta가 화면에 찍힌 뒤 connection이 끊겼다. UI reducer가 마지막 text를 assistant message로 finalize하면 사용자는 완료를 본다. 그러나 protocol의 terminal event는 오지 않았다. 동시에 직전 item이 tool-call proposal이었다면 router는 아직 실행 중일 수 있다. 이때 취소 버튼을 누른 사용자는 무엇을 취소하는가? 화면의 문장인가, in-flight 도구인가, 다음 model attempt인가?
+모델이 화면에 “배포가 완료되었습니”라는 글자 조각까지 막 찍은 순간 네트워크 연결이 뚝 끊겼다고 하자. 만약 화면 조립기가 “스트림이 끝났으니 지금까지 모은 글자를 완성된 답변 메시지로 저장하자”고 처리해 버리면, 사용자는 화면에서 사실상 완료 선언을 읽게 된다. 하지만 정작 통신 규약상의 공식 마침표인 `response.completed` 이벤트는 도착한 적이 없다. 더 아찔한 것은 바로 직전 항목이 배포 도구 호출 제안이었다면 뒤단의 라우터와 실행기는 지금 이 순간에도 한창 배포를 진행 중일 수 있다는 점이다. 이 상황에서 불안해진 사용자가 취소 버튼을 누르면 도대체 무엇이 취소되는 걸까? 화면에 찍히다 만 문장인가, 지금 돌고 있는 도구인가, 아니면 잠시 뒤 열릴 재시도 모델 호출인가?
 
-정답은 하나의 boolean이 아니다. stream의 종결, turn의 terminal state, tool attempt의 terminal state, effect receipt는 서로 다른 소유자에게 있다.
+이 질문의 답은 참·거짓 스위치 하나로 절대 표현할 수 없다. 모델 스트림의 종결, 이번 대화 차례(`turn`)의 종결, 도구 실행 시도의 종결, 그리고 수신자 영수증 확인은 네 명의 서로 다른 주인이 따로 들고 있어야 한다.
 
 ```mermaid
 flowchart LR
@@ -54,7 +59,7 @@ flowchart LR
 
 ## 9.2 event와 state의 차이
 
-event는 ‘무슨 일이 보고되었다’는 사실이고, state는 ‘현재 시스템이 무엇을 사실로 채택하는가’다. event를 순서대로 append하는 것만으로 state를 만들 수 없는 이유는 지연, 중복, missing ID, cancellation, out-of-order delivery 때문이다.
+분산 시스템에서 **이벤트(`event`)**는 “방금 이런 신호가 도착했다”는 보고서이고, **상태(`state`)**는 “그래서 지금 우리 시스템이 무엇을 확정된 사실로 인정하는가”다. 도착하는 이벤트를 무조건 배열 끝에 덧붙이기만 해서는 올바른 상태를 만들 수 없다. 네트워크 지연, 똑같은 패킷의 중복 도착, 식별자 누락, 중간 취소, 순서 뒤집힘(`out-of-order delivery`)이 일상적으로 일어나기 때문이다.
 
 | event 종류 | reducer가 할 수 있는 일 | reducer가 하면 안 되는 일 |
 |---|---|---|
@@ -65,19 +70,19 @@ event는 ‘무슨 일이 보고되었다’는 사실이고, state는 ‘현재
 | stream error | partial transcript에 오류 표식 | partial 내용을 신뢰할 final answer로 승격 |
 | cancel request | UI intent 기록 | 원격 수신자의 commit을 rollback 선언 |
 
-Codex의 stream event loop는 cancellation과 EOF-before-completion을 별도 상태로 다루며, stream item에 ID가 없을 때 이를 부여하는 경로도 갖는다. [Codex stream event loop](https://github.com/openai/codex/blob/0344625ccf4ae0ab6472c6c1e7b4ace6af14661e/codex-rs/core/src/session/turn.rs#L2296-L2520) 이 코드는 한 가지 실무 교훈을 준다. event identity가 없으면 delta merge도, 재개도, 문제 보고도 불안정해진다.
+Codex의 스트림 이벤트 루프 코드를 들여다보면 사용자 취소와 완료 전 연결 끊김(`EOF`)을 전혀 다른 종료 상태로 분리해 처리하며, 혹시 스트림 항목에 고유 번호(`ID`)가 비어 있을 때는 즉시 번호를 붙여 주는 방어 경로까지 갖추고 있다. [Codex stream event loop](https://github.com/openai/codex/blob/0344625ccf4ae0ab6472c6c1e7b4ace6af14661e/codex-rs/core/src/session/turn.rs#L2296-L2520) 현장에서 꼭 새겨야 할 교훈이다. 개별 조각에 흔들리지 않는 이름표(`event identity`)가 없으면 글자 이어 붙이기도, 끊긴 뒤 재개도, 장애 원인 추적도 모래성이 된다.
 
 ## 9.3 reducer의 불변식
 
-좋은 reducer는 많은 것을 하지 않는다. 대신 몇 가지 불변식을 지킨다.
+잘 만든 스트림 조립기는 욕심부려 많은 일을 떠맡지 않는 대신 아래 다섯 가지 불변식을 칼같이 지킨다.
 
-1. 동일 `(response_id, item_id, sequence)` event는 두 번 적용해도 상태가 변하지 않는다.
-2. terminal event 뒤 같은 item에 오는 delta는 버리거나 anomaly로 기록한다.
-3. `response.completed`가 없으면 response를 `completed`로 부르지 않는다.
-4. tool call의 proposal, dispatch, return, receipt는 별 이벤트로 보존한다.
-5. UI visibility 차단은 실행 취소나 rollback과 동의어가 아니다.
+1. 똑같은 `(response_id, item_id, sequence)` 번호표를 단 이벤트가 두 번 들어와도 한 번만 반영되어 상태가 흔들리지 않는다.
+2. 이미 종료(`terminal`) 선언이 난 항목 뒤에 뒤늦게 떠돌아 들어온 글자 조각은 버리거나 이상 신호(`anomaly`)로만 따로 적는다.
+3. 공식 `response.completed` 신호를 눈으로 보기 전에는 절대 응답 상태를 `completed`라고 부르지 않는다.
+4. 도구의 제안·출발(`dispatch`)·반환·수신 영수증을 하나로 합치지 않고 별개의 사건으로 남겨 둔다.
+5. 실행 후 필터가 화면 노출을 가린 일을 도구가 취소되었거나 되돌려진 것처럼 꾸미지 않는다.
 
-이를 간단한 의사 코드로 쓰면 다음과 같다.
+이 다섯 원칙을 간결한 의사 코드로 옮기면 다음과 같다.
 
 ```text
 reduce(state, event):
@@ -90,19 +95,19 @@ reduce(state, event):
   mark_applied(event.id)
 ```
 
-여기에는 effect 완료가 없다. 그 정보를 넣고 싶다면 receiver receipt를 가진 별 stream/event source에서 join해야 한다. trace ID나 call ID는 join key이지 그 자체가 receipt가 아니다.
+위 함수를 유심히 보면 어디에도 ‘외부 효과 확정’을 판단하는 줄이 없다. 만약 화면에 실제 반영 완료 배지를 띄우고 싶다면 상대방 수신자의 영수증이 기록된 별도 효과 장부에서 상태를 조회해 합쳐야 한다. 추적 번호(`trace ID`)나 호출 번호(`call ID`)는 두 장부를 나란히 찾아 묶어 주는 열쇠(`join key`)일 뿐 그 자체가 완료 영수증은 아니다.
 
 ## 9.4 text reducer와 tool tracker가 왜 갈라져야 하는가
 
-Codex의 item dispatch는 stream response item을 finalize하거나 추적되는 in-flight tool future로 보낸다. [Codex stream tool dispatch](https://github.com/openai/codex/blob/0344625ccf4ae0ab6472c6c1e7b4ace6af14661e/codex-rs/core/src/session/turn.rs#L2521-L2720) 이 경계는 tool call이 단지 채팅의 특수한 토큰이 아니라는 사실을 드러낸다. tool output이 늦게 돌아와도 모델 text reducer의 순서와 tool lifecycle은 다를 수 있다.
+Codex의 항목 분배 코드를 보면 스트림에서 완성된 일반 응답 항목은 곧장 마무리 짓는 반면, 도구 호출 항목은 별도로 추적되는 비동기 실행 작업(`in-flight tool future`)으로 떼어 내보낸다. [Codex stream tool dispatch](https://github.com/openai/codex/blob/0344625ccf4ae0ab6472c6c1e7b4ace6af14661e/codex-rs/core/src/session/turn.rs#L2521-L2720) 도구 호출은 채팅 말풍선 속에 섞인 특수한 글자 장식이 아니라 독자적인 수명 주기를 가진 실행 단위임을 코드 구조로 보여 주는 대목이다. 도구 결과가 한참 뒤에 돌아오더라도 텍스트 조립기의 글자 순서와 도구 추적기의 상태 시계는 제각기 자기 리듬대로 정확히 돌아야 한다.
 
-예를 들어 두 read tool은 병렬로 끝날 수 있다. UI가 completion order로 결과를 넣으면 model에게 준 original call order와 다른 transcript가 만들어질 수 있다. write tool은 더 엄격하다. 병렬 proposal은 가능해도 commit order·approval·idempotency key를 reducer가 임의로 정해서는 안 된다.
+예를 들어 파일 두 개를 동시에 읽는 읽기 도구 두 개가 병렬로 돌았다고 해 보자. 2번 파일이 더 작아서 먼저 읽혔다고 화면 조립기가 완료된 순서대로 대화록을 꾸며 버리면, 다음 단계 모델에게 원래 호출 순서대로 정리해 넘긴 실제 입력과 화면 대화록의 순서가 엇갈리게 된다. 쓰기 도구는 훨씬 더 엄격하다. 모델이 한 스트림 안에서 쓰기 제안 두 개를 나란히 내놓았더라도 실제 반영 순서·승인 검사·중복 방지 열쇠 배정은 화면 조립기가 마음대로 정할 영역이 아니다.
 
-Codex의 parallel 도구 테스트는 cancellation 전 admission과 handler 완료 뒤 cancellation을 구분한다. [parallel cancellation tests](https://github.com/openai/codex/blob/0344625ccf4ae0ab6472c6c1e7b4ace6af14661e/codex-rs/core/src/tools/parallel.rs#L419-L675) UI가 ‘취소됨’이라고 표시해도 이미 완료된 handler의 효과가 되돌아간다는 뜻은 아니다.
+Codex의 병렬 도구 취소 테스트 역시 실행 허가 전 취소와 처리기 완료 뒤 취소를 엄격히 가른다. [parallel cancellation tests](https://github.com/openai/codex/blob/0344625ccf4ae0ab6472c6c1e7b4ace6af14661e/codex-rs/core/src/tools/parallel.rs#L419-L675) 화면 한구석에 ‘취소됨’ 안내가 떴다고 해서 이미 끝난 처리기의 외부 변화까지 마법처럼 사라졌다고 읽으면 안 된다.
 
 ## 9.5 partial output의 정직한 표시
 
-사용자는 기다리는 동안 답을 보고 싶다. 그래서 partial output을 숨길 필요는 없다. 다만 다음 상태를 시각적으로 분리해야 한다.
+사용자는 10초 동안 빈 화면만 바라보는 것보다 실시간으로 답변이 써지는 과정을 보는 편을 훨씬 반긴다. 따라서 중간 출력(`partial output`)을 굳이 숨길 필요는 없다. 대신 지금 화면에 보이는 글자가 어떤 신분인지 아래 여섯 가지 상태 배지로 솔직하게 구분해 보여 주어야 한다.
 
 | 화면 표기 | 실제 의미 | 다음 행동 |
 |---|---|---|
@@ -113,27 +118,27 @@ Codex의 parallel 도구 테스트는 cancellation 전 admission과 handler 완�
 | 응답 오류 | stream terminal error | retry 가능성·partial 신뢰도 표시 |
 | 효과 미확정 | receipt 없음 | `unknown`, 재조정 필요 |
 
-이 표기를 하지 않으면 완성된 문장과 실행 완료를 사용자가 같은 것으로 믿게 만든다. 에이전트 UI의 친절함은 애매함을 숨기는 데 있지 않고, 애매함이 행동 선택에 영향을 주는 순간 정확히 보여 주는 데 있다.
+이 구분을 생략하고 모든 말풍선을 똑같은 모양으로 그려 놓으면, 사용자는 문장이 마침표로 끝난 것과 실제 송금이나 배포가 완료된 것을 똑같은 사건으로 믿어 버린다. 좋은 에이전트 화면의 친절함은 애매한 상태를 예쁘게 포장해 감추는 데 있지 않고, 사용자가 다음 버튼을 고르는 데 꼭 필요한 불확실성을 있는 그대로 투명하게 드러내는 데 있다.
 
 ## 9.6 실습: EOF를 세 위치에 주입하라
 
-다음 세 실험은 reducer의 경계를 드러낸다.
+내 스트림 조립기가 제대로 짜였는지 시험하려면 아래 세 지점에서 일부러 연결을 뚝 끊어(`EOF`) 보면 금세 밑바닥이 드러난다.
 
-1. 첫 text delta 전에 EOF: assistant item은 empty/errored이며 final message가 없다.
-2. 여러 delta 뒤, `response.completed` 전에 EOF: partial text는 표시하되 `final=false`와 error causality를 가진다.
-3. tool-call item 뒤 EOF: pending call은 남지만, dispatch event가 없으면 실행으로 표시하지 않는다. dispatch가 있었다면 tool tracker로 확인한다.
+1. 첫 글자 조각도 오기 전에 끊기: 어시스턴트 항목은 빈칸 또는 오류 상태로 남으며 확정된 최종 메시지는 0건이어야 한다.
+2. 글자 조각 여러 개가 온 뒤 `response.completed` 직전에 끊기: 지금까지 받은 글자는 화면에 남겨 보여 주되 `최종 확정(final) = 거짓`과 단절 오류 사유가 분명히 찍혀야 한다.
+3. 도구 호출 항목이 넘어온 직후 끊기: 대기 중인 호출 카드는 남되 실행 출발(`dispatch`) 이벤트가 없다면 절대 ‘실행됨’으로 표시하지 않는다. 이미 출발 이벤트가 찍혔다면 도구 추적기 쪽 장부로 상태를 이어받아 확인한다.
 
-각 실험에서 확인할 oracle은 `terminal_event_seen`, `partial_item_count`, `pending_call_count`, `dispatch_seen`, `receipt_seen`이다. “UI가 멈추지 않았다”는 좋은 UX 신호일 수 있어도 execution correctness oracle은 아니다.
+세 실험 모두 합격 판정 기준(`oracle`)은 “화면이 하얗게 멈추지 않고 잘 넘어갔다”가 아니다. `종료 이벤트 수신 여부`, `미완성 항목 수`, `대기 중 호출 수`, `출발 확인 여부`, `영수증 확인 여부` 다섯 가지 숫자가 사실과 한 치도 어긋나지 않는지가 진짜 판정 기준이다.
 
 ### 9.6.1 재접속 경계 확인
 
-둘째 실험의 마지막으로 받은 sequence를 저장한 뒤, 재접속 응답에 같은 delta와 그 다음 delta를 함께 넣는다. reducer는 이미 적용한 `(response_id, item_id, sequence)`를 한 번만 반영하고, 새 delta만 partial 화면을 바꿔야 한다. `response.completed` 뒤에 늦은 receipt가 오면 transcript terminal은 그대로 두고 tool effect ledger만 갱신한다.
+두 번째 실험에서 끊기기 직전 마지막으로 받은 순번(`sequence`)을 적어 둔 다음, 재접속 스트림을 흉내 내어 **아까 마지막으로 받았던 조각과 그다음 새 조각을 한꺼번에** 밀어 넣어 보자. 올바른 조립기는 이미 반영했던 `(response_id, item_id, sequence)` 조각을 중복으로 두 번 이어 붙이지 않고 깔끔히 건너뛰며, 새로 온 조각만 화면에 덧붙여야 한다. 또한 `response.completed`로 모델 응답이 닫힌 뒤에 뒤늦게 도구 영수증 이벤트가 도착하면, 대화록 종료 상태는 건드리지 않고 도구 효과 장부만 조용히 확정으로 갱신해야 한다.
 
-이 검사는 실제 provider의 재접속 프로토콜을 재현하는 실험이 아니다. 화면 reducer가 중복, transcript 종료, receiver 관측을 하나의 완료 boolean으로 합치지 않는지 확인하는 순수 입력-출력 시험이다.
+이 실험은 특정 클라우드 제공자의 재접속 통신 규약을 흉내 내려는 것이 아니라, 우리 조립기가 중복 패킷·대화 종료·수신자 영수증을 하나의 완료 스위치로 뭉개지 않는지 검증하는 순수 논리 시험이다.
 
 ## 9.7 관측 설계
 
-stream reducer에는 raw event payload를 무제한 저장하지 않는다. prompt나 tool argument에는 비밀·개인정보가 있을 수 있다. 대신 다음처럼 bounded metadata와 보호된 event store를 나눈다.
+스트림 조립기 로그에 날것 그대로의 이벤트 본문(`raw payload`)을 무제한 쌓아 두는 것은 금물이다. 글자 조각마다 고객의 개인정보나 비밀 토큰, 사내 코드 조각이 실려 있기 때문이다. 대신 가짓수가 제한된 요약 메타데이터와 엄격히 암호화된 디버그 금고를 아래처럼 나누어 운영한다.
 
 | 위치 | 기록 | 목적 |
 |---|---|---|
@@ -142,61 +147,61 @@ stream reducer에는 raw event payload를 무제한 저장하지 않는다. prom
 | durable ledger | call ID, state transition, receipt ref | 재개·감사 |
 | protected debug store | redacted payload, sampling policy | 원인 분석 |
 
-Prometheus의 label은 cardinality가 무한해지지 않도록 제한해야 한다. `run_id`나 raw tool args를 label로 두면 metrics 시스템 자체가 장애 원인이 된다. [Prometheus labels guidance](https://prometheus.io/docs/practices/naming/#labels) trace는 이 문제를 해결하는 보조 수단이지만, trace sampling으로 버려진 이벤트까지 복원하지는 못한다.
+앞 장들에서 거듭 확인했듯 Prometheus 지표 꼬리표에 `run_id`나 도구 인자 원문을 넣으면 모니터링 서버 자체가 뻗어 버린다. [Prometheus labels guidance](https://prometheus.io/docs/practices/naming/#labels) 분산 추적(`trace`)이 개별 경로를 따라가는 좋은 보완재가 되지만, 표본 추출(`sampling`) 설정 때문에 수집에서 빠진 추적 구간까지 되살려 주지는 못하므로 외부 쓰기 경계는 반드시 지속 장부(`durable ledger`)에 따로 남겨야 한다.
 
 ## 9.8 고장 주입 체크리스트
 
-- [ ] duplicate delta가 text를 두 번 붙이지 않는가?
-- [ ] out-of-order tool result가 다른 call과 합쳐지지 않는가?
-- [ ] completed 뒤 delta가 anomaly로 남는가?
-- [ ] EOF와 cancel이 서로 다른 terminal class인가?
-- [ ] post-tool output 차단을 handler rollback으로 표시하지 않는가?
-- [ ] stream error 뒤 새 turn이 가능해도, 이전 effect가 미확정임을 보존하는가?
-- [ ] late child result가 부모의 오래된 step에 무단 merge되지 않는가?
+- [ ] 똑같은 글자 조각(`duplicate delta`)이 두 번 도착해도 화면 문장이 두 번 겹쳐 찍히지 않는가?
+- [ ] 순서가 뒤집혀 도착한 도구 결과가 엉뚱한 다른 호출 번호 카드에 잘못 붙지 않는가?
+- [ ] 종료 선언이 난 뒤에 뒤늦게 도착한 조각이 조용히 무시되지 않고 이상 신호로 기록되는가?
+- [ ] 비정상 연결 단절(`EOF`)과 사용자의 의도적 취소(`cancel`)가 서로 다른 종료 등급으로 구분되는가?
+- [ ] 실행 후 노출 차단(`post-tool block`)을 도구가 실행 취소·롤백된 것처럼 거짓 표시하지 않는가?
+- [ ] 스트림 오류 뒤에 다음 대화 차례가 새로 열리더라도 직전 차례의 미확정(`unknown`) 외부 효과 경고가 지워지지 않는가?
+- [ ] 한참 늦게 돌아온 하위 에이전트 결과가 이미 지나간 부모의 옛 단계에 멋대로 끼어들지 않는가?
 
 ## 9.9 비보장
 
-정확한 reducer는 provider가 정확히 한 번 event를 보내거나 네트워크가 순서를 보존한다는 보장이 아니다. 또한 화면에서 결과가 사라졌다고 external effect가 사라지는 것도 아니다. reducer의 책임은 관찰한 상태를 거짓 없이 투영하는 것이며, retry·권한·외부 효과의 결론은 각자의 owner에게 남겨 두는 것이다.
+아무리 빈틈없는 스트림 조립기를 짜 놓아도 모델 제공자가 모든 이벤트를 딱 한 번씩만 순서대로 보내 준다거나 네트워크가 끊기지 않는다는 보장은 생기지 않는다. 또한 화면에서 도구 결과 카드를 숨겼다고 해서 바깥세상에 이미 일어난 변화가 사라지지도 않는다. 조립기의 본분은 관찰된 신호를 한 치의 거짓이나 과장 없이 비추어 주는 데 있으며, 재시도·권한 허가·외부 효과 확정의 최종 판결은 각자의 본래 주인에게 남겨 두어야 한다.
 
 ## 9.10 ordering key와 재접속
 
-재접속 뒤 provider가 마지막 event부터 다시 보내거나, client가 화면 복원을 위해 local buffer를 replay할 수 있다. 이때 timestamp만으로 순서를 정하면 clock skew와 batching에 흔들린다. 가능하면 response ID, item ID, provider sequence, local ingestion sequence를 함께 보존한다. provider sequence가 없다면 reducer는 엄격한 total order를 지어내기보다 ‘동일 item 안의 append’, ‘서로 다른 item의 표시 순서’라는 제한된 의미만 주장해야 한다.
+네트워크가 잠깐 끊겼다 다시 붙었을 때 모델 서버가 마지막 몇 개 이벤트를 재전송하거나 브라우저가 로컬 버퍼를 다시 재생할 때가 있다. 이때 이벤트에 찍힌 벽시계 시각(`timestamp`)만 믿고 순서를 줄 세우면 서버 간 시계 오차(`clock skew`)나 묶음 전송 때문에 글자 순서가 뒤죽박죽 섞이기 쉽다. 가능한 한 응답 번호(`response ID`), 항목 번호(`item ID`), 제공자 일련번호(`provider sequence`), 내 서버 수신 순번을 함께 남겨 대조해야 한다. 만약 모델 제공자가 일련번호를 주지 않는 환경이라면 억지로 전체 절대 순서를 지어내려 하지 말고 ‘같은 항목 안에서의 이어 붙이기’와 ‘항목 카드들의 화면 배치 순서’처럼 보장 가능한 좁은 의미만 약속해야 한다.
 
-재접속은 UI transport의 회복일 뿐 model execution의 resume은 아닐 수 있다. 화면이 이전 delta를 다시 받았다고 provider가 같은 request를 이어 생성하는지, 새 request attempt가 생겼는지는 별 event로 밝혀야 한다. 이 distinction이 없으면 duplicate text와 duplicate effect를 한 종류의 bug로 처리하게 된다.
+또한 화면 웹소켓이 재접속에 성공했다는 사실은 화면 전송로가 다시 뚫렸다는 뜻일 뿐, 모델 서버의 생성 작업이 끊긴 자리에서 그대로 이어졌다는 뜻이 아닐 수 있다. 기존 요청을 이어 받는 것인지 새 호출 시도가 열린 것인지를 별도 이벤트로 분명히 밝혀 주어야, 화면 글자 중복 버그와 실제 외부 작업 중복 사고를 한 뭉치로 혼동하지 않는다.
 
 ## 9.11 accessibility와 error disclosure
 
-partial/unknown 상태는 색깔만으로 표시하지 않는다. screen reader가 읽을 수 있는 terminal label, 재시도·취소의 의미, 효과 미확정의 설명이 필요하다. 오류 detail은 디버깅에 유용하지만 provider header·tool payload·secret를 그대로 UI에 내보내면 안 된다. 안전한 사용자 문구와 보호된 diagnostic record를 분리하는 것도 reducer boundary의 책임이다.
+미완성 답변이나 효과 미확정(`unknown`) 상태를 빨간 점·노란 점처럼 색깔 하나로만 구분해 두면 화면 낭독기(`screen reader`)를 쓰는 사용자나 색각 이상 사용자는 위험 신호를 전혀 알아차릴 수 없다. 글자로 명확히 읽히는 종료 상태 이름표, 재시도와 취소 버튼의 정확한 작동 범위, 효과 미확정 안내문을 함께 제공해야 한다. 반대로 장애가 났을 때 제공자 서버의 내부 헤더나 비밀 인자가 섞인 에러 원문을 여과 없이 사용자 화면에 그대로 토해 내서도 안 된다. 사용자에게 안내할 안전한 요약 문구와 운영자만 열람하는 진단 기록을 가르는 일 역시 조립기 경계의 중요한 몫이다.
 
 ## 9.12 reducer property test
 
-property-based test로 임의의 duplicate, permutation, EOF insertion을 만들 수 있다. assertion은 아름다운 문장이 아니라 다음과 같다: duplicate를 넣어도 applied event 수가 늘지 않는다; terminal 뒤 delta는 final text를 바꾸지 않는다; unknown tool result가 다른 call에 합쳐지지 않는다; raw payload를 metrics label에 내보내지 않는다. 이런 test는 provider를 호출하지 않아도 stream correctness의 많은 부분을 지킨다.
+속성 기반 테스트(`property-based test`) 도구를 쓰면 수백 가지 무작위 중복 패킷, 순서 뒤섞기, 임의 위치 연결 끊김(`EOF`) 조합을 순식간에 쏟아부어 조립기를 단련시킬 수 있다. 이때 검증할 조건은 답변 문장의 아름다움이 아니라 딱 네 줄의 수학적 약속이다. 중복 이벤트를 아무리 넣어도 실제 반영 건수는 늘어나지 않는다; 종료 선언 뒤의 조각은 확정 텍스트를 한 글자도 바꾸지 못한다; 주인 없는 도구 결과가 다른 호출에 섞이지 않는다; 원본 페이로드가 지표 꼬리표로 새어 나가지 않는다. 이런 테스트는 비싼 외부 모델 API를 한 번도 부르지 않고 내 컴퓨터에서 1초 만에 스트림 안전성의 대부분을 지켜 준다.
 
 ## 9.13 stream을 저장할 때의 보존 정책
 
-raw stream은 디버깅에 값지지만 가장 민감한 데이터일 수 있다. 사용자 입력, file contents, tool arguments, provider identifier, reasoning 성격의 항목이 섞인다. 그래서 event별 retention을 둔다. terminal class·item count·latency 같은 집계는 오래 두고, 원문 payload는 짧은 TTL·암호화·접근 감사 아래 둔다. redaction은 화면 출력 직전에 한 번 하는 filter가 아니라 capture, export, analytics, support bundle 각각에서 확인할 정책이다.
+날것의 스트림 기록은 장애 분석에는 보물 같지만 동시에 보안상 가장 위험한 화약고다. 사용자의 사적인 질문, 소스 파일 본문, 도구 인자, 내부 추론 흔적이 고스란히 뒤섞여 있기 때문이다. 따라서 기록 종류마다 수명을 다르게 매긴다. 종료 분류·항목 개수·지연 시간 같은 안전한 통계 수치는 길게 보관하고, 원문 페이로드는 짧은 자동 파기 기한(`TTL`)·암호화·열람 감사 로그 아래에 가둔다. 민감 정보 마스킹(`redaction`) 역시 화면에 그리기 직전에 한 번만 거는 필터가 아니라 수집·내보내기·분석·고객 지원 번들 생성 단계마다 빠짐없이 확인해야 할 원칙이다.
 
-sampling도 편향을 만든다. 정상 stream을 많이 버리고 오류 stream만 남기면 latency percentile을 재구성하기 어렵고, 반대로 tail을 잘못 sample하면 장애의 causal event가 사라진다. 중요한 외부 write 경계는 trace sampling 여부와 무관하게 작은 durable ledger event를 남기는 편이 낫다. 하지만 그 ledger도 receipt가 아니라는 구분을 지킨다.
+추적 표본 추출(`sampling`)이 만드는 착시도 조심해야 한다. 정상 스트림은 99% 버리고 에러 스트림만 100% 남기면 전체 지연 시간 백분위 통계가 왜곡되고, 반대로 무작위로 버리다 보면 정작 꼬리 지연 장애의 결정적 인과 이벤트가 유실된다. 그래서 바깥세상을 바꾸는 쓰기 작업 경계만큼은 추적 샘플링 당첨 여부와 상관없이 작고 가벼운 지속 장부 이벤트를 무조건 남기는 편이 안전하다.
 
 ## 9.14 독자의 디버깅 순서
 
-partial 답이 이상할 때 화면부터 고치지 말고 다음 순서로 본다. response terminal event가 있었는가; item ID와 sequence가 연속적인가; tool proposal이 dispatch로 넘어갔는가; dispatch가 return/receipt를 얻었는가; reducer가 어느 상태를 사용자에게 표시했는가. 이 순서는 provider 오류, UI merge bug, tool lifecycle bug, effect ambiguity를 한 덩어리로 고치지 않게 해 준다.
+화면의 스트리밍 답변이 이상하게 보일 때 성급하게 프런트엔드 UI 코드부터 뜯어고치지 말고 아래 다섯 단계 순서로 짚어 내려가 보자. 첫째, 공식 응답 종료 이벤트가 실제로 도착했는가? 둘째, 항목 번호와 일련번호가 빠짐없이 이어지는가? 셋째, 도구 호출 제안이 실제 실행 출발(`dispatch`)로 넘어갔는가? 넷째, 출발한 도구가 반환값이나 수신자 영수증을 받아 왔는가? 다섯째, 조립기가 그 상태를 사용자 화면에 어떤 이름표로 비추어 주었는가? 이 순서만 지켜도 모델 제공자 장애, UI 병합 버그, 도구 수명 주기 버그, 외부 효과 미확정 문제를 한 냄비에 뒤섞어 엉뚱한 곳을 고치는 삽질을 막을 수 있다.
 
-reducer를 독립 모듈로 두면 UI 프레임워크를 바꾸어도 execution contract를 유지하기 쉽다. event normalization과 state transition을 pure function에 가깝게 두고, network subscription·DOM rendering·telemetry export를 바깥 adapter로 둔다. 이 구조는 재현 fixture와 accessibility 테스트를 훨씬 단순하게 만든다.
+조립기의 핵심 상태 전이 로직을 네트워크 구독이나 브라우저 화면 조작(`DOM`), 관측 전송 코드와 떼어 내어 순수 함수(`pure function`)에 가깝게 독립시켜 두면 UI 프레임워크를 통째로 갈아타더라도 실행 계약을 흔들림 없이 지킬 수 있다.
 
-그 결과 partial state는 숨겨야 할 결함이 아니라, 사용자가 올바른 다음 행동을 고를 수 있게 하는 정보가 된다.
+그렇게 설계된 화면에서는 미완성 상태가 감춰야 할 부끄러운 버그가 아니라, 사용자가 침착하게 올바른 다음 행동을 고르게 돕는 가장 정직한 계기판이 된다.
 
-이때 사용자에게 남기는 재시도 버튼도 단순 refresh가 아니다. 새 model request를 만들지, 기존 stream의 상태만 다시 구독할지, tool effect를 먼저 reconcile할지를 선택해야 한다. UI action에는 그 선택이 명시되어야 하며, 같은 화면의 버튼이 서로 다른 durability semantics를 조용히 섞어서는 안 된다.
+이때 화면에 띄우는 ‘다시 시도’ 버튼 하나도 무심한 새로고침 버튼이어서는 안 된다. 새 모델 호출을 처음부터 다시 열겠다는 것인지, 끊긴 스트림의 현재 상태만 다시 구독하겠다는 것인지, 아니면 미확정 도구 효과를 상대 서버와 먼저 대조(`reconcile`)하겠다는 것인지 행동의 뜻이 분명히 갈려 있어야 한다. 똑같이 생긴 버튼 하나에 서로 다른 안전 수준과 영속성 의미를 몰래 섞어 두지 말자.
 
 ## 9.15 소스 디깅: reducer를 순수 함수로 떼어내기
 
-stream의 네트워크 도착 순서와 의미 순서는 다를 수 있다. reducer는 `(response_id, item_id, sequence)`로 중복을 제거한다. tool future 완료 순서도 call 순서와 다를 수 있어 화면 순서, 모델 재입력 순서, 효과 commit 순서를 따로 둔다.
+네트워크 선을 타고 패킷이 도착하는 물리적 시간 순서와 실행 계보상의 논리적 의미 순서는 얼마든지 어긋날 수 있다. 조립기는 `(response_id, item_id, sequence)` 세 쌍을 열쇠 삼아 중복 조각을 걸러 낸다. 비동기 도구 작업(`tool future`)이 끝나는 순서 역시 원래 호출 순서와 다를 수 있으므로 화면 표시 순서, 다음 모델 재입력 순서, 외부 효과 확정 순서를 각각 별도의 줄로 관리해야 한다.
 
 ```text
 S_(n+1) = reduce(S_n, normalize(raw_event_n))
 terminal(S,item) ⇒ 이후 delta가 표시 결과를 바꾸지 않음
 ```
 
-[event loop](https://github.com/openai/codex/blob/0344625ccf4ae0ab6472c6c1e7b4ace6af14661e/codex-rs/core/src/session/turn.rs#L2296-L2520)에서 item ID, completion/EOF/cancel 분기를 찾고 [tool dispatch](https://github.com/openai/codex/blob/0344625ccf4ae0ab6472c6c1e7b4ace6af14661e/codex-rs/core/src/session/turn.rs#L2521-L2720)에서 transcript와 in-flight future가 갈라지는 지점을 찾는다. response completion을 모든 tool 성공으로 바꾸는 reducer는 잘못됐다.
+[event loop](https://github.com/openai/codex/blob/0344625ccf4ae0ab6472c6c1e7b4ace6af14661e/codex-rs/core/src/session/turn.rs#L2296-L2520) 코드에서 항목 번호 부여와 정상 완료·단절(`EOF`)·취소 분기 지점을 밑줄 긋고, 이어지는 [tool dispatch](https://github.com/openai/codex/blob/0344625ccf4ae0ab6472c6c1e7b4ace6af14661e/codex-rs/core/src/session/turn.rs#L2521-L2720) 구간에서 일반 대화록 텍스트와 비동기 도구 작업이 두 갈래로 갈라지는 경계를 확인한다. 모델의 응답 완료 신호 하나만 보고 진행 중인 모든 도구가 성공했다고 도장 찍는 조립기는 명백한 오작동이다.
 
-fixture는 event 중복, 두 item 순서 교환, terminal 뒤 delta, missing ID, tool result 뒤 receipt 유실을 만든다. reducer에서 clock·network·DOM을 빼야 permutation test가 가능하다. 화면은 “stream 종료”, “도구 실행 중”, “효과 확인됨”, “효과 확인 필요”를 분리한다.
+검증용 픽스처에는 이벤트 중복, 두 항목의 도착 순서 뒤집기, 종료 뒤 뒤늦은 조각 주입, 번호 누락, 도구 반환 직후 영수증 유실 시나리오를 빠짐없이 담는다. 조립기 함수 안에서 현재 시각 호출(`clock`)·네트워크·화면 렌더링을 완전히 걷어 내야 수천 가지 순서 뒤섞기(`permutation`) 테스트를 순식간에 돌릴 수 있다. 최종 화면에는 “스트림 생성 종료”, “도구 실행 중”, “외부 효과 영수증 확인됨”, “외부 효과 상태 조회 필요” 네 가지가 또렷이 나뉘어 표시되어야 한다.

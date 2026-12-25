@@ -1,8 +1,13 @@
 # 29장 멀티노드 golden lab: 느려짐과 고장을 분리한다
 
-단일 GPU 기준선을 여러 GPU로 확장할 때 먼저 물어야 할 것은 “몇 배 빠른가”가 아니다. 누가 parameter·gradient·optimizer state·sample을 소유하고, 한 rank가 죽을 때 어느 상태가 확정됐는가다.
+> **이 장의 킥** — 멀티노드 화면에 마지막으로 찍히는 `NCCL timeout`은 고장의 진짜 원인이 아니라, 동료 작업자 가운데 누군가가 약속 장소에 나타나지 못해 남은 작업자들이 기다리다 지쳐 울린 결과 경보일 뿐이다. 프로세스 그룹 순서 원장·세대 펜싱(fencing)·원자적 체크포인트 커밋을 맞물려 놓으면, 멈춤(hang)과 좀비 작업자·데이터 중복 소비를 깔끔히 가르고 고장 속에서도 단일 GPU 기준선과 똑같은 다음 걸음을 이어 갈 수 있다.
+>
+> - **왜 읽는가:** 한 노드의 호스트 메모리 부족(OOM)이나 데이터 지연을 네트워크 선로 고장으로 오진해 타임아웃만 무작정 늘리거나, 탄력적 재시작(elastic restart) 뒤 옛 작업자가 체크포인트를 덮어쓰고(split-brain) 프리페치된 배치를 중복·누락 소비하는 대형 클러스터 사고를 막아 준다.
+> - **읽기 가이드:** **꼭 읽을 때** — 단일 GPU에서 통과한 학습을 여러 노드(DDP·FSDP·TP·PP·EP)로 확장하거나, 장애 복구 뒤 손실 궤적과 처리량이 원래 기준선으로 돌아오지 않는 원인을 잡아야 할 때 정독한다 · **건너뛰어도 될 때** — 이미 다중 노드 장애 주입 매트릭스와 복구 동등성 검증이 닫혀 있고 당장 SFT부터 선호 학습·강화학습·양자화·서빙 배포까지의 종단 파이프라인 연결이 급하다면 30장으로 바로 넘어가도 좋다.
 
-이 장의 실행은 `GR-001/MN-029`다. 28장의 동일한 `BatchID`와 `UpdateID` 의미를 여러 rank로 분할하되, global loss 분모와 committed update가 단일 GPU 기준선과 같아야 한다. 장애 주입은 별도 데모가 아니라 이 동등성의 어느 합의 경계를 깨뜨리는지 확인하는 반증 실험이다.
+단일 GPU 기준선을 여러 대의 GPU로 확장할 때 가장 먼저 물어야 할 질문은 “속도가 몇 배 빨라졌는가”가 아니다. 누가 가중치·그래디언트·옵티마이저 상태·데이터 표본을 나누어 소유하고 있으며, 작업자(rank) 하나가 갑자기 죽었을 때 어디까지의 상태가 영구 확정(commit)되었는가다.
+
+이 장의 기준 실행은 `GR-001/MN-029`다. 28장에서 손으로 검산한 것과 똑같은 `BatchID`와 `UpdateID`의 의미를 여러 rank로 쪼개어 처리하되, 전역 손실의 분모와 최종 확정된 업데이트 결과는 단일 GPU 기준선과 일치해야 한다. 여기서 수행하는 장애 주입(failure injection)은 볼거리용 시연이 아니라, 이 동등성을 지탱하는 아홉 가지 합의 경계 가운데 어느 고리가 끊어지는지를 직접 두드려 확인하는 반증 실험이다.
 
 ```mermaid
 stateDiagram-v2
@@ -61,7 +66,7 @@ checkpoint commit은 그 UpdateID의 parameter·optimizer·scheduler·scaler·RN
 
 ### 29.1.2 기다리는 rank보다 진행하지 못한 선행자를 찾는다
 
-hang 조사에서는 네 시각을 분리한다. `call`은 framework가 collective API를 호출한 시각, `enqueue`는 work가 CUDA stream에 제출된 시각, `device-ready`는 입력 tensor를 만든 producer event가 만족된 시각, `complete`는 소비자가 결과를 사용할 수 있는 시각이다. 한 rank가 call하지 않았다면 control flow·data·선행 compute 문제다. call했지만 enqueue하지 못했다면 host thread, allocator, exception 또는 process-group 상태를 본다. enqueue했지만 device-ready가 늦으면 GPU kernel·stream dependency·PCIe/NVLink producer 경로를 본다. 모든 rank가 device-ready인데 complete만 멈추면 communicator·NIC·fabric 가설이 비로소 강해진다.
+멈춤(hang) 사고를 조사할 때는 네 가지 시각을 엄격히 분리해야 한다. `call`은 파이썬 프레임워크가 집합 통신 API를 호출한 시각, `enqueue`는 통신 작업이 CUDA 스트림 대기열에 등록된 시각, `device-ready`는 앞선 GPU 커널이 입력 텐서 계산을 마쳐 통신을 시작할 준비가 끝난 시각, `complete`는 통신이 끝나 다음 연산이 결과를 쓸 수 있게 된 시각이다. 비유하자면 기차역 단체 탑승에서 누군가 아예 역으로 출발조차 안 했는지(`call` 누락 — 조건문 분기나 데이터 오류), 개찰구 줄에는 섰는데 보안 검색대에 발이 묶였는지(`enqueue` 정지 — 호스트 스레드·할당자 문제), 앞선 짐 포장이 늦어 승강장에 늦게 올라왔는지(`device-ready` 지연 — 선행 GPU 커널 지연), 아니면 전원이 제시간에 승강장에 탔는데 열차 문이 안 닫히는지(`complete` 정지 — 통신기·NIC·네트워크 선로 장애)를 가려내는 일과 같다. 한 rank라도 `call`하지 않았다면 제어 흐름이나 선행 연산 문제이고, 모든 rank가 `device-ready`에 도달했는데 `complete`만 멈춰 설 때 비로소 네트워크·패브릭 가설이 유력해진다.
 
 ```text
 if collective signatures differ:
@@ -241,7 +246,7 @@ PyTorch distributed checkpoint와 TorchTitan/OLMo-core 고정 revision은 state 
 
 모든 fault report는 `T-준비`, `T0-주입`, `T1-최초 물리 신호`, `T2-application detector`, `T3-중단 결정`, `T4-last-safe 선택`, `T5-재시작`, `T6-parity 완료`, `T7-cleanup`으로 쓴다. wall clock과 monotonic offset, membership generation을 함께 둔다. node clock 차이 때문에 millisecond 순서를 확정할 수 없으면 uncertainty를 표시한다.
 
-T1과 T2의 차이는 detector latency, T2와 T3는 사람·자동화 결정 시간, T3~T6는 recovery time이다. 총 복구 시간 하나만 보면 어디를 개선해야 하는지 모른다. fault가 실제 적용된 evidence가 없으면 T0가 성립하지 않으므로 run을 successful injection으로 세지 않는다.
+T1과 T2의 차이는 탐지기 지연(detector latency), T2와 T3는 사람·자동화 결정 시간, T3–T6는 복구 소요 시간(recovery time)이다. 총 복구 시간 하나만 뭉뚱그려 보면 어느 구간을 고쳐야 할지 알 수 없다. 장애가 실제로 주입됐다는 물리적 증거가 없으면 T0 자체가 성립하지 않으므로 성공한 주입 실험으로 세지 않는다.
 
 각 시점에는 immutable artifact를 붙인다. T0의 fault rule digest, T2의 alert query revision, T4 checkpoint marker, T5 topology, T6 parameter/data/EvalID와 T7 post-cleanup inventory다. [멀티노드 failure lab](../labs/29-multinode-failure-lab.md)은 이 시간선을 공통 보고 형식으로 사용한다.
 
@@ -295,9 +300,9 @@ corruption을 missing key warning이나 zero initialization으로 넘기지 않�
 
 **사례 G: rendezvous split brain.**
 
-old worker가 network partition 뒤 살아 있고 scheduler가 replacement를 시작하면 두 집단이 같은 RunID로 rendezvous할 위험이 있다. membership generation과 lease fencing이 없으면 duplicate rank 또는 두 개의 world가 checkpoint를 쓸 수 있다. store key와 writer lease를 generation에 묶는다.
+네트워크 단절(partition) 뒤에 아직 죽지 않고 살아남은 옛 작업자(좀비 워커)가 있는데 스케줄러가 새 대체 작업자를 띄우면, 두 집단이 똑같은 `RunID` 이름을 달고 랑데부하거나 체크포인트를 덮어쓰려 드는 스플릿 브레인(split-brain) 위험이 생긴다. 이를 막는 장치가 세대 번호(`MembershipGeneration`)와 임대 펜싱(lease fencing)이다. 호텔 객실 카드키를 분실해 프런트에서 '17번 세대 새 카드키'를 발급받는 순간, 뒤늦게 주운 '16번 세대 옛 카드키'로는 객실 도어락이 절대 열리지 않게 막는 원리와 같다. 공유 저장소 키와 체크포인트 쓰기 권한을 모두 이 세대 번호에 단단히 묶어 둔다.
 
-실험은 old generation의 rank가 새 rendezvous에 join하려는 요청, stale coordinator가 marker를 publish하려는 요청을 넣는다. 둘 다 generation mismatch로 거부돼야 한다. 단지 rank count가 맞는다고 membership identity가 맞는 것은 아니다.
+실험에서는 옛 세대 번호를 가진 rank가 새 랑데부에 합류하려는 요청과, 철 지난 옛 조정자(stale coordinator)가 완료 표식(marker)을 찍으려는 요청을 일부러 밀어 넣는다. 두 요청 모두 세대 불일치(generation mismatch)로 즉시 거부돼야 한다. 단순히 모인 작업자 머릿수(rank count)가 맞는다고 해서 정당한 팀 구성(membership identity)이 증명되는 것은 아니다.
 
 object store writer도 generation lease를 확인해야 한다. old group의 late shard가 new generation namespace에 들어오지 못하게 한다. cleanup은 stale process kill, lease expiry와 temporary object quarantine까지 포함한다.
 
@@ -359,7 +364,7 @@ rank kill과 storage latency를 동시에 넣으면 checkpoint 실패 원인을 
 
 **장애 실험 보고서 예.**
 
-보고서 첫 줄은 `Run R7, topology T3, fault network-delay-rank2-outbound, generation 4`처럼 identity를 고정한다. 다음에는 예상 timeline과 실제 T0~T7, detector latency, checkpoint/replay, numerical/performance parity를 표로 둔다. fault command 원문보다 resolved target과 rule digest가 중요하다.
+보고서 첫 줄은 `Run R7, topology T3, fault network-delay-rank2-outbound, generation 4`처럼 identity를 고정한다. 다음에는 예상 timeline과 실제 T0–T7, detector latency, checkpoint/replay, numerical/performance parity를 표로 둔다. fault command 원문보다 resolved target과 rule digest가 중요하다.
 
 결론은 관측 범위에 맞춘다. “80ms 지연에서 30초 watchdog이 job을 abort하지 않고 20 step 안에 performance가 baseline으로 복귀했다”처럼 쓴다. 모든 network 장애에 안전하다고 일반화하지 않는다.
 
@@ -367,7 +372,7 @@ rank kill과 storage latency를 동시에 넣으면 checkpoint 실패 원인을 
 
 **계층별 오진 사례를 분리한다.**
 
-rank 0~2가 sequence 310에서 all-reduce를 호출하고 rank 3만 evaluation branch로 들어가 broadcast 310을 호출했다고 하자. 모든 rank stack은 collective wait를 보이지만 op와 caller range가 다르다. network microbenchmark가 정상이어도 해결되지 않는다.
+rank 0–2가 sequence 310에서 all-reduce를 호출하고 rank 3만 evaluation branch로 들어가 broadcast 310을 호출했다고 하자. 모든 rank stack은 collective wait를 보이지만 op와 caller range가 다르다. network microbenchmark가 정상이어도 해결되지 않는다.
 
 rank 3의 evaluation condition이 local step이나 data exhaustion에 의존했는지 본다. global control decision을 broadcast하거나 evaluation을 barrier-safe boundary로 이동한다. 단순 barrier 추가는 새로운 순서 mismatch를 만들 수 있으므로 group별 ledger로 검증한다.
 
@@ -423,7 +428,7 @@ incident 후 full evidence가 없는 rank를 정상이라고 단정하지 않는
 
 ## 29.8 fault campaign을 자동화하고 지원 범위를 인수한다
 
-최종 점검은 rank kill, freeze, network delay/loss, XID, preemption, rendezvous, storage slow/corrupt와 mixed version의 T0~T7가 모두 설명되는지 본다. 각 fault에는 first signal, abort/recovery, last-safe, replay, parity와 cleanup을 명시한다.
+최종 점검은 rank kill, freeze, network delay/loss, XID, preemption, rendezvous, storage slow/corrupt와 mixed version의 T0–T7가 모두 설명되는지 본다. 각 fault에는 first signal, abort/recovery, last-safe, replay, parity와 cleanup을 명시한다.
 
 collective sequence·shape·payload, topology와 parallelism ownership을 수치로 읽을 수 있어야 한다. source 좌표와 labs/playbooks가 실제 링크되고 synthetic/실행 결과가 구분돼야 한다. fault가 적용되지 않은 run은 성공으로 세지 않는다.
 
@@ -455,7 +460,7 @@ automation code에도 source commit, test와 signed image를 연결한다. fault
 
 **단일 GPU 관찰 지점을 rank별 관찰로 확장한다.**
 
-패키지에는 topology/group ownership, normal sequence/performance, T0~T7 fault reports, checkpoint object/logical manifest, data replay와 numerical EvalID, cleanup와 지원 표를 넣는다. 26장의 metric/rule revision과 30장의 accepted checkpoint edge를 연결한다.
+패키지에는 topology/group ownership, normal sequence/performance, T0–T7 fault reports, checkpoint object/logical manifest, data replay와 numerical EvalID, cleanup와 지원 표를 넣는다. 26장의 metric/rule revision과 30장의 accepted checkpoint edge를 연결한다.
 
 독립 검토자는 4-rank trace에서 late rank와 mismatch를 판정하고, 16-shard example의 last safe generation을 선택한다. rank kill/network/storage negative control과 실제 fault를 구분한다. restore 뒤 sample/optimizer checksum과 performance를 다시 계산한다.
 
@@ -467,7 +472,7 @@ fault를 넣기 전 정상 run이 단일 GPU golden과 global batch 의미에서
 
 참가자는 중단 권한, control plane 접속, storage rollback과 hardware escalation owner를 확인한다. 현재 cluster에 다른 tenant나 critical job이 없는지 read-only inventory로 본다. resolved target과 maximum blast radius를 두 사람이 검토한다.
 
-예상 T0~T7, abort threshold와 성공/실패 assertion을 결과 전에 서명한다. “job이 살아남음”만 성공으로 두지 않는다. fault 적용, detector, last safe, parity와 cleanup이 모두 필요하다.
+예상 T0–T7, abort threshold와 성공/실패 assertion을 결과 전에 서명한다. “job이 살아남음”만 성공으로 두지 않는다. fault 적용, detector, last safe, parity와 cleanup이 모두 필요하다.
 
 **독자를 위한 사건 추적 지도.**
 
@@ -479,9 +484,9 @@ fault를 넣기 전 정상 run이 단일 GPU golden과 global batch 의미에서
 
 **세 경계를 가로지르는 종합 incident.**
 
-step 2,000 checkpoint 중 storage write가 느려지고 동시에 scheduler preemption notice가 왔다고 하자. temporary generation은 15/16 shard만 완료됐고 남은 시간은 40초다. coordinator는 marker를 publish하지 않고 step 1,950 complete generation을 last safe로 선택한다. incomplete generation을 latest로 승격시키지 않는다.
+2,000스텝 체크포인트를 쓰는 도중 스토리지 쓰기가 느려지고 동시에 스케줄러 선점(preemption) 종료 예고가 도착했다고 하자. 임시 세대 폴더에는 16개 중 15개 분할 파일(shard)만 쓰였고 남은 시간은 40초뿐이다. 마치 16조각 퍼즐로 된 금고 설계도 중 15조각만 넣은 채 정전을 맞은 상황과 같다. 이때 조정자(coordinator)는 절대 완료 표식(marker)을 찍지 않고, 직전에 16조각 해시와 봉인이 모두 확인된 1,950스텝 완전 세대를 마지막 안전 복구점(last safe)으로 고른다. 파일 생성 시각이 최신이라는 이유로 미완성 세대를 `latest`로 승격시키지 않는다.
 
-새 allocation에는 다른 node/NIC mapping이 배정된다. startup에서 source/container, group과 logical shard mapping을 all-gather하고 1,950을 restore한다. sample ledger는 1,951~2,000 replay 범위를 보이며 scheduler/optimizer가 1,950에서 시작해야 한다. W&B history의 1,951~2,000 old attempt는 별도 generation으로 남긴다.
+새로 할당받은 노드에는 이전과 다른 물리 노드·NIC 매핑이 배정된다. 시작 단계에서 소스·컨테이너, 프로세스 그룹과 논리 샤드 매핑을 전역 수집(all-gather)해 검증한 뒤 1,950스텝 상태를 복원한다. 표본 원장(sample ledger)은 1,951–2,000스텝 구간의 재실행(replay) 범위를 명확히 보여 주어야 하며, 스케줄러와 옵티마이저 시계도 정확히 1,950스텝에서 다시 출발해야 한다. W&B 이력에 이미 찍혀 있던 이전 시도의 1,951–2,000스텝 기록은 별도 세대로 분리해 남긴다.
 
 parity가 맞아도 recovered topology의 collective p95가 12% 느리면 performance gate가 실패한다. NIC affinity 오류를 수정하고 새 normal fingerprint를 만든 뒤 장기 run을 재개한다. 이 사례는 storage, scheduler, topology와 monitoring을 한 시간선에 놓지만 각 single-fault 증거가 먼저 있어야 해석할 수 있음을 보여준다.
 
@@ -491,7 +496,7 @@ parity가 맞아도 recovered topology의 collective p95가 12% 느리면 perfor
 
 **병렬화별 failure surface를 손으로 검산한다.**
 
-rank 0~3의 backward 종료 시각이 각각 510, 512, 735, 511ms이고 all-reduce 완료가 모두 790ms라면 collective duration만 보고 280ms network 장애라 쓰지 않는다. rank 2가 223ms 늦게 진입했고 다른 rank는 그만큼 기다렸다. rank 2의 data/forward/backward range에서 최초 지연을 찾는 것이 우선이다.
+rank 0–3의 backward 종료 시각이 각각 510, 512, 735, 511ms이고 all-reduce 완료가 모두 790ms라면 collective duration만 보고 280ms network 장애라 쓰지 않는다. rank 2가 223ms 늦게 진입했고 다른 rank는 그만큼 기다렸다. rank 2의 data/forward/backward range에서 최초 지연을 찾는 것이 우선이다.
 
 반대로 모든 rank가 510±3ms에 진입했는데 완료가 790ms라면 communication path 가설이 강해진다. payload가 정상 400MB에서 800MB로 늘었는지, bucket config와 gradient dtype이 바뀌었는지 확인한다. payload가 같으면 NIC mapping, algorithm/protocol, fabric counter와 경쟁 traffic을 본다.
 
@@ -541,7 +546,7 @@ ProcessGroup이 실제 async error mode를 읽어 내부 상태로 바꾸는 좌
 
 8 rank가 각각 2 shard를 쓰면 expected object는 16 shard와 index, global state, manifest, marker다. rank 5의 두 번째 shard가 빠진 상태에서 directory listing이 19개를 보인다고 complete라 할 수 없다. manifest의 exact object set과 shard별 digest가 모두 있어야 marker를 publish한다.
 
-optimizer step 1,000 marker는 완전하고 1,001 temporary generation에서 rank 5가 죽었다면 loader는 1,000을 선택한다. accumulation이 4 microstep이고 1,000 commit 뒤 3 microstep을 수행했다면 이 3개를 재실행한다. data ledger가 sample ID 40,001~40,024의 replay를 보여야 한다. scheduler는 1,001로 미리 진행하면 안 된다.
+optimizer step 1,000 marker는 완전하고 1,001 temporary generation에서 rank 5가 죽었다면 loader는 1,000을 선택한다. accumulation이 4 microstep이고 1,000 commit 뒤 3 microstep을 수행했다면 이 3개를 재실행한다. data ledger가 sample ID 40,001–40,024의 replay를 보여야 한다. scheduler는 1,001로 미리 진행하면 안 된다.
 
 [partial checkpoint playbook](../playbooks/09-partial-checkpoint.md)은 marker 부재, hash mismatch, index mismatch를 각기 다른 incident로 분리한다. object store가 늦게 보이는 상황에는 list 재시도보다 marker가 가리킨 key의 direct read를 사용한다. fallback generation을 선택했다면 UI의 latest 이름이 아니라 exact digest를 기록한다.
 
@@ -555,7 +560,7 @@ packet loss가 retry로 감춰져 error 없이 throughput만 하락할 수 있�
 
 **data replay를 검산한다.**
 
-정상 control은 optimizer step 100에서 sample A~H를 처리하고 step 101에서 I~P를 처리한다. 장애 run이 step 101 collective 중 죽었다면 durable checkpoint가 100일 때 I~P를 다시 처리하는 bounded replay가 자연스럽다. 그러나 일부 rank만 101 update를 적용했다면 전체 group state는 폐기해야 한다.
+정상 control은 optimizer step 100에서 sample A–H를 처리하고 step 101에서 I–P를 처리한다. 장애 run이 step 101 collective 중 죽었다면 durable checkpoint가 100일 때 I–P를 다시 처리하는 bounded replay가 자연스럽다. 그러나 일부 rank만 101 update를 적용했다면 전체 group state는 폐기해야 한다.
 
 sample ledger에는 row ID뿐 아니라 packed batch digest와 contributing token count를 둔다. worker 재배치 뒤 packing이 바뀌면 같은 row 집합이어도 gradient가 달라질 수 있다. sample-exact 등급은 batch composition과 order까지 같아야 한다. 통계 등급이면 replay/skip 비율과 distribution 변화를 보고한다.
 
@@ -615,7 +620,7 @@ synthetic test는 duplicate rank, 잘못된 world size, expired lease와 stale k
 
 처음 몇 step의 cache warm-up과 steady regression을 분리한다. warm-up 이후에도 collective duration이나 data wait가 높으면 정상 fingerprint의 range별 diff를 낸다. debug log나 profiler가 켜진 채라는 단순 원인도 manifest 비교로 잡는다.
 
-release에는 numerical recovery와 performance recovery를 별도 gate로 둔다. 성능만 낮다고 모델 산출물가 틀린 것은 아니지만 비용과 timeout SLO를 위반할 수 있다. 원인을 못 찾으면 topology를 승인 범위에서 제외하고 새 baseline을 만들지 않는다.
+release에는 numerical recovery와 performance recovery를 별도 gate로 둔다. 성능만 낮다고 모델 산출물이 틀린 것은 아니지만 비용과 timeout SLO를 위반할 수 있다. 원인을 못 찾으면 topology를 승인 범위에서 제외하고 새 baseline을 만들지 않는다.
 
 **26장과 30장으로 잇는다.**
 
@@ -831,7 +836,7 @@ rank-local overflow나 nonfinite도 group decision이 되어야 한다. 한 rank
 
 ### 29.10.2 비용 모델로 이상 위치를 분류한다
 
-ring all-reduce에서 각 rank가 보내고 받는 data volume은 이상적으로 대략 \(2(P-1)N/P\)이며 \(P\)는 rank 수, \(N\)은 tensor bytes다. 실제 시간은 latency, bandwidth, protocol·channel, topology와 contention을 포함한다. 작은 message는 latency에, 큰 message는 bandwidth에 더 민감하다.
+링 올리듀스(ring all-reduce)에서 각 rank가 주고받는 이상적인 데이터 총량은 대략 $2(P-1)N/P$이며, 여기서 $P$는 참여하는 rank 수, $N$은 텐서 바이트 크기다. 실제 걸리는 시간은 여기에 지연 시간(latency), 대역폭(bandwidth), 프로토콜·채널, 물리 토폴로지와 선로 경합(contention)이 더해진다. 작은 메시지는 출발 지연 시간에, 큰 메시지는 유효 대역폭에 훨씬 민감하다.
 
 tree, ring이나 hierarchical algorithm 선택은 message size와 topology에 따라 달라질 수 있다. `NCCL_ALGO`, `NCCL_PROTO` 같은 설정을 바꾸면 내부 algorithm/protocol 후보가 제한되고 performance·failure behavior가 달라질 수 있다. 실제 선택은 debug log와 trace에서 확인한다. 옵션 문자열만 기록하지 않는다.
 
@@ -927,7 +932,7 @@ remote storage가 일시적으로 stale listing을 반환할 수 있다면 lates
 
 **elastic resize를 새로운 실험으로 취급한다.**
 
-world size가 \(P\)에서 \(P'\)로 바뀌면 global batch, gradient normalization, learning-rate schedule, optimizer shard와 sample ownership이 바뀔 수 있다. process 재시작과 동일한 resume이라고 부르지 않는다. child RunID와 new membership·config digest를 만든다.
+분산 학습 규모(world size)가 $P$에서 $P'$로 바뀌면 전역 배치 크기, 그래디언트 정규화 분모, 학습률 스케줄, 옵티마이저 샤드 배치와 표본 소유권이 한꺼번에 바뀔 수 있다. 따라서 이를 단순 프로세스 재시작과 똑같은 재개(resume)라고 불러서는 안 된다. 반드시 자식 `RunID`와 새로운 멤버십·설정 다이제스트를 발급한다.
 
 global batch를 유지하려면 per-rank batch나 accumulation을 조정해야 한다. valid token 수가 variable이면 sample 곱만으로 충분하지 않다. update별 token denominator와 LR policy를 기록한다. batch scaling rule을 적용한다면 optimizer와 warmup assumptions를 명시한다.
 
@@ -1015,17 +1020,17 @@ campaign 행에는 topology, parallel dimensions, workload bucket, checkpoint·o
 
 **복구 동일성을 ledger로 판정한다**
 
-연속 run의 committed parameter state를 \(\theta_k\), optimizer state를 \(o_k\), scheduler를 \(s_k\), 다음 data cursor를 \(d_k\), RNG를 \(r_k\)라 하자. exact same-world-size resume은 선택한 boundary \(k\)에서 이 tuple과 checkpoint 복원 tuple이 같아야 한다.
+중단 없는 연속 실행의 확정된 가중치 상태를 $\theta_k$, 옵티마이저 상태를 $o_k$, 스케줄러를 $s_k$, 다음 데이터 커서를 $d_k$, 난수 상태를 $r_k$라 하자. 동일한 world size로 정확히 재개(exact resume)했다면 선택한 경계 $k$에서 이 다섯 원소 묶음(tuple)과 체크포인트에서 복원한 묶음이 완전히 일치해야 한다.
 
 `(\theta_k,o_k,s_k,d_k,r_k)_{resume} = (\theta_k,o_k,s_k,d_k,r_k)_{control}`
 
-numerical policy면 component별 tolerance를 정의하지만 BatchID, generation, integer clock과 schema는 exact다. 다음 update 함수 \(U\)를 적용한 결과도 비교한다.
+수치 허용 오차(numerical) 정책을 쓰더라도 부동소수점 텐서에만 허용 오차를 둘 뿐, `BatchID`, 세대 번호, 정수 시계와 스키마는 한 치의 오차 없는 완전 일치(exact)를 요구한다. 여기에 다음 업데이트 함수 $U$를 한 번 적용한 결과도 나란히 비교한다.
 
-\[ U(\theta_k,o_k,s_k,d_k,r_k,B_{k+1}) \]
+$$U(\theta_k,o_k,s_k,d_k,r_k,B_{k+1})$$
 
-첫 결과가 같아도 여러 step의 trajectory와 selected boundary를 본다. fault 이전에 in-flight microbatch가 있었으면 checkpoint boundary까지 rollback하고 어떤 sample을 replay했는지 ledger에 남긴다. 이미 committed update를 다시 실행하지 않는다.
+첫 걸음 결과가 같더라도 이어지는 여러 스텝의 궤적과 주요 경계를 추적한다. 장애 직전에 아직 커밋되지 않은 진행 중(in-flight) 마이크로배치가 있었다면 직전 체크포인트 경계까지 깔끔히 되돌리고 어떤 표본을 다시 소비(replay)했는지 원장에 남긴다. 이미 확정된 업데이트를 두 번 중복 실행해서는 안 된다.
 
-elastic resize는 tuple의 shard layout과 sample ownership이 달라지므로 transform \(T_{P\to P'}\)를 가진 child run이다. logical model·optimizer state 보존, new batch/LR policy와 statistical EvalID를 검증한다. exact same-resume 식을 그대로 적용하지 않는다.
+탄력적 규모 변경(elastic resize)은 상태 묶음의 샤드 배치와 표본 소유권 자체가 달라지므로 변환 함수 $T_{P\to P'}$를 거친 자식 실행(child run)으로 다룬다. 논리적 모델·옵티마이저 상태 보존 여부, 새 배치·학습률 정책과 통계적 평가(`EvalID`)를 검증하며, 동일 규모 재개 공식을 그대로 우겨 넣지 않는다.
 
 final evaluation만 같으면 중간 duplicate·skip이나 moment 결함을 숨길 수 있다. 반대로 tiny numerical 차이만으로 모든 행동 실패를 선언하지 않는다. exact state, short numerical trajectory와 final statistical evaluation의 등급을 분리한다.
 
@@ -1115,7 +1120,7 @@ matrix는 release policy에 연결한다. production job config가 검증된 row
 
 package의 root에는 topology·membership·group manifest와 normal run fingerprint가 있다. collective ledger schema, rank clock mapping, workload bucket과 28장의 GoldenBatchID·update/checkpoint oracle을 연결한다.
 
-각 IncidentID에는 fault spec·적용 증거·cleanup, T0~T9 시간선, raw metric/log/trace, first failure, detector, controller action, checkpoint selection, data/update replay와 numerical·evaluation 결과가 있다. summary만 있고 raw child digest가 없는 incident는 승인 evidence가 아니다.
+각 IncidentID에는 fault spec·적용 증거·cleanup, T0–T9 시간선, raw metric/log/trace, first failure, detector, controller action, checkpoint selection, data/update replay와 numerical·evaluation 결과가 있다. summary만 있고 raw child digest가 없는 incident는 승인 evidence가 아니다.
 
 checkpoint lineage에는 distributed shard manifest, complete/partial generation, restore·reshard transform과 selected parent가 있다. runtime package에는 rank별 container/소스/config, loaded native/NCCL와 hardware mapping을 넣는다. W&B run은 이 identity를 참조하되 대신하지 않는다.
 
@@ -1161,13 +1166,13 @@ node quarantine 뒤 재투입에는 diagnostics와 clean golden fixture가 필�
 
 **성능 scaling과 복구 능력을 함께 읽는다.**
 
-speedup은 단일 GPU 기준 시간 \(T_1\)과 \(P\) GPU 시간 \(T_P\)에서 \(S_P=T_1/T_P\), efficiency는 \(E_P=S_P/P\)로 쓸 수 있다. 그러나 workload와 global batch가 같지 않으면 strong scaling 비교가 아니다. weak scaling은 per-GPU workload를 유지하며 다른 질문에 답한다.
+가속 배율(speedup)은 단일 GPU 기준 시간 $T_1$과 $P$개 GPU 실행 시간 $T_P$에서 $S_P=T_1/T_P$로, 확장 효율(efficiency)은 $E_P=S_P/P$로 적을 수 있다. 그러나 작업 부하(workload)와 전역 배치 크기가 똑같지 않다면 올바른 강확장(strong scaling) 비교가 성립하지 않는다. GPU당 작업량을 일정하게 유지하는 약확장(weak scaling)은 전혀 다른 질문에 답하는 지표다.
 
-valid token throughput, numerical objective와 data mixture를 고정한다. gradient accumulation과 LR가 달라진 run을 순수 시스템 scaling으로 비교하지 않는다. MoE active fraction, recompute와 padding을 FLOP convention에 명시한다.
+유효 토큰 처리량, 수치 목적함수와 데이터 혼합 비율을 먼저 고정한다. 그래디언트 누적 횟수나 학습률이 달라진 두 실행을 순수 시스템 확장 효율로 나란히 비교하지 않는다. MoE 활성 전문가 비율, 재계산(recompute)과 패딩을 연산량(FLOP) 집계 규칙에 명시한다.
 
-빠른 topology가 복구가 좋은 것은 아니다. performance 표 옆에 detection, abort, restore, first commit, wasted work와 fault success를 둔다. 공격적인 timeout이 평균 recovery를 줄여도 transient false restart를 늘릴 수 있다. expected annualized failure와 checkpoint overhead를 함께 고려한다.
+평소 속도가 가장 빠른 토폴로지가 고장 복구까지 가장 훌륭한 것은 아니다. 성능 비교표 옆에는 반드시 장애 탐지 시간, 중단 전파, 상태 복원, 첫 커밋 복귀, 버려진 연산량(wasted work)과 장애 주입 통과율을 나란히 둔다. 타임아웃을 지나치게 짧고 공격적으로 조이면 평균 복구 시작은 빨라 보여도 일시적 혼잡까지 재시작으로 몰아 오탐 비용을 키울 수 있다. 연간 예상 고장 빈도와 체크포인트 저장 부담을 함께 저울질해야 한다.
 
-checkpoint interval \(I\), save overhead \(C\), failure rate와 recovery cost 사이에는 trade-off가 있다. 정확한 최적값은 failure distribution과 storage behavior에 의존한다. 평균 공식 하나를 맹신하지 않고 실제 incident·fault campaign에서 lost work와 save contention을 측정한다.
+체크포인트 저장 주기 $I$, 한 번 저장하는 데 드는 오버헤드 $C$, 장비 고장률과 복구 비용 사이에는 뚜렷한 맞교환(trade-off)이 존재한다. 너무 자주 저장하면 평소 학습이 느려지고, 너무 드물게 저장하면 한 번 죽었을 때 되감아 다시 계산할 양이 폭증한다. 평균 공식 하나만 맹신하지 말고 실제 사고 기록과 장애 캠페인에서 잃어버린 작업량과 저장 경합을 직접 측정해 주기를 조율한다.
 
 scale이 커지면 개별 component failure 확률과 straggler tail이 커질 수 있다. 8 GPU 결과를 선형 외삽하지 않는다. support matrix는 실제 검증 topology와 bounded inference를 구분한다. 대규모 runtime을 실행하지 않은 이 책의 상태는 `hardware-pending`으로 남긴다.
 
@@ -1541,11 +1546,11 @@ IB port down 또는 cable fault를 실제로 실행할 권한이 없으면 vendo
 
 **checkpoint와 data cursor를 하나의 commit으로 복원한다.**
 
-분산 복구에서 model parameter만 last checkpoint로 돌아가고 data cursor는 failure 직전 위치를 유지하면 sample을 잃는다. 반대로 cursor만 checkpoint로 돌아가고 일부 optimizer update가 남으면 중복 sample이 다른 state에 적용된다. checkpoint generation은 model, optimizer, scheduler·scaler, RNG, membership, sampler·packing cursor와 committed update를 하나의 논리 transaction으로 묶는다.
+분산 복구에서 모델 가중치만 직전 체크포인트로 되돌아가고 데이터 커서는 장애 직전 위치를 그대로 가리키고 있으면 그사이 표본들이 통째로 증발한다. 반대로 데이터 커서만 옛 체크포인트로 되감기고 일부 옵티마이저 업데이트가 메모리에 남아 있으면 이미 학습한 표본이 엉뚱한 상태 위에 중복 적용된다. 따라서 체크포인트 세대는 모델·옵티마이저·스케줄러·스케일러·난수(RNG)·멤버십·샘플러 및 패킹 커서와 확정 업데이트 번호를 반드시 하나의 논리적 트랜잭션으로 묶어야 한다.
 
-rank별 data cursor를 단순 local integer로 쓰지 않는다. dataset generation, global sample order, epoch, shard assignment, row·token offset, packing buffer와 prefetch ownership을 기록한다. elastic resize 뒤 logical global cursor에서 새 rank partition을 파생한다. old local cursor를 새 rank number에 그대로 붙이지 않는다.
+rank별 데이터 커서를 단순한 로컬 정수 하나로 저장해서도 안 된다. 데이터셋 세대, 전역 표본 순서, 에포크, 샤드 배정, 행·토큰 오프셋, 패킹 버퍼와 프리페치 소유권을 함께 기록하고, 탄력적 규모 변경(elastic resize) 뒤에는 논리적 전역 커서에서 새 rank 분할을 파생시킨다. 옛 로컬 커서를 새 rank 번호에 그대로 덮어씌우지 않는다.
 
-예를 들어 four-rank run이 global sample IDs 0~39를 round-robin으로 소비했고 checkpoint가 ID 23까지 commit됐다고 하자. failure 전 prefetch로 rank별 queue에는 24~31이 있으나 update는 commit되지 않았다. 복구 world는 24부터 다시 소비해야 한다. fetch cursor 31을 durable cursor로 쓰면 8 sample을 잃는다. 반대로 16부터 시작하면 8 sample이 중복된다.
+구체적인 숫자로 확인해 보자. 식당 주방에서 손님 식탁에 실제로 나간 요리 번호(`committed` 커서)와 조리대 위에 미리 꺼내 놓기만 한 재료 번호(`prefetched` 커서)를 구분하는 일과 같다. 4개 rank 실행이 전역 표본 ID `0–39`를 순환 배분(round-robin)으로 소비하던 중 체크포인트에는 ID `23`까지만 확정(commit)됐다고 하자. 장애 직전 미리 읽기(prefetch) 덕분에 각 rank 대기열에는 이미 `24–31`이 올라와 있었지만 업데이트는 확정되지 않았다. 그렇다면 복구된 새 작업자 그룹은 반드시 `24`번부터 다시 소비해야 한다. 만약 미리 읽어 둔 커서 `31`을 영구 커서로 착각해 저장했다면 `24–31`의 8개 표본을 영영 잃어버리고, 반대로 `16`번부터 다시 시작하면 이미 반영된 8개 표본을 중복 학습하게 된다.
 
 gradient accumulation 중 failure도 정의한다. accumulation 4에서 micro-step 두 개를 backward한 뒤 rank 하나가 죽었다면 partial gradient를 모든 rank에서 버리고 last committed update로 돌아가는 정책이 단순하다. partial accumulation을 저장하려면 모든 rank gradient buffer, denominator와 micro-batch cursor가 원자 checkpoint에 있어야 한다. 일부 rank만 보존하면 global gradient가 성립하지 않는다.
 
@@ -2099,7 +2104,7 @@ NCCL 로그는 framework sequence와 결합해야 한다. communicator id, chann
 
 **timeout은 원인이 아니라 관측 예산이다.**
 
-timeout 값은 장애를 고치는 옵션이 아니다. 정상 작업의 tail latency, checkpoint pause, JIT compilation, topology별 collective 크기와 scheduler preemption을 포함한 관측 예산이다. 너무 짧으면 정상 straggler를 dead rank로 오인하고, 너무 길면 GPU 시간과 operator 대응 시간을 낭비한다. 하나의 전역 숫자보다 startup, rendezvous, collective, checkpoint I/O와 teardown에 별도 budget을 두는 편이 의미가 분명하다.
+타임아웃(timeout) 설정값은 고장을 고치는 수리 스위치가 아니다. 화재경보기의 연기 감도 조절 다이얼처럼, 정상 작업의 꼬리 지연(tail latency), 체크포인트 일시 정지, JIT 컴파일, 토폴로지별 집합 통신 크기와 스케줄러 선점 시간을 고려해 '얼마나 기다려 보고 비상벨을 누를지' 정해 둔 관측 인내심 예산일 뿐이다. 너무 짧게 조이면 정상적으로 조금 늦은 작업자까지 죽은 rank로 오판해 멀쩡한 클러스터를 재시작시키고, 너무 길게 풀면 이미 멈춰 버린 작업에 수천 장의 GPU 시간과 운영자 대응 시간을 허비한다. 전역 숫자 하나로 퉁치기보다 시작(startup), 랑데부, 집합 통신, 체크포인트 I/O와 종료 정리(teardown) 단계마다 별도의 시간 예산을 두는 편이 훨씬 정확하다.
 
 budget은 p50만 보고 정하지 않는다. 동일한 topology와 부하에서 p99.9, 최대 정상 구간, 계절성 잡음과 known maintenance를 기록한다. 그 위에 detection margin을 더하되, 무한정 늘리지 않는다. straggler 실험으로 정상보다 2배, 5배, 20배 느린 rank를 만들고 어느 지점에서 warning, quarantine, abort가 일어나는지 확인한다. 경계값 근처를 반복해 oscillation과 false positive도 측정한다.
 
@@ -2251,7 +2256,7 @@ cleanup도 독립된 invariant다. old process, rendezvous lease, object-store t
 
 ## 29.16 GR-001/Chaos fork — membership·collective·durability를 따로 깨뜨린다
 
-비동기 checkpoint, Xid, observability loss, 병렬 경계와 object-store chaos 증보는 하나의 fault matrix로 합친다. 한 사건에 여러 fault를 섞기 전에 control→단일 mutation→detector→bounded recovery→next-update oracle 순서를 지킨다.
+후반부에서 다룬 비동기 체크포인트, GPU Xid 오류, 관측 신호 단절, 병렬화 경계와 오브젝트 스토리지 혼돈(chaos) 시험은 하나의 장애 매트릭스(fault matrix)로 합쳐진다. 한 사건에 여러 고장을 한꺼번에 뒤섞기 전에 언제나 `정상 대조군(control) → 단일 변이 주입 → 최초 탐지기 확인 → 범위가 통제된 복구 → 다음 업데이트 등가성 검증` 순서를 엄격히 지킨다.
 
 ```mermaid
 flowchart LR
@@ -2264,12 +2269,12 @@ flowchart LR
 
 | fault family | injection point | 통과 조건 |
 |---|---|---|
-| membership | rendezvous 전/후 rank kill | 새 generation, duplicate U0042 없음 |
-| collective | ordinal/count/dtype mismatch, zero-token rank | first divergent rank/group/op 검출 |
-| Xid/GPU | forward/backward/optimizer 사이 device loss | old CUDA/PG fenced, complete parent 복원 |
-| telemetry | exporter/collector/alert path drop | 학습 실패와 관측 실패 분리 |
-| async save | staging 완료 뒤, durable publish 전 kill | incomplete CK43 비가시성 |
-| object store | shard truncate, stale listing, manifest CAS fail | 이전 committed generation만 선택 |
-| pipeline/expert | flush boundary, empty expert, migration | global sample/gradient mass 보존 |
+| membership | 랑데부 전·후 rank 강제 종료 | 새 세대 발급, `U0042` 중복 반영 없음 |
+| collective | 순서·개수·자료형 불일치, 유효 토큰 0인 rank | 최초로 갈라진 rank·그룹·연산 정확히 검출 |
+| Xid/GPU | 순전파·역전파·옵티마이저 사이 장치 손실 | 옛 CUDA/PG 펜싱 완료, 완전한 부모 세대 복원 |
+| telemetry | 수집기·콜렉터·경보 경로 차단 | 실제 학습 실패와 관측 계층 실패를 명확히 분리 |
+| async save | 메모리 스테이징 완료 뒤, 영구 공개 전 종료 | 미완성 `CK43`이 로더에 절대 노출되지 않음 |
+| object store | 샤드 잘림, 낡은 목록 조회, 명세서 CAS 충돌 | 직전 확정(committed) 세대만 안전하게 선택 |
+| pipeline/expert | 플러시 경계, 빈 전문가(empty expert), 재배치 | 전역 표본 수와 그래디언트 총량 보존 |
 
-비동기 staging future 완료를 durable commit으로 세지 않는다. Xid 주입은 process 재시작뿐 아니라 cursor·optimizer·scheduler generation과 U0042 exactly-once를 검사한다. detector latency, false diagnosis, lost UpdateID/sample/token, cleanup과 RTO/RPO를 함께 회계한다. [멀티노드 장애 실습](../labs/29-multinode-failure-lab.md)과 [rank hang](../playbooks/06-rank-hang.md)·[partial checkpoint](../playbooks/09-partial-checkpoint.md)을 실행 entry로 쓰며, 30장에는 PASS/NOT_RUN/UNSUPPORTED support matrix와 residual risk를 넘긴다.
+비동기 저장의 메모리 복사(staging future)가 끝났다는 신호를 디스크 영구 확정(durable commit)으로 세지 않는다. GPU Xid 주입 시험은 단순히 프로세스가 다시 떴는지만 보지 않고 데이터 커서·옵티마이저·스케줄러 세대 번호와 `U0042` 업데이트의 정확히 한 번 반영 여부를 함께 검사한다. 탐지기 지연, 오진 횟수, 잃어버린 `UpdateID`/표본/토큰, 잔여 자원 정리와 복구 목표 시간·시점(RTO/RPO)을 빠짐없이 회계한다. [멀티노드 장애 실습](../labs/29-multinode-failure-lab.md)과 [rank hang](../playbooks/06-rank-hang.md)·[partial checkpoint](../playbooks/09-partial-checkpoint.md) 플레이북을 실행 출발점으로 삼으며, 마지막 30장에는 `PASS/NOT_RUN/UNSUPPORTED`가 정직하게 구분된 지원 매트릭스와 잔여 위험 목록을 인계한다.

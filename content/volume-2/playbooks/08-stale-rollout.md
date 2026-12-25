@@ -1,5 +1,10 @@
 # Playbook 08. stale rollout
 
+> **이 장의 킥** — 온라인 강화학습이 갑자기 흔들릴 때 오래되어 버려지는 롤아웃(stale discard) 비율을 0으로 만들겠다며 허용 기한(threshold)만 늘리는 것은 상한 우유의 유통기한 스티커만 고쳐 붙여 마시는 것과 같다. 롤아웃이 늙는 시간(`생성 시간 + 대기열 정체 + 배치 조립`)과 버전 신원(`한 문장 앞뒤에 서로 다른 가중치 버전이 섞였는가`)을 분리해 추적해야 추론 일꾼과 학습기의 박자를 안전하게 맞출 수 있다.
+>
+> - **왜 읽는가:** 문장을 생성하는 도중에 서빙 서버 가중치가 새 버전으로 덮여 앞부분은 10번 정책, 뒷부분은 11번 정책이 섞인 괴물 궤적이 들어오는 사고, 긴 도구 호출 문항만 매번 시간 초과로 버려져 쉬운 단답형 문제로만 학습 분포가 찌그러지는 편향을 막아 준다.
+> - **읽기 가이드:** **꼭 읽을 때** — 비동기 온라인 RL에서 중요도 비율(`importance ratio`)이나 KL 발산이 폭주하거나, 롤아웃 폐기율 상승·버전 불일치 경보가 울릴 때 · **건너뛰어도 될 때** — 실시간 롤아웃 생성이 없는 오프라인 DPO나 보상 모델 보정 문제라면 [Golden Lab 19](../labs/19-reward-calibration-disagreement-lab.md)로 넘어가도 좋다.
+
 ## 실행 순서
 
 ### version 원장 확인
@@ -22,7 +27,7 @@ trajectory에는 prompt ID, dispatch·generation-start·generation-end·queue-en
 
 ### age를 세 좌표로 측정한다
 
-behavior policy를 `\pi_b`, learner가 update에 사용하는 current policy를 `\pi_c`라 하자. token `a_t`의 importance ratio는 `r_t=exp(log \pi_c(a_t|s_t)-log \pi_b(a_t|s_t))`다. PolicyVersion 간 update 수가 작아도 한 token의 log-ratio가 클 수 있고, update 수가 커도 실제 분포 변화가 작을 수 있다. 따라서 version distance, wall-clock age와 token별 log-ratio·prompt-level KL을 함께 본다.
+답변을 뽑아낸 행동 정책(behavior policy)을 $\pi_b$, 학습기가 현재 업데이트에 쓰는 정책(current policy)을 $\pi_c$라 하자. 토큰 $a_t$ 위치의 중요도 비율(importance ratio)은 $r_t=\exp(\log \pi_c(a_t\mid s_t)-\log \pi_b(a_t\mid s_t))$다. 두 정책 버전 사이의 업데이트 횟수 차이가 한두 번뿐이어도 큰 학습률 걸음 하나 때문에 특정 토큰의 확률비가 크게 벌어질 수 있고, 반대로 버전 번호 차이가 꽤 나도 실제 확률 분포 변화는 미미할 수 있다. 따라서 버전 번호 차이, 실제 경과 시간(wall-clock age), 그리고 토큰별 로그 확률비·프롬프트 단위 KL 발산 세 가지를 반드시 함께 본다.
 
 trajectory age는 generation, queue 대기, learner의 batch 조립 구간으로 나눈다. `A_total=A_generation+A_queue+A_assembly`로 기록하면 threshold 초과만 보는 대신 어느 제어면이 시간을 만들었는지 알 수 있다. 긴 environment interaction은 generation age가 크고, 느린 learner는 queue age가 크다. 두 경우의 수정은 다르다.
 

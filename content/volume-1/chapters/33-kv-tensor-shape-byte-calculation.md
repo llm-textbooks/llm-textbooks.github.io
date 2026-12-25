@@ -1,22 +1,31 @@
 # 33장. KV tensor shape와 byte를 직접 계산하기
 
-서버가 “KV cache 1GiB를 쓴다”고 말할 때 그 1GiB는 무엇인가. request가 의미상 보유한 K/V payload일 수도 있고, block rounding 뒤 배정된 token slots일 수도 있다. backend가 미리 잡은 tensor arena, CUDA Graph pool과 process RSS를 가리킬 수도 있다. 이 숫자를 섞으면 정상 reservation을 leak으로 오진하고, logical formula만 맞춘 채 OOM을 놓친다.
+> **이 장의 킥** — "KV 캐시가 1GiB다"라는 말 하나 뒤에는 순수 알맹이 크기, 블록 상자 올림 용량, 커널 정렬·눈금표가 붙은 물리 텐서, 프로세스가 통째로 선점한 예약 아레나라는 네 개의 서로 다른 장부가 숨어 있다.
+>
+> - **왜 읽는가:** 공식대로면 20개 요청이 들어가야 하는데 4개 만에 캐시 부족이 뜨거나, 요청이 다 끝났는데도 `nvidia-smi` 메모리가 줄지 않아 메모리 누수로 오진하는 혼란을 단번에 정리해 준다.
+> - **읽기 가이드:** **꼭 읽을 때** — MHA·GQA·MQA·MLA·슬라이딩·FP8 캐시의 정확한 수용량을 직접 손으로 산출하고 용량 산정(capacity planning) 기준을 세울 때 · **건너뛰어도 될 때** — 바이트 크기 공식은 익숙하고 논리 토큰 위치가 블록 테이블을 거쳐 실제 메모리 주소로 번역되는 과정이 궁금하다면 34장으로 바로 가도 좋다.
 
-이 장은 네 장부를 분리한다. model/request에서 유도한 logical payload, block/page rounding 뒤 allocated capacity, kernel이 요구하는 physical layout, process가 reserved한 memory다. 34장이 block table과 allocator lifecycle을 깊게 다루므로 여기서는 shape와 bytes가 allocation unit으로 번역되는 경계까지만 닫는다.
+모니터링 화면에 "서버가 KV 캐시로 1GiB를 쓰고 있다"는 문구가 떴을 때, 그 1GiB는 도대체 무엇의 무게일까? 물류창고에 빗대어 보면 똑같은 물건을 두고도 네 가지 서로 다른 장부가 존재한다.
+1. **논리적 알맹이 크기(logical payload)**: 요청이 실제로 계산해 보관 중인 순수 K/V 숫자 데이터의 크기다.
+2. **상자 단위로 올림한 할당 용량(allocated capacity)**: 낱개 물건을 16칸짜리 블록 상자(page/block)에 담느라, 마지막 상자의 빈칸까지 포함해 배정받은 슬롯 크기다.
+3. **커널 규격에 맞춘 물리적 배치(physical layout)**: GPU 커널이 빠르게 읽을 수 있도록 정렬 여백(alignment stride)을 덧대고 양자화 눈금표(scale tensor)까지 함께 묶은 실제 텐서 크기다.
+4. **프로세스가 통째로 빌려 둔 예약 메모리(reserved memory)**: 서버가 켜질 때 미리 선점해 둔 거대한 KV 아레나(arena), CUDA Graph 풀, 프로세스 전체 메모리(RSS)다.
 
-14장이 KV·latent·recurrent component의 의미와 shape를 소유한다면, 이 장은 그 shape에 dtype·layer·rank·rounding을 곱해 “몇 byte이며 몇 요청을 수용하는가”에 답한다. 36장의 질문은 다시 달라진다. 계산된 allocation unit이 layer group별 page·ring·state slot의 어느 주소와 generation을 갖는지는 그 장에서 닫는다.
+이 네 장부를 한데 섞어 읽으면, 정상적으로 미리 빌려 둔 예약 공간을 메모리 누수(leak)로 오해하거나, 반대로 순수 알맹이 공식만 믿고 용량을 잡았다가 메모리 부족(OOM) 사고를 맞는다. 이 장은 바로 이 네 장부를 깔끔하게 분리해 계산하는 법을 다룬다. 블록 테이블의 주소 번역과 수명 주기는 34장에서 본격적으로 파고들고, 여기서는 텐서 모양(shape)과 바이트 수가 할당 단위로 번역되는 경계까지 정확히 닫는다.
 
-고정 source는 vLLM `v0.27.1` commit `6e448d0ea9bf3d88d898b65449ca6dc2aec170ac`, SGLang `v0.5.18` commit `71de97b264b04dcd514cf904003028aefe9775c8`, Transformers `v5.15.1` commit `550d7b3834670483a4df436541272c055dc364bf`, llama.cpp `v0.2.0` commit `bb4caa7540188872173c44d161602d9271386413`이다. runtime은 실행하지 않는다.
+14장이 KV·잠재 벡터(latent)·순환 상태(recurrent state) 각 성분의 수학적 의미와 모양을 다루었다면, 이 장은 그 모양에 데이터 타입(`dtype`)·레이어 수·분산 랭크·블록 올림을 곱해 **"실제로 몇 바이트를 차지하며 동시에 몇 개의 요청을 받아들일 수 있는가"**에 답한다. 이어지는 36장에서는 그렇게 계산된 할당 단위가 레이어 그룹별 페이지·회전 링·상태 슬롯의 어느 물리 주소와 세대 번호(generation)에 놓이는지 추적한다.
+
+고정 소스는 vLLM `v0.36.0` 커밋 `770a0d5eab903ce8c34f7fd24334cb190dabae94`, SGLang `v1.0.1` 커밋 `48602b700b00aab999a28a1925c8012bec4c604a`, Transformers `v5.15.1` 커밋 `550d7b3834670483a4df436541272c055dc364bf`, llama.cpp `v0.2.0` 커밋 `bb4caa7540188872173c44d161602d9271386413`이며, 런타임은 직접 실행하지 않는다.
 
 ## 33.1 1GiB를 만드는 곱셈을 한 항씩 읽는다
 
-문제 장면부터 시작하자. capacity planner는 “8k context 한 요청이 1GiB”라고 계산했는데 서버는 네 requests만 받아도 cache 부족을 보고한다. 다른 팀원은 batch padding이 원인이라 하고, 누군가는 K/V를 두 번 계산했다고 주장한다. 이때 formula를 다시 외우는 것보다 각 숫자가 logical state인지 physical capacity인지 표시하는 일이 먼저다.
+현장에서 흔히 겪는 장면부터 시작해 보자. 용량 설계 담당자는 "8k 길이 요청 하나가 딱 1GiB니까 여유 공간에 넉넉히 들어가겠지"라고 계산했는데, 막상 서버에 요청 네 개만 들어와도 캐시 부족 경고가 뜬다. 누군가는 배치 패딩 때문이라 하고, 다른 누군가는 K와 V를 두 번 중복 계산한 버그라고 의심한다. 이럴 때 공식을 다시 외우기보다 지금 보고 있는 숫자가 '논리적 알맹이'인지 '물리적 할당 용량'인지 이름표부터 붙여야 한다.
 
-KV cache를 책장에 비유하면 token position마다 모든 attention layer에 K책과 V책 한 쌍을 꽂는 셈이다. GQA는 같은 책을 여러 query 독자가 함께 읽는다. 그러나 비유는 allocation에서 멈춘다. 실제 책장은 block 단위로 빌리고, kernel은 책의 배열 순서와 alignment를 요구하며, 비어 있는 선반도 process가 계속 reserve할 수 있다.
+KV 캐시를 도서관 책장에 비유하면, 토큰 위치 하나가 지날 때마다 모든 어텐션 레이어 선반에 **Key 책 한 권과 Value 책 한 권, 총 한 쌍**을 꽂아 두는 셈이다. GQA(Grouped-Query Attention)는 여러 명의 검색 담당자(query head)가 똑같은 K/V 참고서 한 쌍을 함께 돌려 읽도록 해 꽂아야 할 책 수를 줄인 구조다. 다만 책장 비유에는 한계가 있다. 실제 엔진은 책을 한 권씩 꽂는 대신 16칸짜리 상자(block) 단위로 선반을 빌리고, 커널은 책이 꽂히는 순서와 줄 맞춤(alignment)을 까다롭게 요구하며, 손님이 빠져나가 선반이 비어도 프로세스는 그 선반 전체를 반납하지 않고 계속 쥐고(reserve) 있을 수 있다.
 
-일반적인 dense self-attention layer에서 request 하나의 logical KV payload는 `2 × L_cache × N_kv × D_head × bytes(dtype)`다. 2는 K와 V, `L_cache`는 보존한 token positions, `N_kv`는 key/value heads, `D_head`는 head dimension이다. 모든 attention layers가 같은 구조라면 transformer layer 수 `N_layer`를 곱한다.
+가장 기본이 되는 표준(dense) 셀프 어텐션 레이어에서 요청 하나가 차지하는 논리적 KV 알맹이 크기는 `2 × L_cache × N_kv × D_head × bytes(dtype)`이다. 맨 앞의 `2`는 K와 V 두 개 텐서, `L_cache`는 보관 중인 토큰 길이, `N_kv`는 Key/Value 헤드 수, `D_head`는 헤드 하나의 벡터 차원이다. 모든 어텐션 레이어가 똑같은 구조라면 여기에 트랜스포머 레이어 수 `N_layer`를 곱한다.
 
-fixture는 `N_layer=32`, `N_kv=8`, `D_head=128`, bf16 2 bytes, `L_cache=8192`다. 한 token·한 layer의 K/V는 `2×8×128×2=4096 bytes`다. 32 layers는 token당 `4096×32=131,072 bytes`, 즉 128KiB다. 8,192 tokens는 `131,072×8,192=1,073,741,824 bytes`, 정확히 1GiB다.
+구체적인 연습 수치(fixture)로 `N_layer=32`, `N_kv=8`, `D_head=128`, `bf16`(원소당 2바이트), `L_cache=8192`를 넣어 보자. 토큰 1개가 레이어 1개에 남기는 K/V 크기는 `2 × 8 × 128 × 2 = 4,096 bytes`(4KiB)다. 레이어가 32개이므로 토큰 1개당 전체 레이어에 남기는 크기는 `4,096 × 32 = 131,072 bytes`, 즉 정확히 **128KiB**다. 여기에 토큰 8,192개를 곱하면 `131,072 × 8,192 = 1,073,741,824 bytes`, 한 치의 오차도 없는 **1GiB**가 나온다.
 
 이 결과는 request 하나의 logical dense payload다. block rounding, alignment, scale tensors, allocator metadata와 workspace가 없다. tensor parallel에서 KV heads가 ranks에 어떻게 partition/replicate되는지도 반영하지 않았다. 1GiB를 GPU free-memory 감소와 바로 비교하지 않는다.
 
@@ -148,13 +157,13 @@ multimodal encoder feature buffer 20MiB와 projected cross K/V 64MiB가 둘 다 
 
 ## 33.4 65 logical tokens가 96 slots가 되는 과정
 
-formula가 정확한데 capacity가 부족한 가장 작은 사례가 block rounding이다. lengths 1,16,17,31의 합만 보면 65 slots면 충분하다. allocator는 request마다 last partial block을 다른 request에게 곧장 빌려주지 못해 96 slots를 배정한다. logical equation과 allocator equation이 모두 맞으면서 31 slots 차이가 난다.
+알맹이 공식이 틀리지 않았는데도 예상보다 일찍 자리가 동나는 가장 단순한 이유는 **블록 단위 올림(block rounding)**이다. 길이가 `1, 16, 17, 31`인 네 요청의 토큰 수를 그냥 더하면 65칸이면 충분해 보인다. 그러나 16칸짜리 상자(block size 16) 단위로만 자리를 내주는 할당자는 한 요청이 쓰다 남긴 마지막 상자의 빈칸을 다른 요청에게 곧장 쪼개 빌려주지 못하므로 총 96칸을 배정한다. 논리 공식도 맞고 할당자 공식도 맞는데 그 사이에서 31칸의 간극이 생기는 것이다.
 
-호텔 객실 비유에서 block은 방, tokens는 투숙객처럼 보인다. 한 request의 마지막 방에 빈 침대가 있어도 다른 request가 들어갈 수 없다는 직관은 맞다. 그러나 prefix sharing은 같은 방을 여러 logical tables가 참조하고 copy-on-write는 방을 복제하므로 단순 occupancy 비유는 refcount와 physical uniqueness를 설명하지 못한다.
+호텔 방에 비유하면 블록 하나는 16인실 객실이고 토큰은 투숙객이다. 어떤 팀의 마지막 객실에 빈 침대가 남았다고 해서 낯선 다른 팀 손님을 같은 방에 합숙시킬 수 없다는 직관은 정확하다. 다만 프리픽스 공유(prefix sharing)가 켜지면 똑같은 앞부분을 가진 여러 팀이 '읽기 전용 공동 객실' 하나를 함께 참조(refcount)하고, 뒷부분에 서로 다른 글을 쓰려는 순간 방을 새로 복사해 갈라지므로(copy-on-write), 단순 투숙률 비유만으로는 참조 횟수와 고유 물리 블록 수를 다 설명할 수 없다.
 
-block size 16이고 request lengths가 1,16,17,31이다. 각 request가 독립 blocks를 가진다면 allocated slots는 ceiling division으로 `16,16,32,32`다. logical 합은 `1+16+17+31=65`, physical slots 합은 96이다. 마지막 partial blocks의 빈 slots는 각각 15,0,15,1로 합 31이다.
+구체적으로 세어 보자. 블록 크기가 16이고 요청 길이가 `1, 16, 17, 31`일 때 네 요청이 각자 독립된 블록을 쓰면 올림 나눗셈(`ceil(L/16)×16`)에 따라 배정되는 슬롯 수는 각각 `16, 16, 32, 32`다. 논리 토큰 합은 `1 + 16 + 17 + 31 = 65`이지만 물리 슬롯 합은 `96`이 된다. 각 요청의 마지막 상자에 남은 빈칸은 `15, 0, 15, 1`개로 모두 합쳐 31칸이다.
 
-slot utilization은 `65/96≈67.7%`다. token당 logical KV가 128KiB인 fixture라면 logical 65 slots는 8.125MiB, allocated 96 slots payload capacity는 12MiB다. 약 3.875MiB 차이는 leak이 아니라 request별 last-block rounding이다.
+따라서 배정된 슬롯 대비 실제 채워진 비율(slot utilization)은 `65 / 96 ≈ 67.7%`다. 앞서 계산한 토큰당 128KiB 모델을 대입하면 논리 알맹이 65칸은 `8.125MiB`인데 실제 배정된 96칸 용량은 `12MiB`다. 두 숫자 사이의 `3.875MiB` 차이는 메모리 누수가 아니라 요청별 마지막 블록의 자투리 여백(last-block rounding)이다.
 
 shared prefix가 있으면 request별 allocated block 수를 더한 값과 unique physical blocks가 다르다. refcount가 같은 prefix page를 여러 logical block table entries가 가리킬 수 있다. 반대로 copy-on-write가 발생하면 shared tail이 분리돼 unique blocks가 늘어난다. 34장이 이 lifecycle을 맡는다.
 
@@ -190,9 +199,9 @@ block size를 8로 바꾸면 slots는 8,16,24,32 합 80이고 slack 15다. round
 
 ## 33.5 quantized KV와 cross-attention의 숨은 항
 
-fp8을 켜고 OOM 빈도가 줄자 memory 최적화가 성공했다고 판단했다. 며칠 뒤 long-context 답변만 틀린다. payload bytes는 줄었지만 scale state와 read/write conversion이 cache semantics의 일부가 됐다. byte 계산과 accuracy 검증을 하나의 변경에서 함께 닫아야 한다.
+KV 캐시를 `fp8`로 줄이는 옵션을 켜자마자 OOM 빈도가 뚝 떨어져 모두가 메모리 최적화에 성공했다고 기뻐했다. 그런데 며칠 뒤 긴 문맥(long-context) 질문에서만 답변이 미묘하게 틀어진다는 제보가 들어온다. 본체 바이트 수는 절반으로 줄었지만, 원래 크기로 되돌리기 위한 **눈금표(scale state)**와 읽기·쓰기 변환 경로가 캐시 의미 계약의 일부로 새로 들어왔기 때문이다. KV 양자화는 바이트 계산과 정확도 검증을 반드시 한 묶음으로 닫아야 한다.
 
-압축 KV를 작은 숫자와 복원용 눈금표의 조합으로 생각할 수 있다. 숫자 본체가 절반이어도 눈금표, 정렬과 임시 복원 공간이 필요하다. 비유의 한계는 scale이 단일 표가 아닐 수 있다는 점이다. layer/head/token/group마다 다른 scale index가 physical page layout과 정확히 맞아야 한다.
+양자화된 KV는 '작은 눈금 숫자로 줄여 적은 본체'와 '원래 크기를 복원하는 비율 눈금표(scale)'의 한 쌍으로 이해하면 쉽다. 숫자 본체가 절반으로 줄어도 눈금표 자체의 용량, 메모리 정렬 여백, 그리고 계산 직전 원래 정밀도로 잠시 복원해 둘 임시 작업대(workspace)가 추가로 필요하다. 게다가 이 눈금표는 전체에 딱 하나만 있는 것이 아니라 레이어·헤드·토큰·그룹마다 따로 붙을 수 있어서, 저장할 때 쓴 눈금 번호와 읽을 때 찾는 눈금 번호가 물리 페이지 구조 위에서 한 칸이라도 어긋나면 즉시 조용한 오답이 난다.
 
 bf16 2 bytes를 fp8 1 byte로 바꾸면 앞의 1GiB pure payload는 산술상 512MiB다. 그러나 scale tensor가 head/token/group 단위로 추가되고 alignment와 conversion workspace가 있다. backend가 일부 layers만 fp8을 지원하거나 fallback하면 실제 절감은 정확히 50%가 아니다.
 
@@ -260,11 +269,11 @@ constructor의 tensor shape product와 config-to-spec mutation은 source로 증�
 
 고정 commit line link는 주장별로 둔다. model dimension source, spec page bytes, capacity calculation, tensor allocation, metric/exporter가 서로 다른 증거다. broad file link 하나로 전체 chain을 증명하지 않는다. version upgrade 때 symbol inputs와 mutations가 유지되는지 diff한다.
 
-vLLM은 [`vllm/v1/kv_cache_interface.py:1-420`](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/v1/kv_cache_interface.py#L1-L420)에서 KV cache spec, tensor shape와 page-size byte 계산을 찾는다. [`vllm/v1/core/kv_cache_utils.py:1-500`](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/v1/core/kv_cache_utils.py#L1-L500)은 layer specs grouping과 available memory 기반 block count를 잇는다.
+vLLM은 [`vllm/v1/kv_cache_interface.py:593-798`](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/v1/kv_cache_interface.py#L593-L798)에서 물리 어텐션 페이지 규격을 단일 `AttentionSpec`으로 통합하고 논리적 보존·슬라이딩 윈도 정책은 `ManagerConfig`(`KVCacheSpecKind`)로 분리해 `KVCacheLayerConfig`에 묶으며 page-size byte 계산을 정의한다. 이어서 [`vllm/v1/core/kv_cache_planning.py:278-634`](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/v1/core/kv_cache_planning.py#L278-L634)와 [`vllm/v1/core/kv_cache_utils.py:1-612`](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/v1/core/kv_cache_utils.py#L1-L612)가 layer specs grouping과 available memory 기반 block count를 잇는다.
 
-[`vllm/v1/core/kv_cache_manager.py:1-520`](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/v1/core/kv_cache_manager.py#L1-L520)는 logical request positions를 blocks/free pool과 연결한다. 34장의 allocator lifecycle을 복제하지 않고 이 장에서는 spec의 page bytes가 manager accounting unit이 되는 경계까지만 본다.
+[`vllm/v1/core/kv_cache_manager.py:1-641`](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/v1/core/kv_cache_manager.py#L1-L641)는 logical request positions를 blocks/free pool과 연결한다. 34장의 allocator lifecycle을 복제하지 않고 이 장에서는 spec의 page bytes가 manager accounting unit이 되는 경계까지만 본다.
 
-SGLang은 scheduler effective `max_total_num_tokens`, page size와 token/request pool capacity를 확인한 뒤 memory pool의 layer/head/dtype shape와 K/V buffers로 내려간다. [`memory_pool.py:1-520`](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/mem_cache/memory_pool.py#L1-L520)에서 token slots와 per-layer allocation을 찾는다.
+SGLang은 scheduler effective `max_total_num_tokens`, page size와 token/request pool capacity를 확인한 뒤 memory pool의 layer/head/dtype shape와 K/V buffers로 내려간다. [`memory_pool.py:1-894`](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/mem_cache/memory_pool.py#L1-L894)에서 token slots와 per-layer allocation을 찾는다.
 
 Transformers는 [`continuous_batching/cache.py:1-520`](https://github.com/huggingface/transformers/blob/550d7b3834670483a4df436541272c055dc364bf/src/transformers/generation/continuous_batching/cache.py#L1-L520)의 paged memory handler, layer grouping, footprint와 allocation을 잇는다. classic DynamicCache/StaticCache와 continuous paged cache의 lifetime을 같은 RSS 기대치로 비교하지 않는다.
 

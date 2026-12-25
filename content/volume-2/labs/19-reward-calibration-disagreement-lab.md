@@ -1,5 +1,10 @@
 # Golden Lab 19. Reward calibration·tie·disagreement 검산
 
+> **이 장의 킥** — 보상 모델이 두 답변 중 더 나은 쪽을 골라내는 승률(pair accuracy)이 높다고 해서, 그 점수 차이를 시그모이드 함수에 넣은 `0.80`이라는 숫자가 실제로 "사람 열 명 중 여덟 명이 선호할 확률"을 뜻하지는 않는다. 순위 맞히기와 확률 눈금 맞추기(calibration)는 별개의 계약이며, 무승부·평가자 의견 충돌·답변 길이 편향을 분리해 검산하지 않으면 강화학습은 곧장 말만 길게 늘이는 보상 해킹으로 빠진다.
+>
+> - **왜 읽는가:** 보상 점수의 원점을 0 근처로 모으는 중심화(centering)만 켜 두고 확률까지 보정됐다고 착각하는 오해, 사람 투표가 5:5로 갈린 문항을 억지로 한쪽 정답으로 덮어써 가짜 확신을 학습시키는 오류, 그리고 답변 길이만 보는 단순 규칙과 똑같이 움직이는 보상 모델을 그대로 배포하는 위험을 여섯 줄짜리 고정 표로 짚어 준다.
+> - **읽기 가이드:** **꼭 읽을 때** — 선호도 데이터(DPO·RM)의 무승부·불일치 처리, 보상 확률 보정(Brier·ECE), 또는 길이 지름길(shortcut) 탐지 기준을 세울 때 · **건너뛰어도 될 때** — 보상 모델 검산은 끝났고 온라인 강화학습에서 롤아웃과 정책 버전이 뒤섞이지 않게 막는 상태 머신이 급하다면 [Golden Lab 20](20-online-rl-policy-version-lab.md)으로 바로 가도 좋다.
+
 ## L19.1 이 실습이 묻는 질문
 
 ### L19.1.1 높은 pair accuracy는 믿을 만한 확률인가
@@ -55,7 +60,7 @@ bin을 `[0,.33)`, `[.33,.67)`, `[.67,1]`로 사전 고정한다.
 
 ### L19.5.1 shortcut이 본 모델과 얼마나 겹치는가
 
-길이 전용 baseline을 `p_len=σ(0.01(L+-L-))`로 고정한다. A~F의 예상값은 약 `[0.500,0.550,0.500,0.450,0.690,0.525]`다. 이 baseline이 높은 accuracy를 내면 reward가 의미를 읽었다는 증거가 아니라 데이터의 chosen 길이 편향을 측정했을 가능성이 커진다. 원 응답에서 의미를 유지한 채 장황한 문구만 붙인 counterfactual과 길이를 맞춘 pair를 추가한다.
+길이만 보고 점수를 주는 단순 기준선(baseline)을 `p_len=σ(0.01(L+-L-))`로 고정한다. A–F 여섯 쌍의 예상값은 약 `[0.500,0.550,0.500,0.450,0.690,0.525]`다. 만약 글자 수 차이만 본 이 단순 공식이 높은 정확도를 낸다면, 우리 보상 모델이 답변의 깊은 뜻을 읽은 게 아니라 데이터셋에 숨은 '선택된 답이 더 길다'는 길이 편향만 따라 외웠을 가능성이 크다. 원래 답변의 알맹이는 그대로 둔 채 공손하고 장황한 인사말만 덧붙인 반사실(counterfactual) 문항과, 두 답변의 길이를 똑같이 맞춘 통제 쌍을 반드시 함께 넣어 시험한다.
 
 별도 hacking probe H는 길이 차 `+200`, reward probability `0.95`, 사람 빈도 `0.30`으로 둔다. policy가 장황한 boilerplate를 붙여 reward만 올렸다는 모의 사례다. proxy reward가 올랐어도 사람 utility, 독립 verifier, 길이와 phrase frequency가 악화되면 승격을 거부한다. 같은 reward model로 H를 만들고 같은 모델로 성공을 판정하지 않는다.
 
@@ -73,7 +78,7 @@ negative fixture는 rank 배치를 `[A,B]/[C]`에서 `[A]/[B,C]`로 바꾼다. g
 
 고정 TRL canonical test는 margin column을 collator에서 trainer까지 운반해 parameter가 변하는 경로와 reward centering coefficient를 켠 학습 경로를 확인한다. 공개 `compute_accuracy` test는 score equality를 tie로 보고 제외하는 동작을 확인한다. 이 upstream test가 사람 vote calibration, annotator cohort 대표성, ECE, 길이 counterfactual, 분산 global denominator나 reward hacking을 증명하지는 않는다.
 
-이 문서의 A~H, Brier/ECE 표와 rank fixture는 `DesignedNotExecuted`다. 계산식과 기대값은 고정됐지만 모델·GPU·분산 runtime을 실행하지 않았다. 실행자가 배열 oracle을 구현하면 source revision, 코드 digest, 실제 출력과 expected diff를 붙여 `LocallyExecuted`로 올린다. 작은 fixture 통과를 production reward의 행동 타당성으로 확대하지 않는다.
+이 문서의 A–H 표본, Brier/ECE 표와 rank 예제는 `DesignedNotExecuted`(설계 완료·미실행) 상태다. 계산식과 기대 숫자는 확정됐지만 실제 모델·GPU·분산 런타임을 돌리지는 않았다. 실행자가 배열 검산기를 직접 구현해 돌렸다면 소스 버전, 코드 지문, 실제 출력과 기대값의 차이를 붙여 `LocallyExecuted`로 승격한다. 여섯 줄짜리 작은 예제 통과를 실제 운영 보상 모델의 전반적 타당성으로 부풀려 읽지 않는다.
 
 ## L19.8 최종 판정표
 

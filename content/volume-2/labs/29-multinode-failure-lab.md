@@ -1,6 +1,11 @@
 # Lab 29. 멀티노드 확장과 장애 주입
 
-실제 클러스터에서 실행하기 전에는 `설계 검토 완료/실행 예정`으로 표시한다. 장애 명령은 격리된 실험 job에서만 사용한다.
+> **이 장의 킥** — 멀티노드 학습에서 "모든 GPU가 `all-reduce`에서 멈춰 타임아웃으로 죽었다"는 로그는 사건의 원인이 아니라 **마지막 비명**일 뿐이다. 한 노드의 입력 지연(straggler), 반쯤 쓰다 죽은 체크포인트(partial write), 죽은 줄 알았던 이전 코디네이터가 뒤늦게 파일을 덮어쓰는 스플릿 브레인(split-brain)을 격리된 환경에서 하나씩 주입해 봐야 '첫 신호'로 진짜 범인을 가려내고 안전하게 이어 달릴 수 있다.
+>
+> - **왜 읽는가:** 한 일꾼만 느려져 다른 일꾼들이 기다리다 터진 타임아웃을 엉뚱하게 NCCL 네트워크 고장으로 오진하는 실수, 다 쓰지도 못한 체크포인트 조각을 최신본으로 읽어들여 복구가 깨지는 사고, 장애 복구 뒤 샘플 중복·누락 여부를 확인하지 않은 채 '정확히 이어서 학습했다'고 착각하는 문제를 막아 준다.
+> - **읽기 가이드:** **꼭 읽을 때** — 다중 노드 분산 학습 클러스터의 장애 감지·자동 재시작·체크포인트 복구 등급(`sample-exact` 대 `statistical`)을 실전 투입 전에 검증할 때 · **건너뛰어도 될 때** — 아직 단일 GPU에서의 누적·재개 등가성도 확인하지 않았다면 반드시 [Lab 28](28-single-gpu-golden-lab.md)을 먼저 통과한 뒤 돌아오고, 당장 현장에서 멈춘 잡을 살려야 한다면 [rank hang 플레이북](../playbooks/06-rank-hang.md)을 먼저 펼쳐도 좋다.
+
+실제 클러스터에서 실행하기 전에는 `설계 검토 완료/실행 예정`으로 표시한다. 장애 주입 명령은 반드시 운영 경로와 분리된 격리 실험 잡에서만 사용한다.
 
 ## 기준 run
 
@@ -71,7 +76,7 @@ trainer process의 생존 여부뿐 아니라 launcher·rendezvous·checkpoint c
 
 ### 첫 신호와 마지막 증상을 나눈다
 
-watchdog timeout은 종종 마지막 증상이다. 시간축에서 첫 heartbeat 유실, 첫 collective sequence divergence, 첫 NIC/NVLink error, 첫 XID, 첫 checkpoint commit 불일치를 찾는다. 모든 rank가 all-reduce에서 세월을 보낸다고 NCCL을 즉시 원인으로 지목하지 않는다. rank 하나가 input decode, OOM, kernel에서 collective에 도달하지 못했을 수 있다.
+감시 타이머(watchdog) 타임아웃은 대개 사고의 시작이 아니라 맨 끝에 나타나는 마지막 증상이다. 시간축을 거슬러 올라가 첫 생존 신호(heartbeat) 유실, 첫 집합 통신(collective) 순서 어긋남, 첫 NIC/NVLink 하드웨어 오류, 첫 GPU XID 에러, 첫 체크포인트 커밋 불일치를 찾아야 한다. 모든 rank가 `all-reduce` 구간에서 하염없이 기다리고 있다고 해서 성급히 NCCL 통신망을 범인으로 지목하지 않는다. 실제로는 특정 rank 하나가 앞단의 데이터 디코딩, 메모리 부족(OOM), 혹은 직전 커널 지연에 발목이 잡혀 모임 장소(`all-reduce`)에 도착조차 못 했을 가능성이 높기 때문이다.
 
 rank 로그에 세 시각을 사용한다. host wall-clock은 node 간 정렬, monotonic clock은 process 내 간격, GPU event와 profiler correlation ID는 device timeline에 쓴다. clock offset·drift 추정을 같이 남겨 서로 다른 host의 로그 한 줄 순서를 과장하지 않는다.
 
@@ -97,4 +102,4 @@ fault별 `IncidentID`, command, injected boundary, trace, first signal, RCA, rec
 
 seed는 data order, model stochasticity와 fault schedule에 각각 별도 값을 두며 topology와 accumulation을 config digest에 넣는다. pass oracle은 load 호출 성공이 아니라 다음 BatchID, LR, model/optimizer tensor checksum과 첫 update가 기준표와 맞는 것이다. optimizer 항목 하나를 manifest에서 빼는 변형에서는 load 직후 optimizer checksum이 최초로 갈라져야 한다. completion marker만 확인하고 이를 놓치면 첫 update의 parameter delta에서 뒤늦게 드러난다.
 
-정적 검토 순서는 `checkpoint inventory → shard owner → completion generation → restored tensor/state → next SampleID → first update`다. inventory부터 다르면 writer/schema, owner에서면 reshard planner, sample에서면 sampler/RNG, update에서만 다르면 optimizer·scheduler restore를 판다. 위 upstream 테스트는 단일 process의 값 복원을 증명할 뿐 torn write, world-size 변경과 NCCL communicator 재생성을 증명하지 않는다. 그 공백은 17장의 DCP 좌표와 이 실습의 F1~F6 별 `NotExecuted` 칸으로 남긴다.
+정적 검토 순서는 `checkpoint inventory → shard owner → completion generation → restored tensor/state → next SampleID → first update`다. inventory부터 다르면 writer/schema, owner에서면 reshard planner, sample에서면 sampler/RNG, update에서만 다르면 optimizer·scheduler restore를 판다. 위 upstream 테스트는 단일 process의 값 복원을 증명할 뿐 쓰다 끊긴 파일(torn write), world-size 변경과 NCCL communicator 재생성을 증명하지 않는다. 그 공백은 17장의 DCP 좌표와 이 실습의 F1–F6 별 `NotExecuted` 칸으로 남긴다.

@@ -1,12 +1,17 @@
 # 49장. 파일은 있는데 weight가 없다: shard에서 parameter까지
 
-모델 디렉터리에는 `model-00001-of-00008.safetensors`부터 여덟 번째 shard까지 모두 있다. `model.safetensors.index.json`도 있다. 그런데 loader는 세 번째 shard가 없다고 말한다. 파일명을 눈으로 보면 분명 존재한다. 다시 내려받자 이번에는 시작되지만 `layers.17.mlp.down_proj.weight` shape가 맞지 않는다. 다른 서버에서는 오류 없이 시작했는데 출력이 reference와 전혀 다르다.
+> **이 장의 킥** — 디스크 폴더에 `.safetensors`나 `.gguf` 파일이 눈에 보인다는 사실과 GPU 파라미터 칸에 올바른 가중치가 채워졌다는 사실 사이에는 **`판본(revision) 확정 → 목차(index) → 샤드 헤더 → 바이트 구간(mmap/read) → 이름 변환 → TP·EP 조각내기 → 누락 검증`이라는 긴 배달 사슬**이 놓여 있으며, 특히 `mmap`의 “제로카피”는 디스크에서 CPU 가상 주소까지의 책갈피일 뿐 GPU 메모리까지 복사가 없다는 마법이 아니다.
+>
+> - **왜 읽는가:** 파일은 분명 다 있는데 특정 샤드를 못 찾거나, 통합본과 분할본이 섞여 조용히 옛 가중치가 덮어써지거나, 멀티 워커 로딩 도중 호스트 RAM이 두 배로 치솟아 OOM이 나는 현상을 재다운로드 삽질 없이 정확한 단계에서 끊어 낼 수 있다.
+> - **읽기 가이드:** **꼭 읽을 때** — 대용량 멀티 샤드 모델이나 MoE 모델을 서빙 엔진에 적재할 때 파일 누락, shape 불일치, 호스트 메모리 폭증, GGUF 분할 오프셋 오류를 겪고 있을 때 · **건너뛰어도 될 때** — 파일 적재 경로보다 GPTQ·AWQ·FP8·NVFP4의 스케일 축과 런타임 ABI 호환성이 급하다면 50장으로 바로 넘어가도 좋다.
 
-세 사건은 모두 “weight loading 실패”로 묶이지만 최초 divergence는 다르다. 첫 사건은 index가 가리키는 filename과 실제 snapshot의 file set이 다를 수 있다. Unicode나 path, stale symlink, 다른 revision의 index가 섞였을 수도 있다. 둘째 사건은 source tensor shape와 TP shard, transpose/packing conversion, destination slice 중 하나가 다르다. 셋째 사건은 같은 이름과 shape를 가진 다른 revision의 byte가 섞였거나 duplicate key가 조용히 뒤의 값으로 덮였을 수 있다.
+모델 디렉터리를 열어 보면 `model-00001-of-00008.safetensors`부터 여덟 번째 파일까지 빠짐없이 들어 있고, 목차 파일인 `model.safetensors.index.json`도 얌전히 놓여 있다. 그런데 정작 서버를 띄우면 로더는 “세 번째 샤드 파일이 없다”며 멈춰 선다. 눈으로 보면 파일이 분명 있는데 말이다. 당황해서 전체를 다시 내려받았더니 이번에는 기동이 되다가 `layers.17.mlp.down_proj.weight`의 모양이 맞지 않는다고 불평한다. 심지어 옆 서버에서는 아무 에러 없이 매끄럽게 기동됐는데, 첫 질문을 던져 보니 기준 모델과 전혀 엉뚱한 대답이 쏟아진다.
 
-GGUF에서도 비슷해 보이는 장애가 난다. `model-00002-of-00004.gguf`를 직접 열었더니 “첫 split으로 load하라”는 오류가 난다. 네 파일이 모두 있는데 split count가 다르다고 한다. quantized tensor의 offset을 logical element 수×4bit로 계산했더니 다음 tensor의 시작과 맞지 않는다. GGUF split은 Hugging Face의 `weight_map`과 다른 protocol이고, quant block과 alignment를 모르면 byte range를 계산할 수 없다.
+8권짜리 백과사전 전집을 서가에 꽂는 장면을 떠올려 보자. 서가에 책 8권이 꽂혀 있다고 해서 안의 내용이 제대로 읽히는 것은 아니다. 목차(`index.json`)는 신판인데 3권만 구판 심볼릭 링크를 가리키고 있을 수도 있고, 8권 분할본 옆에 예전에 받아 둔 단권 합본(`model.safetensors`)이 함께 남아 있어서 읽는 순서에 따라 옛 페이지가 새 페이지를 조용히 덮어썼을 수도 있다. 세 사건은 모두 겉으로는 “가중치 로딩 실패”처럼 보이지만 처음으로 어긋난 지점(first divergence)이 전혀 다르다. 첫 사건은 목차가 가리키는 파일 집합과 실제 스냅샷 파일이 어긋난 것이고, 둘째 사건은 원본 텐서를 텐서 병렬(TP) 조각으로 자르거나 전치·패킹 변환을 거치는 과정에서 치수가 달라진 것이며, 셋째 사건은 이름과 모양만 같은 다른 판본의 바이트가 섞여 들어간 무언의 오염이다.
 
-이 장은 parameter 하나의 생애를 끝까지 따른다.
+GGUF 포맷에서도 겉모습이 비슷한 함정이 자주 터진다. `model-00002-of-00004.gguf`를 직접 열었더니 “반드시 첫 번째 분할 파일로 로드하라”는 오류가 나고, 원소 개수에 4비트를 곱해 다음 텐서의 시작 위치를 어림짐작했더니 실제 파일 오프셋과 전혀 맞지 않는다. GGUF의 분할 규약은 Hugging Face의 `weight_map` 목차 방식과 완전히 다르고, 양자화 블록 구조체 크기와 바이트 정렬(alignment) 규칙을 함께 알아야만 정확한 바이트 구간을 짚어 낼 수 있기 때문이다.
+
+이 장은 디스크에 놓인 파라미터 하나가 GPU 메모리에 안착하기까지의 생애를 한 단계도 건너뛰지 않고 끝까지 추적한다.
 
 `resolved revision → index/directory → owning shard → header tensor entry → byte range → mapped/read storage → source name → conversion edge → TP·EP slice → dtype/device destination → coverage report`
 
@@ -59,7 +64,7 @@ index가 `a.weight→shard1`이라고 말해도 shard1 header에 실제 key가 �
 
 ### 49.1.4 duplicate consolidated file을 제거하는 이유
 
-vLLM current source의 [`filter_duplicate_safetensors_files` 577–608행](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/model_executor/model_loader/weight_utils.py#L577-L608)은 index가 있으면 weight_map이 참조한 file set을 만들고 glob 결과를 그 set으로 filter한다. referenced file이 glob 결과에 없으면 `FileNotFoundError`를 낸다.
+vLLM current source의 [`filter_duplicate_safetensors_files` 561–600행](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/model_executor/model_loader/weight_utils.py#L561-L600)은 index가 있으면 weight_map이 참조한 file set을 만들고 glob 결과를 그 set으로 filter한다. referenced file이 glob 결과에 없으면 `FileNotFoundError`를 낸다.
 
 Mistral 계열 repository처럼 sharded files와 consolidated safetensors가 함께 있을 수 있다. 둘을 모두 iterator에 넣으면 같은 parameter name이 두 번 yield된다. model-specific loader가 duplicate를 검사하지 않고 `copy_`하면 마지막 file의 byte가 이긴다. load order에 따라 결과가 달라지는 silent bug다.
 
@@ -207,11 +212,11 @@ dtype 변환은 별도의 transform edge로 둔다. BF16 source를 FP16 destinat
 
 ### 49.2.1 `safe_open`이 하는 일
 
-`safe_open(file, framework="pt")`은 header를 parse하고 key iterator, metadata, `get_slice`, `get_tensor`를 제공한다. mmap backend는 file byte를 virtual address space에 mapping하여 필요한 page가 접근될 때 page cache를 통해 들어올 수 있다. Python `bytes`로 file 전체를 먼저 복제하는 eager path와 다르다.
+거대한 가중치 파일을 읽을 때 파일 전체를 파이썬 바이트 배열로 통째로 베껴 적는 방식(eager read)과, 책의 필요한 쪽에만 책갈피를 꽂아 두고 실제로 펼칠 때만 운영체제가 페이지 캐시로 불러오게 하는 방식(`mmap`)은 호스트 메모리의 수명을 완전히 다르게 만든다. `safe_open(file, framework="pt")`은 먼저 파일 앞머리의 헤더만 가볍게 읽어 어떤 텐서가 어느 바이트 구간에 있는지 지도만 파악한 뒤, 키 순회기와 `get_slice`, `get_tensor` 손잡이를 내어 준다.
 
-“zero-copy”라는 홍보 문구를 CPU→GPU까지 복사가 없다는 뜻으로 쓰면 안 된다. file-backed CPU mapping에서 GPU parameter storage로 materialize하면 device transfer가 필요하다. dtype cast, transpose, TP slice, quant repack이 있으면 destination/temporary allocation도 생긴다. zero-copy 가능 범위는 file→CPU view의 일부다.
+여기서 흔히 오해하는 “제로카피(zero-copy)”라는 표현을 정확히 경계 지어야 한다. `mmap`이 복사를 생략해 주는 구간은 **디스크 파일에서 CPU 가상 주소 뷰를 만드는 앞단 일부**뿐이지, 디스크에서 GPU 메모리까지 복사 없이 직행한다는 뜻이 전혀 아니다. CPU 매핑 뷰에서 GPU 파라미터 저장소로 실체화(materialize)하려면 결국 PCIe를 통한 장치 전송이 필요하고, 중간에 자료형 변환(cast), 전치(transpose), TP 조각내기, 양자화 재배열(repack)이 끼어들면 호스트나 디바이스에 임시 버퍼도 새로 잡힌다.
 
-mapping은 page cache를 사용하므로 process RSS, system page cache, virtual memory 수치가 다르게 보일 수 있다. file pages가 resident하면 physical RAM을 쓰지만 anonymous tensor copy와 accounting이 다르다. “mmap은 RAM을 쓰지 않는다”고 쓰지 않는다.
+또한 `mmap`은 운영체제의 페이지 캐시를 빌려 쓰기 때문에 프로세스 RSS, 시스템 페이지 캐시, 가상 메모리 크기 지표가 서로 다르게 보일 뿐이다. 파일 페이지가 실제 메모리에 올라오면(resident) 엄연히 물리 RAM을 차지한다. 다만 파이썬이 따로 소유하는 익명 텐서 사본(anonymous memory)과 회계 장부가 다를 뿐이므로, “`mmap`은 RAM을 전혀 쓰지 않는다”고 오해해서는 안 된다.
 
 ### 49.2.2 Transformers 단일 file path
 
@@ -243,7 +248,7 @@ dtype cast가 FP32 source 40 GiB에서 BF16 destination 20 GiB라면 cast 순간
 
 ### 49.3.1 vLLM의 format 선택
 
-vLLM current source의 [`DefaultModelLoader._get_weights_iterator` 244–319행](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/model_executor/model_loader/default_loader.py#L244-L319)은 model path, subfolder, revision에서 file list와 safetensors 여부를 준비한다. `load_format`과 extra config가 실제 iterator를 고른다.
+vLLM current source의 [`DefaultModelLoader._get_weights_iterator` 302–416행](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/model_executor/model_loader/default_loader.py#L302-L416)은 model path, subfolder, revision에서 file list와 safetensors 여부를 준비한다. `load_format`과 extra config가 실제 iterator를 고른다.
 
 `fastsafetensors`, `instanttensor`, normal safetensors, multithread safetensors, npcache, PyTorch iterator가 분기된다. source option의 label만 보고 `safe_open` path라고 단정하지 않는다. effective load format과 installed optional package, extra config를 기록한다.
 
@@ -253,7 +258,7 @@ state dict 전체를 만든 뒤 `load_state_dict`하는 대신 generator를 mode
 
 ### 49.3.2 normal, eager, prefetch
 
-vLLM [`safetensors_weights_iterator` 838–972행](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/model_executor/model_loader/weight_utils.py#L838-L972)은 file을 natural sort하고 filesystem type, checkpoint total bytes, available RAM을 계산한다.
+vLLM [`safetensors_weights_iterator` 1106–1244행](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/model_executor/model_loader/weight_utils.py#L1106-L1244)은 file을 natural sort하고 filesystem type, checkpoint total bytes, available RAM을 계산한다.
 
 normal path는 shard마다 `safe_open`, key마다 `get_tensor`, yield다. consumer가 tensor를 destination에 넣고 다음 item으로 진행한다면 source tensor lifetime을 제한할 수 있다. generator가 pause된 동안 current file handle과 yielded tensor가 살아 있음을 기억한다.
 
@@ -281,7 +286,7 @@ cross-shard leftover는 peak와 error timing도 바꾼다. component가 오래 �
 
 ### 49.3.5 loaded-name tracking
 
-[`DefaultModelLoader.load_weights` 414–450행](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/model_executor/model_loader/default_loader.py#L414-L450)은 model-specific `model.load_weights(iterator)`를 호출하고 returned loaded-name set을 이용할 수 있다.
+[`DefaultModelLoader.load_weights` 564–606행](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/model_executor/model_loader/default_loader.py#L564-L606)은 model-specific `model.load_weights(iterator)`를 호출하고 returned loaded-name set을 이용할 수 있다.
 
 non-quantized model이고 tracking을 제공하면 strict check를 기본 활성화할 수 있다. quantized model은 checkpoint names와 destination parameters의 mapping이 복잡해 default가 다를 수 있다. strict가 꺼져 있다는 사실을 “모두 성공”으로 해석하지 않는다. quant loader는 자체 coverage proof가 필요하다.
 
@@ -291,7 +296,7 @@ tracking은 source names set이 아니라 destination parameters coverage여야 
 
 ### 49.4.1 missing shard를 읽기 전에 막는다
 
-SGLang current source의 [`check_safetensors_index_files` 436–471행](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/model_loader/weight_utils.py#L436-L471)은 snapshot directory의 index files를 찾고 각 `weight_map.values()` required set이 실제 directory에 있는지 검사한다.
+SGLang current source의 [`check_safetensors_index_files` 654–701행](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/model_loader/weight_utils.py#L654-L701)은 snapshot directory의 index files를 찾고 각 `weight_map.values()` required set이 실제 directory에 있는지 검사한다.
 
 이 fail-fast는 load 중반까지 GPU parameter 일부를 채운 뒤 file open error가 나는 비용을 줄인다. 하지만 file 존재와 content integrity는 다르다. truncated shard, wrong header, wrong revision content는 다음 validation이 잡아야 한다.
 
@@ -299,7 +304,7 @@ SGLang의 duplicate filter도 index-selected file set을 사용하고 consolidat
 
 ### 49.4.2 sequential safe-open과 eager
 
-[`safetensors_weights_iterator` 1091–1127행](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/model_loader/weight_utils.py#L1091-L1127)은 `load_format="safetensors"`이면 file 전체 bytes를 읽어 `safetensors.torch.load`하고, 아니면 `safe_open(device="cpu")`으로 key를 순회한다.
+[`safetensors_weights_iterator` 1398–1435행](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/model_loader/weight_utils.py#L1398-L1435)은 `load_format="safetensors"`이면 file 전체 bytes를 읽어 `safetensors.torch.load`하고, 아니면 `safe_open(device="cpu")`으로 key를 순회한다.
 
 option 이름이 framework마다 다르다. vLLM의 `safetensors_load_strategy="eager"`와 SGLang의 load-format branch가 비슷한 whole-read behavior를 가질 수 있지만 default, config surface, logging이 다르다. 동일 옵션이라고 쓰지 않는다.
 
@@ -309,7 +314,7 @@ whole-read path에서 `f.read()` bytes와 returned tensors가 storage를 공유�
 
 multithread loader가 모든 shard read task를 한꺼번에 submit하고 result state dict를 쌓으면 workers 수보다 많은 completed shards가 memory에 대기할 수 있다. thread pool workers가 4라고 peak가 4 shards로 제한된다는 보장은 없다. producer/consumer queue의 bound를 봐야 한다.
 
-SGLang [`buffered_multi_thread_safetensors_weights_iterator` 1232–1278행](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/model_loader/weight_utils.py#L1232-L1278)은 at most `max_workers+1` shard files가 in-flight라고 설명하고 CPU peak를 대략 `(max_workers+2)×shard_file_size`로 모델링한다.
+SGLang [`buffered_multi_thread_safetensors_weights_iterator` 1627–1697행](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/model_loader/weight_utils.py#L1627-L1697)은 at most `max_workers+1` shard files가 in-flight라고 설명하고 CPU peak를 대략 `(max_workers+2)×shard_file_size`로 모델링한다.
 
 workers=4, uniform 5 GiB shards라면 source comment의 보수적 peak 모델은 30 GiB다. final model destination이나 conversion temporary는 별도다. shard sizes가 불균등하면 largest in-flight shards 합으로 바꿔야 한다. 평균 shard size를 곱하면 큰 shard 여러 개가 동시에 있을 때 과소평가한다.
 
@@ -785,7 +790,7 @@ tutorial 독자는 마지막으로 숫자를 가리고 다시 계산한다. head
 
 ## 49.11 적재 계약을 identity·coverage·device commit으로 판정한다
 
-이 장의 source는 Transformers v5.15.1 commit `550d7b3834670483a4df436541272c055dc364bf`, vLLM v0.27.1 commit `6e448d0ea9bf3d88d898b65449ca6dc2aec170ac`, SGLang v0.5.18 commit `71de97b264b04dcd514cf904003028aefe9775c8`, llama.cpp v0.2.0 commit `bb4caa7540188872173c44d161602d9271386413`에 고정했다. Safetensors byte format은 commit `6eb4dc9a28ebce297606e0f4836bbf28839cacef`의 [고정 specification](https://github.com/huggingface/safetensors/blob/6eb4dc9a28ebce297606e0f4836bbf28839cacef/README.md#L76-L110)을 따른다.
+이 장의 source는 Transformers v5.15.1 commit `550d7b3834670483a4df436541272c055dc364bf`, vLLM v0.36.0 commit `770a0d5eab903ce8c34f7fd24334cb190dabae94`, SGLang v1.0.1 commit `48602b700b00aab999a28a1925c8012bec4c604a`, llama.cpp v0.2.0 commit `bb4caa7540188872173c44d161602d9271386413`에 고정했다. Safetensors byte format은 commit `6eb4dc9a28ebce297606e0f4836bbf28839cacef`의 [고정 specification](https://github.com/huggingface/safetensors/blob/6eb4dc9a28ebce297606e0f4836bbf28839cacef/README.md#L76-L110)을 따른다.
 
 이 좌표는 앞의 revision→shard→byte range→destination 생애를 재현하기 위한 source note이며 파일명이 같다는 사실만으로 content identity를 주장하는 근거가 아니다.
 
@@ -839,7 +844,7 @@ Safetensors data buffer가 holes 없이 이어진다는 format validation과 fil
 
 **header-only inspection**
 
-tensor dtype와 shape만 필요할 때 data를 전부 읽을 필요가 없다. SGLang current source의 [`weight_utils.py` 89–126행](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/model_loader/weight_utils.py#L89-L126)은 index에서 matching key의 shard를 찾고 file 앞에서 header length와 JSON만 읽어 dtype string을 찾는다.
+tensor dtype와 shape만 필요할 때 data를 전부 읽을 필요가 없다. SGLang current source의 [`weight_utils.py` 110–152행](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/model_loader/weight_utils.py#L110-L152)은 index에서 matching key의 shard를 찾고 file 앞에서 header length와 JSON만 읽어 dtype string을 찾는다.
 
 이 path는 model config의 quant method를 보완하거나 checkpoint dtype을 검사할 수 있다. 하지만 첫 matching key의 dtype이 model 전체 dtype을 대표한다고 단정하면 안 된다. scale은 FP16, qweight는 U32/U8, norm은 BF16처럼 mixed storage일 수 있다. key pattern과 기대 field를 명시한다.
 

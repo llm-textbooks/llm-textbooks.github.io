@@ -1,5 +1,10 @@
 # Golden Lab 18. SFT→LoRA/QLoRA→merge→serving parity
 
+> **이 장의 킥** — LoRA/QLoRA 파인튜닝이 "훈련 중에 손실이 잘 내려갔다"로 끝나면 배포 현장에서 어김없이 배신당한다. 대화 템플릿의 공백 한 칸, 어댑터가 꽂힌 모듈 목록, 어휘 확장 뒤 입출력 가중치 공유(weight tying) 포인터, 그리고 `런타임 어댑터 → BF16 병합 → 양자화 서빙`의 세 산출물이 같은 입력에서 허용 오차 안의 같은 로짓(logit)을 내는지 끝까지 대조해야 비로소 안전한 모델이 된다.
+>
+> - **왜 읽는가:** 모듈 이름 오타로 어댑터가 0개 꽂혔거나 옵티마이저를 먼저 만든 뒤 어댑터를 꽂아 학습이 헛도는 사고, 새 특수 토큰을 추가해 임베딩 크기를 늘린 뒤 공유된 출력 헤드에 어댑터가 두 번 중복 병합되는 버그, 토크나이저 없이 가중치만 내보내 서빙 출력이 깨지는 배포 사고를 단계별 불변식으로 막아 준다.
+> - **읽기 가이드:** **꼭 읽을 때** — SFT 어댑터 학습부터 가중치 병합(merge)·양자화·서빙 엔진 탑재까지의 일치성(parity) 검증 파이프라인을 구축할 때 · **건너뛰어도 될 때** — SFT·병합 단계는 이미 검증되었고 보상 모델의 확률 보정이나 온라인 RL 버전 관리부터 확인해야 한다면 [Golden Lab 19](19-reward-calibration-disagreement-lab.md)나 [Golden Lab 20](20-online-rl-policy-version-lab.md)으로 넘어가도 좋다.
+
 ## L18.1 목적과 고정 입력
 
 ### L18.1.1 실행 등급
@@ -18,7 +23,7 @@
 
 ### L18.2.1 trainable state 검사
 
-모델 wrapping 전후 `(name,shape,dtype,requires_grad,data_ptr)`를 덤프한다. LoRA에서는 target module의 base weight가 frozen이고 A/B만 trainable인지, QLoRA에서는 base storage가 4-bit container이고 compute dtype이 manifest와 같은지 본다. optimizer group의 parameter ID 집합이 trainable ID 집합과 정확히 같아야 한다.
+모델에 어댑터를 감싸기(wrapping) 전과 후의 모든 매개변수에 대해 `(name,shape,dtype,requires_grad,data_ptr)` 목록을 뽑아 비교한다. LoRA에서는 겨냥한 모듈의 원본(base) 가중치가 얼어 있고(`requires_grad=False`) 새로 붙은 얇은 행렬 A와 B만 학습 가능한 상태인지, QLoRA에서는 원본 저장소가 4비트 압축 그릇이고 실제 행렬곱 계산 자료형(compute dtype)이 명세서와 일치하는지 확인한다. 무엇보다 옵티마이저가 실제로 관리하는 매개변수 ID 집합이 `requires_grad=True`인 매개변수 집합과 한 치의 오차도 없이 똑같아야 한다.
 
 ```python
 trainable = {id(p): n for n, p in model.named_parameters() if p.requires_grad}

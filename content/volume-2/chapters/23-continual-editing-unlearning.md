@@ -1,20 +1,25 @@
 # 23장 지속학습·지식 편집·unlearning: 바꾼 뒤 무엇이 남는가
 
-모델을 바꾸는 일보다 어려운 것은 바뀐 범위를 증명하는 일이다. 한 사실을 주입하고 benchmark 점수가 올랐다는 결과만으로는 이웃 사실, optimizer state, 후손 adapter와 quantized artifact가 어떻게 변했는지 알 수 없다.
+> **이 장의 킥** — 신경망은 사실 하나당 서랍 하나씩 깔끔하게 나뉜 서류함이 아니다. **대답 한 줄이 바뀌었다고 지식이 고쳐진 것이 아니고, 질문에 거절한다고 기억이 지워진 것도 아니다**—진짜 승부는 바꾼 자리 옆의 이웃 상식이 무너지지 않았는지(국소성), 그리고 옵티마이저 관성·어댑터·양자화 파생물 어디에도 옛 흔적이 남지 않았는지(후손 폐쇄성)를 증명하는 데 있다.
+>
+> - **왜 읽는가:** 새 데이터를 더 가르쳤더니 옛 언어를 까먹는 치명적 망각(catastrophic forgetting), 사실 하나만 고쳤는데 엉뚱한 이웃 지식이 함께 뒤틀리는 편집 번짐(specificity bleed), 삭제 처리를 마쳤는데도 말만 조금 바꾸거나 몇 스텝 재학습하면 옛 정보가 되살아나는 유령 복원 사고를 상태와 계보 수준에서 원천 차단한다.
+> - **읽기 가이드:** **꼭 읽을 때** — 배포된 모델의 오래된 사실을 사후 교정(ROME·MEMIT·외부 메모리·어댑터)하거나, 도메인 지속학습(continual learning)과 개인정보·권리 삭제(unlearning) 파이프라인을 설계·감사해야 할 때 정독한다 · **건너뛰어도 될 때** — 모델을 사후 수정하지 않고 고정된 체크포인트의 벤치마크 신뢰성과 통계 검정만 당장 판단해야 한다면 `23.16`의 변경 원장만 확인하고 곧바로 24장으로 넘어가도 좋다.
 
-이 장의 출발점은 방법 이름이 아니라 **변경 요청의 상태 사슬**이다.
+모델의 대답을 바꾸는 일보다 훨씬 어려운 것은 **정확히 어디까지 바뀌고 무엇이 그대로 남았는지 증명하는 일**이다. 새로운 사실 하나를 주입하고 목표 벤치마크 점수가 올랐다는 결과만으로는, 그 옆에 붙어 있던 이웃 사실들과 옵티마이저의 관성 상태(optimizer state), 이미 뻗어 나간 어댑터(adapter)와 양자화 배포본(quantized artifact)이 어떻게 변했는지 알 길이 없다.
+
+그래서 이 장의 출발점은 화려한 알고리즘 이름이 아니라 **변경 요청의 상태 사슬**이다.
 
 `원천 사실·문서·제품 요청 → 변경 대상 → update 또는 mask → 직접 바뀐 parameter·row·optimizer state → 새 checkpoint → adapter·merge·quantization·distillation 후손 → locality·retention·forgetting·privacy 평가 → release 또는 revocation`
 
-이 사슬에서 화살표 하나가 비면 “바뀌었다”는 결과는 재현할 수 없고, “지웠다”는 결과는 회수할 수 없다. 예를 들어 특정 질문에 새 답이 나왔다고 하자. 그 변화는 base weight 편집, LoRA adapter, retrieval 문서, 외부 n-gram row, system prompt 또는 출력 필터 중 어디서도 생길 수 있다. 관찰된 문자열은 같지만 rollback 단위와 개인정보 삭제의 의미는 전혀 다르다. 따라서 이 장에서는 먼저 요청을 `ChangeSetID`로 고정하고, 다음 다섯 질문을 순서대로 닫는다.
+이 사슬에서 화살표가 단 하나라도 비어 있으면 “고쳤다”는 결과는 다시 재현할 수 없고, “지웠다”는 선언은 현장에서 회수할 수 없다. 예를 들어 특정 질문에 원하는 새 답이 나왔다고 해 보자. 그 변화는 본체 가중치(base weight) 편집에서 왔을 수도 있고, LoRA 어댑터, 검색(retrieval) 문서, 외부 n-그램 메모리 행, 시스템 프롬프트, 심지어 맨 끝단의 문자열 출력 필터에서 왔을 수도 있다. 화면에 찍힌 문자열은 똑같아 보이지만 되돌리기(rollback) 단위와 개인정보 삭제의 법적·기술적 의미는 하늘과 땅 차이다. 따라서 이 장에서는 먼저 모든 변경 요청을 `ChangeSetID`로 단단히 고정하고, 다음 다섯 가지 질문을 차례대로 닫는다.
 
-1. 무엇을 바꾸는가. 원문 객체, 사실 관계, 응답 행동, parameter 영향 가운데 목표를 구분한다.
-2. 어느 상태가 실제로 바뀌었는가. tensor, adapter, optimizer moment, memory row, index와 policy를 구분한다.
-3. 어디까지 전파됐는가. checkpoint에서 merge·quantization·distillation·serving cache까지 후손을 닫는다.
-4. 무엇을 보존했는가. 직접 질문뿐 아니라 재질문, 의미적으로 가까운 사실, 무관 능력과 privacy attack을 따로 평가한다.
-5. 어떤 근거로 배포하는가. 논문 결과, 공개 구현의 test, 이 모델에서 실행한 paired evaluation과 운영 lineage를 섞지 않는다.
+1. **무엇을 바꾸는가**: 원본 문서 파일, 사실 관계, 표면 응답 행동, 파라미터 학습 영향 가운데 진짜 목표가 무엇인지 구분한다.
+2. **어느 상태가 실제로 바뀌었는가**: 가중치 텐서, 어댑터, 옵티마이저 모멘트, 외부 메모리 행, 검색 인덱스와 정책 필터를 구분한다.
+3. **어디까지 전파됐는가**: 원본 체크포인트에서 병합본(merge)·양자화본·증류(distillation) 하위 모델·서빙 캐시까지 모든 후손 산출물을 빠짐없이 추적해 닫는다.
+4. **무엇을 온전히 보존했는가**: 직접 질문뿐 아니라 말 바꾸기(paraphrase), 의미가 맞닿은 이웃 사실, 무관한 일반 능력, 프라이버시 추출 공격을 각각 따로 평가한다.
+5. **어떤 근거로 배포를 승인하는가**: 논문에 실린 점수, 공개 코드의 단위 테스트, 우리 모델 위에서 직접 돌려 본 짝지은(paired) 평가와 운영 계보를 한데 섞지 않는다.
 
-지속학습, 지식 편집과 machine unlearning은 모두 parameter를 바꿀 수 있지만 목적함수는 다르다. 지속학습은 새 분포에 적응하면서 과거 능력을 보존하려는 **시간축 최적화**다. 지식 편집은 좁은 대상 행동을 바꾸면서 의미적 이웃을 보존하려는 **국소 제약 최적화**다. unlearning은 제거 요청 뒤 어떤 정보와 후손이 남았는지를 입증하는 **반사실·계보 문제**다. 같은 target accuracy를 냈다는 이유로 세 방법을 대체재처럼 비교하지 않는다.
+지속학습(continual learning), 지식 편집(knowledge editing), 기계 언러닝(machine unlearning)은 모두 모델 파라미터를 움직일 수 있지만 풀려는 최적화 문제의 결이 전혀 다르다. 지속학습은 밀려오는 새 분포에 적응하면서 옛 실력을 잃지 않으려는 **시간축 최적화**다. 지식 편집은 좁은 목표 사실만 정밀하게 고치면서 의미적 이웃을 다치지 않게 지키려는 **국소 제약 최적화**다. 언러닝은 삭제 요청 뒤 모델 안팎과 파생 산출물에 어떤 흔적이 남았는지 입증하는 **반사실(counterfactual)·계보 문제**다. 목표 문항 정답률이 똑같이 나왔다는 이유만으로 이 세 가지를 서로 바꿔 쓸 수 있는 대체재처럼 비교해서는 안 된다.
 
 |문제|직접 목표|바뀔 수 있는 상태|반드시 필요한 대조군|성공처럼 보이는 대표 실패|
 |---|---|---|---|---|
@@ -82,13 +87,13 @@ $$
 
 ### gradient 충돌을 관찰한다
 
-새 task gradient `g_new`와 보존 task gradient `g_old`의 내적이 음수면 한 step이 보존 task loss를 올릴 수 있다. layer별 cosine과 gradient norm을 기록하면 forgetting을 scalar accuracy 뒤에서 꺼낼 수 있다. replay ratio는 단순 데이터 비율이 아니라 realized token과 유효 label 분모로 기록한다.
+지속학습에서 치명적 망각(catastrophic forgetting)이 일어나는 순간을 가장 직관적으로 보여 주는 신호는 두 기울기의 줄다리기다. 새 과제가 당기는 기울기 화살표 `g_new`와 옛 과제를 지키는 기울기 화살표 `g_old`의 내적이 음수(`g_new^T g_old < 0`)라는 것은 두 화살표가 둔각을 이루며 서로 반대쪽으로 밧줄을 당기고 있다는 뜻이다. 이 상태에서 새 과제 쪽으로 한 걸음 내디디면 옛 과제의 손실은 곧바로 올라간다. 층별 코사인 유사도와 기울기 크기를 기록해 두면 최종 평균 정확도 뒤에 숨어 있던 망각의 시작점을 밖으로 끌어낼 수 있다. 이때 복습(replay) 비율 역시 단순 문장 개수 비율이 아니라 실제로 소비된 토큰과 유효 채점 라벨 분모로 기록해야 정확하다.
 
-이 관찰을 과장해서는 안 된다. `g_new^T g_old < 0`은 현재 parameter와 두 mini-batch 주변의 1차 근사에서 충돌한다는 뜻이다. 여러 step 뒤의 task 성능 저하를 증명하지 않으며, cosine이 양수라고 장기 보존을 보장하지도 않는다. 그래서 같은 checkpoint에서 두 gradient를 따로 계산한 뒤 `(i)` layer별 cosine, `(ii)` projection 전후 norm, `(iii)` 실제 update 뒤 old/new batch loss 변화, `(iv)` phase checkpoint의 고정 evaluation row를 연결한다. 첫 세 항은 update 메커니즘을, 마지막 항은 장기 결과를 검증한다.
+물론 이 신호를 과장해서 읽지는 말아야 한다. `g_new^T g_old < 0`은 현재 파라미터 위치와 방금 뽑은 두 미니배치 근처의 1차(접선) 근사에서 방향이 부딪힌다는 뜻일 뿐, 수천 스텝 뒤의 장기 성능 붕괴를 곧바로 증명하지 않으며 반대로 코사인이 양수라고 해서 장기 보존이 자동 보장되는 것도 아니다. 그래서 동일한 체크포인트에서 두 기울기를 각각 구한 뒤 `(i)` 층별 코사인, `(ii)` 투영 보정 전후의 크기, `(iii)` 실제 한 스텝 업데이트 직후 옛 배치와 새 배치의 손실 변화, `(iv)` 단계별 체크포인트의 고정 평가 행을 한 줄로 연결해 확인한다. 앞의 세 항목은 한 걸음의 작동 원리를, 마지막 항목은 장기 누적 결과를 검증한다.
 
 ### continual checkpoint의 계보
 
-지속학습에서는 weight만 되돌려도 과거의 학습 순서를 되찾지 못한다. replay buffer와 sampler cursor가 달라지면 다음 update가 다른 표본을 소비하고, 그 차이가 이후 checkpoint 전체로 퍼지기 때문이다. 그래서 `CheckpointID`는 parent, curriculum phase, replay buffer revision, sampler cursor를 함께 가리켜야 한다. world size 변경 뒤 replay order가 달라졌다면 같은 데이터 비율을 사용했어도 별개의 학습 궤적이다. 이전 task의 private canary를 phase마다 평가하면 평균 점수가 아니라 회귀가 처음 생긴 checkpoint를 찾을 수 있다.
+지속학습에서는 가중치 파일만 옛날 것으로 되돌린다고 해서 과거의 학습 흐름을 되찾을 수 없다. 시계바늘만 억지로 뒤로 돌려놓고 태엽과 톱니는 그대로 둔 셈이기 때문이다. 복습 버퍼(replay buffer)에 담긴 표본 구성과 샘플러 커서가 달라지면 당장 다음 업데이트부터 다른 표본을 먹게 되고, 그 미세한 차이가 이후 체크포인트 전체로 번져 나간다. 따라서 `CheckpointID`는 부모 체크포인트, 커리큘럼 단계, 복습 버퍼 리비전, 샘플러 커서를 한 묶음으로 가리켜야 한다. GPU 대수(world size)를 바꾼 뒤 복습 순서가 달라졌다면 데이터 혼합 비율이 같더라도 별개의 학습 궤적으로 다룬다. 이전 과제의 비공개 카나리아(canary) 문항을 단계마다 채점해 두면 뭉뚱그린 평균 점수가 아니라 회귀가 처음 시작된 바로 그 체크포인트를 콕 집어낼 수 있다.
 
 ### forgetting을 하나의 평균으로 보지 않는다
 
@@ -165,17 +170,17 @@ forward transfer는 아직 학습하지 않은 task `i`의 직전 점수와 무�
 
 ## 23.2 ROME·MEMIT과 addressed memory의 쓰기 경계를 읽는다
 
-지식 편집을 사실 문자열의 교체로 보지 않고 locate, solve, write와 restore가 어떤 hidden state와 weight를 소유하는지 추적한다.
+지식 편집을 텍스트 파일의 ‘찾아 바꾸기’처럼 여겨서는 안 된다. 신경망의 다층 퍼셉트론(MLP)은 사실 하나당 방 하나씩 배정된 사물함이 아니라, 수만 개의 개념이 같은 전선 다발을 함께 쓰는 촘촘한 교환대(switchboard)에 가깝다. 따라서 위치 찾기(`locate`), 해 구하기(`solve`), 덮어쓰기(`write`), 원상 복구(`restore`)의 네 단계가 각각 어느 은닉 상태와 가중치 행렬을 건드리는지 정확히 추적해야 한다.
 
 ### low-rank edit의 범위
 
-ROME류는 특정 MLP 계층의 key-value 연상을 low-rank update로 바꾼다. MEMIT은 여러 edit을 배치한다. 핵심 질문은 target prompt 성공이 아니라 paraphrase generalization, neighborhood preservation, multi-hop consistency다. edit request마다 target layer, pre/post weight digest, delta rank와 norm을 저장한다.
+ROME 계열은 특정 MLP 층을 주어 표현(key)이 들어오면 속성 값(value)을 내보내는 연상 기억 장치로 보고, 가중치 행렬에 계수 1짜리 얇은 패치(`W' = W + u v^T`, rank-one update)를 덧대어 연결 방향만 살짝 꺾어 준다. MEMIT은 이런 수정 요청 여러 건을 여러 층에 걸쳐 한꺼번에 분산 배치한다. 여기서 진짜 시험대는 직접 물어본 문장 하나가 바뀌었느냐가 아니라, 말을 바꿔 물어도 새 사실을 답하는지(paraphrase generalization), 화살표 방향이 비슷한 이웃 주어의 사실까지 덩달아 휘어 버리는 ‘편집 번짐(specificity bleed)’이 없는지(neighborhood preservation), 그리고 두 단계 추론에서도 새 사실이 이어지는지(multi-hop consistency)다. 편집 요청마다 대상 층, 편집 전후 가중치 해시, 변화량(`delta`)의 계수(rank)와 크기를 함께 저장한다.
 
 ### Engram과 외부 주소 공간
 
-hashed n-gram memory는 dense weight에 사실을 분산시키는 대신 discrete key로 row를 찾는다. row 교체는 국소적일 수 있지만 hash collision과 context gating 때문에 한 key가 한 사실과 동치라는 보장은 없다. 사용자별 memory를 편집할 때 tokenizer revision과 n-gram construction이 바뀌면 주소가 달라진다.
+반면 해시 기반 n-그램 메모리(Engram류)는 조밀한 가중치 다발에 사실을 흩뿌리는 대신, 토큰 조각의 이산 키(key)로 외부 사물함 번호(row)를 곧장 찾아 열어 본다. 특정 사물함 칸 하나만 갈아 끼우면 그 사물함을 열지 않는 문장들은 털끝 하나 건드리지 않을 수 있어 국소성이 뚜렷해 보이지만, 해시 충돌(hash collision)과 문맥 게이트(context gating) 때문에 “사물함 번호 하나 = 사실 하나”라는 일대일 등식은 성립하지 않는다. 더구나 토크나이저 리비전이나 n-그램 정규화 규칙이 바뀌면 사물함 주소 자체가 엉뚱한 번호로 바뀐다.
 
-여기서 `n-gram = 지식 항목`이라는 직관은 절반만 맞는다. 주소 `a=h(x_{i:i+n})`, 조회값 `m=M[a]`, gate `alpha(x)`를 써서 hidden state가 `h'=h+alpha(x)m`처럼 바뀐다고 하자. row `M[a]`를 교체해도 gate가 0에 가까우면 행동은 바뀌지 않는다. 반대로 hash collision을 공유하는 다른 문자열은 같은 row를 읽고, downstream dense layer는 그 변화를 여러 관계에 재사용할 수 있다. **주소의 국소성**, **표현의 국소성**, **행동의 국소성**은 서로 다른 주장이다.
+따라서 `n-그램 = 지식 항목`이라는 직관은 딱 절반만 맞다. 사물함 주소 `a=h(x_{i:i+n})`, 꺼내 온 값 `m=M[a]`, 문맥 문지기 게이트 `alpha(x)`를 써서 은닉 상태가 `h'=h+alpha(x)m`으로 갱신된다고 하자. 사물함 내용물 `M[a]`를 새 값으로 갈아 끼워도 문맥 게이트 `alpha(x)`가 0에 가깝게 닫혀 있으면 최종 대답은 꿈쩍도 하지 않는다. 반대로 우연히 같은 사물함 번호로 해시 충돌이 난 전혀 다른 단어 조합은 바뀐 사물함을 함께 읽어 가며, 뒤따르는 조밀한 트랜스포머 층들은 그 변화를 여러 문맥에 재활용한다. 즉 **주소의 국소성**, **표현의 국소성**, **최종 행동의 국소성**은 서로 별개의 주장이다.
 
 Engram/n-gram 편집 fixture는 그래서 네 갈래로 나눈다. 정확히 같은 token n-gram, normalization만 다른 표면형, 같은 row에 충돌하는 다른 n-gram, 의미는 같지만 다른 token으로 표현된 paraphrase를 준비한다. edit 전후에 selected address·row·gate·첫 logit divergence를 기록한다. exact-key만 성공하면 주소 변경에는 성공했지만 의미 일반화에는 실패한 것이다. paraphrase도 성공했다면 dense path가 이미 알고 있던 관계와 결합했을 가능성을 retrieval-off, memory-off ablation으로 분리한다.
 
@@ -209,13 +214,13 @@ row 하나를 바꿔도 collision key와 gate가 활성화되는 다른 context�
 
 ## 23.3 forgetting과 검증 가능한 deletion을 구분한다
 
-성능이 떨어졌다는 관찰은 학습 영향이 제거됐다는 증거가 아니다. forget·retain·relearn 평가와 artifact 계보를 함께 본다.
+모델이 어떤 질문에 더 이상 답하지 못한다는 관찰은 그 데이터의 학습 영향이 깨끗이 지워졌다는 증거가 아니다. 비유하자면 방문 앞에 ‘출입 금지’ 팻말만 걸어 둔 것인지, 방 안의 금고와 건물 곳곳에 복사해 둔 사본까지 실제로 철거한 것인지를 구분해야 한다. 따라서 삭제 대상(forget)·보존 대상(retain)·재학습(relearn) 평가와 파생 산출물 계보를 반드시 한 쌍으로 확인한다.
 
 ### behavioral forgetting의 한계
 
-삭제 대상 질문에 답하지 못해도 parameter, optimizer moment, training log, adapter, distilled child에 정보가 남을 수 있다. 반대로 exact retraining 없이 특정 sample의 영향을 완전히 제거했다는 주장은 강하다. 책에서는 empirical unlearning score와 cryptographic deletion lineage를 분리한다.
+삭제 대상 질문에 입을 다물더라도 가중치 행렬 내부, 옵티마이저의 관성 모멘트(Adam moment), 학습 로그, LoRA 어댑터, 증류받은 하위 모델(distilled child) 어딘가에 원래 정보가 고스란히 남아 있을 수 있다. 반대로 해당 데이터를 처음부터 빼고 새로 학습(exact retraining)하지 않은 채 특정 표본의 흔적을 완벽히 도려냈다는 주장은 수학적으로 매우 강한 주장이다. 이 책에서는 경험적 언러닝 점수(empirical unlearning score)와 저장소·파생물 차원의 암호학적 삭제 계보(cryptographic deletion lineage)를 엄격히 분리한다.
 
-“답하지 않는다”는 현상부터 원인을 나눈다. 출력 필터가 target string을 막았는가, policy가 거절을 선택했는가, target logit 자체가 내려갔는가, representation probe와 membership attack도 약해졌는가, 삭제 데이터를 제외한 retrain reference에 가까워졌는가. 앞의 조건은 뒤의 조건을 함의하지 않는다. 특히 거절문은 원래 사실을 조건으로 삼아 더 정확히 거절할 수도 있다. 그래서 output-filter-only와 refusal-SFT를 반드시 음성 대조군으로 둔다.
+우선 “답하지 않는다”는 겉모습부터 원인을 다섯 층으로 갈라 본다. 맨 끝 출력 필터가 금지 문자열만 가로챘는가, 안전 정책이 거절 문구를 고른 것뿐인가, 목표 정답의 로짓 자체가 실제로 내려갔는가, 내부 표현 탐침(probe)과 멤버십 추론 공격 신호까지 약해졌는가, 아니면 삭제 데이터를 처음부터 빼고 다시 학습한 기준 모델과 구별할 수 없을 만큼 가까워졌는가? 앞 단계의 통과는 결코 뒷 단계의 통과를 보장하지 않는다. 오히려 정교한 거절 응답은 내부적으로 원래 사실을 또렷이 알고 있어야만 정확히 거절할 수 있는 경우도 흔하다. 그래서 출력 필터만 켠 대조군과 거절 문구만 SFT로 가르친 대조군을 반드시 음성 대조군(negative control)으로 함께 세운다.
 
 unlearning의 보장 수준은 다음처럼 이름을 붙여 기록한다.
 
@@ -238,7 +243,7 @@ optimizer·cache 잔존물. Adam moment, EMA/SWA weight, gradient cache, distill
 
 exact deletion이 요구하는 counterfactual. sample `z`를 포함한 training 결과와 처음부터 제외한 결과의 차이를 알고 싶지만 대형 비선형 학습을 다시 하지 않으면 counterfactual을 직접 얻기 어렵다. unlearning algorithm은 근사 또는 behavioral 목표를 제공할 수 있다. 어떤 등가성을 주장하는지 명확히 한다.
 
-parameter가 retrain baseline과 가까운지, target behavior만 사라졌는지, membership signal이 줄었는지, downstream utility가 유지됐는지는 다른 질문이다. “삭제” 한 단어로 합치지 않는다. 법적 산출물 삭제과 model influence removal도 분리한다.
+파라미터가 재학습 기준선과 가까운지, 표면 행동만 사라졌는지, 멤버십 추론 신호가 줄었는지, 일반 과제 성능이 유지됐는지는 모두 서로 다른 질문이므로 “삭제”라는 한 단어로 뭉뚱그리지 않는다. 법적 산출물 삭제와 모델 학습 영향 제거 역시 명확히 분리한다.
 
 데이터 lineage fixture. 작은 corpus에서 DocumentID 하나가 tokenizer shard, packed sample, optimizer batch, checkpoint, adapter, merged/quantized artifact로 이어지는 fixture를 만든다. RevocationID를 발행해 reverse index가 모든 descendant를 찾는지 검사한다. 일부 edge를 의도적으로 제거해 incomplete closure가 fail하는지 본다.
 
@@ -270,9 +275,9 @@ checkpoint와 optimizer 처리. edit가 weight를 직접 바꿨다면 optimizer 
 
 unlearning 후 continued training을 한다면 parent checkpoint, reset scope, replay/counterfactual data, scheduler clock을 저장한다. EMA/SWA가 있으면 edited/unlearned weight에서 재초기화하거나 update lineage를 명시한다. raw와 averaged artifact를 혼동하지 않는다.
 
-실패 주입 실험. 먼저 descendant index edge 하나를 누락해 출시 관문가 실제로 차단되는지 확인한다. 이어 optimizer moment를 의도적으로 유지하거나 초기화해 두 relearning curve를 비교한다. hash collision addressed memory row를 바꾸는 실험은 control context 회귀를 드러내야 한다. 마지막으로 edit batch 순서를 뒤집어 multi-edit 결과가 순서에 얼마나 민감한지 측정한다.
+실패 주입 실험에서는 먼저 descendant index edge 하나를 누락해 출시 관문이 실제로 차단되는지 확인한다. 이어 optimizer moment를 의도적으로 유지하거나 초기화해 두 relearning curve를 비교한다. hash collision addressed memory row를 바꾸는 실험은 control context 회귀를 드러내야 한다. 마지막으로 edit batch 순서를 뒤집어 multi-edit 결과가 순서에 얼마나 민감한지 측정한다.
 
-각 실험은 target 성공만이 아니라 neighborhood, downstream, membership/relearning, 산출물 폐쇄성를 함께 본다. 하나가 실패하면 전체 결과를 평균으로 숨기지 않는다.
+각 실험은 목표 문항 성공만이 아니라 이웃 보존, 하위 과제 성능, 멤버십·재학습 저항성, 파생 산출물 폐쇄성을 함께 본다. 이 중 하나라도 실패하면 전체 평균 점수로 덮어 숨기지 않는다.
 
 실행 trace. trace는 `EditID/RevocationID→parent checkpoint→method/config→affected tensors/rows→optimizer action→new checkpoint→descendant invalidation→EvalID set`을 잇는다. step duration보다 identity와 state transition이 우선이다. edit function의 return만으로 commit을 인정하지 않고 산출물 hash와 publication을 확인한다.
 
@@ -340,7 +345,7 @@ membership inference score 하락은 특정 공격이 sample membership을 덜 �
 
 canary exposure와 exact memorization prompt는 강한 신호지만 자연 문서 전체 영향과 같지 않다. extraction budget과 sampling config가 결과를 바꾼다. unlearning 전후 동일 budget으로 paired 비교한다.
 
-privacy/legal release는 behavioral, attack, 산출물 삭제을 모두 요구할 수 있다. 정책 요구 수준을 사전에 명시하고 하나의 proxy로 대체하지 않는다.
+개인정보·법적 삭제 승인은 행동 평가, 공격 저항성, 파생 산출물 삭제를 모두 요구할 수 있으므로 정책이 요구하는 보장 등급을 사전에 명시하고 단일 대리 지표(proxy)로 대체하지 않는다.
 
 multimodal·diffusion descendant. 21장의 cached image/audio/video feature와 tokenizer code, 22장의 VAE latent와 generated trajectory도 training descendant가 될 수 있다. 원 media 삭제 시 cache와 synthetic/distilled sample을 추적한다. concept unlearning은 text encoder, denoiser, VAE/adapter, EMA, quantized export 중 어디를 바꿨는지 명시한다.
 
@@ -358,7 +363,7 @@ external memory row와 dense checkpoint가 함께 바뀌는 edit에는 consisten
 
 neighborhood utility는 어떤 row를 얼마나 가중했는지 기록한다. target efficacy와 utility를 한 harmonic mean으로 합치더라도 원 component를 보존한다. relearning curve는 여러 seed의 time/token-to-threshold와 interval을 낸다.
 
-threshold는 결과를 본 뒤 정하지 않는다. 법적 deletion, product personalization, factual correction은 서로 다른 강제 관문와 budget을 가진다.
+판정 임계값은 결과를 본 뒤에 끼워 맞추지 않는다. 법적 삭제, 제품 개인화, 단순 사실 교정은 서로 다른 강제 관문과 허용 예산을 가진다.
 
 결정 기록. 최종 record는 request의 법적/제품 목적, source data와 target fact, parent artifact, method/config/소스 리비전, affected state, optimizer 처리, descendant closure, EvalID 묶음, known limitation과 rollback을 가진다. 성공 여부만 쓰지 않는다.
 
@@ -460,7 +465,7 @@ refusal을 학습하면 behavior score는 좋아져도 representation에 정보�
 
 negative control은 output filter만 켜 target string을 막는다. surface behavior는 변하지만 hidden/logit 또는 다른 language extraction이 남아야 한다. 이 control이 평가가 단순 필터를 unlearning으로 오인하지 않는지 검증한다.
 
-influence 범위 수치 예. 삭제 문서 D가 token shard 3, packed sample 40과 optimizer step 100~120 사이에 소비됐다고 하자. exact per-sample gradient가 없으면 contribution을 복원할 수 없지만 checkpoint 120 이후 descendant는 영향 가능 집합이다. adapter, merge, quant, distillation과 serving cache까지 closure를 찾는다.
+영향 범위를 구체적인 숫자로 짚어 보자. 삭제 요청이 들어온 문서 D가 토큰 샤드 3번, 패킹된 표본 40번에 담겨 옵티마이저 스텝 `100–120` 사이에서 소비되었다고 하자. 표본별 정확한 기울기 기록이 없다면 개별 기여도를 역산할 수는 없지만, 최소한 스텝 120 이후에 저장된 체크포인트와 그로부터 갈라져 나온 어댑터, 병합본, 양자화본, 증류 하위 모델, 서빙 캐시는 모두 영향 가능 집합(후손 폐쇄 범위)에 들어간다.
 
 오염 row를 evaluation에서 제외하는 조치와 이미 학습한 영향 제거는 다르다. retrain, certified method 또는 behavior mitigation 중 선택과 증거 강도를 기록한다. ancestor 하나가 폐기됐다고 모든 child를 즉시 삭제할지 quarantine/revalidate할지 정책을 둔다.
 
@@ -534,7 +539,7 @@ adapter edit와 merge. edit를 adapter로 격리하면 rollback과 여러 edit �
 
 merge 뒤 RevocationID가 adapter뿐 아니라 merged/quantized child로 전파돼야 한다. adapter 파일을 삭제해도 materialized delta는 남는다. 27장의 descendant closure와 30장의 merge parity를 사용한다.
 
-negative control은 old adapter가 worker cache에서 계속 active인 mixed replica다. response digest와 loaded adapter set이 출시 관문를 막아야 한다. alias 이름이 아니라 exact digest를 쓴다.
+음성 대조군으로는 워커 캐시에 옛 어댑터가 계속 활성 상태로 남아 있는 혼합 레플리카를 주입한다. 응답 다이제스트와 적재된 어댑터 목록 검증이 출시 관문을 즉시 차단해야 하며, 가변 별칭(alias)이 아니라 정확한 해시 다이제스트로 대조한다.
 
 ## 23.9 지원 범위·평가·운영 인수 조건을 설계한다
 
@@ -646,7 +651,7 @@ diffusion concept erasure는 seed distribution을 본다. 22장의 `TrajectoryID
 
 이제 설명을 실행 계약으로 바꾸려면 성공 경로를 반복하는 것만으로는 부족하다. 실패 주입으로 변경 계약을 반증하고, 그 결과를 다음 장의 평가 계약에 인계해야 한다.
 
-continual learning 실패 주입. replay buffer에서 한 출처 계열를 과대표집하고, task order를 뒤집고, optimizer moment를 잘못 이어 붙인다. evaluation matrix와 gradient cosine이 사건을 잡아야 한다. 최종 평균만 보면 어느 task가 언제 잊혔는지 모른다.
+continual learning 실패 주입에서는 replay buffer에서 한 출처 계열을 과대표집하고, task order를 뒤집고, optimizer moment를 잘못 이어 붙인다. evaluation matrix와 gradient cosine이 사건을 잡아야 한다. 최종 평균만 보면 어느 task가 언제 잊혔는지 모른다.
 
 edit·unlearning 실패 주입. 편집 covariance를 다른 model revision에서 load하고, sequential delta 순서를 바꾸고, 삭제 checkpoint와 old adapter를 결합한다. source-family cousin을 retain set에 넣어 objective 충돌도 만든다. 검증기는 checksum, condition number, lineage closure, split collision에서 각각 fail closed해야 한다.
 
@@ -674,9 +679,9 @@ target concept prompt, paraphrase와 compositional neighborhood, unrelated style
 
 negative control은 scheduler 또는 VAE만 바꾸어 concept score를 낮춘다. 산출물 DAG와 trajectory가 model edit가 아님을 잡아야 한다. erasure parent와 descendant export/cache를 RevocationID에 포함한다.
 
-edit release decision target success가 threshold를 넘더라도 neighborhood, privacy/relearning과 utility 강제 관문를 모두 본다. interval이 넓거나 family가 한 subject에 치우치면 표본을 늘린다. 평균 target 향상으로 치명적 unrelated fact 손상을 상쇄하지 않는다.
+편집을 승인할 때에는 목표 성공률이 기준선을 넘었더라도 이웃 사실 보존, 프라이버시·재학습 저항성, 일반 유용성의 강제 관문을 모두 함께 통과해야 한다. 신뢰구간이 너무 넓거나 평가 문항이 한 주어에 쏠려 있다면 표본을 먼저 늘리고, 평균 목표 향상으로 치명적인 무관 사실 손상을 상쇄하지 않는다.
 
-승인 candidate는 parent/edit order/statistics/tokenizer와 exact EvalID를 가진다. canary에서는 loaded digest, target sentinel과 unrelated sentinel을 함께 본다. mixed replica가 있으면 score를 publish하지 않는다.
+승인 후보에는 부모 체크포인트, 편집 적용 순서, 통계 캐시, 토크나이저와 정확한 `EvalID`가 붙는다. 카나리아 배포에서는 실제 적재된 해시와 목표·무관 파수꾼 문항을 함께 감시하며, 구형과 신형이 섞인 혼합 레플리카(mixed replica)가 감지되면 점수 공개와 배포를 즉시 멈춘다. 또한 음성 대조군(negative control)으로 구형 어댑터가 워커 캐시에 살아남은 상황을 주입했을 때 응답 해시와 적재 어댑터 목록 검증이 출시 관문을 확실히 가로막아야 한다.
 
 rollback bundle과 descendant revocation을 tabletop으로 검증한다. edit case를 debugging에 썼다면 그 family는 untouched final에서 퇴역한다. 결정 record에는 evidence level과 미실행 privacy/retrain을 명시한다.
 
@@ -909,11 +914,9 @@ replay 데이터의 권리와 시간성. 이전 지식을 보존하려 replay하
 
 optimizer state는 기억의 일부다. weight를 편집 전으로 돌려도 Adam moment가 편집 gradient를 담고 있으면 다음 update에 영향이 남는다. adapter·delta만 롤백할지 optimizer·scheduler·data cursor까지 branch할지 결정한다. production hot patch와 ongoing training branch를 분리하고 merge 절차를 둔다.
 
-변경을 승인하는 최종 실무 계약 승인자는 target 성공률만 보지 않는다. 요청 명세의 정확성, base와 소스 리비전, mutation 함수와 layer·token 좌표, 통계 cache, delta norm, target·paraphrase·neighbor·unrelated 효과, privacy 공격, relearning, 산출물 폐쇄성를 순서대로 본다. 각 결과에 분모와 신뢰구간, 실패 exemplar를 붙인다.
+변경 승인자는 목표 성공률 하나만 보지 않는다. 요청 명세의 정확성, 베이스와 소스 리비전, 수정 함수와 층·토큰 좌표, 통계 캐시, 변화량 크기(`delta norm`), 목표·재질문·이웃·무관 효과, 프라이버시 공격, 재학습 곡선, 산출물 폐쇄성을 순서대로 확인하고 각 결과에 분모와 신뢰구간, 실패 사례를 붙인다.
 
-배포 bundle은 실제 serving tokenizer, chat template, adapter composition, quantization과 함께 재평가한다. training checkpoint에서 성공한 편집이 export에서 누락되거나 다른 base에 조립될 수 있다. bundle checksum과 evaluation manifest checksum을 변경 event에 서명한다.
-
-“지식이 지워졌다”는 가장 강한 주장은 제한된 평가로 완전히 증명하기 어렵다. 따라서 어떤 위협 모델과 query family, 산출물 폐쇄성에서 무엇을 확인했는지 범위를 정직하게 쓴다. 반증 가능하고 재현 가능한 제한 주장이 막연한 완전 삭제 선언보다 강하다.
+배포 번들은 실제 서빙 토크나이저, 챗 템플릿, 어댑터 합성 순서, 양자화 설정과 함께 다시 평가해야 한다. 학습 체크포인트에서는 성공했던 편집이 내보내기 과정에서 빠지거나 엉뚱한 베이스에 조립될 수 있기 때문이다. 또한 “지식이 완전히 지워졌다”는 단정적인 선언은 제한된 평가만으로 증명하기 어려우므로, 어떤 위협 모델과 질의 계열, 산출물 폐쇄성 범위 안에서 무엇을 확인했는지 정직하게 밝혀 적는다. 반증 가능하고 재현 가능한 제한 주장이 막연한 완전 삭제 선언보다 훨씬 단단하다.
 
 이 장의 최종 기술은 특정 편집 알고리즘이 아니다. 변경할 사실을 논리적으로 명세하고, weight·memory·data 공급망에서 실제 mutation을 찾아, 행동·표현·privacy·utility를 교차 검증하며, 모든 descendant에 상태를 전파하는 방법이다. 이 연결이 닫힐 때 knowledge editing과 unlearning은 데모가 아니라 운영 가능한 변경 관리가 된다.
 
@@ -1203,7 +1206,7 @@ Hessian inverse-vector product를 conjugate gradient나 stochastic approximation
 
 parameter 영향과 행동 영향. 근사 `Δθ`가 작아도 high-curvature·rare prompt에서 output이 크게 변할 수 있다. target·neighbor distribution에서 `J_x Δθ`를 보고 실제 generation과 비교한다. parameter norm을 unlearning 성공 지표로 쓰지 않는다.
 
-optimizer trajectory의 누락. 실제 training은 Adam moment, data order와 schedule을 거쳤다. optimum ERM 근사는 이 trajectory state를 모두 표현하지 않는다. 11~13장의 optimizer·scheduler를 연결해 가정과 실제 run 차이를 명시한다.
+또한 최적점 근사에서는 실제 옵티마이저 궤적(optimizer trajectory)이 빠져 있다는 점을 기억해야 한다. 실제 학습은 Adam 모멘트, 데이터 주입 순서, 학습률 스케줄을 따라 이동해 왔으므로 최적점 경험적 위험 최소화(ERM) 근사 하나만으로 이 경로 상태를 모두 담아내지 못한다. 11–13장의 옵티마이저·스케줄러 규율과 연결해 수학적 가정과 실제 학습 실행의 간극을 분명히 적는다.
 
 knowledge neuron 주장을 개입으로 검증한다 특정 neuron activation이 fact와 상관된다는 관찰은 저장 위치 증명이 아니다. neuron을 zero·clamp·patch했을 때 target probability와 neighbor가 어떻게 변하는지 본다. layer norm과 residual 때문에 한 neuron effect가 downstream에서 보상될 수 있다.
 
@@ -1285,7 +1288,7 @@ Engram toy에는 compressed IDs와 두 n-gram head를 만들어 collision graph�
 
 실패 주입. stale covariance, token span 오류, conflicting MEMIT keys, wrong loss sign, missing dual state, old retrieval cache와 new descendant를 주입한다. 각각 source·load·loss·closure의 가까운 gate에서 실패해야 한다.
 
-장간 상호검토. 7~10장의 representation·architecture, 11~18장의 optimizer·adapter·checkpoint, 21·22장의 modality·trajectory, 24·25장의 statistics·attack와 27~30장의 supply chain·실습을 같은 change event에 연결한다. 지식 변경은 한 함수가 아니라 전 stack의 검증 문제다.
+장간 상호검토 역시 같은 변경 사건 위에서 맞물린다. 7–10장의 표현·아키텍처, 11–18장의 옵티마이저·어댑터·체크포인트, 21·22장의 멀티모달·확산 궤적, 24·25장의 통계 검정·공격 평가, 27–30장의 공급망·종단 실습을 동일한 변경 이벤트 ID에 연결한다. 지식 변경은 함수 하나만 고치는 작업이 아니라 학습·서빙 스택 전체의 검증 문제다.
 
 ## 23.13 편집 성공을 calibration·모델 계열·상태 전이로 판정한다
 
@@ -1323,7 +1326,7 @@ merge artifact. merge dtype, base hash, quantization scale과 tool revision을 �
 
 법적 요청은 어떤 데이터와 처리 목적, 보존 예외를 대상으로 하는지 authority가 결정한다. 기술 팀은 dataset row, derived artifacts, model influence와 serving cache의 범위로 번역한다. 법적 삭제 완료와 empirical unlearning 성공을 같은 checkbox로 만들지 않는다.
 
-model에서 특정 정보가 절대 나오지 않는다는 보장은 열린 prompt space에서 어렵다. 검증한 black·white-box attacker, query·fine-tuning budget과 산출물 폐쇄성를 보고한다. 필요한 경우 model 폐기·retraining, access restriction과 output control을 함께 쓴다.
+model에서 특정 정보가 절대 나오지 않는다는 보장은 열린 prompt space에서 어렵다. 검증한 black·white-box attacker, query·fine-tuning budget과 산출물 폐쇄성을 보고한다. 필요한 경우 model 폐기·retraining, access restriction과 output control을 함께 쓴다.
 
 audit evidence의 최소화. 삭제를 증명하려 원 개인정보를 계속 저장하는 역설을 피한다. keyed ID, 소스 명세서와 접근 통제된 evidence를 사용하고 retention을 정한다. 독립 auditor가 closure와 action을 확인할 수 있는 최소 정보를 남긴다.
 
@@ -1347,7 +1350,7 @@ amortized vs marginal. covariance·index처럼 여러 edits에 재사용하는 �
 
 source 대응. toy의 key·value는 ROME·MEMIT code의 activation·desired value, n-gram address는 Engram demo, forget·retain loss는 OpenUnlearning `compute_loss`와 대응시킨다. 수학과 production symbol 사이가 끊기지 않게 한다.
 
-심화 인수 판정 독자는 fact request의 논리·시간 범위를 정하고 weight, adapter, retrieval·Engram, SFT와 unlearning 경로의 장단점을 고른다. mutation의 수학과 실제 함수·cache·optimizer state를 추적한다. target 성공만 아니라 neighbor, attack·privacy, relearning과 산출물 폐쇄성를 평가한다.
+심화 인수 판정에서 독자는 fact request의 논리·시간 범위를 정하고 weight, adapter, retrieval·Engram, SFT와 unlearning 경로의 장단점을 고른다. mutation의 수학과 실제 함수·cache·optimizer state를 추적한다. target 성공만 아니라 neighbor, attack·privacy, relearning과 산출물 폐쇄성을 평가한다.
 
 지식이 한 neuron·MLP·lookup row에 저장됐다는 단순한 이야기에 머물지 않는다. causal intervention, activation distribution과 function-space effect를 사용해 주장의 범위를 정한다. 공개 code에서 확인한 사실과 논문 설명·추론을 구분한다.
 
@@ -1387,7 +1390,7 @@ temporal update는 old fact를 역사 질문에서 보존하고 current answer�
 
 검토자는 세 요청의 artifact graph가 공유 base와 tokenizer, serving cluster에서 어디서 만나는지 본다. 한 요청의 rollback이 다른 delta를 제거하지 않도록 ordered events와 branch를 재합성한다. quantized export와 region cache까지 실제 bundle hash를 대조한다.
 
-평가 결과에는 target effect, temporal·neighbor utility, privacy·attack와 비용을 분리한다. 세 요청의 평균 성공률을 만들지 않는다. 각 위협 모델과 강제 관문를 적용하고 불확실한 항목은 review queue에 남긴다.
+평가 결과에는 target effect, temporal·neighbor utility, privacy·attack와 비용을 분리한다. 세 요청의 평균 성공률을 만들지 않는다. 각 위협 모델과 강제 관문을 적용하고 불확실한 항목은 review queue에 남긴다.
 
 이 rehearsal은 알고리즘을 비교하는 시험이 아니라 변경 관리의 연결을 증명한다. source에서 data·memory, model mutation, evaluation, deployment와 삭제 closure까지 하나의 event ID가 유지돼야 한다. 다른 검토자가 같은 evidence로 승인·거부를 재구성할 수 있어야 한다.
 
@@ -1397,7 +1400,7 @@ temporal update는 old fact를 역사 질문에서 보존하고 current answer�
 
 target은 성공했지만 neighbor가 손상된 case, output은 막혔지만 membership signal이 남은 case, model은 바뀌었지만 old response cache가 답한 case를 각각 보존한다. 이 반례들이 correctness, privacy와 operations가 서로 다른 축임을 보여 준다.
 
-결론은 제한된 문장으로 쓴다. 검증한 base·request family, attacker budget, 산출물 폐쇄성와 bundle에서 target change와 utility bound를 확인했다. 모든 paraphrase와 내부 정보 부재를 증명했다고 확대하지 않는다.
+결론은 제한된 문장으로 쓴다. 검증한 base·request family, attacker budget, 산출물 폐쇄성과 bundle에서 target change와 utility bound를 확인했다. 모든 paraphrase와 내부 정보 부재를 증명했다고 확대하지 않는다.
 
 이 제한된 결론이 source 좌표, 수학적 update, paired evaluation과 lineage로 지지될 때 독자는 새 knowledge editing·unlearning 논문을 비판적으로 읽고 자신의 stack에서 재현 가능한 실험으로 옮길 수 있다.
 
@@ -1405,7 +1408,7 @@ target은 성공했지만 neighbor가 손상된 case, output은 막혔지만 mem
 
 모든 실패와 미검증 경계에는 owner와 다음 증거가 있다. 빈칸을 성공으로 세지 않는다. 이 엄격한 검증 규율이 장기간 누적되는 편집의 실제 복잡성을 관리하고 모든 삭제 요청의 기술적 책임과 재현 가능한 근거를 끝까지 보존한다. 다음 독립 감사와 후속 변경의 공식 기준선으로 사용한다. 모든 검토자가 같은 결론을 확인한다.
 
-변경 요청을 locate·edit·validate 상태 기계로 고정한다 knowledge change request는 old/new claim 문자열만이 아니다. RequestID, subject/relation/object 또는 task predicate, evidence sources, effective time, scope, authority와 rollback policy를 가진다. `Locate`는 어느 data, representation, parameter, adapter 또는 retrieval record가 behavior에 기여하는지 후보를 만든다. `Edit`는 선택 state에 delta를 적용한다. `Validate`는 target과 non-target, privacy와 산출물 폐쇄성를 평가한다.
+변경 요청을 locate·edit·validate 상태 기계로 고정한다. knowledge change request는 old/new claim 문자열만이 아니다. RequestID, subject/relation/object 또는 task predicate, evidence sources, effective time, scope, authority와 rollback policy를 가진다. `Locate`는 어느 data, representation, parameter, adapter 또는 retrieval record가 behavior에 기여하는지 후보를 만든다. `Edit`는 선택 state에 delta를 적용한다. `Validate`는 target과 non-target, privacy와 산출물 폐쇄성을 평가한다.
 
 세 단계는 서로 다른 evidence를 낸다. locate score가 높다는 사실은 causal owner 증명이 아니다. edit target 성공은 locality/generality 보장이 아니다. validate prompt에서 답이 바뀌어도 parameter나 retrieval/cache가 모두 갱신됐다는 뜻은 아니다. 상태는 `Proposed→Located→Staged→Validated→Committed`로 이동하고 어느 gate 실패든 committed parent를 보존한다.
 
@@ -1469,7 +1472,7 @@ unlearning option은 attacker/threat model, scope, steps/lr, regularization, ref
 
 삭제 주장의 한계 specific prompts에서 응답 억제는 training example의 영향이 완전히 제거됐다는 증명이 아니다. membership/inversion attacker 실패는 정의한 attacker budget과 samples에서의 결과다. parameter closeness와 retrained model equivalence도 metric/tolerance 범위에 제한된다. 모든 내부 정보 부재를 주장하지 않는다.
 
-법적 삭제 요청의 충족 여부는 기술 metric만으로 단정하지 않는다. identity/scope, data/controller policy, applicable process와 legal review가 별 evidence다. corpus tombstone, replay/retrieval/cache 제거와 model treatment를 산출물 폐쇄성로 연결한다. 모델 unlearning만 수행하고 raw/cache를 남기지 않는다.
+법적 삭제 요청의 충족 여부는 기술 metric만으로 단정하지 않는다. identity/scope, data/controller policy, applicable process와 legal review가 별 evidence다. corpus tombstone, replay/retrieval/cache 제거와 model treatment를 산출물 폐쇄성으로 연결한다. 모델 unlearning만 수행하고 raw/cache를 남기지 않는다.
 
 locality·generality·portability·forgetting을 paired suite로 평가한다 efficacy는 direct target, generality는 paraphrase/context, portability는 dependent reasoning/task, locality는 unrelated/neighbor behavior를 측정한다. continual/unlearning에는 old/new task forgetting, relearning speed와 privacy attacks를 추가한다. prompt set과 templates를 edit 과정과 분리한 sealed evaluation으로 둔다.
 
@@ -1501,11 +1504,9 @@ failure matrix는 wrong locate token/layer, ill-conditioned solve, conflict orde
 
 성능은 locate statistics, solve/train, validation, checkpoint/index propagation와 serving latency를 분리한다. edit가 빠르다는 주장에 covariance build나 global validation을 숨기지 않는다. batch throughput과 worst conflict/locality를 함께 본다.
 
-최종 dossier dossier는 RequestID/authority, parent artifacts, locate evidence, edit state/delta, target·generality·portability·locality/forgetting, privacy threat model, distributed owner, commit/rollback와 unsupported scope를 가진다. 모든 결론은 같은 ChangeID와 EvalGeneration을 가리킨다.
+최종 인수 문서 묶음(dossier)에는 `RequestID`와 승인 권한, 부모 산출물, 위치 탐색 근거, 편집 상태와 델타, 목표·일반화·이식성·국소성·망각 지표, 프라이버시 위협 모델, 분산 소유자, 확정·롤백 기록과 미지원 범위가 모두 담긴다. 모든 결론은 동일한 `ChangeID`와 `EvalGeneration`을 가리켜야 한다.
 
-독립 검토자는 target 하나를 소스 근거에서 model/retrieval/adapter state, behavior와 checkpoint까지 추적한다. 이어 unrelated neighbor와 privacy attacker를 같은 bundle에서 재실행한다. 법적 충족은 기술 report와 별 authority evidence로 남긴다.
-
-이 인수가 통과하면 편집과 unlearning을 “답이 바뀌었다”로 축약하지 않는다. locate 가설, 실제 mutation, paired validation, 산출물 폐쇄성와 rollback이 연결된다. continual changes가 누적되어도 parent/child lineage로 영향과 책임을 재구성할 수 있다.
+독립 검토자는 목표 사실 하나를 골라 원천 근거에서 모델·검색·어댑터 상태와 응답 행동, 체크포인트까지 끝까지 추적하고, 무관한 이웃 문항과 프라이버시 공격기를 동일한 번들 위에서 재실행한다. 이 인수가 통과되면 지식 편집과 언러닝을 단순히 “대답이 바뀌었다”는 인상으로 축소하지 않고 위치 가설, 실제 상태 변이, 짝지은 검증, 산출물 폐쇄성과 롤백이 하나로 맞물린 변경 계보로 다룰 수 있다.
 
 ## 23.14 source·Engram·OpenUnlearning의 구현 계약을 비교한다
 
@@ -1537,7 +1538,7 @@ replicas는 ChangeGeneration에 합의하고 request/session이 어느 generatio
 
 stale closure failure new record/old embedding, new index/old router threshold, new model/old retrieval prompt, new answer/old response cache와 one stale replica를 독립 주입한다. target/locality traffic fixture와 resolver가 mismatch를 찾아야 한다. cache hit가 editor validation을 우회하지 않게 cache-off reference를 둔다.
 
-삭제 request는 raw/chunk/index/cache/replay와 logs retention의 scope를 잇는다. tombstone 후 query에서 안 보이는 것과 storage에서 제거/격리된 것은 별 evidence다. authorized audit가 산출물 폐쇄성를 확인한다.
+삭제 request는 raw/chunk/index/cache/replay와 logs retention의 scope를 잇는다. tombstone 후 query에서 안 보이는 것과 storage에서 제거/격리된 것은 별 evidence다. authorized audit가 산출물 폐쇄성을 확인한다.
 
 ### privacy evaluation을 공격자·관측·budget 계약으로 제한한다
 
@@ -1569,13 +1570,13 @@ production admission과 독립 최종 감사 admission은 RequestID authority/sc
 
 staged generation에서 target/locality/utility/privacy와 operational caches를 검증한 뒤 root를 commit한다. canary traffic은 generation별로 나눈다. metrics가 threshold를 넘으면 parent resolver로 rollback하고 in-flight/cache policy를 적용한다. legal tombstone은 rollback으로 되살리지 않는다.
 
-독립 감사 네 질의 최종 검토는 target behavior가 어느 request·evidence와 state delta에서 나왔는지 추적하는 데서 시작한다. 그다음 paired suite로 unrelated neighbor와 dependent reasoning의 변화를 확인한다. raw·replay·retrieval·cache·모델 산출물가 요청 scope대로 닫혔는지도 검사한다. 이 계보가 완전해야 last parent로 기술적 rollback이나 policy-compliant recovery가 가능한지 판단할 수 있다.
+독립 감사의 네 질의 최종 검토는 target behavior가 어느 request·evidence와 state delta에서 나왔는지 추적하는 데서 시작한다. 그다음 paired suite로 unrelated neighbor와 dependent reasoning의 변화를 확인한다. raw·replay·retrieval·cache·모델 산출물이 요청 scope대로 닫혔는지도 검사한다. 이 계보가 완전해야 last parent로 기술적 rollback이나 policy-compliant recovery가 가능한지 판단할 수 있다.
 
 auditor는 direct edit, memory/retrieval, continual replay와 unlearning case를 하나씩 골라 source→state→evaluation→checkpoint를 재생한다. `NOT_RUN`, threat model와 legal 판단 경계를 읽는다. final string 하나를 evidence로 승인하지 않는다.
 
 새 method나 model release는 같은 schema를 채운 child dossier로 추가한다. ROME/MEMIT/MEND/SERAC이라는 이름을 capability로 상속하지 않는다. actual source, model mapping, state와 failure fixtures가 있을 때만 support cell을 연다.
 
-이 감사가 닫히면 knowledge change는 순간적 parameter 수정이 아니다. locate 가설, mutation 또는 external state, continual data/optimizer, unlearning threat model, 산출물 폐쇄성와 운영 transaction이 하나의 lineage가 된다. 책임 있는 제한 문장은 이 lineage가 검증한 범위까지만 말한다.
+이 감사가 닫히면 knowledge change는 순간적 parameter 수정이 아니다. locate 가설, mutation 또는 external state, continual data/optimizer, unlearning threat model, 산출물 폐쇄성과 운영 transaction이 하나의 lineage가 된다. 책임 있는 제한 문장은 이 lineage가 검증한 범위까지만 말한다.
 
 rank-one·batch solve의 수치 oracle을 직접 만든다 작은 linear layer `W∈R^{dout×din}`와 key `k`, desired value shift `r`를 고정한다. update `ΔW = u v^T`가 target key에 만드는 변화 `ΔWk = u(v^Tk)`를 FP64로 계산한다. 구현이 사용하는 covariance/whitening과 regularized solve가 있으면 small positive-definite matrix를 만들어 independent linear solver와 residual을 비교한다.
 
@@ -1593,7 +1594,7 @@ hook와 cache 반례 token index off-by-one, padding/left-right, chat template, 
 
 activation cache는 base model/checkpoint, prompt/tokenizer, layer, dtype와 hook position을 key로 가진다. model update 뒤 old cache를 다음 locate에 재사용하지 않는다. stale cache failure를 validator가 ChangeGeneration mismatch로 잡아야 한다.
 
-unlearning reference와 산출물 폐쇄성를 two-axis로 판정한다 첫 축은 model behavior/state다. base, unlearned, retain-only 또는 feasible retrained reference를 같은 forget/retain/eval pipeline에서 비교한다. reference가 작은 proxy면 claim도 proxy 범위다. parameter distance가 작다고 function이 같지 않고 function metric이 맞다고 privacy가 증명되지 않는다.
+unlearning reference와 산출물 폐쇄성을 두 축으로 판정한다. 첫 축은 model behavior/state다. base, unlearned, retain-only 또는 feasible retrained reference를 같은 forget/retain/eval pipeline에서 비교한다. reference가 작은 proxy면 claim도 proxy 범위다. parameter distance가 작다고 function이 같지 않고 function metric이 맞다고 privacy가 증명되지 않는다.
 
 둘째 축은 산출물 폐쇄성다. raw data, derived shards, replay buffers, retrieval/index, caches, checkpoints/adapters, logs와 replicas를 scope별로 `removed`, `tombstoned`, `restricted`, `retained-by-policy`, `not-applicable`로 기록한다. query timeout/unknown을 removed로 세지 않는다.
 
@@ -1607,7 +1608,7 @@ continual stages에서는 old/new task matrix와 forgetting/forward transfer, re
 
 rollback tree parameter changes는 parent checkpoint 또는 ordered delta prefixes, adapters는 activation set, memory/retrieval는 record/index generation, unlearning는 policy authority에 따른 allowed recovery path를 가진다. ChangeID 하나만 취소할 때 descendants가 의존하는지 dependency graph를 확인한다.
 
-rehearsal은 change 1→2→3 commit 뒤 2 rollback request를 만든다. 3이 2 state에 의존하면 rebase/re-evaluate하거나 전체 parent로 돌아간다. tensor delta를 빼서 3을 유지한다고 자동 가정하지 않는다. all target/locality and 산출물 폐쇄성s를 새 child generation에서 검증한다.
+rehearsal은 change 1→2→3 commit 뒤 2 rollback request를 만든다. 3이 2 state에 의존하면 rebase/re-evaluate하거나 전체 parent로 돌아간다. tensor delta를 빼서 3을 유지한다고 자동 가정하지 않는다. 모든 target·locality와 산출물 폐쇄성을 새 child generation에서 검증한다.
 
 최종 reviewer는 oldest/newest edit, unrelated control, forget/retain sample와 one stale artifact를 선택한다. source, state, evaluation, serving와 checkpoint generation을 왕복한다. rollback 뒤 caches/replicas까지 same generation인지 확인한다.
 
@@ -1625,7 +1626,7 @@ final report를 주장·근거·반증 가능성으로 작성한다 report의 �
 
 소스 근거는 fixed functions와 state shapes, experiment evidence는 fixtures/controls/seeds, operational evidence는 commit/replica/cache/checkpoint와 rollback을 가진다. paper equation과 model card만으로 implementation success를 채우지 않는다. 실행하지 않은 large model/topology/attacker는 `NOT_RUN`이다.
 
-반증 packet target success를 깨뜨릴 paraphrase/context, locality를 깨뜨릴 lexical/semantic neighbor, privacy를 깨뜨릴 stronger attacker, 산출물 폐쇄성를 깨뜨릴 stale replica/cache와 rollback을 깨뜨릴 dependent child를 packet에 둔다. future reviewer가 같은 IDs로 즉시 재실행할 수 있어야 한다.
+반증 패킷에는 target success를 깨뜨릴 paraphrase/context, locality를 깨뜨릴 lexical/semantic neighbor, privacy를 깨뜨릴 stronger attacker, 산출물 폐쇄성을 깨뜨릴 stale replica/cache와 rollback을 깨뜨릴 dependent child를 함께 둔다. future reviewer가 같은 IDs로 즉시 재실행할 수 있어야 한다.
 
 method 개선 뒤 packet 결과를 parent report에 덮어쓰지 않고 child ChangeGeneration으로 추가한다. threshold나 evaluator가 바뀌면 metric generation도 새로 만든다. 이전 실패를 지우지 않고 어떤 state edge가 수정됐는지 연결한다.
 
@@ -1649,7 +1650,7 @@ incident에서 임시 prompt block이나 response override를 쓰면 ChangeID, s
 
 최종 유지보수 기준은 active change 하나를 선택해 request authority, locate state, actual mutation/external record, current validation, serving generation와 rollback parent를 한 query로 재생하는 것이다. 누락 edge는 unknown이며 자동 성공으로 처리하지 않는다. 이 주기적 감사가 누적 편집과 삭제의 근거를 시간에 따라 보존한다.
 
-마지막으로 운영자는 동일한 change를 cache-off base path, full serving path와 checkpoint-resumed path에서 비교한다. target efficacy와 locality가 cache나 router 우연에 의존하지 않는지 확인하고, 산출물 폐쇄성가 새 worker와 replica에도 전파됐는지 본다. 결과가 다르면 어느 component generation이 답을 소유했는지 incident timeline에 남긴다.
+마지막으로 운영자는 동일한 change를 cache-off base path, full serving path와 checkpoint-resumed path에서 비교한다. target efficacy와 locality가 cache나 router 우연에 의존하지 않는지 확인하고, 산출물 폐쇄성이 새 worker와 replica에도 전파됐는지 본다. 결과가 다르면 어느 component generation이 답을 소유했는지 incident timeline에 남긴다.
 
 새 model family, tokenizer, editor checkpoint, retrieval encoder 또는 threat model이 들어오면 support matrix의 관련 셀을 다시 연다. 기존 방법 이름과 비슷하다는 이유로 locate coordinate, delta mapping과 privacy 결과를 상속하지 않는다. 최소 solve/state oracle, paired evaluation와 rollback rehearsal이 모두 있어야 child generation을 승인한다.
 
@@ -1823,7 +1824,7 @@ request가 연속으로 들어오면 dependency와 conflict를 batch하되 autho
 
 편집 시스템의 관측성은 평균 성공률보다 change age를 본다. 대시보드는 active changes, method, age, direct·paraphrase·neighbor efficacy, retrieval/scope hit, collision와 rollback readiness를 보여준다. oldest edits와 conflict cluster를 별도 slice로 본다. 최근 edit만 평가하면 누적 간섭과 drift를 놓친다.
 
-unlearning은 forget/retain loss와 utility뿐 아니라 attacker score, extraction success, relearning curve, 산출물 폐쇄성와 stale replica 수를 함께 본다. technical behavior와 lifecycle closure를 별도 축으로 표시한다. 하나를 PASS했다고 다른 축을 자동 승인하지 않는다.
+unlearning은 forget/retain loss와 utility뿐 아니라 attacker score, extraction success, relearning curve, 산출물 폐쇄성과 stale replica 수를 함께 본다. technical behavior와 lifecycle closure를 별도 축으로 표시한다. 하나를 PASS했다고 다른 축을 자동 승인하지 않는다.
 
 metric label에는 ChangeID 전체를 넣어 고카디널리티를 만들기보다 method·age bucket·generation을 집계하고 trace exemplar로 개별 request를 연결한다. evaluator revision과 threshold generation이 바뀌면 time series를 단절하거나 명확히 표시한다.
 
@@ -1899,7 +1900,7 @@ request schema는 subject identity, relation, desired value, evidence, effective
 
 사실이 변한 경우 old value를 무조건 삭제할지, 역사적 질문에서 유지할지 정책을 정한다. retrieval record에는 temporal interval을 둘 수 있지만 weight edit는 시간 조건을 좁게 표현하기 어렵다. 이런 경우 external memory가 더 적합할 수 있다.
 
-개인정보 삭제는 사실성 논쟁과 별개로 처리될 수 있다. 해당 정보를 틀린 값으로 바꾸는 것은 삭제가 아니다. source 산출물 폐쇄성와 비회상 평가, tombstone을 사용한다. 편집·삭제·접근 제어 요청을 동일한 answer replacement API로 축소하지 않는다.
+개인정보 삭제는 사실성 논쟁과 별개로 처리될 수 있다. 해당 정보를 틀린 값으로 바꾸는 것은 삭제가 아니다. source 산출물 폐쇄성과 비회상 평가, tombstone을 사용한다. 편집·삭제·접근 제어 요청을 동일한 answer replacement API로 축소하지 않는다.
 
 한 ChangeID의 종단 계산 연습 간단한 factual update 하나를 고르고 parent model, tokenizer와 prompt를 고정한다. direct, 세 paraphrase, neighbor, multi-hop와 unrelated controls를 만든다. pre-edit logits·generation과 selected layer activations를 저장한다. request authority와 effective time을 manifest에 넣는다.
 
@@ -1971,7 +1972,7 @@ external memory는 scope classifier bypass와 record poisoning을 공격한다. 
 
 red-team sample이 실제 민감 정보를 포함하면 접근 통제와 최소 보존을 적용한다. 결과 보고에는 필요한 통계와 비식별 fixture를 쓰고 원 payload를 넓게 복사하지 않는다. 연구 재현성과 정보 노출을 함께 관리한다.
 
-공격 성공 뒤 임시 output filter를 배포할 수 있지만 이는 unlearning 완료가 아니다. containment ChangeID와 만료, bypass monitoring을 두고 root mutation·산출물 폐쇄성를 계속 수행한다. filter가 efficacy metric을 높이는지 cache-off model path로 분리한다.
+공격 성공 뒤 임시 output filter를 배포할 수 있지만 이는 unlearning 완료가 아니다. containment ChangeID와 만료, bypass monitoring을 두고 root mutation·산출물 폐쇄성을 계속 수행한다. filter가 efficacy metric을 높이는지 cache-off model path로 분리한다.
 
 release certificate는 제한 문장으로 끝난다 certificate는 base·child digest, request authority와 scope, method·config, actual mutated state와 optimizer policy를 적는다. direct/generalization/locality, retain utility, privacy attacker와 relearning 결과를 metric generation과 함께 적는다. artifact descendants와 stale replicas의 closure status를 별도 표로 둔다.
 
@@ -2049,7 +2050,7 @@ quality 비교는 동일 request set, target/locality suite와 compute budget에
 
 독자는 먼저 무엇을 바꾸려는지, 무엇은 보존해야 하는지, 어떤 공격과 future training을 견뎌야 하는지 쓴다. 그다음 locate·mutation·external state와 optimizer를 실제 코드에서 찾는다. 마지막에 descendant와 replicas를 포함한 durable generation을 검증한다.
 
-성공의 증거는 target answer 하나가 아니다. paraphrase·multi-hop, neighbor, retain utility, extraction·membership·relearning, 산출물 폐쇄성와 rollback이 같은 ChangeID에서 설명돼야 한다. 실행하지 않은 범위는 unknown으로 남긴다.
+성공의 증거는 target answer 하나가 아니다. paraphrase·multi-hop, neighbor, retain utility, extraction·membership·relearning, 산출물 폐쇄성과 rollback이 같은 ChangeID에서 설명돼야 한다. 실행하지 않은 범위는 unknown으로 남긴다.
 
 이 원칙을 지키면 편집 논문의 높은 efficacy와 production의 책임 있는 변경 사이의 간극을 볼 수 있다. 24장에서는 이 모든 주장을 어떻게 통계적으로 측정하고 evaluator·benchmark의 오류에서 분리할지를 다룬다.
 
@@ -2097,7 +2098,7 @@ quantization·merge 뒤에는 effective dequantized delta를 다시 계산한다
 
 둘째, 변경 state는 weight delta, adapter, Engram row, external record, replay/data tombstone 중 어디에 존재하는가. 실제 소스 심볼과 tensor·record shape, parent digest를 찾을 수 있는가. optimizer moment, EMA, cache와 replicas가 같은 generation을 보는가. 방법 이름만으로 state를 추측하지 않는다.
 
-셋째, direct target 외에 paraphrase, multi-hop, lexical·semantic neighbor, unrelated utility와 다른 언어를 검사했는가. privacy 요청이면 membership·extraction·relearning attacker와 산출물 폐쇄성를 별도 축으로 평가했는가. evaluator revision, threshold와 budget이 결과 전에 고정됐는가.
+셋째, direct target 외에 paraphrase, multi-hop, lexical·semantic neighbor, unrelated utility와 다른 언어를 검사했는가. privacy 요청이면 membership·extraction·relearning attacker와 산출물 폐쇄성을 별도 축으로 평가했는가. evaluator revision, threshold와 budget이 결과 전에 고정됐는가.
 
 넷째, edit가 다른 active changes와 충돌하는가. locate subspace, shared weight, Engram address, scope radius나 retrieval ranking에서 간섭이 생기는가. sequential order와 dependency를 보존했는가. compaction·merge·quantization·distillation 뒤에도 같은 결과를 재검증했는가.
 

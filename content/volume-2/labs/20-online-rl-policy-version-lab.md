@@ -1,5 +1,10 @@
 # Golden Lab 20. PolicyVersion과 exactly-once 장애 주입
 
+> **이 장의 킥** — 온라인 강화학습에서 답변을 생성하는 서빙 일꾼(worker)과 가중치를 고치는 학습기(learner)는 서로 다른 시계로 움직이므로, 네트워크 재전송으로 같은 롤아웃이 두 번 도착하거나 복제본 서버 일부만 새 가중치를 받은 어정쩡한 순간에도 **하나의 롤아웃은 단 한 번만 가중치 업데이트에 반영되고 모든 토큰에는 실제로 자신을 낳은 정책 버전 번호가 찍혀 있어야** 학습이 조용히 망가지지 않는다.
+>
+> - **왜 읽는가:** 메시지 큐 재시도(at-least-once 전달)가 똑같은 롤아웃을 두 번 학습시켜 특정 샘플의 기울기가 두 배로 튀는 버그, 가중치 배포 도중 17번 버전 서버와 18번 버전 서버가 한 롤아웃 풀에 뒤섞여 중요도 비율(`old_logprobs`)이 깨지는 사고, 체크포인트 재시작 시 이미 학습한 버전을 중복 업데이트하는 장애를 작은 상태 장부만으로 완벽히 재현·차단해 준다.
+> - **읽기 가이드:** **꼭 읽을 때** — 비동기 온라인 RL(PPO·GRPO 등)의 롤아웃 큐, 버전 도장(`PolicyVersion`), 가중치 배포 정족수(quorum), 장애 복구 계약을 설계하거나 점검할 때 · **건너뛰어도 될 때** — 온라인 RL을 쓰지 않는 오프라인 SFT·DPO 파이프라인만 운영한다면 [Golden Lab 18](18-sft-adapter-golden-lab.md)과 [평가 결정적 실습](24-eval-contamination-uncertainty-lab.md)으로 건너뛰어도 좋다.
+
 ## L20.1 최소 상태 머신
 
 ### L20.1.1 저장소
@@ -75,7 +80,7 @@ checkpoints(id PK, commit_id, published_version, queue_cursor, ledger_hash)
 
 실제 DB syntax는 선택한 engine에 맞춘다. 중요한 것은 같은 RolloutID가 두 commits에 들어가지 않고 child PolicyVersion이 한 optimizer commit에서만 태어나는 것이다. event timestamp보다 primary/foreign key와 monotonic version을 신뢰한다.
 
-rollout lease와 optimizer consumption을 구분한다. worker/learner가 죽으면 lease는 만료되어 다시 전달될 수 있지만 committed consumption은 되돌아가지 않는다. duplicate delivery는 허용할 수 있어도 duplicate optimizer effect는 금지한다.
+롤아웃 대여(lease)와 옵티마이저 소비(consumption)는 엄격히 구분한다. 일꾼이나 학습기가 도중에 죽으면 대여 기한이 만료되어 같은 롤아웃 메시지가 큐에서 다시 배달될 수는 있지만, 이미 옵티마이저 커밋에 들어간 소비 기록은 결코 되돌아가지 않는다. 즉 **메시지의 중복 배달(at-least-once delivery)은 허용하더라도, 가중치 업데이트에 두 번 반영되는 중복 효과(duplicate optimizer effect)는 절대 금지한다.**
 
 ## L20.7 결정적 synthetic rollout
 

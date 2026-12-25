@@ -1,82 +1,57 @@
-# 67장. Prometheus·trace·log를 한 사건의 시간축으로 엮는 법
+# 67장. 프로메테우스 지표·추적·로그를 한 사건의 시간축으로 엮는 법
 
-15시 3분, TTFT p99가 2.4초에서 7.8초로 뛰었다. Histogram의 느린 bucket에는 trace `T67`, span `S67` exemplar가 붙어 있었다. 그러나 trace backend에서 `T67`을 열자 root와 router span만 보이고 scheduler, prefill, transfer, decode span은 없었다. Decode log에는 같은 request 문자열이 있었지만 P process가 재시작한 뒤 문자열이 재사용되었다. 더구나 P와 D wall clock은 180ms 어긋났고 Prometheus에는 재시작 전 stale series와 새 series가 겹쳤다.
+> **이 장의 킥** — 15초마다 한 번씩 긁어 가는 프로메테우스 수집 간격과 수백 밀리초씩 어긋난 서버 벽시계를 그대로 겹쳐 놓으면 결과가 원인보다 먼저 일어난 것처럼 보이는 유령 인과가 만들어진다. 집계 그래프의 봉우리에서 표본 대표값(exemplar) 다리를 건너 고유 실행 회차와 단조 증가 시계로 추적·로그를 엮어야만 진짜 최초 지연 지점이 모습을 드러낸다.
+>
+> - **왜 읽는가:** 장애 현장에서 화면에 구간(span)이 안 보인다고 "코드가 실행되지 않았다"고 오진하거나, 재사용된 요청 문자열과 어긋난 시계에 속아 엉뚱한 GPU 통신을 범인으로 지목해 귀한 복구 골든타임을 날리는 실수를 막아 준다.
+> - **읽기 가이드:** **꼭 읽을 때** — 대시보드 p99 봉우리와 추적 폭포수 화면, 서버 로그의 시각과 신원이 서로 아귀가 맞지 않아 원인 규명이 막혔을 때 정독한다 · **건너뛰어도 될 때** — 이미 표본 대표값 기반 결합과 시계 불확실성 원장을 갖추고 당장 지연·메모리·커널 사건별 분기가 급하다면 67.13.2의 증거 묶음 양식만 챙긴 뒤 68–70장으로 바로 넘어가도 좋다.
 
-이 사건을 `R67`이라 부른다. 목표는 예쁜 dashboard를 만드는 것이 아니다. Aggregate metric에서 출발해 exemplar, trace context, 비동기 P/D handoff, structured log, 서로 다른 clock과 누락된 telemetry를 지나 “처음 늦거나 사라진 상태의 owner”를 증명하는 것이다. 66장의 metric 의미를 입력으로 받고, 이 장에서 만든 evidence packet을 68~71장의 latency·memory·kernel·distributed 조사에 넘긴다.
+오후 3시 3분(15:03), 첫 토큰 지연(TTFT, 질문을 보내고 첫 글자가 화면에 찍힐 때까지 기다리는 시간)의 상위 1% 꼬리 지표(p99)가 2.4초에서 7.8초로 훌쩍 뛰었다. 분포를 구간별로 모아 둔 히스토그램(histogram)의 느린 구간(bucket)에는 추적 식별자 `T67`과 구간 식별자 `S67`을 가리키는 표본 대표값(exemplar)이 매달려 있었다. 그런데 추적 저장소에서 `T67` 기록을 열어 보니 최상위(root) 구간과 길잡이(router) 구간만 덩그러니 보일 뿐, 스케줄러·프롬프트 사전 계산(prefill, 이하 P)·전송(transfer)·토큰 생성(decode, 이하 D) 구간(span)은 흔적조차 없었다. 토큰 생성 쪽 로그(log)에는 똑같은 요청 문자열이 남아 있었지만, 사전 계산 프로세스가 재시작된 뒤 같은 문자열이 다른 요청에 재사용된 상태였다. 설상가상으로 P 서버와 D 서버의 벽시계(wall clock)는 180밀리초(ms)나 어긋나 있었고, 프로메테우스(Prometheus) 화면에는 재시작 전의 낡은 시계열(stale series)과 새 시계열이 겹쳐 찍히고 있었다.
 
-## 67.1 한 요청의 metric→trace→log→CUDA/NCCL join tutorial
+이 사건을 `R67`이라 부르자. 비유하자면 고속도로 정체 사고를 조사하는데 서로 다른 세 대의 카메라 기록을 맞춰 보는 상황과 비슷하다. 하늘 위 교통 헬기가 일정 간격으로 찍은 전체 차량 흐름 통계가 **지표(metric, 서버 전체의 건강 상태를 일정 간격으로 집계한 숫자 그래프)**라면, 택배 트럭 한 대에 달린 위치 추적기가 여러 관문을 통과하며 남긴 동선은 **추적(trace, 요청 하나가 여러 컴포넌트를 거치는 여정을 이은 시간표)**이고, 톨게이트 직원이 특이 상황이 벌어질 때마다 수첩에 적어 둔 일지는 **로그(log, 사건이 일어난 순간 남긴 상세 상태 기록)**다. 문제는 세 기록의 시계가 조금씩 다르고, 중간에 끊긴 구간도 있으며, 번호판 이름표가 재사용되기까지 했다는 점이다. 우리의 목표는 보기 좋은 상황판(dashboard)을 꾸미는 것이 아니다. 집계 지표에서 출발해 표본 대표값(exemplar), 추적 문맥(trace context), 비동기 P/D 인계(handoff), 구조화 로그(structured log), 서로 다른 시계와 누락된 관측 신호를 차근차근 건너며 **"가장 먼저 늦어지거나 사라진 상태를 책임지는 주체(owner)"**를 증명하는 일이다. 66장에서 다진 지표의 정확한 의미를 입력으로 받아, 이 장에서 완성한 증거 묶음(evidence packet)을 68–71장의 지연·메모리·커널·분산 장애 조사로 넘긴다.
 
-Request incarnation R7, trace T7을 고정한다. Router host A의 monotonic origin과 wall clock, scheduler host B, GPU worker host C를
-분리한다. A의 NTP offset estimate는 +4ms±3ms, B는 -18ms±8ms, C는 +31ms±12ms다. Raw wall timestamp를 정렬하면
-C의 CUDA launch가 B scheduling decision보다 앞서 보일 수 있다. Offset interval을 적용하기 전에는 음수 latency를 주장하지
-않는다.
+## 67.1 한 요청의 지표→추적→로그→CUDA/NCCL 연결 실습
 
-API span은 A local monotonic0–6ms, scheduler enqueue event는 B local100ms, select120ms, worker dispatch125ms다. C는 request
-receive local500ms, H2D metadata510ms, CUDA launch514ms, event complete526ms, NCCL enqueue530ms, completion548ms, output-ready552ms다.
-Local durations는 API6, queue20, CUDA12, NCCL18, worker receive→ready52ms다. Host 간 absolute gaps는 uncertainty interval로 둔다.
+먼저 실습용 고정 사례로 요청 실행 회차(request incarnation, 같은 요청 이름이라도 실제 서버가 받아 실행한 고유 회차) `R7`과 추적 기록 `T7`을 고정해 보자. 길잡이 역할을 하는 라우터 호스트 A의 단조 증가 시계(monotonic clock, 시스템이 켜진 뒤 뒤로 감기지 않고 일정하게 흐르는 초시계) 기준점 및 벽시계(wall clock, 우리가 일상에서 보는 몇 시 몇 분 시각), 스케줄러 호스트 B, GPU 작업자(worker) 호스트 C를 서로 분리해서 기록한다. 네트워크 시각 동기화(NTP) 오차 추정치는 호스트 A가 `+4ms ± 3ms`, 호스트 B가 `-18ms ± 8ms`, 호스트 C가 `+31ms ± 12ms`다. 보정하지 않은 원시 벽시계 시각만 줄 세우면 호스트 C의 CUDA 커널 실행 시작이 호스트 B의 스케줄링 결정보다 먼저 일어난 것처럼 보일 수 있다. 시계 오차 구간(offset interval)을 반영하기 전에는 결코 "지연 시간이 음수다"라고 주장해서는 안 된다.
 
-Correlation tuple은 `(trace_id, server request incarnation, scheduler generation, worker process generation, batch step,
-CUDA launch id, communicator generation/sequence)`다. TraceId만 있으면 sampled trace가 없는 요청을 join하지 못하고 request
-문자열만 있으면 retry/incarnation이 충돌한다. CUDA/NCCL에는 trace context를 직접 넣기 어렵다면 host enqueue event와 opaque
-operation id를 bridge로 사용한다.
+각 호스트 내부의 단조 시계 기준으로 잰 시각을 따라가 보자. 호스트 A의 API 구간(span)은 로컬 단조 시계 `0–6ms`이고, 호스트 B의 스케줄러 대기열 등록(enqueue) 사건은 로컬 `100ms`, 실행 대상 선택(select)은 `120ms`, 작업자 전달(dispatch)은 `125ms`다. 호스트 C에서는 요청 수신이 로컬 `500ms`, 호스트에서 장치로 메타데이터를 복사(H2D metadata)한 시각이 `510ms`, CUDA 실행 시작(launch)이 `514ms`, 장치 이벤트 완료가 `526ms`, 다중 GPU 통신(NCCL) 대기열 등록이 `530ms`, 통신 완료가 `548ms`, 출력 준비 완료(`output-ready`)가 `552ms`다. 같은 시계 안에서만 빼서 구한 로컬 소요 시간은 API 구간 `6ms`, 대기열 체류 `20ms`, CUDA 연산 `12ms`, NCCL 통신 `18ms`, 작업자 수신부터 출력 준비까지 `52ms`다. 반면 서로 다른 호스트 사이의 절대 시간 간격은 불확실성 구간(uncertainty interval)으로 남겨 둔다.
 
-Prometheus exemplar는 histogram bucket 또는 datapoint에서 T7/S7로 건너가는 sampled association이다. Exemplar value7.71이
-p99 전체를 대표하지 않으며 observation timestamp와 metric labelset을 보존한다. Exact series의 deployment/role/model bounded
-labels가 trace의 resource attributes와 맞는지 확인한다. 다른 replica population의 trace를 선택하지 않는다.
+여러 기록을 한 줄로 꿰는 상관관계 묶음(correlation tuple)은 `(trace_id, 서버 요청 실행 회차, 스케줄러 세대, 작업자 프로세스 세대, 배치 단계, CUDA 실행 ID, 통신기 세대 및 순번)`이다. `TraceId` 하나만 있으면 표본 추출(sampling)에서 빠진 요청을 로그와 연결하지 못하고, 외부 요청 문자열만 있으면 재시도(retry)나 재시작 뒤 회차가 뒤섞여 충돌한다. CUDA 커널이나 NCCL 통신 내부에 추적 문맥을 직접 심기 어렵다면, 호스트가 작업을 대기열에 넣는 사건과 고유 연산 식별자(opaque operation id)를 징검다리로 삼아 연결한다.
 
-OpenTelemetry trace는 parent-child만으로 모든 async 인과를 표현하지 못한다. Router→scheduler는 propagation parent, scheduler가
-batch를 구성해 여러 requests를 worker operation 하나에 넣으면 span links 또는 explicit batch membership event가 필요할 수 있다.
-NCCL collective는 여러 rank spans를 한 parent 아래 강제로 넣기보다 communicator generation/sequence와 links로 참여 관계를
-보존한다.
+프로메테우스의 표본 대표값(exemplar)은 히스토그램 구간이나 데이터 점 하나에서 구체적인 추적·구간 식별자(`T7/S7`)로 건너가게 해 주는 표본 연결 고리다. 표본 대표값에 찍힌 `7.71`초라는 수치가 상위 1%(p99) 전체를 대표하지는 않으며, 측정 당시의 시각과 지표 이름표 묶음(labelset)을 함께 보존할 뿐이다. 해당 시계열에 붙은 배포판(`deployment`), 역할(`role`), 모델(`model`) 같은 유한한 이름표(bounded labels)가 추적 기록의 자원 속성(resource attributes)과 일치하는지 반드시 대조해야 한다. 엉뚱한 복제본(replica) 집단의 추적 기록을 집어 들면 조사가 첫 단추부터 틀어진다.
 
-Structured log event는 `REQUEST_ACCEPTED`, `SCHED_ENQUEUE`, `BATCH_SELECTED`, `CUDA_SUBMIT`, `CUDA_COMPLETE`, `NCCL_ENQUEUE`,
-`NCCL_COMPLETE`, `OUTPUT_READY`처럼 state transition을 쓴다. 각 event는 local monotonic timestamp, observed wall timestamp,
-process generation과 correlation tuple의 available fields를 가진다. Free-form “done” 문자열은 어느 owner의 terminal인지 알 수 없다.
+오픈텔레메트리(OpenTelemetry, 이하 OTel) 추적 구조는 부모-자식(parent-child) 나무 모양만으로 모든 비동기 인과관계를 다 담아내지 못한다. 라우터에서 스케줄러로 넘어가는 호출은 문맥을 물려받는 부모 관계지만, 스케줄러가 여러 요청을 한 묶음(batch)으로 모아 작업자 연산 하나에 태울 때는 구간 연결 고리(span link)나 명시적인 배치 소속 사건이 필요하다. 마찬가지로 여러 GPU 순번(rank)이 동시에 참여하는 NCCL 집합 통신(collective) 역시 억지로 한 부모 구간 아래 구겨 넣기보다, 통신기 세대(communicator generation)와 순번(sequence) 및 연결 고리로 참여 관계를 보존하는 편이 정확하다.
 
-OpenTelemetry specification의 exemplar·trace·log data model은 identity와 timestamp vocabulary의 근거다. 실제 engine이 모든 field를
-emit한다는 증거는 아니다. vLLM observability config와 tracer initialization, start_span/context injection은 runtime instrumentation
-경계다. SGLang trace/context rebuild와 async replay/flush는 event→span lifecycle을 읽는 source다. Source call 존재와 live export
-성공을 분리한다.
+구조화 로그 사건은 `REQUEST_ACCEPTED`, `SCHED_ENQUEUE`, `BATCH_SELECTED`, `CUDA_SUBMIT`, `CUDA_COMPLETE`, `NCCL_ENQUEUE`, `NCCL_COMPLETE`, `OUTPUT_READY`처럼 명확한 상태 전이(state transition)를 기록한다. 각 사건은 로컬 단조 시계 시각, 관측된 벽시계 시각, 프로세스 세대(process generation), 그리고 상관관계 묶음 가운데 해당 시점에 알 수 있는 필드를 담는다. 자유 형식의 `"done"` 같은 문자열 하나만 남기면 도대체 어느 주체의 작업이 끝났다는 뜻인지 알 길이 없다.
 
-CUDA event duration은 same device clock domain에서 start/end event 관계를 측정할 수 있지만 API request wall-clock timestamp와
-직접 빼지 않는다. Host enqueue와 CUDA completion 사이에는 queue/stream dependencies가 있다. GPU kernel span attribute에는
-device, stream class, launch generation, batch step과 event duration을 넣고 raw pointer나 prompt를 넣지 않는다.
+오픈텔레메트리 명세(specification)에 정의된 표본 대표값·추적·로그 데이터 모델은 식별자와 시각 용어를 맞추는 기준점이다. 다만 명세가 존재한다는 사실이 실제 추론 엔진이 모든 필드를 빠짐없이 내보낸다는 증거는 아니다. vLLM의 관측 가능성 설정(`ObservabilityConfig`)과 추적기 초기화, `start_span` 호출 및 문맥 주입(context injection) 코드는 런타임 계측이 어디까지 닿는지를 보여 주는 경계선이다. SGLang의 추적 문맥 재조립(rebuild)과 비동기 재생·비우기(async replay/flush) 코드는 사건이 구간 기록으로 바뀌는 수명 주기를 읽는 원천이다. 소스 코드에 호출문이 존재한다는 정적 사실과, 실제 운영 환경에서 외부 저장소로 내보내기(live export)가 성공했다는 동적 사실은 철저히 분리해서 확인해야 한다.
 
-NCCL host API return, enqueue와 device/network completion도 분리한다. Host span은 enqueue call duration, async completion evidence는
-communicator/sequence record와 event를 가진다. 모든 ranks가 같은 collective identity를 보고하는지 확인한다. 한 rank log만으로
-collective global terminal을 선언하지 않는다.
+CUDA 이벤트 소요 시간은 같은 GPU 장치 시계 영역(device clock domain) 안에서 시작과 끝 이벤트 사이의 간격을 정밀하게 잴 수 있지만, API 요청의 벽시계 시각과 직접 뺄셈을 해서는 안 된다. 호스트가 작업을 대기열에 넣은 시점과 실제 GPU 완료 시점 사이에는 대기열과 스트림 의존성(stream dependency)이 끼어 있기 때문이다. GPU 커널 구간 속성에는 장치 번호, 스트림 종류, 실행 세대, 배치 단계와 이벤트 소요 시간만 담고, 메모리 원시 주소(raw pointer)나 사용자 프롬프트 원문은 넣지 않는다.
 
-Timeline join algorithm은 wall time sort부터 하지 않는다. 먼저 exact identity와 process generation으로 events를 partition하고,
-각 process 안에서 monotonic sequence를 정렬한다. Propagation/link, queue producer-consumer, CUDA event와 NCCL sequence가 제공하는
-happens-before edges를 추가한다. 마지막에 wall-offset intervals로 가능한 cross-host bounds를 계산한다.
+NCCL 역시 호스트 API 함수가 반환된 시점, 작업이 대기열에 등록된 시점, 실제 장치와 네트워크에서 전송이 끝난 시점을 분리해야 한다. 호스트 구간 기록은 대기열 등록 호출에 걸린 시간만 보여 주며, 비동기 완료 증거는 통신기·순번 기록과 장치 이벤트가 쥐고 있다. 참여한 모든 GPU 순번(rank)이 동일한 집합 통신 식별자를 보고하는지 확인해야 하며, 한 순번의 로그만 보고 전체 집합 통신이 정상 종료됐다고 선언하지 않는다.
 
-예를 들어 B dispatch wall 12:00:00.120, C receive wall12:00:00.110처럼 C가 10ms 먼저 보이더라도 B uncertainty±8, C±12라면
-interval이 겹친다. Negative network latency로 고치기 위해 timestamp를 임의 이동하지 않는다. Protocol edge dispatch→receive가
-순서를 증명하고 exact gap은 unknown/interval로 남긴다.
+따라서 시간축 결합 알고리즘(timeline join algorithm)은 벽시계 시각순 정렬부터 하지 않는다. 가장 먼저 정확한 식별자와 프로세스 세대를 기준으로 사건들을 칸막이(partition)로 나누고, 각 프로세스 내부에서 단조 시계 순서대로 줄을 세운다. 그 위에 문맥 전파와 연결 고리, 대기열 생산자-소비자 관계, CUDA 이벤트와 NCCL 순번이 보장하는 선후 관계(happens-before edge) 화살표를 얹는다. 마지막에야 벽시계 오차 구간을 적용해 서로 다른 호스트 사이의 가능한 시간 범위를 계산한다.
 
-Metric window는 scrape timestamp, datapoint time과 request event time을 구분한다. Histogram p99 spike가 12:01 scrape에 보였다고
-T7이 12:01에 실행됐다고 단정하지 않는다. Exemplar timestamp와 exporter/collector ingest delay를 확인한다. Counter reset과 stale
-series는 66장의 의미를 반복하지 않고 packet의 series boundary field로만 참조한다.
+예를 들어 호스트 B의 전달 벽시계 시각이 `12:00:00.120`이고 호스트 C의 수신 벽시계 시각이 `12:00:00.110`이라서 겉보기에 C가 10ms 먼저 받은 것처럼 찍혔더라도, B의 불확실성이 `±8ms`, C의 불확실성이 `±12ms`라면 두 시간 구간은 겹친다. 음수 네트워크 지연을 없애겠다며 시각 숫자를 임의로 밀거나 당기지 않는다. 전달 다음에 수신이 온다는 통신 규약의 화살표가 순서를 증명하고, 정확한 시간 간격은 미확정 구간(interval)으로 정직하게 남겨 둔다.
 
-이 수치 fixture의 expected result는 `API6ms`, `scheduler local queue20ms`, `CUDA12ms`, `NCCL18ms`이며 cross-host handoff gaps는
-offset uncertainty 때문에 interval이다. Total client latency는 별 ingress/egress observation과 연결한다. Known local durations 합을
-total에서 빼 남은 값을 무조건 network로 배정하지 않는다. Parallel/overlap과 unobserved gaps가 있기 때문이다.
+지표 관측 창(metric window)에서도 프로메테우스가 긁어 간 수집 시각(scrape timestamp), 데이터 점 시각(datapoint time), 실제 요청 사건이 벌어진 시각을 구분해야 한다. `12:01` 수집 시점에 히스토그램 p99 봉우리가 솟았다고 해서 표본 `T7`이 정확히 `12:01`에 실행됐다고 단정할 수 없다. 표본 대표값 자체의 시각과 내보내기 도구(exporter)·수집기(collector)의 적재 지연을 함께 확인한다. 누적 계수기 초기화(counter reset)와 낡은 시계열(stale series)의 정의는 66장 내용을 반복해 설명하지 않고 증거 묶음의 시계열 경계 필드로만 참조한다.
 
-## 67.2 그래프의 봉우리를 사건으로 바꾸기
+이 수치 실습의 기대 결과는 `API 6ms`, `스케줄러 로컬 대기열 20ms`, `CUDA 12ms`, `NCCL 18ms`이며, 호스트 간 인계 간격은 시계 오차 불확실성 때문에 단일 숫자가 아닌 구간으로 남는다. 전체 고객 체감 지연 시간은 별도의 입출구(ingress/egress) 관측값과 연결한다. 이미 알고 있는 로컬 소요 시간 합계를 전체 시간에서 뺀 나머지 값을 무조건 "네트워크 탓"으로 돌리지 않는다. 병렬 중첩 실행과 아직 계측되지 않은 빈틈이 함께 숨어 있기 때문이다.
 
-### 67.2.1 p99 하나가 말하지 않는 것
+## 67.2 그래프의 봉우리를 구체적인 사건으로 바꾸기
 
-`TTFT p99=7.8s`는 관측 window의 분포가 변했다는 사실만 말한다. 어느 요청이 느렸는지, router queue인지 P compute인지 transfer인지 D admission인지 알려 주지 않는다. 먼저 query의 metric 이름, exact labelset, range function, evaluation time과 window를 고정한다. 같은 이름의 stale series나 다른 generation을 합치면 존재하지 않았던 분포를 만든다.
+### 67.2.1 상위 1%(p99) 숫자 하나가 말해 주지 않는 것
 
-R67에서는 `instance` restart 시계와 deployment generation을 함께 표시한다. 15:05에 P가 재시작했다면 15:03~15:08 범위에는 두 process incarnation이 있다. Counter reset을 증가율로 잘못 읽거나 histogram bucket을 세대 구분 없이 합치면 재시작 자체가 latency 변화처럼 보일 수 있다. 첫 artifact는 screenshot이 아니라 query와 series identity다.
+`TTFT p99 = 7.8s`라는 숫자는 관측 시간 창 안의 지연 시간 분포가 나빠졌다는 사실만 알려 줄 뿐이다. 도대체 어떤 요청이 느렸는지, 라우터 대기열에서 막혔는지, P 연산이 길어졌는지, 전송이 밀렸는지, D 입장 허가(admission)가 늦었는지는 말해 주지 않는다. 가장 먼저 조회식(query)에 쓰인 지표 이름, 정확한 이름표 묶음(labelset), 구간 변화율 함수(range function), 평가 시각과 계산 창 크기를 고정한다. 이름은 같지만 이미 죽은 낡은 시계열이나 다른 배포 세대를 한데 섞어 합산하면 현실에 존재하지도 않았던 유령 분포가 만들어진다.
 
-### 67.2.2 anomaly window를 닫는다
+`R67` 사건에서는 인스턴스 재시작 시계와 배포 세대(deployment generation)를 나란히 표시한다. 15:05에 P 프로세스가 재시작했다면 `15:03–15:08` 시간 범위 안에는 재시작 전과 후, 두 개의 프로세스 실행 회차(incarnation)가 공존한다. 계수기가 0으로 초기화된 현상을 처리량 급증으로 잘못 읽거나, 세대 구분 없이 히스토그램 구간을 합쳐 버리면 재시작 자체가 지연 시간 변화처럼 착시를 일으킬 수 있다. 조사에서 가장 먼저 남겨야 할 산출물은 화면 갈무리(screenshot) 그림이 아니라 정확한 조회식과 시계열 신원 정보(series identity)다.
 
-조사 window는 봉우리 앞 baseline, 상승, 회복을 포함한다. R67은 14:58~15:13을 넓은 창으로 두고 15:03~15:08을 anomaly로 표시한다. Scrape interval, evaluation interval, missing scrape와 staleness marker도 적는다. Metric sample timestamp와 query 실행 시각을 혼동하지 않는다.
+### 67.2.2 이상 징후 시간 창을 닫아 고정하기
 
-경쟁 가설은 세 개로 시작한다. H1은 P queue 증가, H2는 P→D transfer 지연, H3는 telemetry pipeline 누락이 실제 서비스 지연처럼 보인 경우다. 각 가설은 반증을 가진다. P queue age가 baseline이면 H1은 약해지고, transfer handle duration이 정상이며 D admission만 늦으면 H2는 약해진다. Client 관측 TTFT도 함께 악화됐다면 H3만으로 전체 현상을 설명할 수 없다.
+조사 시간 창은 봉우리가 솟기 전의 평상시 기준선(baseline), 상승 구간, 회복 구간을 모두 품어야 한다. `R67` 사건은 `14:58–15:13`을 넓은 관찰 창으로 잡고, 그 안의 `15:03–15:08`을 이상 징후 구간(anomaly window)으로 표시한다. 수집 간격(scrape interval), 규칙 평가 간격(evaluation interval), 누락된 수집 횟수와 낡은 시계열 표시자(staleness marker)도 빠짐없이 적는다. 지표 표본이 실제로 찍힌 시각과 운영자가 조회 버튼을 누른 시각을 혼동해서는 안 된다.
 
-### 67.2.3 R67 correlation ledger
+경쟁 가설은 세 가지로 출발한다. 가설 `H1`은 P 대기열 체류 시간 증가, 가설 `H2`는 P에서 D로 넘어가는 전송 지연, 가설 `H3`은 관측 파이프라인 누락이 실제 서비스 지연처럼 보인 착시다. 모든 가설에는 이를 무너뜨릴 반증 조건(falsifier)이 따라붙는다. P 대기열 대기 나이가 평상시와 같다면 `H1`은 힘을 잃고, 전송 핸들 소요 시간이 정상인데 D 입장만 늦어졌다면 `H2`는 약해진다. 고객(client) 쪽에서 직접 잰 TTFT까지 함께 나빠졌다면 `H3` 하나만으로는 현상 전체를 설명할 수 없다.
+
+### 67.2.3 R67 상관관계 원장(ledger)
 
 ```yaml
 incident: R67
@@ -95,220 +70,220 @@ identity:
 clock_uncertainty: {router: 12ms, prefill: 95ms, decode: 85ms}
 ```
 
-이 ledger의 null은 모르는 사실이지 0이 아니다. 조사 과정에서 evidence와 함께 채우며, 추론으로 채운 값은 관측값과 구분한다.
+이 원장에서 빈칸(`null`)은 "아직 확인되지 않은 사실"이지 숫자 `0`이 아니다. 조사를 진행하며 확보한 증거로 빈칸을 채워 나가되, 추론으로 메운 값은 직접 관측한 값과 명확히 구분해 적는다.
 
-R67의 첫 10분에서 조사자가 가장 먼저 버려야 할 습관은 dashboard panel의 모양을 사건 자체로 취급하는 것이다. P99 선이 15:03에 수직으로 올랐어도 실제 request observation은 scrape와 evaluation window 안에 퍼져 있다. Histogram이 cumulative bucket이라면 한 sample의 값이 그 순간 들어온 요청 수가 아니며, range function은 window 양끝의 차이와 reset 처리에 의존한다. 66장에서 만든 metric contract를 다시 열어야 하는 이유다.
+`R67` 조사의 첫 10분 동안 조사자가 가장 먼저 버려야 할 습관은 상황판 그래프의 겉모양을 사건 그 자체로 여기는 태도다. p99 꺾은선이 15:03에 수직으로 치솟았더라도 실제 개별 요청의 측정값들은 수집 간격과 계산 창 안에 넓게 퍼져 있다. 누적 구간(cumulative bucket) 방식의 히스토그램이라면 점 하나의 값은 그 순간 새로 들어온 요청 개수가 아니며, 구간 함수 결과는 창 양 끝점의 차이와 초기화(reset) 처리 방식에 좌우된다. 66장에서 정의한 지표 계약서를 다시 펼쳐야 하는 이유가 바로 여기에 있다.
 
-Exact query를 incident record에 복사하고 evaluation timestamp를 고정한 뒤, selector가 어떤 target과 generation을 포함했는지 펼친다. `instance`만 identity로 사용했다면 Pod IP 재사용 또는 process restart를 구분할 resource label이나 deployment ledger가 필요하다. R67에서는 P67a와 P67b가 같은 endpoint 아래 나타났다고 가정한다. 두 histogram의 monotonicity와 start time을 따로 검사하지 않고 합치면 reset 직후 bucket delta가 부정확해질 수 있다.
+정확한 조회식을 사건 기록부에 복사하고 평가 시각을 고정한 다음, 선택 조건(selector)이 어떤 수집 대상(target)과 프로세스 세대를 끌어왔는지 펼쳐 본다. `instance` 이름표 하나만 신원 식별자로 썼다면 파드(Pod) IP 주소 재사용이나 프로세스 재시작을 구별해 줄 자원 이름표 또는 배포 원장이 추가로 필요하다. `R67`에서는 구세대 프로세스 `P67a`와 신세대 프로세스 `P67b`가 똑같은 접속 주소(endpoint) 아래 나타났다고 가정하자. 두 히스토그램의 단조 증가 여부와 시작 시각을 따로 점검하지 않고 한데 합치면 재시작 직후 구간 변화량(bucket delta)이 엉터리로 계산될 수 있다.
 
-관측된 client TTFT와 server histogram의 분모도 맞춘다. Client는 timeout과 network 시간을 포함하는데 server metric은 admission 뒤부터 셀 수 있다. 둘이 함께 악화되면 순수 metric 착시 가설은 약해지지만, 값 차이는 곧 instrumentation 오류가 아니다. Metric 정의의 시작·종료 사건을 source 또는 contract에서 찾아 공통 구간과 바깥 구간을 그린다. “TTFT”라는 같은 이름보다 timestamp predicate가 중요하다.
+고객이 밖에서 잰 TTFT와 서버 내부 히스토그램의 분모(모집단)도 맞춰 봐야 한다. 고객 측 측정값은 시간 초과(timeout)로 끊긴 요청과 네트워크 왕복 시간을 모두 포함하지만, 서버 지표는 입장 허가가 난 뒤 완료된 요청만 셀 수 있다. 양쪽이 나란히 나빠졌다면 단순 지표 착시 가설은 힘을 잃지만, 두 숫자의 크기가 다르다고 해서 곧바로 계측 버그라고 단정할 수는 없다. 지표 정의의 시작 사건과 종료 사건을 소스 코드나 계약서에서 찾아 공통 구간과 바깥 구간을 그림으로 나란히 그린다. `"TTFT"`라는 같은 이름보다 어느 시점의 시각을 뺐는지(timestamp predicate)가 훨씬 중요하다.
 
-Baseline 비교는 같은 시간대 평균 하나로 끝내지 않는다. Request input length, cache hit, route, P/D generation처럼 이미 bounded하게 계측된 workload 축에서 anomaly population이 달라졌는지 본다. 단, 조사 중 임시로 request ID label을 추가하지 않는다. 분포 차이가 특정 bucket에 집중되면 exemplar와 sampled trace 선택을 그 bucket에 맞춘다.
+평상시 기준선과의 비교 역시 같은 시간대 평균값 하나만 대조하고 끝내지 않는다. 입력 토큰 길이, 캐시 적중 여부, 경로(`route`), P/D 세대처럼 이미 가짓수가 제한된(bounded) 상태로 계측되고 있는 작업 부하 축을 따라 이상 징후 집단의 구성이 달라졌는지 살핀다. 단, 조사를 한다며 즉석에서 프로메테우스 지표에 요청 ID 이름표를 추가하는 일은 금물이다. 시계열 가짓수 폭발을 부르기 때문이다. 분포 차이가 특정 구간에 몰려 있다면 표본 대표값과 추적 기록 선택도 정확히 그 구간에 맞춘다.
 
-Metric 단계의 terminal condition은 원인 규명이 아니다. Anomaly가 실제인지, 정확히 어느 series와 population인지, reset·staleness·query artifact로 설명되지 않는지를 닫는 것이다. 이 단계의 owner는 metric producer와 query 작성자다. Evidence는 raw point, scrape target metadata, restart marker와 query evaluation이다. 다음 단계로 넘길 때 “15:03쯤 느렸다”가 아니라 bounded window와 exact labelset을 준다.
+지표 단계의 종료 조건(terminal condition)은 근본 원인을 다 밝혀내는 것이 아니다. 이상 징후가 진짜로 벌어졌는지, 정확히 어느 시계열과 모집단에서 나타났는지, 계수기 초기화나 낡은 시계열·조회식 착시로 설명되지는 않는지를 매듭짓는 것이다. 이 단계의 책임 주체는 지표 생산자와 조회식 작성자이며, 핵심 증거는 원시 데이터 점, 수집 대상 메타데이터, 재시작 표식, 조회식 평가 결과다. 다음 단계로 공을 넘길 때는 "15시 3분쯤 느렸다"는 모호한 말 대신 경계가 닫힌 시간 창과 정확한 이름표 묶음을 건넨다.
 
-R67 조사자가 실제로 실행할 첫 비교는 aggregation level을 한 단계씩 낮추는 것이다. 전체 deployment p99에서 role별, route별, process generation별 histogram으로 내려간다. 단, label을 계속 추가해 한 request를 찾는 방식은 피한다. 이미 존재하는 bounded label로 population을 좁힌 뒤 exemplar를 사용한다. 이 순서를 지키면 cardinality를 늘리지 않고도 aggregate에서 사례로 이동할 수 있다.
+`R67` 조사자가 실제로 수행할 첫 비교는 집계 수준을 한 계단씩 낮추는 작업이다. 전체 배포판의 p99에서 역할별, 경로별, 프로세스 세대별 히스토그램으로 차근차근 내려간다. 이때 이름표를 끝없이 덧붙여 요청 한 건을 찾아내려는 시도는 피해야 한다. 이미 마련된 유한 이름표로 모집단을 충분히 좁힌 다음 표본 대표값 다리를 건너 개별 사례로 이동한다. 이 순서를 지키면 시계열 가짓수(cardinality)를 늘리지 않고도 전체 통계에서 단일 사건으로 안전하게 내려갈 수 있다.
 
-Range query와 instant query의 결과가 다를 때 UI cache나 panel resolution부터 의심하기 쉽지만, query step과 range function evaluation이 달라질 수 있다. Incident packet에는 panel JSON 전체 대신 실제 PromQL, start/end/step과 서버가 반환한 sample timestamp를 남긴다. 같은 query를 나중에 실행했을 때 retention이나 recording rule 변경으로 값이 달라질 수 있으므로 원시 evidence digest도 필요하다.
+구간 조회(range query)와 순간 조회(instant query)의 결과가 서로 다를 때 화면 캐시나 그래프 해상도부터 의심하기 쉽지만, 실제로는 조회 간격(step)과 구간 함수 평가 범위가 달라서 생기는 경우가 많다. 사건 증거 묶음에는 대시보드 패널 설정 파일(JSON) 전체를 덤프하는 대신 실제 실행한 PromQL 조회문, 시작·종료 시각과 간격, 그리고 서버가 돌려준 표본 시각을 남긴다. 나중에 똑같은 조회문을 다시 돌리면 보관 기한(retention) 만료나 집계 규칙(recording rule) 변경 때문에 숫자가 달라질 수 있으므로 원시 증거 요약본(digest)도 함께 챙겨 둔다.
 
-Staleness를 빈 값과 0으로 구분한다. P67a가 사라진 뒤 series가 stale이면 capacity나 latency population에서 제외되어야 하지만, `or 0` 같은 query가 이를 0 latency process로 바꿀 수 있다. 반대로 missing scrape를 error 0으로 보면 장애를 정상으로 위장한다. Query가 absence를 어떤 의미로 정규화하는지 66장의 contract와 대조한다.
+낡은 시계열(staleness)은 빈 값(absence) 및 숫자 `0`과 엄격히 구분한다. `P67a`가 내려간 뒤 시계열이 낡은 상태로 남았다면 용량이나 지연 시간 모집단에서 빠져야 마땅하지만, 조회식 뒤에 무심코 붙인 `or 0` 같은 구문이 이를 "지연 시간 0초짜리 초고속 프로세스"로 둔갑시킬 수 있다. 반대로 수집 누락(missing scrape)을 오류 0건으로 바꿔 읽으면 심각한 장애를 정상 상태로 위장하게 된다. 조회식이 데이터 부재를 어떤 의미로 메우고 있는지 66장의 지표 계약과 대조해 본다.
 
-Histogram bucket boundary도 조사 해상도를 제한한다. 5초와 10초 bucket 사이에 요청이 몰렸다면 p99 추정은 실제 개별 값을 제공하지 않는다. Exemplar 7.71초는 구체적 sample이지만 bucket population 전체의 분포를 복원하지 않는다. 더 촘촘한 bucket을 즉석에서 추가하면 새 series와 memory 비용이 생기며 과거 사건에는 소급되지 않는다. 필요한 해상도는 다음 배포의 metric design 변경으로 넘긴다.
+히스토그램의 구간 경계(bucket boundary) 역시 조사 해상도의 한계를 정한다. 5초 구간과 10초 구간 사이에 느린 요청이 몰렸다면 p99 추정치는 구간 안을 보간한 어림값일 뿐 개별 요청의 실제 시간을 알려 주지 않는다. 표본 대표값 `7.71`초는 그 안에 들어 있던 구체적인 실측 표본 하나지만, 구간에 속한 모든 요청의 분포를 복원해 주지는 않는다. 조사를 하겠다고 더 촘촘한 구간을 즉석에서 추가하면 새 시계열과 메모리 비용이 불어나며, 이미 지나간 과거 사건에는 소급 적용되지도 않는다. 해상도가 더 필요하다면 다음 배포의 지표 설계 변경 과제로 넘긴다.
 
-이상 window의 request volume이 낮으면 quantile이 불안정할 수 있다. Observation count와 bucket delta를 함께 본다. P99 선만 상승했지만 해당 window 요청이 몇 건뿐이라면 단일 outlier의 영향이 크다. 그렇다고 outlier를 무시하지 않는다. SLO가 tail 요청도 포함한다면 사례는 중요하지만 population 일반화의 certainty를 낮춘다.
+이상 시간 창의 요청 물량이 적을 때는 분위수(quantile) 자체가 크게 흔들릴 수 있으므로 관측 건수와 구간 증가량을 반드시 나란히 확인한다. p99 선만 가파르게 치솟았는데 정작 그 시간 창에 들어온 요청이 몇 건뿐이라면 튀는 값(outlier) 한 건이 그래프를 지배한 셈이다. 그렇다고 그 한 건을 무시해서는 안 된다. 서비스 수준 목표(SLO)가 꼬리 지연 요청까지 보호 대상으로 삼는다면 그 사례 자체는 중요하되, 전체 모집단의 보편적 현상으로 일반화하는 확신 수준(certainty)만 낮추어 적는다.
 
-R67의 첫 divergence를 찾는 동안 query를 여러 번 바꾸게 된다. 각 변경은 hypothesis와 함께 기록한다. Label filter를 추가한 뒤 anomaly가 사라졌다면 제외된 population이 무엇인지 설명한다. 원하는 모양이 나올 때까지 query를 조정하고 마지막 것만 남기면 confirmation bias를 숨긴다. Query notebook은 시도한 분기와 반증을 짧게 보존한다.
+`R67`의 최초 분기점(first divergence)을 찾는 동안 조회식을 여러 번 고쳐 쓰게 될 것이다. 조회식을 바꿀 때마다 어떤 가설을 시험하려는 변경인지 함께 기록한다. 이름표 필터를 하나 더 걸었더니 이상 봉우리가 감쪽같이 사라졌다면, 방금 걸러 낸 모집단이 누구였는지를 설명해야 한다. 입맛에 맞는 모양이 나올 때까지 조회식을 이리저리 고치고 마지막 결과만 남기면 확증 편향(confirmation bias)을 숨기게 된다. 조사 공책에는 시도했던 분기와 기각된 반증 기록을 짧게라도 보존한다.
 
-Metric 단계의 recovery는 recording rule이나 dashboard 수정만으로 끝나지 않는다. Restart generation이 정확히 분리되고 stale series가 의도대로 사라지며, canary counter reset이 rate calculation에서 spike를 만들지 않는지 확인한다. Service 원인이 아직 미정이어도 metric artifact를 닫을 수 있다. 이 분리는 관측 오류 수정이 실제 latency 복구로 오인되는 것을 막는다.
+지표 단계의 복구는 집계 규칙이나 상황판 수식을 고치는 것만으로 끝나지 않는다. 재시작 전후 세대가 깔끔하게 분리되고, 낡은 시계열이 의도대로 퇴장하며, 점검용 요청(canary)의 계수기 초기화가 변화율 계산에서 가짜 봉우리를 만들지 않는지까지 확인해야 한다. 서비스 지연의 근본 원인이 아직 밝혀지지 않았더라도 관측 지표 결함은 먼저 매듭지어 닫을 수 있다. 이렇게 선을 그어 두어야 관측 수식 수정을 실제 서비스 속도 복구로 착각하는 사고를 막을 수 있다.
 
-## 67.3 metric point에서 exemplar로 건너가기
+## 67.3 지표 데이터 점에서 표본 대표값(exemplar)으로 건너가기
 
-### 67.3.1 exemplar의 정확한 의미
+### 67.3.1 표본 대표값의 정확한 의미
 
-역할별 고정 좌표와 판정 범위는 다음과 같다.
+역할별 고정 소스 좌표와 판정 범위는 다음과 같다.
 
-- OpenTelemetry Specification v1.60.0의 [metric datapoint timestamp 계약](https://github.com/open-telemetry/opentelemetry-specification/blob/29ae8c7710d2ea52e21a5ff81fb1cd657bcd3306/specification/metrics/data-model.md#L135-L160)은 point가 어느 시간 구간을 표현하는지 해석할 기준을 준다.
-- [Exemplar와 trace/span association](https://github.com/open-telemetry/opentelemetry-specification/blob/29ae8c7710d2ea52e21a5ff81fb1cd657bcd3306/specification/metrics/data-model.md#L993-L1013)은 bounded metric aggregation에서 고-cardinality context로 건너가는 연결이다.
+- 오픈텔레메트리 명세(OpenTelemetry Specification) v1.60.0의 [지표 데이터 점 시각 계약](https://github.com/open-telemetry/opentelemetry-specification/blob/29ae8c7710d2ea52e21a5ff81fb1cd657bcd3306/specification/metrics/data-model.md#L135-L160)은 데이터 점 하나가 어느 시간 구간을 대변하는지 해석할 기준을 제시한다.
+- [표본 대표값과 추적·구간 연결 명세](https://github.com/open-telemetry/opentelemetry-specification/blob/29ae8c7710d2ea52e21a5ff81fb1cd657bcd3306/specification/metrics/data-model.md#L993-L1013)는 가짓수가 제한된 지표 집계 세계에서 개별 요청이라는 고가짓수(high-cardinality) 문맥으로 건너가는 징검다리를 정의한다.
 
-Exemplar는 histogram count 바깥에 추가된 요청이 아니다. 이미 측정에 기여한 관측 가운데 context가 보존된 표본이다. 따라서 exemplar 값 하나를 p99 자체라고 부르거나 전체 bucket의 대표값이라고 부르면 안 된다. R67의 7.71초 표본은 느린 요청 하나를 찾는 출발점이지 모든 느린 요청의 원인을 증명하지 않는다.
+표본 대표값(exemplar)은 히스토그램 집계 바깥에서 따로 뽑아 덧붙인 별도 요청이 아니다. 이미 히스토그램 횟수를 올리는 데 기여한 실제 측정값들 가운데 추적 문맥이 함께 보존된 표본 하나다. 따라서 표본 대표값 하나를 가리켜 p99 그 자체라고 부르거나 구간 전체의 평균 대표값이라고 부르면 안 된다. `R67`에서 건져 올린 `7.71`초짜리 표본은 느린 요청 한 건을 추적하기 위한 출발점이지, 느려진 모든 요청의 원인을 대변하는 만능 증거가 아니다.
 
-### 67.3.2 labelset을 잃지 않는다
+### 67.3.2 이름표 묶음(labelset)을 놓치지 않기
 
-Exemplar를 클릭하기 전에 어느 series와 point에 붙었는지 저장한다. Model, deployment, route처럼 bounded label은 incident scope를 좁힌다. Request ID, trace ID를 Prometheus label로 넣으면 cardinality와 memory 비용이 요청 수에 비례한다. Exemplar가 이 두 세계 사이의 의도된 다리다.
+표본 대표값 링크를 눌러 추적 화면으로 넘어가기 전에, 그 표본이 정확히 어느 시계열의 어느 데이터 점에 매달려 있었는지부터 저장한다. 모델, 배포판, 경로처럼 가짓수가 제한된 이름표는 사건의 영향 범위를 좁혀 준다. 만약 요청 ID나 추적 ID를 프로메테우스 이름표로 직접 집어넣으면 시계열 개수와 메모리 사용량이 요청 수에 비례해 폭발하고 만다. 이 두 세계를 안전하게 이어 주려고 설계된 공식 다리가 바로 표본 대표값이다.
 
-R67에서는 restart 전후 series를 process generation으로 분리해 각각의 bucket delta를 계산한다. Stale series가 query에 섞였는지, exemplar timestamp가 어느 incarnation interval 안인지 본다. Timestamp가 restart boundary와 uncertainty 안에서 겹치면 process를 단정하지 않고 후보 둘을 유지한다.
+`R67`에서는 재시작 전후 시계열을 프로세스 세대별로 분리해 각각의 구간 증가량을 계산한다. 낡은 시계열이 조회 결과에 섞여 들어왔는지, 표본 대표값의 시각이 어느 실행 회차의 수명 구간 안에 놓이는지 확인한다. 만약 표본 시각이 재시작 경계 시각과 시계 오차 범위 안에서 겹친다면 성급하게 한 프로세스로 단정하지 않고 두 후보를 나란히 열어 둔다.
 
-### 67.3.3 exemplar가 없을 때의 분기
+### 67.3.3 표본 대표값이 보이지 않을 때의 갈림길
 
-Exemplar 부재는 요청이 없었다는 뜻이 아니다. SDK가 exemplar를 선택하지 않았거나 context가 없었거나 exporter·storage가 보존하지 않았을 수 있다. 먼저 metric sample 자체, exemplar reservoir 설정과 trace context 존재를 분리한다. 이후 같은 labelset과 window에서 sampled trace를 검색하되, 검색 결과가 없음을 service path 미실행 증거로 승격하지 않는다.
+표본 대표값이 비어 있다고 해서 느린 요청이 없었다는 뜻은 아니다. 계측 라이브러리(SDK)의 표본 저장소(reservoir)가 그 요청을 선택하지 않았거나, 측정 순간 활성화된 추적 문맥이 없었거나, 내보내기 도구와 저장소가 표본 대표값을 버렸을 수도 있다. 따라서 먼저 지표 표본 자체의 존재, 표본 저장소 설정, 추적 문맥 존재 여부를 단계별로 분리한다. 그 뒤에야 같은 이름표 묶음과 시간 창 안에서 표본 추출된 추적 기록을 검색하되, 검색 결과가 비어 있다는 사실을 "해당 서비스 코드가 실행되지 않았다"는 증거로 둔갑시키지 않는다.
 
-Failure injection에서는 느린 요청을 만들고 metric count 증가, exemplar 선택, trace backend 보존을 각각 관찰한다. Count는 증가하지만 exemplar가 없으면 metric 측정과 exemplar pipeline 사이 문제다. Exemplar는 있으나 trace가 없으면 sampling, propagation, export, backend query로 다음 분기를 옮긴다.
+고장 주입(failure injection) 실험에서는 일부러 느린 요청을 흘려보낸 뒤 지표 횟수 증가, 표본 대표값 채택, 추적 저장소 보관을 각각 따로 확인한다. 지표 횟수는 오르는데 표본 대표값이 안 찍히면 지표 계측과 표본 파이프라인 사이의 문제다. 표본 대표값은 찍혔는데 추적 기록이 안 열리면 표본 추출 비율(sampling), 문맥 전파(propagation), 내보내기(export), 저장소 조회 조건 순서로 다음 갈림길을 밟는다.
 
-R67 exemplar의 timestamp가 15:05:12.040이고 P restart marker가 15:05:12.000±80ms라면 어느 process가 exemplar observation을 만들었는지 wall time만으로 확정할 수 없다. 그러나 exemplar가 router histogram에 붙었고 router process는 재시작하지 않았다면 observation owner는 R67a로 좁혀진다. 이와 별개로 느린 구간의 downstream P incarnation은 trace carrier와 routing decision에서 찾아야 한다. Exemplar span ID가 모든 downstream 작업 owner를 뜻하지 않는다.
+`R67` 표본 대표값의 시각이 `15:05:12.040`이고 P 프로세스 재시작 표식이 `15:05:12.000 ± 80ms`라면 벽시계 시각만으로는 신구 프로세스 중 누가 이 관측에 관여했는지 확정할 수 없다. 하지만 이 표본 대표값이 라우터 히스토그램에 붙어 있었고 라우터 프로세스는 재시작하지 않았다면, 적어도 지표를 기록한 관측 주체는 라우터 `R67a`로 좁혀진다. 이와 별개로 실제 지연을 겪은 하류(downstream) P 프로세스 실행 회차가 누구인지는 추적 전달자(carrier)와 라우팅 결정 기록에서 찾아야 한다. 표본 대표값에 적힌 구간 ID(`S67`)가 하류 작업 전체의 책임 주체를 뜻하지는 않기 때문이다.
 
-Exemplar value도 metric observation predicate에 따라 해석한다. 요청 완료 때 TTFT를 observe했다면 exemplar timestamp는 first token 시각 부근일 수 있고, 요청 시작 시각이 아니다. Anomaly 시작을 exemplar timestamp에서 7.71초 단순 차감하려면 duration이 같은 monotonic clock으로 계산됐는지 확인해야 한다. SDK가 explicit timestamp를 받았는지, collection 시각을 사용했는지도 specification과 implementation을 구분해 조사한다.
+표본 대표값에 찍힌 수치 역시 지표가 어느 시점에 기록되는지(observation predicate)에 맞춰 해석해야 한다. 첫 토큰이 나올 때 TTFT를 기록하는 구조라면 표본 대표값의 시각은 요청이 처음 들어온 시각이 아니라 첫 토큰이 방출된 시각 무렵일 수 있다. 표본 시각에서 `7.71`초를 단순 뺄셈해 이상 징후 시작 시각을 역산하려면, 그 소요 시간이 동일한 단조 시계로 계산되었는지부터 확인해야 한다. 계측 라이브러리가 사건 발생 시각을 명시적으로 넘겨받았는지, 아니면 수집 시점 시각을 대신 썼는지도 명세와 실제 구현 코드를 구분해 조사한다.
 
-한 exemplar가 bucket의 인과를 대표하는지도 반증한다. 같은 labelset과 anomaly window에서 여러 exemplar 또는 sampled trace를 비교한다. T67만 P restart를 걸쳤고 나머지 느린 요청은 D queue 증가라면 단일 원인이 아니다. 반대로 서로 다른 request가 같은 transfer path에서 첫 divergence를 보이면 path hypothesis가 강해진다. Exemplar는 사례 선택 편향이 있으므로 population metric과 왕복하며 결론을 검증한다.
+표본 대표값 하나가 구간 전체의 인과관계를 대표하는지도 반증해 본다. 같은 이름표 묶음과 이상 시간 창 안에서 여러 개의 표본 대표값이나 추출된 추적 기록을 나란히 비교한다. 만약 `T67` 하나만 P 재시작 경계에 걸쳤고 나머지 느린 요청들은 모두 D 대기열 적체를 겪었다면 단일 원인 사건이 아니다. 반대로 서로 다른 요청들이 하나같이 똑같은 전송 경로에서 최초 분기를 보인다면 경로 결함 가설이 한층 단단해진다. 표본 대표값에는 표본 선택 편향이 있을 수 있으므로 항상 전체 모집단 지표와 왕복 대조하며 결론을 검증한다.
 
-Storage가 exemplar를 downsample하거나 retention을 다르게 적용할 수도 있다. Prometheus query 결과에 trace ID가 보인다는 사실, remote storage에 보존됐다는 사실, UI가 clickable link를 만들었다는 사실은 각기 다르다. Evidence packet에는 UI screenshot 대신 exemplar value·timestamp·trace/span ID와 source series labelset을 텍스트로 저장한다. UI 설정이 바뀌어도 join을 재현할 수 있어야 한다.
+저장소가 오래된 데이터를 압축(downsample)하거나 표본 대표값의 보관 주기를 일반 지표와 다르게 적용할 수도 있다. 프로메테우스 조회 결과에 추적 ID가 보인다는 사실, 원격 장기 저장소에 그 값이 남았다는 사실, 화면 도구가 클릭 가능한 링크를 만들어 줬다는 사실은 각각 별개의 층위다. 증거 묶음에는 화면 갈무리 대신 표본 대표값의 수치·시각·추적 및 구간 ID·원본 시계열 이름표 묶음을 텍스트로 남긴다. 화면 도구 설정이 바뀌더라도 언제든 결합을 재현할 수 있어야 하기 때문이다.
 
-Exemplar 단계의 falsifier는 trace ID가 해당 metric observation context와 무관하거나, exemplar timestamp가 point interval 밖이며 설명이 없거나, restart 경계 때문에 series owner를 판정할 수 없는데 단일 process로 확정하는 것이다. Terminal은 T67이 어느 bounded metric observation에서 선택되었고 무엇을 대표하지 않는지까지 명시한 상태다.
+표본 대표값 단계의 반증 조건은 추적 ID가 해당 지표 측정 문맥과 무관하거나, 표본 시각이 아무 설명 없이 데이터 점 구간 바깥으로 튀었거나, 재시작 경계 때문에 시계열 주인을 가릴 수 없는데도 단일 프로세스로 우기는 경우다. 이 단계의 종료 상태는 `T67`이 어느 유한 지표 관측에서 뽑혔으며 무엇까지는 대표하지 않는지를 명확히 적어 둔 상태다.
 
-Exemplar sampling과 trace sampling의 상호작용도 packet에 남긴다. Exemplar가 trace context를 가리키더라도 trace backend가 해당 trace를 저장하지 않았다면 링크는 끊긴다. Metric SDK가 exemplar를 선택한 시점의 sampling decision, trace SDK recording decision과 backend retention은 같은 설정 하나가 아닐 수 있다. “클릭했는데 trace가 없다”는 증상은 이 경계들을 따라 분해한다.
+표본 대표값 추출과 추적 표본 추출 사이의 상호작용도 증거 묶음에 기록한다. 지표 쪽에서 표본 대표값으로 추적 문맥을 찍어 두었더라도, 정작 추적 저장소가 그 추적을 버렸다면 링크는 허공에서 끊긴다. 지표 SDK가 표본을 고르는 결정, 추적 SDK가 구간을 기록하는 결정, 수집기와 저장소가 보관하는 정책이 하나의 설정으로 묶여 있지 않을 수 있다. "링크를 눌렀는데 추적이 없다"는 흔한 증상은 바로 이 경계선들을 하나씩 따라가며 분해한다.
 
-R67에서 T67 root가 있으므로 trace 전체가 unsampled였다는 가설은 약해 보인다. 그러나 downstream process가 sampling flag를 전달받지 못했거나 새 root를 만들고 drop했을 수 있다. Root 존재를 child recording의 충분조건으로 취급하지 않는다. Trace state와 flags가 carrier에 들어갔는지 source와 test payload로 확인한다.
+`R67`에서는 최상위 구간과 라우터 구간이 살아 있으므로 추적 전체가 처음부터 표본 추출에서 탈락했다는 가설은 설득력이 낮다. 그러나 하류 프로세스가 표본 추출 깃발(sampling flag)을 제대로 전달받지 못했거나, 엉뚱한 새 최상위 추적을 만든 뒤 버렸을 가능성은 남아 있다. 최상위 구간이 존재한다는 사실을 자식 구간들이 당연히 기록되었을 것이라는 충분조건으로 삼지 않는다. 추적 상태(`tracestate`)와 깃발(`traceflags`)이 전달자(carrier)에 제대로 실렸는지 소스 코드와 시험용 패킷으로 직접 확인한다.
 
-Exemplar timestamp 주변 ±몇 분을 무작정 검색하면 같은 request 문자열의 다른 trace가 잡힐 수 있다. 먼저 exact TraceId로 찾고, 실패하면 backend tenant와 ingest/event time window를 검사한다. 그 다음에야 incarnation 또는 bounded attributes로 대체 검색한다. 대체 검색 결과는 exact join보다 낮은 certainty를 갖는다.
+표본 대표값 시각 앞뒤로 몇 분 범위를 무작정 넓혀 검색하면 똑같은 요청 문자열을 가진 전혀 다른 추적 기록이 그물에 걸릴 수 있다. 반드시 정확한 `TraceId` 일치 검색을 먼저 시도하고, 실패하면 저장소 테넌트(tenant) 구분과 적재 시각 대 사건 시각 창 설정을 점검한다. 그마저 안 될 때만 실행 회차나 유한 속성으로 대체 검색을 수행하며, 대체 검색으로 건진 결과는 정확 일치 결합보다 낮은 확신 등급을 매긴다.
 
-UI가 span ID까지 제공한다면 그 span이 observation을 수행한 active span인지 확인한다. Metric observation이 비동기 callback에서 이루어져 request span context가 없으면 trace ID만 있거나 다른 span과 연결될 수 있다. Specification의 association 가능성과 instrumentation의 실제 active context를 구분한다. Span ID가 root나 router라고 해서 latency가 그 span 내부에서 발생했다고 단정하지 않는다.
+화면 도구가 구간 ID(`SpanId`)까지 보여 준다면 그 구간이 실제로 지표를 기록할 당시 활성화되어 있던 구간인지 확인한다. 지표 기록이 비동기 콜백(callback) 함수 안에서 실행되어 원래 요청 구간 문맥을 잃어버렸다면 추적 ID만 덜렁 남거나 엉뚱한 구간에 매달릴 수 있다. 명세상 연결이 가능하다는 점과 실제 코드에서 활성 문맥이 유지되었다는 점을 혼동하지 않는다. 구간 ID가 최상위나 라우터를 가리킨다고 해서 지연 시간이 그 구간 내부에서만 발생했다고 단정해서도 안 된다.
 
-Exemplar selection failure injection은 동일 labelset에 정상 요청과 느린 요청을 섞고 reservoir가 어느 sample을 남기는지 관찰한다. 목적은 특정 알고리즘의 확률을 성능 보장으로 제시하는 것이 아니라, exemplar가 항상 최악값을 고른다는 잘못된 가정을 반증하는 것이다. Tail 조사에는 exemplar와 별도의 tail sampling 또는 structured slow-event가 필요할 수 있다.
+표본 대표값 선택에 대한 고장 주입 실험에서는 같은 이름표 묶음에 정상 요청과 느린 요청을 섞어 흘려보내며 표본 저장소가 어떤 표본을 남기는지 관찰한다. 특정 알고리즘의 확률 공식을 성능 보증서처럼 내세우려는 것이 아니라, "표본 대표값은 언제나 가장 느린 최악의 요청을 골라 준다"는 흔한 오해를 깨뜨리기 위해서다. 꼬리 지연 조사를 제대로 하려면 표본 대표값과 별도로 꼬리 기반 표본 추출(tail sampling)이나 구조화된 지연 사건 로그가 함께 필요할 수 있다.
 
-Metric backend와 trace backend의 retention이 다르면 오래된 incident에서 exemplar만 남을 수 있다. Evidence packet 생성 자동화는 incident 중 trace와 필요한 log를 privacy policy 안에서 snapshot한다. 그렇다고 raw telemetry 전체를 영구 보존하지 않는다. Trace identity, 필요한 span/event와 redaction된 digest를 bounded artifact로 만든다.
+지표 저장소와 추적 저장소의 보관 기한이 다르면 시간이 지난 사건에서는 표본 대표값만 남고 추적 본문은 증발할 수 있다. 따라서 증거 묶음 생성 자동화 도구는 장애 진행 중에 관련 추적과 필수 로그를 개인정보 보호 정책 범위 안에서 즉시 스냅샷으로 떠 둔다. 그렇다고 원시 관측 데이터 전체를 영구 보관하라는 뜻은 아니다. 추적 신원, 핵심 구간과 상태 사건, 민감 정보가 가려진(redacted) 요약본만 추려 크기가 제한된 산출물로 남긴다.
 
-Exemplar 단계의 owner는 metric instrumentation, SDK reservoir, Prometheus storage, UI link template와 trace backend로 나뉜다. 링크가 깨졌을 때 모두를 “Prometheus 문제”로 부르면 복구가 느리다. Last positive evidence가 SDK export인지 Prometheus query인지에 따라 다음 owner를 정한다.
+표본 대표값 단계의 책임 주체는 지표 계측 코드, SDK 표본 저장소, 프로메테우스 저장소, 화면 링크 템플릿, 추적 저장소로 나뉜다. 다리가 끊어졌을 때 뭉뚱그려 "프로메테우스 문제"라고 부르면 복구가 늦어진다. 마지막으로 확인된 양성 증거(last positive evidence)가 SDK 내보내기 단계인지 프로메테우스 조회 단계인지에 따라 다음 바통을 이어받을 주체를 정확히 지목한다.
 
-## 67.4 TraceId는 요청 문자열이 아니다
+## 67.4 TraceId는 외부 요청 문자열이 아니다
 
-### 67.4.1 identity 층을 분리한다
+### 67.4.1 신원 식별자(identity)의 층위를 분리하기
 
-OTel Trace API의 [`TraceId`와 `SpanId`](https://github.com/open-telemetry/opentelemetry-specification/blob/29ae8c7710d2ea52e21a5ff81fb1cd657bcd3306/specification/trace/api.md#L226-L263)는 trace와 그 안의 작업 단위를 식별한다. 외부 request 문자열, server-issued incarnation, trace ID, protocol request generation은 수명과 재사용 규칙이 다르다.
+오픈텔레메트리 추적 API 명세의 [`TraceId`와 `SpanId` 정의](https://github.com/open-telemetry/opentelemetry-specification/blob/29ae8c7710d2ea52e21a5ff81fb1cd657bcd3306/specification/trace/api.md#L226-L263)는 하나의 추적 흐름과 그 안의 개별 작업 단위를 식별한다. 고객이 보낸 외부 요청 문자열, 서버가 발급한 실행 회차(incarnation), 추적 ID, 통신 프로토콜의 요청 세대(generation)는 제각기 수명 주기와 재사용 규칙이 다르다.
 
-R67에서 `req-77`은 P restart 전후 재사용되었다. 문자열만 join하면 old P log와 new P trace가 한 요청처럼 합쳐진다. `DG67/r67-i2/P67b/T67`처럼 generation과 incarnation을 유지하면 두 실행을 분리할 수 있다. Trace sampling이 없어도 incarnation은 서비스 correctness ledger에 남아야 한다.
+`R67` 사건에서 외부 문자열 `req-77`은 P 프로세스 재시작 전후에 걸쳐 재사용되었다. 문자열 하나만 믿고 기록을 합치면 재시작 전 구세대 P 로그와 재시작 후 신세대 P 추적이 마치 한 요청의 일대기인 양 뒤섞여 버린다. 반면 `DG67/r67-i2/P67b/T67`처럼 배포 세대와 요청 실행 회차, 프로세스 세대를 함께 유지하면 두 실행을 칼같이 분리할 수 있다. 설령 추적 표본 추출에서 빠진 요청이라 하더라도 실행 회차는 서비스 정합성 원장(correctness ledger)에 반드시 남아 있어야 한다.
 
-### 67.4.2 parent와 link를 구분한다
+### 67.4.2 부모-자식(parent) 관계와 연결 고리(link) 구분하기
 
-동기 RPC는 흔히 caller span을 remote parent로 전달한다. 그러나 queue, batch, transfer처럼 한 작업이 나중에 다른 worker에서 소비되거나 여러 원인과 연결되면 단순한 중첩 tree가 실제 인과를 왜곡할 수 있다. Specification의 [producer/consumer relationship](https://github.com/open-telemetry/opentelemetry-specification/blob/29ae8c7710d2ea52e21a5ff81fb1cd657bcd3306/specification/trace/api.md#L741-L787)을 근거로 parent와 link 가운데 어떤 관계가 맞는지 판단한다.
+동기식 원격 호출(RPC)은 대개 호출자 구간을 원격 부모(remote parent)로 그대로 넘긴다. 그러나 대기열, 배치 묶음, 비동기 전송처럼 앞선 작업이 끝난 뒤 한참 있다가 다른 작업자에서 소비되거나 여러 요청이 한 작업에 얽히는 구조에서는 단순한 부모-자식 나무 구조가 실제 인과관계를 왜곡하기 쉽다. 명세서의 [생산자·소비자 관계(producer/consumer relationship)](https://github.com/open-telemetry/opentelemetry-specification/blob/29ae8c7710d2ea52e21a5ff81fb1cd657bcd3306/specification/trace/api.md#L741-L787)를 기준으로 삼아 부모 상속과 연결 고리(link) 가운데 어느 쪽이 현실에 맞는지 판단한다.
 
-P가 KV handoff를 발행하고 D가 나중에 받는 R67에서는 producer span 종료와 consumer span 시작이 겹치지 않을 수 있다. Batch 하나가 여러 request를 품으면 batch span의 parent를 한 request로 정하기도 어렵다. Request span은 batch work에 link하고, batch에서 각 request completion으로 다시 연결하는 편이 인과를 더 정확히 보존할 수 있다.
+P가 KV 캐시 인계표를 발행하고 D가 나중에 건네받는 `R67` 같은 경로에서는 생산자 구간 종료 시각과 소비자 구간 시작 시각이 서로 겹치지 않을 수 있다. 또 배치 연산 하나가 수십 개의 요청을 한꺼번에 처리한다면 배치 구간의 부모를 특정 요청 하나로 정하기도 어색하다. 각 요청 구간은 배치 작업 구간에 연결 고리(link)를 걸고, 배치 완료에서 다시 개별 요청 완료로 이어 주는 편이 실제 인과를 훨씬 투명하게 보존한다.
 
-### 67.4.3 propagation contract
+### 67.4.3 문맥 전파 계약(propagation contract)
 
-각 hop에 carrier 필드를 적는다. Router→P 요청 header, P scheduler 내부 객체, P→transfer descriptor, transfer→D notification, D scheduler request가 trace context와 request incarnation을 어떻게 옮기는지 추적한다. Serialization은 trace ID만 보존하고 sampling flag나 trace state를 잃을 수 있다.
+요청이 징검다리를 한 칸 건널 때마다(hop) 문맥을 실어 나르는 전달자(carrier) 필드를 명시한다. 라우터→P 요청 헤더, P 스케줄러 내부 객체, P→전송 기술자(descriptor), 전송→D 알림 메시지, D 스케줄러 요청 객체가 각각 추적 문맥과 요청 실행 회차를 어떤 필드에 담아 옮기는지 끝까지 따라간다. 직렬화(serialization) 과정에서 추적 ID만 살아남고 표본 추출 깃발이나 추적 상태가 유실되는 일이 흔하기 때문이다.
 
-Falsifier는 router child만 있고 P가 다른 root trace를 만드는 경우, 같은 request incarnation에 두 trace ID가 이유 없이 생기는 경우, D가 old attempt context를 받는 경우다. Context 누락은 latency 원인과 별개인 observability defect지만, 최초 지연 owner를 찾지 못하게 하므로 incident severity에 포함한다.
+이 단계의 반증 조건은 라우터 자식 구간만 남고 P가 난데없이 새 최상위 추적을 시작하는 경우, 똑같은 요청 실행 회차에 아무 이유 없이 추적 ID가 두 개 생기는 경우, 혹은 D가 이전 재시도 회차의 낡은 문맥을 건네받는 경우다. 문맥 누락은 지연 시간을 일으킨 직접 원인과는 별개인 관측 결함이지만, 최초 지연 주체를 찾지 못하게 눈을 가리므로 사건 심각도(severity) 평가에 함께 반영한다.
 
-R67의 identity table을 실제 join 순서로 사용한다. 외부 `req-77`을 찾은 뒤 곧바로 모든 log를 합치지 않는다. Router가 발급한 `r67-i2`와 attempt generation을 먼저 찾고, routing decision의 P67b·D67a를 연결한다. 그 다음 T67의 trace context가 각 carrier에 있었는지 본다. 이 순서를 따르면 restart 전 `req-77/r67-i1/P67a` log가 섞이는 것을 막는다.
+`R67`의 신원 대조표는 실제 결합 순서로 곧장 활용한다. 외부 문자열 `req-77`을 발견했다고 해서 성급하게 모든 로그를 한 바구니에 쓸어 담지 않는다. 먼저 라우터가 발급한 실행 회차 `r67-i2`와 시도 세대(attempt generation)를 확인하고, 라우팅 결정에 찍힌 `P67b`·`D67a`를 잇는다. 그 다음에야 `T67`의 추적 문맥이 각 전달자에 들어 있었는지 점검한다. 이 순서를 지키면 재시작 이전의 `req-77/r67-i1/P67a` 로그가 끼어드는 오염을 막을 수 있다.
 
-Retry는 trace identity를 더 어렵게 한다. Gateway가 동일 logical request를 새 attempt로 보낼 때 trace를 이어갈지 새 trace를 만들지는 정책일 수 있다. 중요한 것은 두 attempt가 indistinguishable하지 않은 것이다. 새 trace라면 logical request correlation link를 두고, 같은 trace라면 attempt span과 request incarnation을 별 attribute로 둔다. Client-visible commit authority는 trace ID가 아니라 서비스 ledger가 소유한다.
+재시도(retry)는 추적 신원 관리를 한층 까다롭게 만든다. 관문(gateway) 서버가 동일한 논리적 요청을 두 번째 시도로 다시 보낼 때 기존 추적을 이어 갈지 새 추적을 열지는 운영 정책에 따라 다를 수 있다. 핵심은 두 시도가 서로 구별 불가능하게 뒤섞여서는 안 된다는 점이다. 새 추적을 연다면 논리적 요청 상관 연결 고리를 걸어 두고, 같은 추적을 이어 간다면 시도별 하위 구간과 요청 실행 회차를 별도 속성으로 남긴다. 고객에게 최종 응답을 확정(commit)하는 권한은 추적 ID가 아니라 서비스 원장이 쥐어야 한다.
 
-Async handoff에서는 context carrier 자체가 업무 payload와 다른 lifetime을 가질 수 있다. KV descriptor는 재사용 또는 cache될 수 있지만 trace context는 특정 request attempt에 묶인다. Descriptor에 trace ID를 영구 속성처럼 붙이면 다음 request가 오래된 context를 물려받을 수 있다. Transfer operation 또는 notification 단위 carrier로 제한하고 destination이 request generation을 함께 검증한다.
+비동기 인계 구간에서는 문맥 전달자의 수명이 실제 업무 데이터(payload)의 수명과 다를 수 있다. 예를 들어 KV 캐시 기술자(descriptor)는 여러 요청 사이에서 재사용되거나 캐시에 머물 수 있지만, 추적 문맥은 특정 요청의 특정 시도 회차 하나에만 묶여야 한다. 기술자에 추적 ID를 영구 이름표처럼 붙여 두면 다음 요청이 이전 요청의 낡은 추적 문맥을 유산처럼 물려받는 사고가 난다. 따라서 전달자는 전송 연산이나 일회성 알림 단위로만 제한하고, 받는 쪽에서도 요청 세대가 일치하는지 함께 검증해야 한다.
 
-Propagation failure injection은 hop마다 context 한 필드를 제거한다. Trace ID가 빠지면 새 root가 생기는지, sampling flag만 빠지면 child recording decision이 달라지는지, request incarnation이 빠지면 log join이 문자열로 fallback하는지 본다. 기대 결과는 최소한 correlation gap이 명시적으로 관측되고 다른 request와 조용히 합쳐지지 않는 것이다.
+문맥 전파 고장 주입 실험에서는 단계마다 전달자 필드를 하나씩 일부러 빼 본다. 추적 ID가 빠졌을 때 새 최상위 추적이 열리는지, 표본 추출 깃발만 빠졌을 때 자식 구간 기록 여부가 달라지는지, 요청 실행 회차가 빠졌을 때 로그 결합이 외부 문자열 검색으로 미끄러지는지 관찰한다. 최소한의 합격 기준은 연결 끊김이 명시적인 관측 공백으로 드러날지언정 다른 요청 기록과 소리 없이 합쳐지지는 않는 것이다.
 
-Privacy 때문에 trace ID를 hash해 log에 넣는다면 모든 component가 같은 key와 rotation generation을 쓰는지 확인한다. 서로 다른 hash는 join을 끊고, 너무 오래 고정된 hash는 retention 경계를 넘어 correlation 가능성을 키운다. 표준 TraceId field를 접근 통제된 backend에서 사용하고 일반 log에는 제한된 pseudonym을 쓰는 등 사용 층을 나눈다.
+개인정보 보호를 위해 추적 ID를 해시(hash) 변환해 로그에 남긴다면 모든 컴포넌트가 동일한 비밀 키와 키 교체 세대(rotation generation)를 쓰는지 확인해야 한다. 컴포넌트마다 해시 방식이 다르면 결합이 끊어지고, 반대로 같은 키를 너무 오래 고정하면 보관 기한을 넘어 사용자 행적을 추적할 위험이 커진다. 접근 통제가 걸린 추적 전용 저장소에는 표준 `TraceId` 필드를 쓰고 일반 로그에는 수명이 제한된 가명 식별자(pseudonym)를 쓰는 식으로 활용 층위를 나눈다.
 
-Identity 단계의 terminal condition은 `T67`이라는 문자열을 많이 찾은 상태가 아니다. External request, server incarnation, attempt, protocol generation, process generations, trace와 span 관계가 충돌 없이 연결되고, 재사용된 `req-77/r67-i1`이 명시적으로 제외된 상태다.
+신원 단계의 종료 조건은 `T67`이라는 글자를 로그에서 최대한 많이 찾아낸 상태가 아니다. 외부 요청 문자열, 서버 실행 회차, 재시도 번호, 프로토콜 세대, 프로세스 세대, 추적 및 구간 관계가 단 하나의 충돌도 없이 맞물리고, 재사용된 이전 실행(`req-77/r67-i1`)이 명시적으로 배제된 상태다.
 
-Identity collision을 눈으로 확인하는 표를 만든다. `req-77`은 두 행에 나타나지만 `r67-i1/P67a/T66`과 `r67-i2/P67b/T67`은 다르다. Decode log가 `req-77`만 가졌다면 두 행 모두 후보로 표시한다. 시간상 가까운 행을 자동 선택하지 않는다. 180ms clock 오차와 buffer delay가 있으므로 잘못된 join 가능성이 남는다.
+신원 충돌을 한눈에 가려내는 대조표도 만든다. 표에 `req-77`은 두 줄로 나타나지만 `r67-i1/P67a/T66` 줄과 `r67-i2/P67b/T67` 줄은 확연히 다르다. 만약 토큰 생성(D) 로그에 `req-77` 문자열만 덜렁 적혀 있다면 두 줄 모두를 후보로 표시해 둘 뿐, 시각이 비슷하다는 이유만으로 가까운 줄을 자동 선택하지 않는다. 180ms의 시계 오차와 버퍼 지연이 도사리고 있으므로 섣부른 자동 결합은 오판을 부른다.
 
-Server-issued incarnation은 ingress에서 한 번 발급되고 retry policy에 따라 logical request와 attempt를 분리해야 한다. Gateway가 retry할 때 같은 incarnation을 재사용하면 중복 실행을 구분하지 못한다. 완전히 새 logical identity를 만들면 사용자 수준 한 요청의 재시도를 묶기 어렵다. `logical_request`와 `attempt_incarnation` 두 층을 두는 이유다.
+서버가 발급하는 실행 회차는 입구(ingress)에서 한 번 발급하되 재시도 정책에 맞춰 논리적 요청(`logical_request`)과 개별 시도(`attempt_incarnation`) 두 층위로 나누어야 한다. 관문이 재시도할 때 똑같은 실행 회차를 재사용하면 중복 실행을 가려낼 수 없고, 반대로 매번 완전히 새로운 논리적 신원을 발급하면 사용자 입장에서는 한 번 보낸 요청인데 재시도 이력을 한데 묶어 볼 수 없기 때문이다.
 
-Protocol request generation은 memory와 transfer correctness에 더 가깝다. 같은 logical attempt라도 destination 재선택이나 descriptor 재발급 때 generation이 바뀔 수 있다. Trace span은 이 전이를 event로 기록하되 protocol ledger의 authority를 대체하지 않는다. Telemetry가 drop되어도 stale completion을 거부할 수 있어야 한다.
+프로토콜 요청 세대는 메모리 및 전송 정합성과 더 맞닿아 있다. 똑같은 논리적 시도 안에서도 목적지 노드를 다시 고르거나 기술자를 재발급하면 프로토콜 세대 번호가 올라갈 수 있다. 추적 구간은 이러한 세대 전이를 사건으로 기록하되 프로토콜 원장의 판정 권한을 대신하려 들지 않는다. 관측 신호가 유실되더라도 서비스는 낡은 세대의 뒤늦은 완료 응답(stale completion)을 스스로 거부할 수 있어야 한다.
 
-Process generation은 restart뿐 아니라 worker replacement를 구분한다. Kubernetes Pod 이름이 같아도 container restart count가 다를 수 있고, PID가 같아도 다른 node일 수 있다. Deployment generation, workload UID 또는 관리되는 process incarnation 가운데 실제 환경에서 안정된 조합을 선택한다. Raw hostname처럼 재사용 가능한 값 하나에 의존하지 않는다.
+프로세스 세대는 단순 재시작뿐 아니라 작업자 교체까지 구별해 준다. 쿠버네티스(Kubernetes) 파드 이름이 그대로여도 컨테이너 재시작 횟수가 달라질 수 있고, 프로세스 번호(PID)가 우연히 같아도 전혀 다른 물리 노드일 수 있다. 배포 세대, 워크로드 고유 식별자(UID), 관리형 프로세스 실행 회차 가운데 실제 운영 환경에서 흔들리지 않는 조합을 고른다. 호스트 이름처럼 재사용되기 쉬운 값 하나에 기대지 않는다.
 
-Trace ID는 전역 join에 유용하지만 sampling과 retention에 종속된다. Service의 request outcome reconciliation이 trace backend를 조회해야만 가능하다면 observability outage가 correctness outage가 된다. Commit authority와 idempotency identity는 service data plane에 남기고 trace는 이를 조사 가능한 방식으로 참조한다.
+추적 ID는 시스템 전체를 가로지르는 결합에 무척 유용하지만 표본 추출과 보관 기한에 종속된다. 만약 서비스가 요청 처리 결과를 대조·정산(reconciliation)할 때 반드시 추적 저장소를 조회해야만 돌아간다면, 관측 시스템 장애가 곧바로 서비스 정합성 장애로 번진다. 확정 권한과 멱등성(idempotency) 신원은 서비스 데이터 경로(data plane) 안에 두고, 추적 기록은 이를 사후 조사하기 좋은 형태로 참조만 해야 한다.
 
-Propagation canary는 알려진 identity 관계를 예상 artifact와 비교한다. Router root, P consumer, transfer producer, D consumer span이 parent 또는 link contract에 맞는지, log에 동일 process generation이 있는지 본다. Span 이름 문자열만 비교하지 않고 TraceId, SpanId, link와 request incarnation을 검사한다.
+문맥 전파 점검용 요청(canary)은 미리 알고 있는 신원 관계를 실제 생성된 산출물과 대조한다. 라우터 최상위 구간, P 소비자 구간, 전송 생산자 구간, D 소비자 구간이 약속한 부모 또는 연결 고리 계약을 지키는지, 로그에 동일한 프로세스 세대가 찍히는지 확인한다. 구간 이름 문자열만 대충 비교하지 않고 `TraceId`, `SpanId`, 연결 고리, 요청 실행 회차를 모두 검사한다.
 
-Identity 단계의 recovery terminal은 새 canary가 hop마다 context를 보존하고, retry가 distinct attempt를 만들며, restart 전후 process가 query에서 분리되고, ambiguous legacy log가 더 이상 새로 생성되지 않는 상태다. 과거 R67의 ambiguous record는 억지로 고치지 않고 evidence gap으로 남긴다.
+신원 단계의 복구 종료 조건은 새 점검용 요청이 모든 단계마다 문맥을 온전히 보존하고, 재시도가 구별되는 시도 회차를 만들며, 재시작 전후 프로세스가 조회에서 깔끔히 분리되고, 모호한 구형 로그가 더 이상 새로 찍히지 않는 상태다. 이미 지나간 `R67` 사건의 모호한 옛 기록은 억지로 짜 맞추지 않고 정직하게 증거 공백(evidence gap)으로 남겨 둔다.
 
-## 67.5 vLLM에서 span이 생기고 사라지는 경계
+## 67.5 vLLM에서 구간(span)이 태어나고 사라지는 경계
 
-### 67.5.1 configuration은 export 성공이 아니다
+### 67.5.1 설정 통과는 내보내기 성공이 아니다
 
-vLLM v0.27.1의 [`ObservabilityConfig`](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/config/observability.py#L24-L159)는 endpoint와 detailed trace 조건을 검증한다. 이 코드를 읽을 때 option 이름을 옮기는 데 그치지 않는다. 입력 configuration이 어떤 validation을 통과하고 어느 tracing path를 활성화하는지, detailed trace가 추가 비용을 여는 조건인지 본다.
+vLLM v0.36.0의 [`ObservabilityConfig` 구현](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/config/observability.py#L28-L237)은 수집 끝점 주소와 상세 추적(detailed trace) 조건을 검증한다. 이 코드를 읽을 때는 옵션 이름을 받아 적는 데 그치지 않는다. 입력된 설정값이 어떤 검증 조건문을 통과해 어느 추적 경로를 깨우는지, 상세 추적 옵션이 추가 연산 비용을 여는 관문인지까지 살핀다.
 
-Configuration 성공은 span 보존 증거가 아니다. Endpoint 문자열이 유효하고 tracer가 초기화되어도 queue full, exporter timeout, process exit, collector rejection과 backend retention은 별 경계다. R67에서 root와 router span만 보인 이유를 “detailed trace가 꺼졌다” 하나로 단정하지 않는다.
+설정이 검증을 통과했다는 사실은 구간 기록이 저장소까지 무사히 보존되었다는 증거가 아니다. 끝점 주소 문자열이 올바르고 추적기가 정상 초기화되었더라도 내부 대기열 포화(queue full), 내보내기 시간 초과, 프로세스 종료, 수집기 거절, 저장소 보관 기한 만료는 모두 별개의 관문이다. `R67`에서 최상위 구간과 라우터 구간만 보인 이유를 성급하게 "상세 추적 옵션이 꺼져 있었다"는 한마디로 단정하지 않는다.
 
-### 67.5.2 tracer 초기화 source walk
+### 67.5.2 추적기 초기화 코드 따라가기
 
-[`init_otel_tracer`와 exporter 선택](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/tracing/otel.py#L62-L124)은 provider, resource와 batch processor가 만들어지는 경계다. 여기서 resource의 service/process identity가 query join에 충분한지, exporter가 동기인지 batch인지, shutdown과 flush owner가 누구인지 읽는다.
+[`init_otel_tracer`와 내보내기 방식 선택 코드](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/tracing/otel.py#L59-L119)는 추적 공급자(provider), 자원 정보(resource), 묶음 처리기(batch processor)가 만들어지는 경계선이다. 여기서 자원 정보에 담긴 서비스·프로세스 신원이 조회 결합에 충분한지, 내보내기가 동기식인지 비동기 묶음식인지, 종료 시 남은 기록 비우기(shutdown/flush)를 누가 책임지는지 읽어 낸다.
 
-R67의 P restart가 15:05:12라면 exit 직전 batch queue에 있던 span이 flush되었는지 별 evidence가 필요하다. Process가 span end를 호출했다는 log는 exporter가 collector에 전달했다는 뜻이 아니다. Collector acceptance도 backend index 완료와 다르다. 각 경계의 counter나 log를 evidence packet에 따로 둔다.
+`R67`의 P 프로세스 재시작 시각이 `15:05:12`라면 종료 직전 묶음 대기열 안에 머물던 구간들이 밖으로 비워졌는지를 보여 줄 별도 증거가 필요하다. 프로세스가 구간 종료(`span.end()`)를 호출했다는 로컬 로그는 내보내기 도구가 수집기에 패킷을 전달했다는 뜻이 아니며, 수집기가 패킷을 받았다는 응답 역시 저장소 색인(index)이 끝났다는 뜻과 다르다. 각 경계를 통과했음을 알리는 계수기나 로그를 증거 묶음의 서로 다른 칸에 나누어 담는다.
 
-### 67.5.3 start_span과 context injection
+### 67.5.3 `start_span`과 문맥 주입
 
-[`start_span`과 context injection](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/tracing/otel.py#L145-L229)은 request carrier와 worker span lifetime을 연결한다. 부분 코드를 읽을 때 호출자가 어떤 carrier를 넘기고 context가 없을 때 어떤 root가 만들어지는지, span end가 정상·예외·취소 경로에서 모두 호출되는지 확인한다.
+[`start_span`과 문맥 주입 코드](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/tracing/otel.py#L139-L222)는 요청 전달자와 작업자 구간의 수명을 이어 준다. 코드를 읽을 때는 호출자가 어떤 전달자를 넘기는지, 상위 문맥이 비어 있을 때 어떤 최상위 구간이 새로 만들어지는지, 그리고 정상 완료·예외 발생·요청 취소 경로 모두에서 구간 종료가 빠짐없이 호출되는지를 확인한다.
 
-Failure injection은 P가 span을 시작한 뒤 강제 종료한다. 기대 결과를 “backend에 span이 반드시 있다”로 두면 batch exporter 의미를 무시한다. 대신 start counter 또는 local event, queue enqueue, flush attempt, collector receive 가운데 어디까지 증거가 있는지 분류한다. 이 실험으로 missing span decision tree의 실제 관측 가능 지점을 찾는다.
+고장 주입 실험에서는 P 프로세스가 구간을 시작한 직후 강제로 종료시켜 본다. 이때 기대 결과를 "저장소에 구간이 무조건 남아 있어야 한다"로 잡으면 비동기 묶음 내보내기 방식의 설계 원리를 무시하는 셈이 된다. 대신 시작 계수기 또는 로컬 사건 기록, 대기열 등록, 비우기 시도, 수집기 수신 가운데 정확히 어디까지 양성 증거가 남는지를 단계별로 분류한다. 이 실험을 통해 구간 누락 의사결정 나무(missing span decision tree)에서 실제로 관측 가능한 지점을 확인한다.
 
-`ObservabilityConfig` source walk에서는 validation failure도 읽는다. Endpoint가 없는데 detailed tracing만 요구하는 조합, 지원되지 않는 값이 들어오는 경우처럼 configuration predicate가 downstream object 생성을 막는 지점을 찾는다. 실제 branch와 exception을 근거로 “이 옵션이 켜지면 span이 생긴다”를 “유효한 구성일 때 tracer initialization 경로가 선택된다”로 정확히 고쳐 말한다.
+`ObservabilityConfig` 코드를 읽을 때는 검증 실패 분기도 함께 챙긴다. 수집 끝점 주소가 비어 있는데 상세 추적만 켜 놓은 조합이나 지원되지 않는 프로토콜 값이 들어왔을 때처럼 설정 조건문이 하위 객체 생성을 가로막는 지점을 확인한다. 실제 분기문과 예외 처리를 근거로 삼아 "이 옵션을 켜면 구간이 생긴다"는 거친 표현을 "유효한 설정 조합일 때 추적기 초기화 경로가 선택된다"라는 정확한 문장으로 다듬는다.
 
-`init_otel_tracer`에서는 resource와 provider의 lifetime을 process generation에 연결한다. Service name만 같으면 P67a와 P67b span이 같은 resource로 보일 수 있다. Process start time이나 incarnation을 query 가능한 bounded resource attribute로 두어 restart 경계를 찾는다. PID만으로는 container 재사용과 host 차이를 안정적으로 구분하지 못할 수 있다.
+`init_otel_tracer`에서는 자원 정보와 공급자의 수명을 프로세스 세대에 연결한다. 서비스 이름(`service.name`)만 똑같으면 재시작 전 `P67a`와 재시작 후 `P67b`의 구간들이 완전히 같은 자원에서 나온 것처럼 뒤섞여 보일 수 있다. 프로세스 시작 시각이나 실행 회차를 조회 가능한 유한 자원 속성으로 심어 두어야 재시작 경계를 가를 수 있다. 컨테이너 환경에서는 PID 하나만으로는 번호 재사용과 호스트 차이를 안정적으로 구분하기 어렵다.
 
-Batch processor는 service hot path와 export latency를 분리하지만 buffer를 만든다. Span end 뒤 backend 도착까지 지연이 있고 abrupt exit 때 queue가 남을 수 있다. R67은 restart 직전 missing span이므로 queue depth, dropped span, shutdown/force-flush 호출과 collector receive를 조사한다. 이 evidence가 없다면 “exporter가 drop했다”도 가설일 뿐이다.
+묶음 처리기(batch processor)는 서비스의 핵심 실행 경로(hot path)와 네트워크 내보내기 지연을 분리해 주지만, 그 대가로 중간 완충 공간(buffer)을 만든다. 구간이 끝난 시점부터 저장소에 도착하기까지 시차가 생기며, 갑작스러운 비정상 종료(abrupt exit) 때는 대기열에 쌓인 구간들이 날아갈 수 있다. `R67`은 재시작 직전 구간이 사라진 사건이므로 대기열 깊이, 버려진 구간 수, 종료 시 강제 비우기(force-flush) 호출 여부, 수집기 수신 기록을 차례로 조사한다. 이러한 증거가 없다면 "내보내기 도구가 버렸다"는 말 역시 아직 가설일 뿐이다.
 
-`start_span` 호출을 찾은 다음 모든 expected span의 호출자를 표로 만든다. Router request, scheduler wait, model execution, transfer 같은 이름이 실제 어떤 lifecycle 경계를 감싸는지 확인한다. Span start가 함수 입구이고 end가 callback이라면 예외와 cancel이 callback을 건너뛰는지 본다. Context manager나 `finally`가 있으면 종료 보장은 그 구간에 한정해 설명한다.
+`start_span` 정의를 확인한 뒤에는 기대하는 모든 구간의 호출 위치를 표로 정리한다. 라우터 요청, 스케줄러 대기, 모델 실행, 전송 같은 구간 이름이 실제로 코드의 어느 수명 경계를 감싸고 있는지 대조한다. 구간 시작은 함수 입구에 있는데 종료는 비동기 콜백 안에 들어 있다면, 예외나 취소가 발생했을 때 콜백을 건너뛰어 구간이 영원히 닫히지 않는지 확인한다. 컨텍스트 매니저(`with` 구문)나 `finally` 블록이 있다면 종료 보장은 정확히 그 블록 범위로 한정해 설명한다.
 
-부분 코드 인용은 다음 질문에 답할 최소 행만 사용한다. Carrier에서 context를 추출하는 predicate는 무엇인가, 새 span의 parent는 어떻게 선택되는가, attribute는 언제 붙는가, exception과 status는 어떻게 기록되는가, context는 어디에 inject되는가. 코드가 collector acceptance를 호출하지 않는다면 그 보장을 인용문 밖으로 확장하지 않는다.
+부분 코드 인용은 꼭 필요한 질문에 답할 최소한의 줄만 가리킨다. 전달자에서 문맥을 뽑아내는 조건은 무엇인가, 새 구간의 부모는 어떻게 결정되는가, 속성은 언제 붙는가, 예외와 상태 코드는 어떻게 기록되는가, 다음 단계로 넘길 문맥은 어디에 주입되는가만 확인한다. 해당 코드가 수집기 수신 확인까지 책임지지 않는다면 인용문의 보장 범위를 코드 바깥으로 부풀리지 않는다.
 
-R67의 falsifier는 P67b local tracing initialization 성공과 span enqueue evidence가 있는데 “instrumentation disabled”를 원인으로 결론내리는 것이다. 반대로 initialization log만 있고 start-span evidence가 없으면 exporter부터 조사하는 것도 순서가 틀렸다. Source walk는 가능한 경계를 지도에 놓고 runtime evidence가 어느 경계를 통과했는지 판정하게 한다.
+`R67`의 반증 조건은 `P67b` 로컬에 추적기 초기화 성공과 구간 대기열 등록 증거가 버젓이 남아 있는데도 "계측 설정이 꺼져 있었다"고 결론 내리는 것이다. 거꾸로 초기화 로그만 있고 구간 시작 증거가 전혀 없는데 내보내기 도구부터 뒤지는 것도 조사 순서가 거꾸로다. 코드 따라가기(source walk)는 통과 가능한 관문들을 지도 위에 그려 주고, 런타임 증거는 실제 요청이 어느 관문까지 통과했는지를 판정해 준다.
 
-고정 source를 읽는 조사 notebook에는 `configuration accepted`, `tracer object created`, `span object started`, `span ended`, `processor accepted`, `export attempted`를 별 행으로 둔다. 함수가 호출된다는 정적 사실과 R67에서 호출됐다는 runtime 사실을 같은 체크 표시로 만들지 않는다. 정적 source는 관측할 지점과 가능한 branch를 알려 주며, runtime event가 그 branch를 선택했음을 증명한다.
+고정 소스를 읽는 조사 공책에는 `설정 승인됨`, `추적기 객체 생성됨`, `구간 객체 시작됨`, `구간 종료됨`, `처리기 수락됨`, `내보내기 시도됨`을 각각 별도 행으로 적어 둔다. 코드상 함수 호출문이 존재한다는 정적 사실과 `R67` 사고 순간에 실제로 그 줄이 실행됐다는 런타임 사실을 똑같은 체크 표시 하나로 뭉뚱그리지 않는다. 정적 소스는 관찰할 지점과 가능한 갈림길을 알려 주고, 런타임 사건이 실제로 어느 갈림길을 밟았는지 증명한다.
 
-`ObservabilityConfig`의 detailed trace 조건이 false라면 모든 tracing이 꺼지는지, 세부 model execution span만 줄어드는지 정확히 분기 predicate를 읽는다. Option 이름만 보고 “trace off”라고 결론내리면 root/router span은 있는데 scheduler span이 없는 R67을 잘못 설명할 수 있다. 어떤 span family가 conditional인지 호출자까지 따라간다.
+`ObservabilityConfig`의 상세 추적 조건이 거짓(`false`)일 때 모든 추적이 통째로 꺼지는지, 아니면 세밀한 모델 실행 하위 구간만 줄어드는지도 조건문을 정확히 읽어 가른다. 옵션 이름만 슬쩍 보고 "추적 전체 꺼짐"이라고 단정하면 최상위·라우터 구간은 살아 있는데 스케줄러 구간만 비어 있는 `R67` 현상을 엉터리로 설명하게 된다. 어느 구간 묶음이 조건부로 켜지는지 실제 호출부까지 따라가 확인한다.
 
-Tracer initialization에서 resource attribute를 붙이는 시점도 중요하다. Provider가 process 시작 때 한 번 만들어진다면 deployment 변경을 runtime attribute mutation으로 반영하지 못할 수 있다. R67 P67b가 old resource generation을 사용하면 trace query가 잘못된 deployment로 분류할 수 있다. Resource identity와 실제 process manifest를 canary에서 비교한다.
+추적기 초기화 시점에 자원 속성을 붙이는 타이밍도 눈여겨본다. 공급자가 프로세스 기동 시 딱 한 번 생성되는 구조라면 운영 도중 배포 메타데이터가 바뀌어도 런타임 속성 변경으로 반영되지 않을 수 있다. `R67`의 `P67b`가 이전 세대 자원 이름표를 달고 떴다면 추적 조회에서 엉뚱한 배포판으로 분류될 위험이 있다. 자원 신원과 실제 프로세스 명세서(manifest)가 일치하는지 점검용 요청으로 대조한다.
 
-Batch span processor가 선택됐다는 코드는 buffering이 존재함을 보여 주지만 queue size, delay, export timeout의 effective 값은 configuration과 library version에 달려 있다. 이 장의 pinned vLLM source와 OTel Python v1.44.0 revision을 기준으로 실제 consumer를 더 읽어야 숫자를 말할 수 있다. 근거 없이 기본값을 현재 배포의 값으로 쓰지 않는다.
+묶음 구간 처리기가 선택되었다는 코드는 완충 대기열이 존재함을 보여 주지만, 실제 대기열 크기·지연 간격·내보내기 제한 시간의 유효 수치는 환경 설정과 라이브러리 버전에 달려 있다. 이 장에서 고정한 vLLM 소스와 오픈텔레메트리 파이썬 SDK 버전을 기준으로 실제 소비 코드를 끝까지 확인해야 구체적인 숫자를 말할 수 있다. 근거 없이 문서상 기본값을 현재 운영 환경의 실제 설정값인 양 적지 않는다.
 
-`start_span` 주변 context injection은 다음 worker로 무엇을 넘기는지 보여 준다. Carrier mutation이 in-place인지 새 객체인지, 기존 header를 덮는지, invalid parent에서 어떤 context가 생기는지는 retry와 proxy chain에서 중요하다. 원본 carrier가 여러 request 사이에 재사용된다면 stale context 위험도 검토한다. 코드는 실제 object lifetime을 따라 해석한다.
+`start_span` 주변의 문맥 주입 코드는 다음 작업자에게 무엇을 바통으로 넘기는지 보여 준다. 전달자 객체를 제자리에서 수정(in-place mutation)하는지 새 객체를 만드는지, 기존 헤더를 덮어쓰는지, 깨진 부모 문맥이 들어왔을 때 어떤 문맥이 새로 생기는지는 재시도와 프록시 연쇄 경로에서 결정적인 차이를 만든다. 만약 원본 전달자 객체가 여러 요청 사이에서 재사용된다면 낡은 문맥이 묻어갈 위험도 함께 점검해야 한다. 코드는 언제나 실제 객체의 수명 주기를 따라 해석한다.
 
-예외 경로에서 span status와 exception event가 기록되더라도 application request terminal과 같지는 않다. Span은 error로 끝났지만 backend request가 retry될 수 있고, span은 정상 종료됐지만 client response가 뒤에서 실패할 수 있다. Trace status를 service outcome으로 직접 사용하지 않고 request ledger와 join한다.
+예외 경로에서 구간 상태가 오류로 찍히고 예외 사건이 기록되더라도 그것이 곧 애플리케이션 차원의 최종 요청 실패와 동치는 아니다. 하위 구간 하나는 오류로 끝났지만 상위에서 재시도해 요청 전체는 성공할 수도 있고, 반대로 내부 구간은 정상 종료됐지만 마지막 고객 응답 전송 직전에 연결이 끊길 수도 있다. 따라서 추적 구간의 상태 표시만 보고 서비스 성공·실패를 판정하지 않고 반드시 요청 원장과 결합해 확인한다.
 
-R67에서 P restart 직전 graceful shutdown evidence가 없다면 force flush 성공을 가정하지 않는다. 반대로 abrupt exit가 명확해도 모든 missing child를 export loss로 돌리지 않는다. Restart보다 훨씬 전 끝난 scheduler span도 없다면 propagation 또는 configuration 가설이 남는다. Missing span의 expected end time을 restart와 비교한다.
+`R67`에서 P 프로세스 재시작 직전 정상 종료(graceful shutdown) 증거가 없다면 강제 비우기가 성공했다고 가정하지 않는다. 거꾸로 비정상 강제 종료가 확실하더라도 누락된 모든 하위 구간을 내보내기 유실 탓으로 몰아가지는 않는다. 재시작보다 한참 전에 이미 끝났어야 할 스케줄러 구간조차 보이지 않는다면 문맥 전파 누락이나 설정 분기 가설이 여전히 살아 있기 때문이다. 누락된 구간의 예상 종료 시각을 재시작 시각과 나란히 대조한다.
 
-소스 walk 결과는 독자가 재현할 수 있는 질문으로 닫는다. 어느 configuration field가 tracer initialization을 선택하는가, 어느 object가 provider와 processor를 소유하는가, request carrier에서 parent를 어떻게 얻는가, span lifetime을 누가 끝내는가, process exit 때 flush를 누가 호출하는가다. 각 질문의 답을 고정 행 link와 runtime evidence에 연결한다.
+코드 따라가기의 결과는 독자 누구나 다시 확인해 볼 수 있는 다섯 가지 질문으로 매듭짓는다. 어느 설정 필드가 추적기 초기화를 선택하는가, 어느 객체가 공급자와 처리기를 소유하는가, 요청 전달자에서 부모 문맥을 어떻게 꺼내는가, 구간 수명을 누가 닫는가, 프로세스 종료 때 비우기를 누가 호출하는가다. 각 질문의 답을 커밋이 고정된 소스 줄 번호 링크와 런타임 증거에 일대일로 연결한다.
 
-## 67.6 SGLang의 process 경계를 따라 context 복원하기
+## 67.6 SGLang의 프로세스 경계를 따라 문맥 복원하기
 
-### 67.6.1 ingress extraction과 process init
+### 67.6.1 입구 헤더 추출과 프로세스 초기화
 
-SGLang v0.5.18의 [`extract_trace_headers`와 process init](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/observability/trace.py#L73-L287)은 외부 context가 process-local tracing 상태로 들어오는 경계다. Header가 없거나 잘못됐을 때의 분기, sampler decision과 resource identity가 어디서 정해지는지 읽는다.
+SGLang v1.0.1의 [`extract_trace_headers`와 프로세스 초기화 코드](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/observability/trace.py#L111-L325)는 바깥에서 들어온 문맥이 프로세스 내부 추적 상태로 편입되는 첫 관문이다. 헤더가 비어 있거나 형식이 깨졌을 때 어떤 갈림길을 타는지, 표본 추출 결정과 자원 신원이 어디서 확정되는지를 차분히 읽는다.
 
-R67에서는 router context가 P에 도착했는지 먼저 header capture가 아니라 추출 결과와 생성 span identity로 확인한다. Raw header를 무기한 log에 남기면 tenant와 correlation 정보가 노출될 수 있다. Debug artifact는 redaction과 짧은 retention을 갖는다.
+`R67`에서는 라우터의 문맥이 P 프로세스에 무사히 도착했는지를 확인할 때 원시 HTTP 헤더 전체를 무작정 저장하기보다 추출 결과와 생성된 구간 신원으로 먼저 검증한다. 원시 헤더를 기한 없이 로그에 남기면 테넌트 식별자나 민감한 상관 정보가 새어 나갈 수 있기 때문이다. 디버그용 산출물에는 반드시 민감 정보 가림 처리와 짧은 보관 기한을 적용한다.
 
-### 67.6.2 TraceReqContext의 serialize와 rebuild
+### 67.6.2 `TraceReqContext`의 직렬화와 재조립
 
-[`TraceReqContext` serialization과 rebuild](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/observability/trace.py#L313-L535)은 process 또는 thread 경계를 지날 때 어떤 field가 살아남는지 보여 준다. 객체가 Python memory에서 그대로 전달된다고 가정하지 말고 serialize된 identity, timestamp, event state를 확인한다.
+[`TraceReqContext` 직렬화 및 재조립 코드](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/observability/trace.py#L372-L593)는 프로세스나 스레드 경계를 건널 때 어떤 필드가 살아남고 어떤 필드가 떨어져 나가는지 보여 준다. 객체가 파이썬 메모리 공간 안에서 참조 그대로 건네진다고 막연히 가정하지 말고, 직렬화된 신원·시각·사건 상태 필드를 하나씩 확인한다.
 
-부분 코드의 핵심은 클래스 이름이 아니라 mutation이다. 어느 method가 context를 직렬화하고, consumer가 어떤 field로 다시 만들며, 누락 시 새 root를 만드는지 또는 tracing을 포기하는지 본다. R67의 P restart 전 문자열 재사용은 request 문자열만 보존한 구현에서 특히 위험하다.
+부분 코드를 읽을 때 핵심은 클래스 이름 구경이 아니라 상태 변화(mutation) 추적에 있다. 어느 메서드가 문맥을 바이트열로 직렬화하고, 받는 쪽 소비자가 어떤 필드로 객체를 다시 조립하며, 필드가 빠졌을 때 새 최상위 추적을 여는지 아니면 추적을 포기하는지를 살핀다. `R67`처럼 재시작 전후에 외부 요청 문자열이 재사용되는 상황에서는 문자열 하나만 직렬화해 보존한 구현이 특히 치명적인 착시를 일으킨다.
 
-### 67.6.3 request·slice·event·abort lifetime
+### 67.6.3 요청·슬라이스·사건·중단(abort)의 수명 주기
 
-[`request, slice, event, abort 경로`](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/observability/trace.py#L535-L825)는 한 request가 scheduler slice와 event로 나뉘고 취소될 때 lifetime이 어떻게 닫히는지 읽는 자리다. 정상 finish만 추적하면 abort 뒤 열린 span과 잘못된 duration을 놓친다.
+[`request, slice, event, abort` 처리 경로](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/observability/trace.py#L593-L869)는 요청 하나가 여러 스케줄러 조각(slice)과 세부 사건으로 쪼개져 실행되다가 중간에 취소(abort)될 때 수명 주기가 어떻게 닫히는지를 보여 주는 대목이다. 정상 완료 경로만 눈으로 따라가면 중도 취소 뒤 닫히지 않고 열린 채 방치된 구간이나 왜곡된 소요 시간을 놓치게 된다.
 
-R67에서는 scheduler/P/D span이 모두 없으므로 먼저 context rebuild까지 도달했는지, request event가 생성됐는지, abort가 cleanup했는지 나눈다. Local log에 event sequence가 있는데 backend span이 없다면 실행 경로 부재 가설은 반증된다. 다음 조사는 async export로 이동한다.
+`R67`에서는 스케줄러·P·D 구간이 통째로 보이지 않으므로, 먼저 문맥 재조립 단계까지 도달했는지, 요청 사건이 로컬에서 생성됐는지, 아니면 중도 취소 경로가 흔적을 정리했는지를 나누어 살핀다. 로컬 로그에는 사건 순번이 또렷이 찍혀 있는데 추적 저장소에 구간만 없다면 "실행 경로 자체가 돌지 않았다"는 가설은 즉시 기각된다. 다음 조사 초점은 자연스럽게 비동기 내보내기 경로로 옮겨 간다.
 
-SGLang source walk에서는 synchronous와 asynchronous tracing path를 섞지 않는다. `TraceReqContext`가 event를 local하게 만들고 async context가 이를 buffer·replay한다면 backend span timestamp가 원 event 생성 시각인지 replay 시각인지 확인한다. Specification이 custom timestamp를 허용해도 구현이 실제 값을 전달하는지는 코드에서 확인해야 한다.
+SGLang 소스를 읽을 때는 동기식 추적 경로와 비동기식 추적 경로를 섞어 읽지 않도록 주의한다. `TraceReqContext`가 로컬에서 사건을 찍어 두고 비동기 문맥이 이를 완충 공간에 모았다가 나중에 재생(replay)해 구간을 만드는 구조라면, 저장소에 찍힌 구간 시각이 원래 사건이 일어난 시각인지 아니면 뒤늦게 재생된 시각인지를 코드로 확인해야 한다. 오픈텔레메트리 명세가 사용자 지정 시각 전달을 허용하더라도 실제 구현체가 그 인자를 넘기는지는 코드를 열어 봐야만 알 수 있다.
 
-Serialization payload의 version과 optional field도 deployment generation에 포함할 후보가 된다. New producer가 old consumer가 모르는 trace field를 보내는 경우 service payload는 정상이어도 observability context만 끊길 수 있다. 이때 요청 성공률은 정상이고 correlation coverage만 낮아진다. Rollout canary가 correctness만 보면 발견하지 못하므로 trace-continuity canary를 별도로 둔다.
+직렬화 데이터 구조(payload)의 버전과 선택적 필드 역시 배포 세대 원장에 포함할 주요 후보다. 새로 배포된 생산자가 구버전 소비자는 알지 못하는 추적 필드를 실어 보낼 때, 본업인 추론 데이터 처리는 멀쩡히 성공하면서 관측 문맥만 조용히 끊어질 수 있다. 이때 서비스 요청 성공률 그래프는 평온한데 추적 연결 범위(coverage)만 뚝 떨어진다. 배포 점검이 응답 정합성만 검사하면 이런 단절을 놓치므로 추적 연속성 점검용 요청(trace-continuity canary)을 별도로 굴려야 한다.
 
-`request/slice/event/abort` 경로를 읽으며 local sequence의 근원을 찾는다. Sequence가 process-local counter인지 request-local ordering인지에 따라 restart와 merge 해석이 다르다. Counter가 restart 때 0으로 돌아가면 process generation과 함께 사용한다. Slice event가 여러 scheduler iteration에 걸쳐 생기면 단일 긴 span보다 event series가 queue와 execution 교대를 더 잘 보여 줄 수 있다.
+`request/slice/event/abort` 경로를 따라가며 로컬 순번(sequence)이 어디서 매겨지는지도 확인한다. 순번이 프로세스 전체 공유 계수기인지 요청 내부 순서 번호인지에 따라 재시작과 병합 해석이 달라진다. 재시작할 때 0으로 돌아가는 계수기라면 반드시 프로세스 세대와 짝지어 써야 한다. 조각(slice) 사건이 수십 번의 스케줄러 반복 주기에 걸쳐 찍힌다면 하나의 긴 통짜 구간보다 사건 수열이 대기열 체류와 GPU 실행의 교차 리듬을 훨씬 생생하게 보여 줄 수 있다.
 
-Async replay는 늦게 도착한 event를 원래 timestamp로 span에 붙일 수 있다. Backend ingest 순서와 event-time 순서가 달라지는 정상 사례다. R67에서 15:06에 관측된 P event가 15:04 timestamp를 가졌다고 이를 clock 오류로 단정하지 않는다. Observed time, buffer age와 replay marker를 같이 본다.
+비동기 재생 방식은 네트워크나 버퍼 때문에 늦게 도착한 사건을 원래 발생 시각 그대로 구간에 붙여 줄 수 있다. 저장소 적재 순서와 실제 사건 발생 순서가 어긋나는 지극히 정상적인 사례다. 따라서 `R67`에서 15:06에 수집된 P 사건에 15:04 시각표가 찍혀 있다고 해서 곧바로 시계 고장으로 몰아가면 안 된다. 관측 적재 시각, 버퍼 체류 나이, 재생 표식을 나란히 대조한다.
 
-Stale cleanup은 telemetry memory residue를 막지만 늦은 event를 버릴 수 있다. Cleanup threshold가 정상 장기 request보다 짧다면 service는 성공해도 trace가 잘린다. 반대로 너무 길면 dead request context가 memory를 점유한다. Option이 있다면 기본값을 나열하기보다 request duration distribution, abort path와 cleanup predicate의 충돌을 검토한다.
+오래된 문맥 정리(stale cleanup) 기능은 관측 데이터가 메모리에 찌꺼기로 쌓이는 일을 막아 주지만, 정상적으로 오래 걸리는 장문 요청의 뒤늦은 사건까지 쓰레기로 오인해 버릴 수도 있다. 정리 임계 시간이 정상 장문 요청의 처리 시간보다 짧게 잡혀 있다면 서비스 응답은 멀쩡히 나가는데 추적 꼬리만 싹둑 잘린다. 반대로 임계 시간이 너무 길면 이미 죽은 요청 문맥이 메모리를 붙잡고 놓지 않는다. 설정 옵션이 있다면 기본값 숫자를 외우기보다 실제 요청 소요 시간 분포, 취소 경로, 정리 조건문이 서로 충돌하지 않는지 점검한다.
 
-강제 abort 실험에서는 local event 생성, async queue, flush/finish/abort 호출, replay span과 stale cleanup을 순서대로 관찰한다. 기대 결과는 abort가 request context를 terminal로 만들고 buffer가 bounded하게 회수되는 것이다. Backend span 부재만으로 어느 단계가 실패했는지 결론내리지 않는다.
+강제 취소 실험에서는 로컬 사건 생성, 비동기 대기열 등록, 비우기·완료·취소 함수 호출, 재생 구간 생성, 낡은 문맥 정리를 시간순으로 관찰한다. 기대하는 합격 동작은 취소 호출이 요청 문맥을 명확한 종료 상태(terminal)로 닫고 완충 메모리가 정해진 한도 안에서 회수되는 것이다. 저장소에 구간이 안 보인다는 결과 하나만 보고 이 다섯 단계 중 어디가 고장 났는지 넘겨짚지 않는다.
 
-## 67.7 비동기 P/D handoff를 한 trace에 억지로 접지 않는다
+## 67.7 비동기 P/D 인계를 한 추적 나무에 억지로 접지 않는다
 
-### 67.7.1 P와 D 사이의 빈 시간
+### 67.7.1 P와 D 사이에 놓인 빈 시간의 정체
 
-P span이 15:04:01.100에 끝나고 D span이 15:04:01.050에 시작한 것처럼 보인다고 -50ms network latency를 계산하면 안 된다. 두 host wall clock offset uncertainty가 각각 존재한다. 같은 process의 monotonic duration과 cross-host wall time을 구분한다.
+P 구간이 벽시계로 `15:04:01.100`에 끝나고 D 구간이 `15:04:01.050`에 시작한 것처럼 찍혔다고 해서 네트워크 지연 시간이 `-50ms`라고 계산하면 안 된다. 두 호스트의 벽시계에는 제각기 오차 불확실성이 달려 있기 때문이다. 한 프로세스 내부에서 잰 단조 시계 소요 시간과 호스트를 건너뛴 벽시계 시각 차이는 철저히 구분해야 한다.
 
-P는 `KV_READY`, transfer는 `SUBMITTED/COMPLETED`, D는 `KV_COMMITTED/DECODE_ADMITTED`라는 local state를 가진다. Cross-host timestamp가 겹쳐도 source-local sequence와 protocol identity는 이 순서를 제한한다. Timeline은 단일 정확한 선보다 가능한 ordering interval을 표현해야 한다.
+사전 계산(P) 노드는 `KV_READY`, 전송 계층은 `SUBMITTED/COMPLETED`, 토큰 생성(D) 노드는 `KV_COMMITTED/DECODE_ADMITTED`라는 각자의 로컬 상태를 가진다. 호스트 간 벽시계 숫자가 겹치더라도 각 노드 내부의 사건 순번과 프로토콜 핸들 신원은 사건이 일어날 수 있는 순서를 엄격히 제약한다. 따라서 시간축 그림은 자로 잰 듯한 단일 실선 하나보다 가능한 순서 구간(ordering interval)을 정직하게 표현해야 한다.
 
-### 67.7.2 batch가 request tree를 깨뜨리는 방식
+### 67.7.2 배치 묶음이 요청 나무(tree)를 깨뜨리는 방식
 
-Scheduler batch는 여러 request를 모으고 다음 iteration에서 다시 나눈다. Batch span 하나를 첫 request의 child로 두면 다른 request의 인과가 사라진다. 반대로 모든 scheduler 내부 동작을 request마다 복제하면 telemetry 비용과 왜곡이 커진다. Batch span에 request links를 두고 per-request queue/admission event를 유지하는 절충을 검토한다.
+스케줄러 배치는 여러 요청을 한 바구니에 모았다가 다음 반복 주기(iteration)에서 다시 흩어 놓는다. 만약 배치 실행 구간 하나를 첫 번째 요청의 자식 구간으로 매달아 버리면 함께 묶여 처리된 나머지 요청들의 인과 고리가 증발한다. 반대로 스케줄러 내부의 모든 세부 동작을 요청마다 일일이 복제해 달아 주면 관측 데이터 비용이 치솟고 총 연산 시간 합계가 부풀려진다. 배치 구간에는 참여한 요청들로 향하는 연결 고리(link)를 걸어 두고, 개별 요청 쪽에는 대기열 진입과 입장 허가 사건만 가볍게 남기는 절충안을 검토한다.
 
-R67에서 scheduler span 누락을 조사할 때 “root 아래 child가 없다”만 보지 않는다. Link로 연결된 span, 다른 trace의 batch span, event-only instrumentation을 검색한다. Data model 선택을 tree 검색 습관으로 오판하지 않는다.
+`R67`에서 스케줄러 구간 누락을 조사할 때도 "최상위 구간 아래 자식 가지가 비어 있다"는 현상만 쳐다보지 않는다. 연결 고리로 이어진 구간, 별도 추적으로 열린 배치 전용 구간, 혹은 구간 없이 사건으로만 남긴 계측 기록까지 폭넓게 검색한다. 데이터 모델 설계의 차이를 나무 모양 검색 습관 때문에 누락 장애로 오판하지 않도록 주의한다.
 
-### 67.7.3 handoff clock ledger
+### 67.7.3 인계 시계 원장(handoff clock ledger)
 
 ```mermaid
 sequenceDiagram
@@ -325,39 +300,39 @@ sequenceDiagram
   D-->>R: first token
 ```
 
-Ledger에는 wall timestamp, monotonic delta, offset estimate, uncertainty, local sequence와 identity를 함께 둔다. 두 interval이 겹치면 선후 미확정으로 남긴다. Protocol state가 보장하는 partial order만 확정한다.
+시계 원장에는 벽시계 시각, 단조 시계 변화량, 시계 오차 추정치, 불확실성 폭, 로컬 순번, 식별자를 한 줄에 나란히 적는다. 두 사건의 불확실성 구간이 서로 겹치면 선후 관계 미확정으로 남겨 두고, 프로토콜 상태 전이가 논리적으로 보장하는 부분 순서(partial order)만 확정한다.
 
-R67 handoff ledger를 수치로 채워 보자. Router는 request를 15:04:00.920에 P67b로 보냈고 offset uncertainty는 ±12ms다. P의 local monotonic clock에서 ingress→KV_READY는 2.31초, KV_READY→SUBMIT은 4ms다. P wall timestamp로 SUBMIT은 15:04:03.146±95ms다. D의 COMMIT은 15:04:03.080±85ms, DECODE_ADMIT은 local 37ms 뒤다. Wall 값만 빼면 D commit이 submit보다 66ms 빠르지만 두 uncertainty interval은 넓게 겹친다.
+`R67`의 인계 원장을 실제 숫자로 채워 보자. 라우터는 `15:04:00.920`에 요청을 `P67b`로 보냈고 시계 불확실성은 `±12ms`다. P 내부 단조 시계로 입구 도착부터 `KV_READY`까지 `2.31`초, `KV_READY`부터 전송 제출(`SUBMIT`)까지 `4ms`가 걸렸다. P의 벽시계로 찍힌 `SUBMIT` 시각은 `15:04:03.146 ± 95ms`다. 반면 D의 벽시계에 찍힌 `KV_COMMIT` 시각은 `15:04:03.080 ± 85ms`이고, `DECODE_ADMIT`은 D 로컬 단조 시계로 그로부터 `37ms` 뒤다. 벽시계 숫자만 덜컥 빼면 D의 수신 확정이 P의 전송 제출보다 `66ms`나 빨랐다는 황당한 결과가 나오지만, `±95ms`와 `±85ms`라는 두 불확실성 구간을 펼쳐 놓으면 넓게 겹친다는 사실이 한눈에 드러난다.
 
-확정할 수 있는 것은 P local `KV_READY seq44→SUBMIT seq45`, transfer handle state `SUBMITTED→COMPLETED`, D local `COMMIT seq901→ADMIT seq902`다. Transfer completion event가 어느 clock domain인지도 적어야 한다. P가 polling해 기록했다면 source completion 시각이고, D notification이면 destination observation 시각이다. 이름이 같은 `transfer_done`이라도 predicate가 다르다.
+여기서 흔들림 없이 확정할 수 있는 사실은 P 로컬의 `KV_READY(seq 44) → SUBMIT(seq 45)`, 전송 핸들 `h67`의 상태 `SUBMITTED → COMPLETED`, 그리고 D 로컬의 `KV_COMMIT(seq 901) → DECODE_ADMIT(seq 902)` 순서다. 전송 완료 사건이 어느 시계 영역에서 찍혔는지도 반드시 적어 두어야 한다. P가 상태를 주기적으로 확인(polling)해 적었다면 송신 측 완료 확인 시각이고, D가 알림을 받아 적었다면 수신 측 관측 시각이다. 이름은 똑같은 `transfer_done`이라도 실제 의미하는 조건이 다르다.
 
-P/D async 관계를 하나의 parent-child tree로 접으면 P span이 종료된 뒤 D child가 시작되어 보기에는 자연스럽다. 그러나 P span이 request compute를 나타내고 transfer가 독립 producer operation이라면 D consumer는 P의 direct child보다 transfer context link가 적절할 수 있다. OTel producer/consumer semantic을 적용할 때 library가 자동으로 이 관계를 만들어 준다고 가정하지 않는다. Instrumentation이 실제 parent 또는 link를 생성하는지 확인한다.
+P/D 비동기 관계를 억지로 하나의 부모-자식 나무로 접어 넣으면 P 구간이 끝난 뒤 D 자식 구간이 시작되어 눈으로 보기에는 그럴듯해 보인다. 하지만 P 구간이 프롬프트 연산을 뜻하고 전송이 별도의 비동기 생산자 작업이라면, D 소비자 구간은 P의 직계 자식이 되기보다 전송 문맥을 연결 고리(link)로 가리키는 편이 이치에 맞다. 오픈텔레메트리의 생산자·소비자 규약을 적용할 때 라이브러리가 알아서 이 연결 고리를 맺어 줄 것이라 기대하지 말고, 계측 코드가 실제로 부모 상속과 연결 고리 중 무엇을 만드는지 눈으로 확인한다.
 
-Batch 경계에서는 세 시간 축을 분리한다. Request가 scheduler queue에 들어온 시간, batch가 만들어진 시간, GPU work가 실행된 시간이다. 한 request의 queue event를 batch span 시작으로 대체하면 batch가 모이기를 기다린 시간이 사라진다. 반대로 GPU batch duration을 각 request span에 복제하면 동일 compute cost를 여러 번 센다. Request에는 queue/admission event를, batch에는 shared execution duration을 두고 link로 연결한다.
+배치 경계에서는 세 가지 시간축을 쪼개어 본다. 요청이 스케줄러 대기열에 들어온 시각, 배치가 꾸려진 시각, 실제 GPU 연산이 돌아간 시각이다. 개별 요청의 대기열 진입 사건을 배치 구간 시작 시각으로 덮어쓰면 배치가 모이기를 기다리며 줄 서 있던 대기 시간이 통째로 증발한다. 거꾸로 GPU 배치 연산 시간을 참여 요청마다 그대로 복사해 붙여 주면 똑같은 연산 비용을 요청 수만큼 중복 합산하게 된다. 개별 요청에는 대기열·입장 사건을 남기고, 배치 구간에는 공유 실행 시간을 기록한 뒤 연결 고리로 이어 주는 설계가 깔끔하다.
 
-Transfer가 여러 KV slice로 나뉘면 single completion도 다시 정의해야 한다. 첫 slice 도착, 모든 bytes 도착, destination visibility와 D commit은 다른 사건이다. D가 decode를 시작하는 predicate가 “모든 필요한 slice가 visible”이라면 그 commit marker를 timeline anchor로 삼는다. 단순 network send completion은 consumer readiness 증거가 아니다.
+KV 캐시 전송이 여러 조각(slice)으로 나뉘어 흘러간다면 "완료"의 정의도 다시 세워야 한다. 첫 조각 도착, 모든 바이트 도착, 수신 측 메모리 가시성 확보, D 스케줄러 등록 확정은 모두 서로 다른 사건이다. D가 토큰 생성을 시작할 수 있는 조건이 "필요한 모든 조각이 메모리에 보일 것"이라면 바로 그 확정 표식(`KV_COMMIT`)을 시간축의 닻으로 삼는다. 송신 측 네트워크 전송 함수가 끝났다는 기록만으로는 수신 측 준비 완료를 증명할 수 없다.
 
-Failure injection은 P와 D clock을 의도적으로 어긋나게 하고 동일 handle의 state event를 수집한다. Timeline renderer가 음수 latency를 표시하면 실패다. Offset uncertainty를 적용한 interval 또는 `ordering unresolved`로 보여야 한다. 이어서 trace parent를 일부 제거하고 link 검색이 request를 찾는지 본다. Tree-only UI가 누락처럼 보일 수 있으므로 raw trace query와 data model을 함께 확인한다.
+고장 주입 실험에서는 일부러 P와 D의 시계를 어긋나게 맞춘 뒤 동일한 핸들의 상태 사건을 수집해 본다. 만약 시간축 시각화 도구가 음수 지연 시간을 그대로 화면에 그리면 불합격이다. 오차 불확실성을 반영한 구간으로 그리거나 `선후 미확정(ordering unresolved)`으로 표시해야 한다. 이어서 추적 부모 필드를 일부러 지운 뒤 연결 고리 검색만으로 원래 요청을 찾아낼 수 있는지도 점검한다. 나무 구조만 그리는 화면 도구에서는 누락처럼 보일 수 있으므로 원시 추적 조회와 데이터 모델을 함께 대조한다.
 
-이 단계의 owner는 P/D instrumentation만이 아니다. Protocol owner는 state transition과 handle identity를 제공하고, time synchronization owner는 offset estimate를 제공하며, trace backend는 link query를 보존해야 한다. Terminal은 모든 cross-host duration이 억지 단일값이 아니라 bound 또는 unresolved로 표현되고, first divergence 후보가 clock artifact만으로 선택되지 않은 상태다.
+이 단계의 책임 주체는 P/D 계측 코드 작성자만이 아니다. 프로토콜 담당자는 상태 전이와 핸들 신원을 보장하고, 시각 동기화 담당자는 오차 추정치를 제공하며, 추적 저장소 담당자는 연결 고리 조회 기능을 보존해야 한다. 종료 조건은 호스트를 건너는 모든 소요 시간이 억지 단일 숫자가 아니라 상하한 범위나 미확정으로 정직하게 표현되고, 최초 분기 후보가 단순 시계 착시만으로 지목되지 않은 상태다.
 
-## 67.8 structured log를 trace의 값싼 복제품으로 만들지 않는다
+## 67.8 구조화 로그를 추적의 값싼 복제품으로 만들지 않는다
 
-### 67.8.1 event time과 observed time
+### 67.8.1 사건 발생 시각(event time)과 관측 적재 시각(observed time)
 
-OTel log data model의 [`Timestamp`와 `ObservedTimestamp`](https://github.com/open-telemetry/opentelemetry-specification/blob/29ae8c7710d2ea52e21a5ff81fb1cd657bcd3306/specification/logs/data-model.md#L160-L205)는 사건이 발생한 시각과 collector가 관측한 시각을 구분한다. Buffer와 network queue 때문에 늦게 도착한 log를 실제 발생 순서로 정렬하면 잘못된 원인을 만든다.
+오픈텔레메트리 로그 데이터 모델의 [`Timestamp`와 `ObservedTimestamp` 명세](https://github.com/open-telemetry/opentelemetry-specification/blob/29ae8c7710d2ea52e21a5ff81fb1cd657bcd3306/specification/logs/data-model.md#L160-L205)는 사건이 실제로 벌어진 시각과 수집기가 그 로그를 관측·수집한 시각을 명확히 나눈다. 완충 버퍼나 네트워크 대기열 때문에 뒤늦게 도착한 로그를 수집된 순서대로 줄 세우면 인과관계가 거꾸로 뒤집힌 가짜 원인을 만들게 된다.
 
-R67의 D log가 P log보다 먼저 backend에 나타났더라도 observed time 차이일 수 있다. Event timestamp, process incarnation, local sequence를 보존한다. Timestamp가 없는 log는 observed time만으로 cross-host ordering을 주장하지 않는다.
+`R67`에서 D 로그가 P 로그보다 로그 저장소 화면에 먼저 떴더라도 이는 단순한 관측 적재 시각의 차이일 수 있다. 반드시 사건 발생 시각, 프로세스 실행 회차, 로컬 순번을 함께 보존해야 한다. 발생 시각이 찍히지 않은 로그는 수집 시각만 가지고 호스트 간 선후 순서를 주장할 수 없다.
 
-### 67.8.2 log의 TraceId와 SpanId
+### 67.8.2 로그에 담기는 `TraceId`와 `SpanId`
 
-[`LogRecord의 TraceId/SpanId`](https://github.com/open-telemetry/opentelemetry-specification/blob/29ae8c7710d2ea52e21a5ff81fb1cd657bcd3306/specification/logs/data-model.md#L208-L224)는 log를 active span context와 join하는 표준 필드다. Message 문자열에서 request ID를 regex로 뽑는 것보다 안정적이지만, 실제 library가 field를 채웠는지는 구현 evidence로 확인해야 한다.
+[로그 레코드(`LogRecord`)의 `TraceId/SpanId` 명세](https://github.com/open-telemetry/opentelemetry-specification/blob/29ae8c7710d2ea52e21a5ff81fb1cd657bcd3306/specification/logs/data-model.md#L208-L224)는 개별 로그 줄을 당시 활성화되어 있던 추적 구간 문맥과 직결하는 표준 필드다. 로그 본문 문자열에서 정규표현식(regex)으로 요청 ID를 긁어내는 방식보다 훨씬 단단하지만, 실제 로깅 라이브러리가 이 표준 필드를 채워 넣었는지는 구현 산출물로 직접 확인해야 한다.
 
-Structured log에는 event name, state before/after, owner, process generation, request incarnation과 bounded reason을 둔다. Raw prompt, token 전체, remote address는 기본으로 넣지 않는다. Message는 사람 설명이고 join key는 별 field다.
+구조화 로그에는 사건 이름, 전이 전후 상태(`state_before/after`), 책임 주체, 프로세스 세대, 요청 실행 회차, 그리고 가짓수가 제한된 사유 코드를 담는다. 사용자 프롬프트 원문, 생성 토큰 전체 목록, 원격 메모리 주소 같은 민감하거나 방대한 값은 기본적으로 넣지 않는다. 본문(`message`)은 사람이 읽기 편한 부연 설명일 뿐이고, 기계적 결합 열쇠는 별도의 구조화 필드가 맡는다.
 
-### 67.8.3 최초 불일치를 찾는 log 비교
+### 67.8.3 최초 불일치를 좁혀 가는 로그 대조
 
-R67 timeline에서 router는 `P_SELECTED`, P는 `KV_READY`, connector는 `SUBMIT`을 남겼지만 D의 `KV_COMMIT`이 없다면 최초 빈 edge는 transfer completion→D commit이다. 그러나 D log pipeline이 drop됐을 수도 있다. D의 decode counter나 output 존재가 있으면 “D가 실행되지 않았다”는 가설은 반증된다.
+`R67` 시간축에서 라우터는 `P_SELECTED`, P는 `KV_READY`, 전송 연결기는 `SUBMIT` 로그를 남겼는데 정작 D의 `KV_COMMIT` 로그가 보이지 않는다면, 가장 먼저 비어 있는 연결 화살표는 `전송 완료 → D 확정` 구간이다. 그러나 성급히 전송 장애로 단정하기 전에 D의 로그 수집 파이프라인 자체가 로그를 흘렸을 가능성도 함께 열어 두어야 한다. 만약 D의 토큰 생성 완료 계수기가 올랐거나 고객에게 실제 출력 토큰이 전달된 흔적이 있다면 "D가 아예 실행되지 않았다"는 가설은 즉시 반증된다.
 
 ```mermaid
 flowchart TD
@@ -377,125 +352,125 @@ flowchart TD
   B --> K
 ```
 
-좋은 structured log event는 사람이 읽는 문장보다 먼저 machine predicate를 가진다. 예를 들어 `handoff.submit`은 `state_before=KV_READY`, `state_after=SUBMITTED`, `handle=h67`, `request_incarnation=r67-i2`, `process_generation=P67b`를 담는다. `message="transfer started"`는 보조 설명이다. 상태 필드가 없으면 locale이나 문구 변경 때 join과 분기가 깨진다.
+잘 설계된 구조화 로그 사건은 사람이 읽는 서술문보다 기계가 판정할 수 있는 상태 조건을 앞세운다. 예를 들어 `handoff.submit` 사건은 `state_before=KV_READY`, `state_after=SUBMITTED`, `handle=h67`, `request_incarnation=r67-i2`, `process_generation=P67b`를 구조화 필드로 담고, `message="transfer started"`는 보조 설명으로만 곁들인다. 상태 필드가 따로 없으면 언어 설정이 바뀌거나 안내 문구를 조금만 손봐도 결합과 자동 분기가 와르르 깨진다.
 
-Reason code도 bounded vocabulary를 쓴다. 예외 전체 문자열을 label처럼 쓰지 않고 `timeout`, `generation_mismatch`, `queue_full`, `cancelled` 같은 stable code와 redacted detail을 분리한다. 다만 너무 넓은 `internal_error` 하나로 모든 원인을 숨기지 않는다. State machine의 recovery branch를 바꾸는 정도의 구분이 적절하다.
+사유 코드(reason code) 역시 가짓수가 통제된 어휘집을 사용한다. 예외 스택 문자열 전체를 이름표처럼 박아 넣지 말고 `timeout`, `generation_mismatch`, `queue_full`, `cancelled` 같은 안정적인 분류 코드와 민감 정보가 가려진 세부 설명을 분리한다. 그렇다고 `internal_error`라는 두루뭉술한 이름 하나에 온갖 원인을 다 쓸어 담아 숨겨서도 안 된다. 상태 기계의 복구 갈림길이 달라지는 수준만큼만 또렷하게 나누는 것이 가장 알맞다.
 
-R67에서 D log에 `req-77`만 있고 incarnation이 없다면 그 log는 후보 evidence다. P67a와 P67b 가운데 어느 request와 연결되는지 process generation, local slot, handle 또는 시간 interval로 추가 확인한다. 끝내 구분할 수 없다면 packet에 ambiguous라고 남긴다. 불확실한 log를 T67의 확정 evidence로 사용하지 않는다.
+`R67`에서 D 로그에 외부 문자열 `req-77`만 적혀 있고 실행 회차가 빠져 있다면 그 로그는 어디까지나 '후보 증거'에 머문다. 재시작 전 `P67a` 요청과 재시작 후 `P67b` 요청 가운데 어느 쪽과 이어지는지 프로세스 세대, 로컬 슬롯 번호, 전송 핸들, 시간 구간으로 교차 검증한다. 끝내 가려낼 수 없다면 증거 묶음에 모호함(`ambiguous`)으로 표시해 둘지언정 불확실한 로그를 `T67`의 확정 증거로 둔갑시키지 않는다.
 
-Log severity는 state 의미와 다르다. `ERROR`가 없어도 `KV_COMMIT` event가 누락될 수 있고, 정상 cleanup log가 `INFO`라 retention에서 먼저 사라질 수 있다. Incident에 필요한 event schema와 retention을 severity filter에만 의존시키지 않는다. 특히 abort와 drop reason은 낮은 빈도지만 복구에 중요하다.
+로그 심각도 등급(`INFO`, `WARN`, `ERROR`)은 상태 전이의 중요도와 일치하지 않을 때가 많다. `ERROR` 등급 로그가 한 줄도 찍히지 않았는데 핵심 단계인 `KV_COMMIT` 사건이 조용히 빠질 수도 있고, 정상 정리 확인 로그가 `INFO` 등급이라는 이유로 짧은 보관 기한에 걸려 먼저 삭제될 수도 있다. 따라서 장애 조사에 필수적인 상태 사건 스키마와 보관 주기를 단순 심각도 필터에만 맡겨 두지 않는다. 특히 중도 취소와 폐기 사유 기록은 발생 빈도는 낮아도 복구 판정에 결정적인 단서가 된다.
 
-ObservedTimestamp와 Timestamp 차이를 `ingest_delay`로 계산해 pipeline 상태를 본다. R67 anomaly 중 D log ingest delay가 평소 20ms에서 4초로 늘었다면 backend에서 log가 늦게 보인 이유가 된다. 그러나 service TTFT 7.8초의 원인을 곧 log pipeline으로 돌릴 수는 없다. Service local monotonic duration과 client observation이 별도로 악화됐는지 확인한다.
+관측 적재 시각(`ObservedTimestamp`)에서 사건 발생 시각(`Timestamp`)을 뺀 값을 적재 지연(`ingest_delay`)으로 계산해 두면 로그 파이프라인의 건강 상태를 한눈에 읽을 수 있다. `R67` 이상 구간 동안 D 로그의 적재 지연이 평소 20ms에서 4초로 불어났다면 저장소 화면에 로그가 한참 늦게 나타난 이유가 깔끔히 설명된다. 다만 로그가 늦게 도착했다는 사실만으로 실제 서비스 TTFT가 7.8초로 뛴 원인까지 로그 파이프라인 탓으로 돌릴 수는 없다. 서비스 내부 단조 시계 소요 시간과 고객 측 실측치가 별도로 나빠졌는지 반드시 교차 확인한다.
 
-Missing log failure injection에서는 collector network를 차단하고 local bounded journal이 남는지 본다. Service가 정상인데 backend log만 사라진다면 telemetry failure다. Service thread가 log export 때문에 block되면 instrumentation이 latency에 기여한다. Expected result와 falsifier를 두 incident로 나눠 기록한다.
+로그 누락 고장 주입 실험에서는 수집기로 향하는 네트워크를 일부러 막은 뒤 로컬 유한 저널(journal)에 기록이 남는지, 그리고 서비스 본업이 영향을 받는지 살핀다. 서비스 응답 속도는 멀쩡한데 저장소 로그만 비었다면 순수 관측 장애다. 반대로 로그 내보내기가 막혔다고 서비스 실행 스레드까지 함께 멈춰 섰다면 계측 코드가 서비스 지연을 유발한 공범이 된다. 두 경우의 기대 결과와 반증 조건을 별도 사건 유형으로 나누어 기록한다.
 
-Log join의 terminal은 모든 message를 한 화면에 정렬한 상태가 아니다. First divergence 주변의 state events가 identity, event/observed time, owner와 generation을 갖고 있으며 ambiguous record가 명시적으로 분리된 상태다. Trace가 없는 구간에서 log가 실행 evidence를 보완하되, log 부재가 곧 미실행이라는 단정은 하지 않는다.
+로그 결합 단계의 종료 조건은 눈에 보이는 모든 로그 줄을 한 화면에 시간순으로 예쁘게 줄 세운 상태가 아니다. 최초 분기점 주변의 상태 전이 사건들이 정확한 신원, 발생 시각과 관측 시각, 책임 주체와 세대 정보를 갖추고 있으며, 신원이 모호한 기록이 명시적으로 격리된 상태다. 추적이 끊긴 빈 구간에서 로그가 실행 증거를 보완해 주되, 로그가 안 보인다는 사실 하나만으로 코드가 실행되지 않았다고 단정하지 않는다.
 
 ## 67.9 서로 다른 시계로 거짓 인과를 만들지 않기
 
-### 67.9.1 wall clock과 monotonic clock
+### 67.9.1 벽시계(wall clock)와 단조 증가 시계(monotonic clock)
 
-Wall clock은 host 간 대략적 정렬과 사람의 사건 시각에 필요하다. Monotonic clock은 같은 process 안의 duration에 적합하다. NTP correction으로 wall clock이 움직여도 monotonic duration은 안정적이다. Span event custom timestamp는 root span 경계 밖처럼 보일 수도 있으므로 API의 [timestamp와 out-of-order 가능성](https://github.com/open-telemetry/opentelemetry-specification/blob/29ae8c7710d2ea52e21a5ff81fb1cd657bcd3306/specification/trace/api.md#L526-L550)을 고려한다.
+벽시계는 여러 호스트의 사건을 대략적인 시간대 위에 나란히 놓거나 사람에게 사건 발생 시각을 설명할 때 꼭 필요하다. 반면 한 프로세스 내부에서 두 사건 사이의 정확한 경과 시간을 잴 때는 단조 증가 시계가 제격이다. 운영 도중 NTP 시각 동기화가 벽시계를 앞뒤로 조정하더라도 단조 시계로 잰 경과 시간은 흔들리지 않는다. 또한 추적 구간 사건에 사용자 지정 시각을 직접 찍어 넣으면 겉보기에 최상위 구간 경계 바깥으로 튀어나온 것처럼 보일 수도 있으므로, 오픈텔레메트리 추적 API 명세의 [시각 및 순서 역전 가능성](https://github.com/open-telemetry/opentelemetry-specification/blob/29ae8c7710d2ea52e21a5ff81fb1cd657bcd3306/specification/trace/api.md#L526-L550)을 염두에 두고 해석한다.
 
-R67에서 queue wait는 P local monotonic으로, P→D cross-host 구간은 offset uncertainty를 포함한 interval로 기록한다. 두 종류를 더해 소수점까지 정확한 end-to-end breakdown을 만들지 않는다.
+`R67`에서 P 내부 대기열 체류 시간은 P의 로컬 단조 시계로 재고, P에서 D로 건너가는 호스트 간 구간은 시계 오차 불확실성을 품은 범위(interval)로 기록한다. 성질이 다른 두 숫자를 무턱대고 더해 소수점 아래까지 딱 떨어지는 종단 간(end-to-end) 시간 분해표를 꾸며 내지 않는다.
 
-### 67.9.2 수치 clock ledger
+### 67.9.2 수치로 보는 시계 원장
 
-P event wall time이 10.100초, uncertainty ±95ms이고 D event가 10.050초, uncertainty ±85ms라면 가능한 interval은 각각 `[10.005,10.195]`, `[9.965,10.135]`다. 두 interval이 겹치므로 D가 P보다 먼저였다고 증명할 수 없다. Protocol local sequence가 `SUBMIT→COMPLETE→COMMIT`을 보장한다면 그 partial order를 사용한다.
+P 사건의 벽시계 시각이 `10.100`초이고 불확실성이 `±95ms`이며, D 사건의 벽시계 시각이 `10.050`초이고 불확실성이 `±85ms`라고 하자. 실제 사건이 일어났을 법한 시간 구간은 P가 `[10.005, 10.195]`, D가 `[9.965, 10.135]`다. 두 구간이 넓게 겹치므로 벽시계 숫자만 보고 D가 P보다 먼저 일어났다고 증명할 수 없다. 프로토콜 로컬 순번이 `SUBMIT → COMPLETE → COMMIT` 순서를 강제한다면 바로 그 논리적 부분 순서를 따른다.
 
-Offset estimate에도 측정 시각과 age를 붙인다. Incident 뒤 한 시간 후의 NTP 상태를 당시 offset으로 소급하면 안 된다. Clock step, process suspend와 VM migration marker가 있으면 uncertainty를 넓힌다.
+시계 오차 추정치에도 반드시 "언제 잰 오차인지" 측정 시각과 나이를 함께 붙여 둔다. 장애가 끝난 지 한 시간 뒤에 확인한 평온한 NTP 동기화 상태를 사고 당시의 시계 오차로 소급 적용해서는 안 된다. 시계 계단식 점프(clock step), 프로세스 일시 정지(suspend), 가상 머신 이동(VM migration) 표식이 있었다면 해당 구간의 불확실성 폭을 훨씬 넓게 잡아야 한다.
 
-### 67.9.3 ordering falsifier
+### 67.9.3 순서 역전 반증 조건
 
-같은 process의 monotonic sequence가 역전되거나 동일 handle에서 `COMMIT`이 `SUBMIT`보다 먼저 기록되면 instrumentation 또는 identity join 오류다. Cross-host wall time 역전만으로 protocol 오류를 선언하지 않는다. 반대로 uncertainty를 무한히 크게 잡아 어떤 순서도 판단하지 못하게 해서는 안 된다. Clock sync 품질 자체를 SLO와 evidence gap으로 관리한다.
+한 프로세스 내부의 단조 시계 순번이 거꾸로 뒤집히거나, 똑같은 전송 핸들에서 수신 확정(`COMMIT`)이 송신 제출(`SUBMIT`)보다 먼저 찍혔다면 이는 계측 코드 버그이거나 서로 다른 두 요청의 신원을 잘못 합친 결합 오류다. 호스트 간 벽시계가 뒤집혔다는 현상 하나만으로 프로토콜이 깨졌다고 선언하지 않는다. 거꾸로 불확실성 폭을 무한정 넓게 잡아서 아무 순서도 판정하지 못하는 불가지론에 빠져서도 안 된다. 시계 동기화 품질 자체를 운영 목표(SLO)와 증거 공백 항목으로 꾸준히 관리한다.
 
-Clock ledger에는 offset 숫자의 출처가 필요하다. NTP daemon의 당시 측정인지, PTP hardware timestamp인지, incident 뒤 수동 비교인지에 따라 신뢰가 다르다. `offset=20ms`만 적지 않고 `estimate_time`, `source`, `uncertainty`, `last_step`을 둔다. Process가 suspend되었거나 clock step이 있었다면 해당 interval을 분리한다.
+시계 원장에는 오차 숫자의 출처를 명시한다. 사고 당시 NTP 데몬이 기록한 측정치인지, 정밀 시각 프로토콜(PTP) 하드웨어 타임스탬프인지, 아니면 사고 뒤 사람이 손으로 비교한 어림값인지에 따라 신뢰도가 전혀 다르기 때문이다. `offset=20ms` 한 줄만 적지 말고 `측정 시각`, `출처`, `불확실성 폭`, `마지막 시계 점프 시각`을 함께 남긴다.
 
-같은 host라도 process별 timestamp 생성 경로가 다를 수 있다. Application은 realtime clock, SDK는 epoch nanoseconds, CUDA event는 device-relative time, network device는 PTP domain을 사용할 수 있다. 이 값들을 공통 wall clock으로 바꾸는 calibration과 uncertainty가 없으면 직접 빼지 않는다. CUDA kernel duration 같은 device-local 값은 해당 domain에서만 강한 evidence다.
+심지어 같은 물리 호스트 안에서도 프로세스나 계층마다 시각을 찍는 시계 원천이 다를 수 있다. 애플리케이션 코드는 운영체제 실시간 시계를 읽고, 계측 SDK는 에포크 나노초(epoch nanoseconds)를 쓰며, CUDA 이벤트는 GPU 장치 내부 상대 시계를, 네트워크 카드는 PTP 시계 영역을 쓸 수 있다. 이 값들을 공통 기준 시계로 환산해 주는 보정식과 오차 범위가 없다면 서로 다른 시계 숫자를 직접 빼지 않는다. CUDA 커널 소요 시간처럼 장치 내부에서 완결된 측정값은 정확히 그 장치 시계 영역 안에서만 강력한 증거력을 가진다.
 
-R67 breakdown을 작성할 때 확정값과 bound를 구분한다. Router local queue 41ms, P local compute 2.31s, D local admit→first token 620ms는 monotonic evidence일 수 있다. P submit→D commit은 `[0,176ms]` 같은 conservative bound 또는 unresolved로 남을 수 있다. End-to-end 7.71초에서 확정 local duration을 빼고 남은 값을 곧 network time이라고 부르지 않는다. 그 remainder에는 cross-host gaps, instrumentation holes와 queue가 함께 있다.
+`R67`의 시간 분해표를 작성할 때는 확정된 로컬 측정값과 구간 추정치를 나란히 구분해 적는다. 라우터 로컬 대기 `41ms`, P 로컬 연산 `2.31s`, D 로컬 입장 허가부터 첫 토큰 방출까지 `620ms`는 단조 시계가 뒷받침하는 단단한 증거다. 반면 P 제출부터 D 확정 사이는 `[0, 176ms]` 같은 보수적 상하한 범위나 미확정 구간으로 남을 수 있다. 전체 `7.71`초에서 확정된 로컬 소요 시간들을 뺀 나머지 자투리 시간을 통째로 "네트워크 전송 시간"이라고 이름 붙이지 않는다. 그 나머지 안에는 호스트 간 인계 간격, 아직 계측하지 못한 사각지대, 숨은 대기열이 한데 섞여 있기 때문이다.
 
-Negative duration이 보이면 네 가설을 순서대로 본다. Identity를 잘못 join했는가, process generation이 섞였는가, wall clock offset인가, event timestamp가 replay 시 원 시각을 사용했는가. 실제 state machine violation은 이들을 반증한 뒤에 남는 가설이다. 이 순서는 clock 탓으로 모든 오류를 덮는 것도 막는다.
+계산 도중 음수 소요 시간이 튀어나오면 네 가지 가설을 순서대로 점검한다. 첫째, 서로 다른 요청 신원을 잘못 합쳤는가. 둘째, 재시작 전후 프로세스 세대가 섞였는가. 셋째, 호스트 간 벽시계 오차 때문인가. 넷째, 비동기 재생 과정에서 사건 시각이 원래 과거 시각으로 찍혔는가. 실제 서비스 상태 기계가 순서를 어겼다는 가설은 이 네 가지를 모두 반증한 뒤에야 마지막으로 남는다. 이 점검 순서를 지키면 반대로 진짜 상태 기계 버그를 무조건 "시계 오차 탓"으로 덮어 버리는 실수도 막을 수 있다.
 
-소스 내부 sequence는 wrap하거나 restart 때 재설정될 수 있다. Sequence만으로 global order를 만들지 않고 process incarnation과 함께 쓴다. 동일 process 안에서 sequence gap이 있으면 dropped event인지 instrumentation이 일부 상태만 기록하는지 확인한다. Gap 자체는 service state 누락과 telemetry 누락 두 가능성을 갖는다.
+소스 내부 순번 계수기는 숫자가 한계치를 넘어 한 바퀴 돌거나(wrap) 프로세스 재시작 때 0으로 초기화될 수 있다. 따라서 순번 숫자 하나만으로 전역 순서를 매기지 않고 반드시 프로세스 실행 회차와 짝지어 읽는다. 같은 프로세스 안에서 순번이 중간에 이빨 빠지듯 건너뛰었다면 사건이 유실된 것인지, 아니면 원래 일부 중요 상태만 골라 기록하는 설계인지 코드로 확인한다. 순번 공백 자체는 서비스 단계 누락과 관측 기록 누락이라는 두 갈래 가능성을 모두 품고 있다.
 
-Clock quality failure injection은 한 host wall clock을 step시키고 monotonic duration과 trace UI가 어떻게 보이는지 관찰한다. Expected result는 local duration이 유지되고 cross-host order uncertainty가 증가하는 것이다. UI가 span을 버리거나 음수 duration을 0으로 잘라 버리면 raw export와 backend normalization을 조사한다.
+시계 품질 고장 주입 실험에서는 호스트 한 대의 벽시계를 일부러 훌쩍 점프시킨 뒤 로컬 단조 소요 시간과 추적 시각화 화면이 어떻게 반응하는지 살펴본다. 기대하는 정상 동작은 로컬 소요 시간이 흔들림 없이 유지되고 호스트 간 순서 불확실성 경고만 커지는 것이다. 만약 화면 도구가 음수 구간을 마음대로 버리거나 `0ms`로 잘라 버린다면 원시 내보내기 데이터와 저장소 정규화 규칙을 파고든다.
 
-Clock 단계의 terminal은 모든 event에 정확한 global 순번을 붙이는 것이 아니다. 증명 가능한 local order, bound가 있는 cross-host relation, unresolved relation이 분류되고, 최초 divergence가 uncertainty보다 충분히 큰 차이 또는 protocol predicate로 지지되는 상태다.
+시계 단계의 종료 조건은 모든 사건에 억지로 일렬번호를 매기는 것이 아니다. 확실히 증명되는 로컬 순서, 상하한 범위가 잡힌 호스트 간 관계, 아직 풀리지 않은 미확정 관계가 또렷이 분류되고, 최초 분기 판정이 시계 불확실성보다 충분히 큰 격차나 프로토콜 선후 규칙으로 뒷받침되는 상태다.
 
-## 67.10 span이 없다는 사실을 여섯 갈래로 나눈다
+## 67.10 구간(span)이 안 보인다는 사실을 여섯 갈래로 나누기
 
-### 67.10.1 sampled, recorded, exported는 다르다
+### 67.10.1 표본 채택, 기록, 내보내기는 모두 다른 단계다
 
-Sampling decision이 trace를 선택했는지, span이 recording되었는지, end되었는지, exporter queue에 들어갔는지, collector가 받았는지, backend가 저장·index했는지는 별 상태다. Root가 있다는 이유로 모든 child가 같은 결정을 따랐다고 가정하지 않는다. Propagation에서 sampling flag가 사라지거나 process별 sampler가 다를 수 있다.
+표본 추출기(sampler)가 이 추적을 뽑기로 결정했는지, 구간 객체가 기록 모드로 열렸는지, 정상 종료되었는지, 내보내기 대기열에 들어갔는지, 수집기가 전달받았는지, 추적 저장소가 저장하고 색인을 마쳤는지는 모두 별개의 관문이다. 최상위 구간이 화면에 보인다고 해서 하위 자식 구간들이 모두 똑같은 운명을 따랐다고 넘겨짚지 않는다. 중간 전파 과정에서 표본 추출 깃발이 떨어져 나갔거나 프로세스마다 독립된 추출 정책을 돌리고 있을 수도 있다.
 
-R67 evidence packet에는 각 missing expected span마다 마지막 양성 증거를 적는다. `P request event log 있음`, `span start counter 있음`, `export queue enqueue 미확인`이라면 실행은 증명되지만 보존은 미확정이다.
+`R67` 증거 묶음에는 화면에서 사라진 기대 구간마다 "마지막으로 확인된 양성 증거(last positive stage)"를 적어 넣는다. 예를 들어 `P 요청 사건 로컬 로그 있음`, `구간 시작 계수기 증가함`, `내보내기 대기열 등록 미확인` 상태라면 P 코드가 실제로 실행되었다는 사실은 증명된 셈이고, 그 뒤의 기록 보존 단계만 미확정으로 남는다.
 
-### 67.10.2 async exporter의 replay와 cleanup
+### 67.10.2 비동기 내보내기 도구의 재생과 정리
 
-SGLang의 async exporter [replay와 stale cleanup](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/observability/trace_async.py#L367-L532)은 비동기 event가 나중에 span으로 재생되고 오래된 context가 정리되는 경계를 보여 준다. Event를 만들려 한 것과 backend span이 즉시 존재하는 것은 다르다.
+SGLang 비동기 추적기의 [재생(replay) 및 낡은 문맥 정리 코드](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/observability/trace_async.py#L359-L518)는 실행 도중 가볍게 찍어 둔 비동기 사건들이 나중에 온전한 추적 구간으로 조립·재생되고 오래 방치된 문맥이 청소되는 경계를 보여 준다. 로컬에서 사건을 남기려 시도한 시점과 추적 저장소에 구간이 실제로 모습을 드러내는 시점 사이에는 분명한 간극이 있다.
 
-[`TraceReqContextAsync`의 flush·finish·abort](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/observability/trace_async.py#L534-L906)은 정상 종료와 abort가 buffer를 어떻게 닫는지 읽는 source walk다. Process restart 직전 flush가 호출됐는지, 호출돼도 exporter가 전달했는지는 별 증거다.
+이어지는 [`TraceReqContextAsync`의 비우기·완료·취소 코드](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/observability/trace_async.py#L520-L877)는 정상 종료와 강제 중단이 내부 완충 공간을 어떻게 마무리하는지 확인하는 길잡이다. 프로세스 재시작 직전에 비우기 함수가 호출되었는지, 설령 호출되었더라도 내보내기 도구가 네트워크 전송까지 마쳤는지는 각각 별도의 증거로 따져야 한다.
 
-### 67.10.3 missing telemetry decision tree
+### 67.10.3 관측 누락 의사결정 나무(missing telemetry decision tree)
 
-순서는 sampling, carrier propagation, span start/end·abort, SDK/export queue, collector/backend, query scope다. 각 단계에서 다음으로 넘어갈 반증을 정한다. 예를 들어 P local span-start event가 있으면 “코드 미실행”은 반증된다. Collector receive counter가 있으면 SDK drop 가설은 약해지고 storage/index/query로 간다.
+점검 순서는 ① 표본 추출 결정 → ② 전달자 문맥 전파 → ③ 구간 시작 및 종료·취소 → ④ SDK 및 내보내기 대기열 → ⑤ 수집기 및 저장소 적재 → ⑥ 조회 조건 범위다. 각 관문마다 다음 칸으로 넘어가기 위한 반증 기준을 세운다. 예를 들어 P 로컬에 구간 시작 사건이 찍혀 있다면 "해당 코드가 실행되지 않았다"는 가설은 그 자리에서 기각된다. 수집기 수신 계수기가 정상적으로 올랐다면 SDK 내부 폐기 가설은 약해지고 저장소 색인이나 조회 시간 창 쪽으로 눈을 돌린다.
 
-Telemetry pipeline 장애와 service 장애가 동시에 발생할 수 있다. P restart가 latency와 span loss를 모두 만들었다면 둘을 한 원인이라고 뭉개지 않는다. Service recovery와 observability recovery의 owner와 terminal condition을 별도로 둔다.
+관측 파이프라인 장애와 실제 서비스 장애는 얼마든지 동시에 터질 수 있다. P 프로세스가 비정상 재시작하면서 요청 지연과 구간 기록 유실을 한꺼번에 일으켰다면 두 현상을 하나의 원인인 양 뭉개지 않는다. 서비스 복구 책임자와 관측 파이프라인 복구 책임자, 그리고 각각의 종료 조건을 두 줄로 분리해 관리한다.
 
-Missing span 표를 `expected span`, `instrumentation source`, `sampling`, `carrier`, `start`, `end/abort`, `enqueue`, `collector receive`, `backend query` 열로 만든다. R67의 scheduler span과 P span을 같은 “missing” 행에 넣지 않는다. Scheduler는 instrumentation 자체가 conditional일 수 있고, P는 restart로 export가 끊겼을 수 있다. 마지막 양성 증거가 다르면 owner와 복구도 다르다.
+누락 구간 점검표는 `기대 구간 이름`, `계측 소스 위치`, `표본 추출 여부`, `전달자 전파`, `시작 기록`, `종료·취소 기록`, `대기열 등록`, `수집기 수신`, `저장소 조회` 열로 구성한다. `R67`에서 보이지 않는 스케줄러 구간과 P 구간을 똑같은 `"누락"` 한 줄에 합치지 않는다. 스케줄러 구간은 상세 추적 옵션 조건에 걸려 처음부터 계측이 꺼져 있었을 수 있고, P 구간은 생성되었다가 재시작 순간 내보내기 대기열에서 증발했을 수 있다. 마지막 양성 증거가 다르면 고쳐야 할 주인과 복구 방법도 완전히 달라진다.
 
-Sampling은 head와 tail 방식의 차이도 고려한다. Head decision이 ingress에서 내려지면 downstream이 flag를 보존해야 한다. Tail sampling은 collector가 완성된 trace를 보고 결정하므로 일부 span이 collector에 도착하지 않으면 trace 전체 판단이 달라질 수 있다. 현재 deployment가 어느 방식을 쓰는지 evidence 없이 일반론을 적용하지 않는다.
+표본 추출 방식도 입구 선별(head sampling)과 꼬리 선별(tail sampling)의 차이를 따져 봐야 한다. 입구에서 추출 여부가 결정되는 구조라면 하류 컴포넌트들이 그 깃발을 끝까지 물려받아야 한다. 반면 수집기가 완성된 추적을 모아 보고 느린 요청만 남기는 꼬리 선별 구조라면, 일부 하위 구간이 수집기에 늦게 도착하거나 유실될 때 추적 전체의 보관 판정이 흔들릴 수 있다. 현재 운영 환경이 어느 방식을 쓰고 있는지 증거 없이 교과서적 일반론을 들이대지 않는다.
 
-Context propagation은 payload serialization test로 확인한다. Known TraceId/SpanId와 sampling state를 가진 carrier를 router, P, transfer, D 경로에 통과시키고 각 boundary의 rebuild 결과를 검사한다. Production request payload 전체를 log에 덤프하지 않고 test identity로 한다. 한 hop에서 새 root가 생기면 해당 serializer/deserializer가 first telemetry divergence다.
+문맥 전파 여부는 직렬화 시험 패킷으로 간단히 검증할 수 있다. 미리 알고 있는 `TraceId/SpanId`와 표본 추출 깃발을 담은 전달자를 라우터, P, 전송기, D 경로에 차례로 통과시키며 각 경계에서 재조립된 문맥을 확인한다. 운영 중인 실제 고객 요청 본문을 로그에 통째로 찍는 대신 시험용 가짜 신원을 흘려보내는 것이다. 어느 한 징검다리에서 난데없이 새 최상위 추적이 튀어나온다면 바로 그 직렬화·역직렬화 경계가 최초의 관측 분기점이다.
 
-Span start/end 검사는 source anchor와 local counter를 결합한다. Code path에 호출이 있어도 runtime branch가 실행되지 않을 수 있다. Start counter가 증가했는데 end와 abort가 모두 없으면 lifecycle leak 후보다. End까지 있는데 enqueue가 없으면 processor boundary, enqueue는 있는데 collector receive가 없으면 exporter/network boundary다.
+구간 시작과 종료 점검은 고정 소스 위치와 로컬 계수기를 짝지어 확인한다. 코드 파일에 `start_span` 줄이 적혀 있어도 런타임 조건 분기에 막혀 실행되지 않았을 수 있다. 시작 계수기는 올랐는데 정상 종료도 취소 기록도 없다면 구간 수명 누수(lifecycle leak) 후보다. 종료까지는 찍혔는데 내보내기 대기열 등록이 없다면 처리기(processor) 경계, 대기열 등록은 됐는데 수집기 수신이 없다면 내보내기 도구와 네트워크 경계가 범인이다.
 
-Process exit 실험은 graceful shutdown과 abrupt kill을 나눈다. Graceful path에서는 force flush와 shutdown 결과를 관찰하고, abrupt kill에서는 buffered span 손실이 허용된 failure model인지 확인한다. 둘을 같은 보장으로 설명하지 않는다. R67이 abrupt restart라면 missing span은 예상 가능한 telemetry loss일 수 있지만, correlation coverage가 낮아지는 운영 위험은 남는다.
+프로세스 종료 실험은 예고된 정상 종료(graceful shutdown)와 갑작스러운 강제 종료(abrupt kill)를 나누어 시험한다. 정상 종료 경로에서는 강제 비우기와 종료 훅이 제 역할을 다하는지 확인하고, 강제 종료 경로에서는 완충 대기열 속 구간 유실이 설계상 감수하기로 한 한계인지 점검한다. 두 종료 방식을 똑같은 보존 수준으로 설명해서는 안 된다. `R67`이 갑작스러운 프로세스 충돌 재시작이었다면 직전 구간 유실 자체는 예상된 동작일 수 있으나, 정작 사고 순간 상관 분석 시야가 가려진다는 운영 위험은 별도로 남는다.
 
-Collector receive 이후에도 tenant routing, storage retention, indexing delay와 query time window가 남는다. Backend UI 기본 창이 event time이 아니라 ingest time을 사용하면 replay된 span을 놓칠 수 있다. Trace ID exact query, tenant namespace와 raw receive evidence를 비교한다. Query 수정으로 찾은 span을 “나중에 생성됐다”고 오해하지 않는다.
+수집기가 패킷을 무사히 받은 뒤에도 테넌트 분기, 저장소 보관 기한, 색인 지연, 조회 시간 창 설정이라는 관문이 남아 있다. 저장소 화면의 기본 검색 창이 사건 발생 시각이 아니라 적재 시각(ingest time)을 기준으로 자른다면 비동기 재생으로 늦게 들어온 구간을 눈앞에 두고도 놓칠 수 있다. 추적 ID 정확 일치 조회, 테넌트 공간, 원시 수신 계수기를 나란히 대조한다. 조회 시간 창을 넓혀 뒤늦게 찾아낸 구간을 가리켜 "구간이 나중에 생성됐다"고 오해하지 않도록 주의한다.
 
-Missing telemetry 복구 종료는 span이 한 번 다시 보인다는 뜻이 아니다. Propagated canary가 모든 expected boundary를 지나고, drop/queue가 bound 안이며, graceful/abort path가 terminal되고, query가 event·ingest time 모두에서 재현되는 상태다. Service incident가 별도로 남아 있다면 두 owner의 종료를 각각 기록한다.
+관측 누락 복구의 종료 조건은 화면에 구간이 한 번 다시 떴다는 수준이 아니다. 문맥 전파 점검용 요청이 기대하는 모든 경계를 빠짐없이 통과하고, 폐기율과 대기열 길이가 예산 안에 머물며, 정상 종료와 취소 경로가 모두 깔끔히 닫히고, 발생 시각과 적재 시각 양쪽 조회에서 모두 재현되는 상태다. 본업인 서비스 지연 사건이 아직 열려 있다면 두 책임 주체의 종료 도장을 각각 따로 받는다.
 
-## 67.11 privacy와 비용을 correlation 설계 안에 넣기
+## 67.11 개인정보 보호와 관측 비용을 상관 설계 안에 처음부터 넣기
 
-### 67.11.1 모든 ID를 metric label로 넣지 않는다
+### 67.11.1 모든 식별자를 지표 이름표(label)로 넣지 않는다
 
-Request, trace, span ID를 label로 넣으면 active series가 요청과 함께 증가한다. 66장의 cardinality budget을 지키면서 exemplar와 sampled trace로 고-cardinality 문맥에 접근한다. Metric은 population과 분포, trace는 표본의 인과, log는 명시적 state event를 맡는다.
+요청 ID, 추적 ID, 구간 ID처럼 매번 새로 생기는 값을 프로메테우스 지표 이름표에 집어넣으면 활성 시계열 개수가 요청 수에 비례해 끝없이 불어난다. 66장에서 세운 시계열 가짓수 예산을 엄격히 지키면서, 표본 대표값과 추출된 추적을 징검다리 삼아 개별 요청 문맥으로 내려간다. 지표는 전체 모집단과 분포를 맡고, 추적은 뽑힌 표본의 인과 사슬을 맡으며, 로그는 핵심 상태 전이 사건을 맡는다.
 
-Correlation이 어렵다는 이유로 raw request 문자열을 모든 곳에 복제하지 않는다. Server-issued pseudonymous incarnation과 bounded deployment/process generation을 사용한다. Join 가능성과 privacy는 대립만 하는 것이 아니라 올바른 identity schema로 함께 개선된다.
+기록 엮기가 번거롭다는 이유로 외부 요청 원문 문자열을 온갖 지표와 로그에 복사해 뿌리지 않는다. 서버가 입구에서 발급한 가명 실행 회차와 가짓수가 제한된 배포·프로세스 세대 이름표를 조합해 쓴다. 결합 가능성과 개인정보 보호는 서로 발목을 잡는 적대 관계가 아니라, 단단한 신원 스키마 위에서 함께 좋아지는 짝꿍이다.
 
-### 67.11.2 수집하지 않을 값
+### 67.11.2 처음부터 수집하지 말아야 할 값
 
-Raw prompt, token ID 전체, tenant/user 원문, remote descriptor와 address는 기본 telemetry에서 제외한다. Model과 deployment는 관리되는 bounded ID로, request는 pseudonymous sampled ID로 기록한다. 필요한 debug field는 승인된 sampling window, retention, access와 redaction owner를 갖는다.
+고객의 프롬프트 원문, 생성된 토큰 ID 전체 배열, 테넌트나 사용자 실명 원문, 원격 메모리 기술자와 물리 주소는 기본 관측 항목에서 원천 배제한다. 모델과 배포판은 관리되는 유한 식별자로 적고, 개별 요청은 표본 추출된 가명 식별자로만 남긴다. 디버깅을 위해 추가 필드가 꼭 필요할 때는 사전 승인된 표본 추출 시간 창, 짧은 보관 기한, 열람 권한 통제, 민감 정보 가림 책임자를 먼저 지정한다.
 
-R67에서 sampling을 1%에서 100%로 올리면 trace volume만 늘지 않는다. Prompt attribute가 있다면 민감정보 노출도 100배 가까이 늘 수 있다. 비용과 privacy budget을 같은 change record에서 승인한다.
+`R67` 조사를 하겠다며 표본 추출 비율을 평상시 `1%`에서 `100%`로 단숨에 끌어올리면 추적 데이터 용량만 100배로 불어나는 것이 아니다. 만약 누군가 실수로 구간 속성에 프롬프트 일부를 담아 두었다면 민감 정보 유출 규모 역시 순식간에 100배로 커진다. 따라서 관측 비용 예산과 개인정보 보호 예산은 반드시 동일한 변경 승인서 안에서 함께 심의한다.
 
-### 67.11.3 telemetry도 backpressure를 가진다
+### 67.11.3 관측 파이프라인에도 배압(backpressure)이 걸린다
 
-Exporter queue가 full일 때 service thread를 block하는지 span을 drop하는지 구현에 따라 영향이 다르다. Detailed tracing이 scheduler hot path에 serialization과 allocation을 더할 수 있다. “관측이 공짜”라고 가정하지 않고 queue depth, dropped items, export latency와 CPU·memory를 본다.
+내보내기 대기열이 꽉 찼을 때 서비스 실행 스레드를 멈춰 세워 기다리게 할지, 아니면 새 구간 기록을 과감히 버릴지(drop)에 따라 장애 양상이 완전히 달라진다. 지나치게 세밀한 상세 추적은 스케줄러의 핵심 실행 경로에 직렬화와 메모리 할당 부담을 얹을 수 있다. "관측은 공짜다"라는 막연한 믿음을 버리고 내보내기 대기열 깊이, 폐기 건수, 내보내기 지연 시간, CPU·메모리 점유율을 함께 감시한다.
 
-Failure injection은 collector를 느리게 해 service latency와 telemetry loss를 함께 관찰한다. Service SLO가 무너지면 instrumentation isolation 문제이고, span만 drop되면 evidence coverage 문제다. 두 결과 모두 owner와 안전한 degradation policy가 필요하다.
+고장 주입 실험에서는 수집기 응답을 일부러 느리게 만든 뒤 서비스 응답 지연과 관측 데이터 유실을 동시에 지켜본다. 수집기가 느려졌다고 고객 응답 SLO까지 함께 무너진다면 계측 격리(isolation) 실패이고, 서비스는 멀쩡한데 구간 기록만 버려진다면 증거 확보 범위(coverage) 저하 문제다. 두 결과 모두 명확한 담당 주체와 안전한 기능 축소(degradation) 정책이 준비되어 있어야 한다.
 
-R67의 telemetry budget을 요청당 bytes로만 보지 않는다. Span 수, event 수, attribute 크기, exporter queue 체류 시간, collector CPU, backend index cardinality와 retention을 함께 본다. Detailed tracing이 scheduler slice마다 event를 만들면 긴 decode의 비용은 request 수보다 iteration 수에 비례한다. Workload의 output length 분포가 바뀌면 같은 sampling ratio에서도 volume이 달라진다.
+`R67`의 관측 예산은 단순히 "요청 한 건당 몇 바이트"로만 어림잡지 않는다. 생성되는 구간 개수, 세부 사건 개수, 속성 문자열 크기, 내보내기 대기열 체류 시간, 수집기 CPU, 저장소 색인 가짓수와 보관 일수를 입체적으로 따진다. 만약 상세 추적이 스케줄러 반복 주기(slice)마다 사건을 하나씩 찍는다면, 긴 답변을 생성하는 요청의 관측 비용은 요청 건수가 아니라 생성 토큰 반복 횟수에 비례해 치솟는다. 서비스에 들어오는 답변 길이 분포만 길어져도 똑같은 표본 추출 비율에서 관측 물량이 몇 배로 뛸 수 있다.
 
-Budget table은 정상, incident-debug, emergency 세 mode를 가진다. 정상 mode는 bounded attribute와 낮은 sampling으로 population health를 유지한다. Incident mode는 특정 deployment, role 또는 trace decision에 sampling을 집중한다. Emergency mode는 짧은 시간 full capture를 허용할 수 있지만 approval, 자동 만료, storage quota와 민감 field redaction이 필요하다. Debug flag가 수동으로 영원히 남지 않게 generation과 expiry를 둔다.
+관측 예산표는 평상시(`normal`), 사건 조사(`incident-debug`), 비상 전체 수집(`emergency`) 세 단계 모드로 나누어 설계한다. 평상시 모드는 유한 속성과 낮은 추출 비율로 모집단 건강 상태만 가볍게 지킨다. 사건 조사 모드는 문제가 된 특정 배포판이나 역할, 혹은 느린 꼬리 표본에만 추출 화력을 집중한다. 비상 모드는 아주 짧은 시간 동안 전수 포착을 허용할 수 있지만 사전 승인, 자동 만료 타이머, 저장소 상한선, 민감 필드 가림 규칙이 반드시 따라붙어야 한다. 장애가 끝난 뒤에도 누군가 켜 둔 디버그 깃발이 영원히 남지 않도록 설정 세대와 만료 시각을 코드로 강제한다.
 
-Sampling을 특정 error나 latency tail에 집중하면 조사 효율이 좋아지지만 selection bias가 생긴다. Tail sample만 보고 전체 요청이 같은 path를 탔다고 결론내리지 않는다. Metric population과 sampled subset의 selection policy를 packet에 기록한다. R67 T67은 느린 exemplar이므로 정상 request와 차이를 비교할 control trace도 필요하다.
+오류 요청이나 느린 꼬리 요청에만 표본 추출을 집중하면 조사 효율은 훌쩍 올라가지만 표본 선택 편향(selection bias)이 생긴다. 느린 꼬리 표본들만 들여다보고선 정상 요청까지 전부 똑같은 경로를 탔다고 일반화해서는 안 된다. 증거 묶음에는 전체 모집단 지표와 추출된 표본 집단의 선별 규칙을 나란히 적어 둔다. `R67`의 `T67`은 느린 표본이므로 무엇이 달랐는지 대조해 줄 정상 요청 대조군(control trace)도 함께 챙긴다.
 
-Raw prompt를 수집하지 않고도 input workload를 구분할 수 있다. Token length bucket, multimodal 여부, cache-hit class, managed model ID처럼 bounded feature를 사용한다. Token ID 전체나 prompt hash도 안전하다고 자동 가정하지 않는다. 반복 prompt를 연결하거나 사전 공격으로 민감 내용을 추론할 수 있으므로 필요성과 retention을 검토한다.
+프롬프트 원문을 한 글자도 수집하지 않고도 입력 작업 부하의 성격은 얼마든지 가려낼 수 있다. 입력 토큰 길이 구간, 멀티모달(이미지·음성 등) 포함 여부, 캐시 적중 등급, 관리형 모델 ID처럼 가짓수가 제한된 특성값만 남기면 충분하다. 토큰 ID 숫자 배열 전체나 프롬프트 해시값이라고 해서 무조건 안전하다고 여겨서도 안 된다. 반복되는 질문을 엮어 내거나 사전 대입 공격(dictionary attack)으로 민감한 원문을 역추론할 수 있으므로 꼭 필요한지와 보관 기한을 엄격히 따진다.
 
-Tenant ID가 운영 분리에 필요하면 원문 대신 access-controlled stable pseudonym을 쓰고 rotation 정책을 둔다. Rotation window를 넘는 사건 join이 필요한지, incident 보존 예외는 누가 승인하는지 정한다. 모든 backend와 log export가 같은 redaction을 적용하는지 failure injection으로 확인한다. 한 component가 raw tenant를 message에 넣으면 schema 수준 보호가 무너진다.
+테넌트 분리가 운영상 꼭 필요하다면 실명 원문 대신 접근 통제가 걸린 안정적인 가명 식별자를 쓰고 주기적인 교체(rotation) 정책을 둔다. 교체 주기를 가로지르는 장기 사건 결합이 필요한지, 장애 증거 보존 예외는 누가 승인하는지도 미리 정해 둔다. 모든 저장소와 로그 내보내기 경로가 동일한 가림 규칙을 빠짐없이 적용하는지 고장 주입으로 점검한다. 컴포넌트 열 개 중 아홉 개가 가명을 써도 단 하나가 일반 로그 문장에 테넌트 원문을 찍어 버리면 스키마 차원의 보호막이 단번에 무너진다.
 
-Remote descriptor, GPU address와 network endpoint는 source walk에서 유용하지만 일반 trace attribute로 남길 이유는 적다. Generation, path class, registration status와 bounded error reason으로 대부분의 분기를 할 수 있다. 실제 주소가 필요한 memory corruption 사건은 제한된 artifact로 수집하고 평상시 retention과 분리한다.
+원격 메모리 기술자, GPU 가상 주소, 내부 네트워크 끝점 정보는 소스 코드 수준 디버깅에는 요긴하지만 평상시 일반 추적 속성으로 상시 노출할 이유는 거의 없다. 세대 번호, 경로 등급, 등록 상태, 유한 오류 사유 코드만으로도 대부분의 장애 갈림길을 정확히 판정할 수 있다. 실제 메모리 주소 대조가 꼭 필요한 메모리 오염 사건에서는 접근이 제한된 격리 산출물로만 한시 수집하고 일반 보관소와 분리한다.
 
-Telemetry backpressure policy를 code path에서 확인한다. Queue full 때 drop-oldest인지 drop-newest인지, caller가 block하는지, exception을 삼키는지에 따라 service 영향과 missing evidence 형태가 달라진다. 문서에 “batch exporter”라고 적힌 것만으로 policy를 추정하지 않는다. Exporter와 processor의 실제 설정, counter와 warning을 고정 revision에서 읽는다.
+관측 배압 정책 역시 문서가 아니라 실제 코드 경로에서 확인한다. 대기열이 꽉 찼을 때 가장 오래된 기록을 버리는지(`drop-oldest`), 새로 들어온 기록을 버리는지(`drop-newest`), 호출 스레드가 멈춰 기다리는지, 예외를 조용히 삼키는지에 따라 서비스 파급 효과와 누락 증거의 모양이 전혀 달라진다. 문서에 적힌 `"비동기 묶음 내보내기"`라는 한 줄만 믿고 안전할 것이라 넘겨짚지 않는다. 고정된 버전의 소스에서 내보내기 도구와 처리기의 실제 설정값, 폐기 계수기, 경고 로그를 직접 확인한다.
 
-Collector slowdown 실험에서는 네 곡선을 같은 timeline에 둔다. Service TTFT/ITL, application CPU, exporter queue/drop, collector receive latency다. Queue가 차면서 application CPU와 TTFT가 오르면 instrumentation feedback 가설이 강해진다. Service는 정상인데 drop만 늘면 isolation은 작동하지만 evidence coverage가 낮아진다. Collector도 정상인데 backend query만 늦으면 storage/index 영역이다.
+수집기 감속 실험에서는 네 개의 곡선을 한 시간축 위에 겹쳐 놓는다. 서비스 TTFT/ITL, 애플리케이션 CPU 사용률, 내보내기 대기열 길이 및 폐기 건수, 수집기 수신 지연 시간이다. 대기열이 차오르면서 애플리케이션 CPU와 TTFT가 동반 상승한다면 계측 코드가 서비스 발목을 잡는 되먹임(feedback) 가설이 유력해진다. 서비스 지표는 평온한데 폐기 건수만 뛴다면 격리는 잘 작동하고 있으나 증거 확보율이 떨어지는 상태다. 수집기 수신까지도 멀쩡한데 저장소 조회만 늦어진다면 저장소 색인 영역의 문제다.
 
-관측이 service를 바꾸는 효과를 control과 비교한다. 동일 workload에서 tracing off, normal sample, incident sample을 실행하되 model warm-up, concurrency와 length distribution을 맞춘다. 이 장은 runtime 수치를 제시하지 않지만 독자가 측정할 predicate를 정의한다. 차이가 noise 범위를 넘는지, 어느 resource가 변했는지 본다. Overhead가 있다는 일반론만으로 sampling 값을 정하지 않는다.
+관측 행위 자체가 서비스를 흔드는 영향도 대조군 실험으로 계량한다. 동일한 부하 조건에서 추적 끄기, 평상시 추출 비율, 사건 조사 추출 비율 세 가지를 돌리되 모델 예열(warm-up) 상태와 동시성, 길이 분포를 똑같이 맞춘다. 이 장은 특정 장비의 실측 수치를 주장하지 않지만 독자가 현장에서 검증해야 할 판정 기준을 정의한다. 차이가 자연 변동(noise) 범위를 넘는지, 어느 자원이 흔들렸는지 확인하고 막연한 불안감만으로 추출 비율을 정하지 않는다.
 
-Privacy incident와 service incident의 우선순위가 충돌할 수도 있다. Prompt가 trace에 유출되고 동시에 latency가 악화됐다면 capture를 더 높이는 행동은 피해를 키운다. 먼저 민감 field export를 fence하고 이미 저장된 data의 access와 retention을 통제한다. 제한된 safe schema로 service 조사를 계속한다. Evidence 보존이 무조건 모든 원문 보존을 뜻하지 않는다.
+간혹 개인정보 유출 사고와 서비스 지연 사고의 대응 우선순위가 정면으로 부딪칠 때도 있다. 추적 속성에 고객 프롬프트가 새어 나가고 있는데 동시에 지연 시간까지 치솟았다면, 원인을 잡겠다고 전수 수집 모드를 켜는 행동은 유출 피해를 눈덩이처럼 키운다. 이때는 지체 없이 민감 필드 내보내기를 먼저 차단(fence)하고 이미 저장된 데이터의 열람 권한과 보관 주기를 통제한 다음, 안전이 확보된 최소 스키마로 서비스 지연 조사를 이어 간다. 증거 보존이라는 명분이 무분별한 원문 수집을 정당화하지는 않는다.
 
 ```mermaid
 flowchart LR
@@ -513,69 +488,41 @@ flowchart LR
   P --> A
 ```
 
-이 그림의 핵심은 metric, trace와 log를 모두 최대 수집하는 것이 아니다. Population에서 bounded sample로 내려가고, 필요한 state event만 합쳐 packet을 만든다. Budget과 privacy가 사후 삭제 단계가 아니라 수집 경로의 입력이다.
+위 그림의 핵심은 지표·추적·로그 세 가지를 무조건 최대치로 긁어모으는 것이 아니다. 전체 모집단 통계에서 유한 이름표와 표본 대표값을 타고 좁은 표본으로 내려간 뒤 꼭 필요한 상태 전이 사건만 엮어 가벼운 증거 묶음을 완성하는 흐름이다. 비용 예산과 개인정보 보호 정책은 다 모은 뒤 사후에 지우는 지우개가 아니라 수집 경로 맨 앞단의 설계 입력값이다.
 
-이 단계의 falsifier는 incident mode가 켜진 뒤 active series cardinality가 request 수와 함께 증가하거나, raw prompt가 일반 log에 남거나, collector failure가 service thread를 block하는 것이다. Terminal은 sampling mode가 자동 만료되고, drop과 overhead가 bound 안이며, 수집 field·retention·access owner가 packet에 기록된 상태다.
+이 단계의 반증 조건은 사건 조사 모드를 켰더니 프로메테우스 활성 시계열 개수가 요청 수와 함께 치솟거나, 일반 로그에 프롬프트 원문이 찍히거나, 수집기 장애가 추론 서비스 스레드를 멈춰 세우는 경우다. 종료 조건은 임시 표본 추출 모드가 제시간에 자동 만료되고, 폐기율과 연산 부담이 예산 안에 들어오며, 수집 필드·보관 기한·접근 권한 책임자가 증거 묶음에 명확히 기록된 상태다.
 
-## 67.12 clock·sampling·cardinality가 다른 요청의 봉우리를 훔친 사고
+## 67.12 시계 오차·표본 추출·시계열 가짓수 회피가 엉뚱한 요청의 봉우리를 훔친 사고
 
-Incident에서 metric p99가 7.8s로 상승했고 exemplar가 T7을 가리켰다. 운영자는 trace UI에서 request string `req-77`을 검색해
-GPU worker D의 6.9s NCCL span을 발견하고 T7 원인으로 판정했다. 그러나 D log에는 trace_id가 없고 `req-77` 문자열과 wall-clock
-근접성만 있었다. Gateway reconnect가 같은 문자열로 R8을 만들었고 D span은 R8이었다.
+실제 복합 사고 사례를 하나 따라가 보자. 지표 화면에서 TTFT p99가 `7.8s`로 치솟았고 표본 대표값은 추적 `T7`을 가리켰다. 당직 운영자는 추적 검색 창에 외부 요청 문자열 `req-77`을 입력해 GPU 작업자 D에서 `6.9s`나 걸린 느린 NCCL 통신 구간을 찾아내고는 "범인은 `T7`의 NCCL 지연"이라고 판정했다. 그러나 작업자 D의 로그에는 `trace_id`가 없었고 오직 `req-77` 문자열과 벽시계 시각이 비슷하다는 정황뿐이었다. 사실은 관문 서버가 재연결하면서 똑같은 `req-77` 문자열로 별개의 후속 요청 실행 회차 `R8`을 만들었고, 그 느린 `6.9s` 구간은 `R7(T7)`이 아니라 `R8(T8)`의 것이었다.
 
-Sampling도 불균형했다. Router는 tail requests를 100% sample했지만 scheduler/worker propagation에서 sampled flag가 누락돼 T7
-downstream spans가 없었다. 별 R8은 worker-local always-on debug sampler로 root span을 새로 만들었다. UI 검색은 두 trace를
-request 문자열로 묶었다. Cardinality를 피한다며 logs에서는 server incarnation/process generation을 제거한 것이 collision을
-숨겼다.
+표본 추출 불균형이 이 착시를 부채질했다. 라우터는 느린 꼬리 요청을 `100%` 표본 추출했지만 스케줄러와 작업자로 넘어가는 전달자에서 표본 추출 깃발이 누락되는 바람에 정작 `T7`의 하류 구간들은 하나도 기록되지 않았다. 반면 뒤이어 들어온 `R8`은 작업자 로컬에 켜져 있던 상시 디버그 추출기 때문에 작업자에서 새 최상위 추적(`T8`)을 열었다. 화면 검색 도구가 두 추적을 `req-77`이라는 문자열 하나로 묶어 보여 준 것이다. 시계열 가짓수 폭발을 피한다며 로그에서 서버 실행 회차와 프로세스 세대 필드까지 아예 빼 버린 조치가 신원 충돌을 감쪽같이 숨겼다.
 
-Clock skew가 오귀속을 강화했다. D wall clock이 A보다-420ms였고 collector ingest가 incident 중 2s 지연됐다. UI는 ingest order로
-D span을 metric exemplar 근처에 표시했다. Event time, observed time과 offset uncertainty를 구분하지 않은 채 “바로 다음 span”으로
-읽었다. 실제 R8은 T7보다 3초 뒤 시작했다.
+여기에 시계 오차가 오귀속(wrong attribution)에 쐐기를 박았다. 작업자 D의 벽시계가 호스트 A보다 `-420ms` 뒤처져 있었고, 사고 도중 수집기 적재 지연까지 `2s`로 늘어났다. 화면 도구가 적재 순서대로 구간을 나열하는 바람에 `R8`의 느린 구간이 `T7` 표본 대표값 바로 옆자리에 나란히 놓였다. 사건 발생 시각, 관측 적재 시각, 시계 오차 불확실성을 가리지 않은 채 눈앞의 "바로 다음 구간"을 그대로 이어 읽은 것이다. 실제 단조 시계와 입구 원장을 대조해 보니 `R8`은 `T7`보다 무려 3초나 뒤에 시작된 별개 요청이었다.
 
-관측은 p99 spike, exemplar T7, missing downstream T7 spans, D slow span T8, logs의 duplicate `req-77`, exporter drop 증가다.
-가설은 H1 T7 NCCL slow, H2 R8 slow span misjoin, H3 T7 telemetry loss, H4 metric/exemplar population mismatch다. Exact identities와
-local sequences로 반증한다.
+확보된 관측 사실을 정리하면 p99 봉우리 상승, 표본 대표값 `T7`, `T7`의 하류 구간 누락, 작업자 D의 느린 구간 `T8`, 로그 속 중복 문자열 `req-77`, 내보내기 폐기 건수 증가다. 경쟁 가설은 `H1`(`T7`의 NCCL 지연), `H2`(`R8`의 느린 구간을 잘못 결합함), `H3`(`T7`의 관측 신호 유실), `H4`(지표와 표본 대표값의 모집단 불일치) 네 가지다. 이제 정확한 신원 식별자와 로컬 순번으로 하나씩 반증한다.
 
-H1은 D span trace T8, process generation D12이고 T7 carrier와 다르며 server incarnations R8/R7임이 확인돼 반증된다. H2는
-gateway incarnation ledger와 T8 root start가 지지한다. H3는 router sampled decision은 true, scheduler carrier rebuild 후 false,
-local span-start counter0이므로 propagation boundary가 first telemetry divergence다. H4는 exemplar labelset과 T7 router resource가
-같아 약해진다.
+먼저 `H1`은 느린 D 구간의 추적 ID가 `T8`이고 프로세스 세대가 `D12`여서 `T7` 전달자와 다를 뿐 아니라 서버 실행 회차도 `R8`과 `R7`로 별개임이 확인되어 깔끔히 기각된다. `H2`는 관문 서버의 실행 회차 원장과 `T8` 최상위 구간 시작 기록이 직접 뒷받침한다. `H3`은 라우터의 표본 추출 결정이 참(`true`)이었는데 스케줄러 전달자 재조립 직후 거짓(`false`)으로 바뀌고 로컬 구간 시작 계수기가 `0`에 머문 증거가 나와, 문맥 전파 경계가 최초의 관측 분기점이었음이 증명된다. `H4`는 표본 대표값의 이름표 묶음과 `T7` 라우터 자원 속성이 정확히 일치하므로 설득력을 잃는다.
 
-T7 service 원인은 아직 network인지 scheduler인지 확정되지 않는다. Last positive service evidence는 B `BATCH_SELECTED R7`, 다음
-expected C receive/submit이 missing이다. Telemetry loss가 client latency를 설명하지 않으므로 “관측 장애가 root cause”라고 하지
-않는다. First confirmed incident는 wrong attribution이고 domain cause는 bounded gap으로 남긴다.
+그렇다면 원래 사건인 `T7`이 실제로 느려진 서비스 원인은 네트워크였을까, 스케줄러였을까? 아직은 어느 쪽도 확정할 수 없다. 마지막으로 확인된 서비스 양성 증거는 호스트 B의 `BATCH_SELECTED R7` 로그이고, 그 다음에 찍혔어야 할 호스트 C의 수신 및 제출 기록이 비어 있기 때문이다. 관측 신호가 유실되었다는 사실이 고객이 겪은 7.8초 지연을 설명해 주지는 못하므로 결코 "관측 파이프라인 장애가 근본 원인이었다"고 얼버무리지 않는다. 이번 조사에서 첫 번째로 확정된 사건은 '잘못된 범인 지목(오귀속)'이고, `T7`의 실제 서비스 지연 원인은 경계가 명확히 좁혀진 증거 공백으로 남겨 다음 조사에 넘긴다.
 
-수정은 metric label에 request ID를 추가하는 것이 아니다. Exemplar는 sampled trace ID를 유지하고, structured logs에는 pseudonymous
-server incarnation, process generation과 operation ID를 넣는다. Trace carrier serializer가 trace/span/sampling state를 보존하게
-고친다. Worker-local orphan trace는 linkable origin field와 `new_root_reason`을 남긴다.
+올바른 수정책은 프로메테우스 지표 이름표에 요청 ID를 욱여넣는 것이 아니다. 표본 대표값은 기존처럼 추출된 추적 ID 다리 역할을 맡기고, 구조화 로그에는 가명화된 서버 실행 회차와 프로세스 세대 및 연산 ID를 추가한다. 추적 전달자 직렬화기가 추적 ID·구간 ID·표본 추출 깃발을 온전히 보존하도록 고치고, 작업자 로컬에서 어쩔 수 없이 고아 최상위 추적(orphan root trace)을 새로 열 때는 원본 연결 필드와 새 최상위 생성 사유(`new_root_reason`)를 명시하게 한다.
 
-Cardinality budget은 bounded resource labels와 high-cardinality event fields를 분리한다. Metric series는 deployment/role/model class,
-trace/log storage는 sampled T7/R7을 가진다. Every request를 Prometheus label로 만들지 않는다. Log backend index도 모든 correlation
-field를 indexed label로 강제하지 않고 stored field/exact query policy를 사용한다.
+시계열 가짓수 예산은 유한한 자원 이름표와 고가짓수 사건 필드를 철저히 분리해 지킨다. 프로메테우스 시계열 이름표에는 배포판·역할·모델 등급만 두고, 개별 `T7/R7` 식별자는 추적과 로그 저장소에 둔다. 로그 저장소 역시 모든 상관 필드를 무턱대고 색인 이름표(indexed label)로 걸지 않고 일반 저장 필드와 정확 일치 조회 정책을 조합해 비용을 통제한다.
 
-Clock 보정은 host offset estimate source, age와 uncertainty를 event packet에 넣는다. NTP step이 있었으면 before/after process clock
-generation을 나누고 step interval의 exact cross-host duration을 계산하지 않는다. Local monotonic timestamps는 process restart를
-넘어 비교하지 않는다. Restart generation과 boot ID를 함께 기록한다.
+시계 보정은 호스트별 오차 추정치의 출처, 측정 나이, 불확실성 폭을 사건 묶음에 함께 기록하는 방식으로 다듬는다. 사고 도중 NTP 계단식 시계 점프가 있었다면 점프 전후로 프로세스 시계 세대를 가르고 그 구간의 호스트 간 벽시계 뺄셈을 금지한다. 로컬 단조 시계 값은 프로세스가 재시작되면 기준점이 새로 잡히므로 재시작 경계를 넘어 서로 빼지 않으며, 재시작 세대와 부팅 식별자(boot ID)를 함께 남긴다.
 
-Sampling gap 보정은 missing trace를 합성해 채우는 일이 아니다. Metric population에서 T7이 sampled됐다는 decision, hop별 carrier,
-local instrumentation counters, exporter queue/collector receive를 기록한다. Downstream span이 없으면 last positive boundary 이후를
-unknown으로 남기고 structured state event로 가능한 partial order만 복원한다.
+표본 추출 공백 보정은 비어 있는 추적 구간을 상상으로 그려 넣어 메우는 작업이 아니다. 지표 모집단에서 `T7`이 표본으로 뽑혔다는 결정 기록, 단계별 전달자 상태, 로컬 계측 계수기, 내보내기 대기열 및 수집기 수신 기록을 있는 그대로 남기는 일이다. 하류 구간이 비어 있다면 마지막 양성 경계 이후를 미확정(`unknown`)으로 비워 두고, 구조화 상태 사건이 보장하는 부분 순서만 정직하게 복원한다.
 
-회귀 fixture는 same request string의 R7/R8, different TraceIds, one sampled/one orphan, clock offsets±500ms와 ingest reorder를 만든다.
-Expected는 exemplar T7가 R7 packet만 선택하고 T8 slow span을 join하지 않는 것이다. Propagated canary는 API→scheduler→worker spans와
-CUDA/NCCL operation links를 보존한다. Request 문자열 검색 결과는 candidate이지 proof가 아니다.
+회귀 시험(regression fixture)에서는 똑같은 요청 문자열을 공유하는 `R7`과 `R8`, 서로 다른 `TraceId`, 정상 표본 추출된 요청 하나와 작업자 고아 추적 하나, `±500ms`의 시계 오차, 그리고 적재 순서 역전을 일부러 함께 주입한다. 합격 기준은 표본 대표값 `T7`에서 출발한 조사가 오직 `R7` 증거 묶음만 집어 올리고 `T8`의 느린 구간을 절대 끌어오지 않는 것이다. 동시에 문맥 전파 점검용 요청이 API→스케줄러→작업자 구간과 CUDA/NCCL 연산 연결 고리를 끝까지 보존하는지 확인한다. 외부 요청 문자열 검색 결과는 어디까지나 참고 후보일 뿐 증거가 아니다.
 
-Rollback은 new instrumentation schema admission을 중단하는 것이 아니라 exporter/collector compatibility를 고려한다. New fields를
-old collector가 drop하면 correlation이 다시 깨질 수 있다. Schema generation을 resource에 넣고 mixed rollout에서 old/new mapping을
-지원하거나 canary를 격리한다. Bad sampling change를 되돌리되 buffered spans와 logs의 schema를 구분한다.
+롤백(rollback) 절차는 단순히 새 계측 스키마 투입을 멈추는 데 그치지 않고 내보내기 도구와 수집기 사이의 버전 호환성까지 살핀다. 구버전 수집기가 새로 추가된 상관 필드를 몰라서 버린다면 결합 고리가 다시 끊어질 수 있기 때문이다. 자원 속성에 스키마 세대를 적어 두고 신구 버전이 섞여 도는 배포 과도기에는 양방향 매핑을 지원하거나 점검용 경로를 격리한다. 잘못된 표본 추출 설정을 되돌릴 때도 이미 완충 대기열에 쌓여 있던 구형·신형 구간과 로그의 스키마 세대를 구분해 처리한다.
 
-Incident terminal은 cross-incarnation joins0, propagated canary coverage expected, orphan rate bounded/reasoned, clock offset evidence current,
-exemplar→trace resource match와 no high-cardinality metric explosion이다. Service T7 root cause는 별 owner가 completion evidence를
-보강해 닫아야 한다. Attribution fix와 service recovery를 같은 완료로 합치지 않는다.
+이 사고의 최종 종료 조건은 실행 회차 간 오결합 `0`건, 문맥 전파 점검용 요청의 기대 구간 확보율 충족, 고아 추적 발생률 상한 이내 및 사유 명시, 시계 오차 측정치 최신 상태 유지, 표본 대표값과 추적 자원 속성 일치, 그리고 고가짓수 지표 시계열 폭발 없음이다. `T7`의 실제 서비스 지연 원인은 담당 서비스 팀이 완료 증거 계측을 보강해 별도로 매듭짓는다. 범인 오지목 수정과 실제 서비스 속도 복구를 하나의 완료 도장으로 뭉뚱그리지 않는다.
 
-## 67.13 유일한 evidence contract로 보정·반증·rollback을 닫는다
+## 67.13 유일한 증거 계약(evidence contract)으로 보정·반증·롤백을 닫기
 
-### 67.13.1 R67의 competing hypothesis
+### 67.13.1 R67의 경쟁 가설 지도
 
 ```mermaid
 flowchart LR
@@ -591,11 +538,11 @@ flowchart LR
   H5 --> F5[service 지연을 단독 설명 못함]
 ```
 
-R67의 결론을 성급히 정하지 않는다. Evidence packet은 metric anomaly와 reset 경계, exemplar, trace sampling과 missing span, log event/observed time, process generation, clock uncertainty를 함께 담는다. 최초 divergence는 `state`, `owner`, 양성 evidence와 falsifier로 쓴다.
+`R67`의 결론을 성급하게 하나로 몰아가지 않는다. 증거 묶음에는 지표 이상 구간과 초기화 경계, 표본 대표값, 추적 표본 추출 여부와 누락 구간, 로그 발생 시각과 관측 적재 시각, 프로세스 세대, 시계 불확실성을 한자리에 담는다. 최초 분기점은 `상태(state)`, `책임 주체(owner)`, 확보된 양성 증거, 그리고 이를 뒤집을 수 있는 반증 조건으로 기록한다.
 
-H2→F2 경로 하나를 실제 행으로 옮겨 보자. Metric `TTFT p99=7.8s`의 같은 window에서 exemplar `value=7.71`이 trace `T67`, span `S67`을 가리킨다. T67에는 router와 P `SUBMIT` span이 있지만 transfer completion과 D `COMMIT` span이 없다. Structured log의 `P_SELECTED→KV_READY→SUBMIT`은 handle `h67`과 process generation으로 join되지만 D의 `req-77` log는 generation이 없어 확정 join하지 않는다. 이 행은 H2를 증명하지 않고 `handoff completion/consumer commit evidence gap`을 첫 불일치로 남기며, H2와 H3를 아직 구분하지 못한다는 falsifier 상태까지 packet에 싣는다.
+그림의 `H2 → F2` 경로 하나를 실제 조사 기록 행으로 옮겨 적어 보자. 지표 `TTFT p99 = 7.8s`가 솟은 바로 그 시간 창에서 표본 대표값 `value = 7.71`이 추적 `T67`, 구간 `S67`을 가리킨다. `T67` 안에는 라우터 구간과 P의 `SUBMIT` 구간까지는 들어 있지만 전송 완료 구간과 D의 `COMMIT` 구간은 비어 있다. 구조화 로그의 `P_SELECTED → KV_READY → SUBMIT` 사슬은 전송 핸들 `h67`과 프로세스 세대 `P67b`로 단단히 이어지지만, D에 남은 `req-77` 로그는 세대 정보가 빠져 있어 확정 결합에서 제외한다. 이 기록 행은 성급하게 `H2`(전송 지연)를 참이라고 우기지 않는다. 대신 `인계 완료 및 소비자 확정 구간의 증거 공백(handoff completion/consumer commit evidence gap)`을 최초 관측 불일치로 정직하게 남기며, 현재 증거만으로는 `H2`와 `H3`을 아직 가를 수 없다는 반증 대기 상태까지 증거 묶음에 함께 싣는다.
 
-### 67.13.2 독자가 제출할 packet
+### 67.13.2 독자가 제출할 증거 묶음 양식
 
 ```yaml
 anomaly: {metric: null, labelset: {}, window: {}, reset_or_stale: null}
@@ -611,264 +558,162 @@ first_divergence: {state: null, owner: null, evidence: [], falsifiers: []}
 privacy: {fields_collected: [], retention: null, access: null}
 ```
 
-Packet은 모든 로그를 압축한 archive가 아니다. 다른 조사자가 같은 결론을 반증하거나 재현하는 데 필요한 bounded evidence다. 68장은 queue/TTFT, 69장은 memory, 70장은 kernel correctness, 71장은 distributed progress의 domain evidence를 여기에 보탠다.
+증거 묶음은 서버의 모든 로그 파일을 압축해 놓은 거대한 창고가 아니다. 다른 조사자가 이 묶음만 건네받아도 똑같은 결론을 스스로 재현하거나 반증하는 데 꼭 필요한 크기가 제한된 핵심 증거다. 이제 이어지는 68장은 대기열과 TTFT·ITL 지연을, 69장은 메모리와 단편화를, 70장은 그래프 우회와 커널 오답을, 71장은 분산 진행 멈춤의 도메인별 상세 증거를 바로 이 뼈대 위에 얹는다.
 
-R67 packet을 실제로 채울 때 anomaly section부터 결론을 쓰지 않는다. Metric은 DG67 router series에서 client-observed 악화와 같은 window에 증가했고, P67a stale series를 제외해도 남았다고 기록한다. 따라서 “reset 착시만으로 설명된다”는 H4는 반증된다. 다만 histogram이 어떤 내부 구간을 재는지에 따라 end-to-end와 값 차이가 있다는 limitation을 남긴다.
+`R67` 증거 묶음을 실제로 채워 넣을 때도 `anomaly` 칸부터 미리 정해 둔 결론을 적지 않는다. 지표는 `DG67` 라우터 시계열에서 고객 측 체감 악화와 동일한 시간 창에 함께 치솟았고, 죽은 구세대 `P67a` 시계열을 걷어 낸 뒤에도 봉우리가 그대로 남았다고 사실대로 적는다. 이로써 "계수기 초기화 착시만으로 다 설명된다"는 가설 `H4`가 기각된다. 아울러 서버 히스토그램이 내부 어느 구간부터 초시계를 재는지에 따라 고객 종단 간 시간과 절대값 차이가 난다는 한계도 함께 밝혀 둔다.
 
-Exemplar section에는 `7.71`, observation timestamp, T67/S67과 source labelset을 넣는다. 이 값이 p99 자체나 모든 tail의 대표가 아님을 명시한다. 같은 window의 control exemplar 두 개가 정상 path를 보였다면 selection context로 붙인다. Exemplar가 restart uncertainty interval과 겹치지만 router-owned observation이라 downstream process 판정에는 사용하지 않았다는 설명도 남긴다.
+`exemplar` 칸에는 `7.71`초, 측정 시각, `T67/S67`, 원본 시계열 이름표 묶음을 적고, 이 표본 하나가 p99 전체나 모든 느린 요청의 대변자가 아님을 못 박는다. 같은 시간 창에서 뽑은 정상 대조군 표본 두 건이 멀쩡한 경로를 탔다면 표본 선택 맥락으로 나란히 덧붙인다. 표본 시각이 P 재시작 불확실성 구간과 겹치지만 라우터가 기록한 측정값이므로 하류 P 프로세스 세대를 단정하는 근거로는 쓰지 않았다는 주석도 남긴다.
 
-Trace section은 root와 router span이 존재하고 scheduler/P/D span이 expected였지만 backend에 없다고 쓴다. Expected라는 말은 source instrumentation과 configuration으로 지지해야 한다. P67b local event에서 context rebuild와 span-start가 확인되고 exporter enqueue는 미확정이라면 P 실행 부재는 반증되지만 SDK/export 경계는 열려 있다. D는 log의 incarnation이 ambiguous하다면 더 약한 evidence 등급으로 둔다.
+`trace` 칸에는 최상위 구간과 라우터 구간은 존재하고 스케줄러·P·D 구간은 기대 대상이었으나 저장소에 나타나지 않았다고 적는다. 여기서 '기대 대상(expected)'이라는 표현은 막연한 희망 사항이 아니라 고정 소스의 계측 코드와 유효 설정값으로 뒷받침되어야 한다. `P67b` 로컬 사건에서 문맥 재조립과 구간 시작까지는 확인되는데 내보내기 대기열 등록이 미확정이라면, P 미실행 가설은 반증되지만 SDK 내보내기 경계는 열린 채 남는다. D 로그는 실행 회차가 모호하므로 한 단계 낮은 증거 등급을 매긴다.
 
-Log section에서는 event time과 observed time을 나란히 놓는다. Router `P_SELECTED`, P `KV_READY`, connector `SUBMIT`은 incarnation과 handle로 join된다. D의 `req-77` 문자열 log는 generation이 없어 T67에 확정 join하지 않는다. Collector ingest delay가 anomaly 중 증가했다면 log 도착 순서가 실행 순서를 대표하지 않는다고 적는다.
+`logs` 칸에는 발생 시각과 관측 적재 시각을 나란히 배열한다. 라우터의 `P_SELECTED`, P의 `KV_READY`, 연결기의 `SUBMIT`은 실행 회차와 핸들로 튼튼하게 엮인다. 반면 D의 `req-77` 문자열 로그는 세대 필드가 없어 `T67`에 확정 결합하지 않는다. 이상 구간 동안 수집기 적재 지연이 함께 늘었다면 로그 도착 순서가 실제 실행 순서를 대변하지 않는다고 명시한다.
 
-Clock section은 Router ±12ms, P ±95ms, D ±85ms와 estimate source·age를 포함한다. P submit과 D commit wall timestamp interval이 겹쳐 negative transfer latency 계산을 폐기한다. 대신 P local seq와 handle state, D local seq로 partial order를 세운다. Transfer completion evidence가 없으면 submit→commit 구간의 정확한 breakdown은 explicit gap이다.
+`clock` 칸에는 라우터 `±12ms`, P `±95ms`, D `±85ms` 불확실성과 측정 출처·나이를 적는다. P 제출과 D 확정의 벽시계 구간이 겹치므로 음수 전송 지연 계산을 폐기하고, 대신 P 로컬 순번과 핸들 상태, D 로컬 순번으로 논리적 부분 순서를 세운다. 전송 완료 증거가 비어 있다면 제출부터 확정 사이의 세부 시간 분해는 명시적인 공백으로 남긴다.
 
-최초 불일치에는 “network가 느렸다”처럼 domain 원인을 앞질러 쓰지 않는다. R67에서 확정 evidence가 P `SUBMIT`까지 있고 D `COMMIT`은 ambiguous하며 expected transfer/P/D spans가 export되지 않았다면, 첫 관측 불일치는 `handoff completion/consumer commit evidence gap`이다. Owner 후보는 connector completion instrumentation, D identity logging과 telemetry export다. 다음 장에서 실제 latency 원인을 밝힐 때 이 gap을 입력으로 사용한다.
+`first_divergence` 칸에는 "네트워크가 느렸다"처럼 아직 증명되지 않은 도메인 원인을 앞질러 적지 않는다. `R67`에서 확정된 증거가 P의 `SUBMIT`까지이고 D의 `COMMIT`은 모호하며 기대했던 전송·P·D 구간이 내보내지지 않았다면, 최초 관측 불일치는 `인계 완료 및 소비자 확정 증거 공백`이다. 당장 보강해야 할 책임 주체 후보는 연결기 완료 계측, D 신원 로깅, 추적 내보내기 경로다. 다음 장에서 실제 지연 범인을 잡을 때 바로 이 공백 정의를 출발 입력으로 삼는다.
 
-Competing hypothesis 표에는 살아남은 가설도 쓴다. H1 P queue는 local queue duration이 baseline이면 반증된다. H4 reset 착시는 clean series와 client signal로 반증된다. H5 telemetry failure는 missing spans와 ingest delay를 설명하지만 client TTFT를 단독 설명하지 못한다. H2 transfer 지연과 H3 D admission 지연은 completion/commit evidence가 없어 아직 구분되지 않는다. “미결”은 조사 실패가 아니라 다음 실험의 정확한 범위다.
+경쟁 가설 대조표에는 기각된 가설뿐 아니라 끝까지 살아남은 가설도 함께 정리한다. `H1`(P 대기열 적체)은 P 로컬 대기 시간이 평상시 수준이면 기각된다. `H4`(초기화 착시)는 깨끗한 세대 시계열과 고객 측 신호로 기각된다. `H5`(관측 장애)는 누락 구간과 적재 지연은 설명해 주지만 고객이 겪은 TTFT 악화를 홀로 설명하지 못한다. `H2`(전송 지연)와 `H3`(D 입장 지연)은 완료·확정 증거가 비어 있어 아직 승부가 나지 않았다. 여기서 `"미결"`은 조사의 실패가 아니라 다음 실험이 정확히 어디를 겨냥해야 하는지를 알려 주는 과녁이다.
 
-다음 실험은 handle h67과 동일 path를 쓰는 canary에 source/destination local monotonic event를 추가하고, context propagation test identity를 보낸다. Transfer local duration이 정상인데 D commit이 늦으면 H2가 약해진다. Completion 자체가 늦으면 H3가 약해진다. 동시에 exporter receive를 관찰해 service와 telemetry gap을 분리한다. 변수 두 개를 한꺼번에 바꾸지 않는다.
+다음 실험은 핸들 `h67`과 똑같은 경로를 타는 점검용 요청에 송신 측·수신 측 로컬 단조 시계 사건을 보강하고 문맥 전파 시험 신원을 태워 보내는 일이다. 전송 로컬 소요 시간이 멀쩡한데 D 확정만 늦어진다면 `H2`가 물러나고, 전송 완료 자체부터 늦어진다면 `H3`이 물러난다. 동시에 내보내기 수신 계수기를 지켜보며 서비스 지연과 관측 누락을 분리한다. 한 번에 변수를 두 개씩 흔들지 않는다.
 
-소유권 assignment도 component 이름만 적지 않는다. Metric producer는 series/reset semantics, router는 incarnation과 selection, P/D는 local state event, connector는 handle transition, telemetry platform은 queue/collector/backend, time owner는 offset evidence, privacy owner는 field와 retention을 책임진다. Recovery terminal은 각 owner가 닫아야 할 predicate로 쓴다.
+책임 배정 역시 컴포넌트 이름만 덩그러니 적지 않는다. 지표 생산자는 시계열과 초기화 의미를, 라우터는 실행 회차 발급과 대상 선택을, P와 D는 로컬 상태 사건을, 연결기는 핸들 전이를, 관측 플랫폼은 대기열·수집기·저장소를, 시각 담당자는 오차 추정 근거를, 개인정보 담당자는 수집 필드와 보관 주기를 각각 책임진다. 복구 종료 조건은 각 주체가 스스로 증명해 닫아야 할 판정문으로 적는다.
 
-Service terminal은 TTFT가 baseline bound로 돌아오고 affected request가 terminal이며 regression canary가 통과하는 것이다. Telemetry terminal은 expected context가 router→P→transfer→D를 지나고 missing span 분기가 재현 가능하며 queue/drop이 bound 안인 것이다. Clock terminal은 offset evidence가 current하고 unexplained reversal이 없는 것이다. Privacy terminal은 debug mode가 만료되고 민감 field가 저장되지 않았거나 정해진 절차로 삭제·격리된 상태다.
+서비스 종료 조건은 TTFT가 평상시 허용 범위로 돌아오고 피해 요청들이 종료 상태로 정리되며 회귀 점검용 요청이 통과하는 것이다. 관측 종료 조건은 기대 문맥이 라우터→P→전송→D를 끊김 없이 건너고 누락 구간 분기가 재현 가능하며 대기열과 폐기율이 예산 안에 들어오는 것이다. 시계 종료 조건은 오차 근거가 최신이고 설명되지 않는 순서 역전이 없는 것이며, 개인정보 종료 조건은 임시 디버그 모드가 만료되고 민감 필드가 저장되지 않았거나 절차에 따라 삭제·격리된 상태다.
 
-Packet의 evidence에는 출처와 불확실성을 붙인다. Specification claim, fixed-source implementation observation, runtime observation, derived interval과 inference를 한 문장에 섞지 않는다. “OTel은 TraceId field를 정의한다”는 specification 사실이고, “이 SGLang path가 context를 rebuild한다”는 source 사실이며, “R67 D log에 field가 없었다”는 runtime 관측이다. “Propagation에서 유실됐다”는 앞 증거가 지지해야 할 추론이다.
+증거 묶음의 모든 문장에는 출처 층위와 불확실성을 꼬리표처럼 붙인다. 표준 명세서의 선언, 고정 버전 소스 코드에서 읽은 구현 사실, 사고 당시 런타임 관측값, 계산으로 유도한 구간, 그리고 조사자의 추론을 한 문장에 뒤섞지 않는다. "오픈텔레메트리는 `TraceId` 필드를 정의한다"는 명세 사실이고, "이 SGLang 경로가 문맥을 재조립한다"는 소스 사실이며, "`R67` 당시 D 로그에 그 필드가 비어 있었다"는 런타임 관측이다. 그리고 "중간 전파에서 유실됐다"는 앞의 증거들이 뒷받침해야 할 추론이다.
 
-Packet review에서는 반대 역할의 조사자가 각 결론을 공격한다. Reset series가 정말 제외됐는가, exemplar가 다른 population인가, missing span이 query window 밖인가, wall clock ordering을 과신했는가, request 문자열 재사용을 놓쳤는가를 묻는다. 반증 질문에 답할 artifact가 없으면 결론의 certainty를 낮추거나 추가 실험을 계획한다.
+증거 묶음 검토 회의에서는 반대 심문 역할을 맡은 동료 조사자가 각 결론의 약점을 파고든다. 초기화 전후 시계열이 정말 분리되었는가, 표본 대표값이 엉뚱한 모집단에서 뽑히지는 않았는가, 누락 구간이 조회 시간 창 바깥에 숨어 있지는 않은가, 벽시계 순서를 과신하지 않았는가, 요청 문자열 재사용을 놓치지 않았는가를 따져 묻는다. 이 질문에 즉시 내밀 산출물이 없다면 결론의 확신 등급을 낮추거나 보강 실험을 설계한다.
 
-최종 packet은 시간순 사건표와 hypothesis matrix 두 관점을 모두 가진다. 사건표는 무엇이 언제 관측됐는지 보여 주고, matrix는 같은 evidence가 어느 가설을 지지하거나 반증하는지 보여 준다. Timeline만 있으면 상관관계를 원인으로 읽기 쉽고, hypothesis만 있으면 owner state의 실제 순서를 잃기 쉽다.
+최종 증거 묶음은 시간순 사건 일람표와 가설 검증 행렬이라는 두 개의 렌즈를 함께 갖춘다. 시간순 일람표는 무엇이 언제 관측되었는지를 보여 주고, 가설 행렬은 똑같은 증거가 어느 가설을 살리고 어느 가설을 죽이는지를 보여 준다. 시간표만 있으면 선후 상관을 인과로 착각하기 쉽고, 가설표만 있으면 실제 시스템 상태가 움직인 순서를 놓치기 쉽다.
 
-장애가 끝난 뒤 packet을 dashboard screenshot 묶음으로 보관하지 않는다. Query, exact labelset, trace ID, structured event export, clock ledger, source revision과 redaction된 artifact digest를 남긴다. Retention 만료 뒤에도 결론과 falsifier, schema는 남기되 민감 raw data는 정책에 따라 제거한다.
+장애 상황이 종료된 뒤에도 증거 묶음을 대시보드 화면 갈무리 그림 몇 장으로 갈음해 보관하지 않는다. 실제 실행한 조회식, 정확한 이름표 묶음, 추적 ID, 구조화 사건 추출본, 시계 원장, 고정 소스 커밋 번호, 민감 정보가 가려진 요약 해시를 남긴다. 데이터 보관 기한이 지나 원시 로그가 지워진 뒤에도 결론과 반증 논리, 스키마 계약은 오래도록 남아 다음 사고를 막는 자산이 된다.
 
-이 packet이 68~71장으로 넘어갈 때 R67의 domain cause를 미리 확정하지 않는다. 68장은 P queue와 D admission의 latency ledger를, 69장은 telemetry pressure와 service memory의 관계를, 70장은 trace가 가리킨 effective kernel path를, 71장은 handoff와 distributed progress를 더 깊게 볼 수 있다. 공통 identity와 clock uncertainty를 유지해야 각 장의 결과를 다시 합칠 수 있다.
+이 증거 묶음을 68–71장으로 넘길 때 `R67`의 도메인 원인을 미리 넘겨짚어 확정하지 않는다. 68장은 P 대기열과 D 입장의 지연 원장을, 69장은 관측 배압과 추론 서버 메모리의 상호작용을, 70장은 추적이 가리킨 실제 커널 실행 경로를, 71장은 인계와 분산 집합 통신의 진행 멈춤을 한층 깊숙이 해부한다. 공통 신원 체계와 시계 불확실성 원칙을 일관되게 지켜야만 각 장에서 파낸 단서들을 다시 한 그림으로 맞출 수 있다.
 
-Evidence packet을 인계하기 전 마지막으로 unknown을 삭제하지 않았는지 검사한다. `D commit timestamp=null`을 0이나 router timeout 시각으로 대체하지 않고, `exporter enqueue=unobserved`를 false로 바꾸지 않는다. 값이 없다는 사실과 사건이 없었다는 주장은 다르다. Null마다 다음에 확인할 owner와, 더는 확인할 수 없다면 결론에 주는 제한을 적는다.
+인계 직전 마지막 점검은 모르는 값(`unknown`)을 임의로 지우지 않았는지 확인하는 일이다. `D commit timestamp = null`을 숫자 `0`이나 라우터 시간 초과 시각으로 덮어쓰지 않고, `exporter enqueue = unobserved`를 거짓(`false`)으로 바꿔 적지 않는다. 관측값이 비어 있다는 사실과 사건이 실제로 일어나지 않았다는 주장은 하늘과 땅 차이다. 모든 빈칸 옆에는 다음에 확인할 책임 주체와, 영영 확인할 수 없을 때 결론에 가해지는 제약 범위를 함께 적어 둔다.
 
-Packet digest도 생성해 조사 중 artifact가 바뀌지 않았음을 확인한다. 다만 digest는 내용의 진실성을 증명하지 않는다. Query가 잘못됐거나 clock 가정이 틀리면 잘못된 artifact도 완전하게 고정될 수 있다. 그래서 source provenance, collection time, query와 hypothesis review가 함께 필요하다.
+산출물 요약 해시(digest)도 만들어 조사 도중 원본 기록이 변조되지 않았음을 보증한다. 물론 해시는 파일이 바뀌지 않았다는 무결성만 보증할 뿐 내용 자체가 진실임을 증명해 주지는 않는다. 처음부터 조회식이 틀렸거나 시계 가정이 잘못되었다면 틀린 산출물도 그대로 박제될 수 있기 때문이다. 그래서 소스 출처, 수집 시각, 조회식, 가설 심문이 언제나 한 묶음으로 따라다녀야 한다.
 
-인계 회의에서는 다음 장의 담당자가 packet만으로 R67 timeline을 다시 그려 본다. Metric point에서 T67로 건너가고, identity collision을 배제하며, P/D partial order와 missing telemetry branch를 재현하지 못하면 artifact가 충분하지 않다. 반대로 raw log access 없이도 같은 first divergence와 남은 두 가설에 도달하면 bounded packet의 목적을 달성한 것이다.
+인계 회의에서는 다음 장을 맡은 조사자가 오직 이 증거 묶음만 보고 `R67` 시간축을 백지 위에 다시 그려 본다. 지표 데이터 점에서 `T67`로 건너가고, 문자열 신원 충돌을 걷어 내며, P/D 부분 순서와 관측 누락 갈림길을 똑같이 재현해 내지 못한다면 산출물이 아직 불충분하다는 신호다. 반대로 원시 로그 저장소에 직접 들어가지 않고도 똑같은 최초 분기점과 살아남은 두 가설에 도달한다면 유한 증거 묶음이 제 소임을 다한 것이다.
 
-마지막 sanity check는 timeline의 모든 화살표에 evidence type을 붙이는 것이다. Metric correlation, exact identity join, local monotonic order, protocol-guaranteed order, uncertainty를 포함한 wall-clock inference를 서로 다른 표식으로 그린다. 단순히 선이 연결됐다는 이유로 같은 강도의 인과로 읽지 않는다. First divergence를 지지하는 화살표가 오직 불확실한 wall-clock inference뿐이면 결론을 낮추고 추가 실험으로 넘긴다. Local state와 handle identity가 같은 결론을 지지하면 certainty를 높인다.
+최종 건전성 점검(sanity check)으로 시간축 위의 모든 화살표마다 증거 종류 꼬리표를 달아 준다. 지표 상관관계, 정확한 신원 일치 결합, 로컬 단조 시계 순서, 프로토콜 보장 순서, 불확실성을 품은 벽시계 추론을 서로 다른 선 모양이나 표식으로 구분해 그린다. 선이 이어져 있다고 해서 모두 똑같은 무게의 인과 고리로 읽지 않기 위해서다. 최초 분기를 떠받치는 화살표가 오직 흔들리는 벽시계 추론 하나뿐이라면 결론 수위를 낮추고 보강 실험으로 넘기며, 로컬 상태 전이와 핸들 신원이 같은 방향을 가리킬 때 비로소 확신 수준을 높인다.
 
-이 표식은 회고에도 남는다. 이후 instrumentation을 추가할 때 가장 약한 edge를 목표로 삼는다. 모든 함수에 span을 더하는 대신, R67에서 submit과 commit 사이를 구분하지 못하게 만든 completion identity와 local timestamp를 우선 보강한다. 관측 비용은 적게 늘면서 다음 실제 사건의 hypothesis 공간은 크게 줄어든다.
+이 화살표 표식은 사후 회고에서도 가장 값진 이정표가 된다. 다음 배포에서 계측을 보강할 때 모든 함수마다 무차별적으로 구간을 덧대는 대신, `R67`에서 제출(`SUBMIT`)과 확정(`COMMIT`) 사이를 가리지 못하게 만들었던 가장 약한 화살표—즉 완료 신원과 로컬 단조 시각—를 정확히 겨냥해 보강할 수 있기 때문이다. 평상시 관측 비용은 아주 조금만 늘리면서도 다음 실전 사고에서 헤매야 할 가설 공간을 극적으로 줄여 준다.
 
-### 67.13.3 source note
+### 67.13.3 소스 코드 및 명세 좌표 노트
 
-OpenTelemetry Specification v1.60.0, commit `29ae8c7710d2ea52e21a5ff81fb1cd657bcd3306` — metrics data model의 datapoint timestamp와 exemplar association, trace API의 identity·timestamp·producer/consumer 관계, logs data model의 event/observed timestamp와 trace correlation을 사용했다. Specification은 실제 engine이 모든 field를 emit하거나 exporter가 보존한다는 증거가 아니다.
+오픈텔레메트리 명세(OpenTelemetry Specification) v1.60.0, 커밋 `29ae8c7710d2ea52e21a5ff81fb1cd657bcd3306` — 지표 데이터 모델의 데이터 점 시각 및 표본 대표값 연결 규칙, 추적 API의 신원·시각·생산자 및 소비자 관계, 로그 데이터 모델의 발생 시각 대 관측 시각 및 추적 상관 필드를 기준으로 삼았다. 표준 명세의 존재는 실제 추론 엔진이 모든 필드를 방출하거나 내보내기 경로가 이를 끝까지 보존한다는 자동 증거가 아니다.
 
-vLLM v0.27.1, commit `6e448d0ea9bf3d88d898b65449ca6dc2aec170ac` — `vllm/config/observability.py:24-164`의 `ObservabilityConfig`, `vllm/tracing/otel.py:62-124`의 `init_otel_tracer`, 같은 파일 `145-229`의 `start_span`과 context injection을 읽었다. SGLang v0.5.18, commit `71de97b264b04dcd514cf904003028aefe9775c8` — `trace.py:73-287`, `313-535`, `535-825`와 `trace_async.py:367-532`, `534-906`을 읽었다. 런타임 성능이나 실제 배포의 field emission은 주장하지 않는다.
+vLLM v0.36.0, 커밋 `770a0d5eab903ce8c34f7fd24334cb190dabae94` — `vllm/config/observability.py:28-237`의 `ObservabilityConfig`, `vllm/tracing/otel.py:59-119`의 `init_otel_tracer`, 같은 파일 `139-222`의 `start_span`과 문맥 주입 경로를 확인했다. SGLang v1.0.1, 커밋 `48602b700b00aab999a28a1925c8012bec4c604a` — `trace.py:111-325`, `372-593`, `593-869`와 `trace_async.py:359-518`, `520-877`을 확인했다. 이 장의 수치들은 조사 절차를 설명하기 위한 고정 실습 시나리오이며 특정 장비의 실측 성능이나 실제 운영 환경의 필드 방출을 주장하지 않는다.
 
-### 67.13.4 현재까지의 판정
+### 67.13.4 현재까지의 판정 요약
 
-Metric은 이상이 발생한 population과 시간을 알려 주지만 한 요청의 인과를 말하지 않는다. Exemplar는 그 분포에서 trace로 건너가는 다리이고, trace는 process와 비동기 경계를 잇는다. Structured log는 span이 담기 어려운 명시적 state transition과 reason을 보완한다. 셋 가운데 하나를 나머지의 값싼 복제품으로 만들면 cardinality, 비용 또는 의미가 무너진다.
+지표(metric)는 이상 징후가 터진 모집단과 시간대를 알려 주지만 개별 요청 한 건의 속사정은 말해 주지 않는다. 표본 대표값(exemplar)은 그 집계 분포에서 개별 추적(trace)으로 건너가는 다리이고, 추적은 프로세스와 비동기 인계 경계를 가로질러 여정을 잇는다. 구조화 로그(structured log)는 추적 구간만으로 담기 어려운 명시적 상태 전이와 상세 사유를 메워 준다. 이 세 도구 가운데 어느 하나를 다른 도구의 값싼 대용품으로 쓰려 들면 시계열 가짓수, 운영 비용, 혹은 인과적 의미가 무너진다.
 
-R67의 핵심은 빈 span을 곧 실행되지 않은 코드로 읽지 않는 것이다. Sampling, propagation, recording, export, collection, storage와 query가 모두 별 경계다. Wall clock 역전도 곧 음수 latency가 아니다. Monotonic local duration, offset uncertainty, local sequence와 protocol partial order를 함께 써야 한다.
+`R67` 사건이 남긴 가장 중요한 교훈은 "화면에 구간이 비어 있다는 사실을 곧 코드가 실행되지 않았다는 뜻으로 읽지 말라"는 것이다. 표본 추출, 문맥 전파, 구간 기록, 내보내기, 수집, 저장, 조회는 모두 제각기 고장 날 수 있는 독립된 경계다. 벽시계 숫자가 뒤집혔다고 해서 시간이 거꾸로 흐르는 음수 지연이 생긴 것도 아니다. 로컬 단조 시계 경과 시간, 시계 오차 불확실성, 로컬 사건 순번, 프로토콜 부분 순서를 한데 엮어 읽어야 한다.
 
-좋은 evidence packet은 자료가 많은 packet이 아니다. Exact labelset과 reset 경계, exemplar identity, missing telemetry의 마지막 양성 증거, event와 observed time, process generation, clock uncertainty, competing hypothesis와 falsifier가 연결된 packet이다. 이 연결이 있을 때 다음 장들은 추측이 아니라 최초 불일치에서 domain 원인을 파고들 수 있다.
+좋은 증거 묶음은 자료를 산더미처럼 긁어모은 보따리가 아니다. 정확한 이름표 묶음과 초기화 경계, 표본 대표값 신원, 누락된 관측 신호의 마지막 양성 단계, 사건 발생 시각과 관측 적재 시각, 프로세스 세대, 시계 불확실성, 경쟁 가설과 반증 조건이 빈틈없이 맞물린 기록이다. 이 연결 고리가 단단히 서 있을 때 비로소 이어지는 장들은 막연한 추측이 아니라 최초 불일치 지점에서부터 도메인별 진짜 원인을 파고들 수 있다.
 
-**Evidence contract terminal: 보정·반증·rollback을 evidence contract로 닫는다**
+**증거 계약 최종 점검: 보정·반증·롤백을 하나의 계약으로 마무리하기**
 
-Evidence contract의 첫 표는 identity다. TraceId/SpanId, server request incarnation, process generation, scheduler/batch step,
-CUDA launch와 NCCL communicator/sequence 중 각 component가 무엇을 생성·전파·소비하는지 쓴다. Field가 없는 hop은 fallback join
-predicate와 collision risk를 명시한다. Human-readable request id는 display field이지 canonical join key가 아니다.
+증거 계약의 첫 번째 표는 **신원(identity)**이다. `TraceId/SpanId`, 서버 요청 실행 회차, 프로세스 세대, 스케줄러·배치 단계, CUDA 실행 ID, NCCL 통신기 세대 및 순번 가운데 각 컴포넌트가 무엇을 새로 발급하고 무엇을 전달하며 무엇을 소비하는지 적는다. 필드가 빠진 징검다리 구간에는 대체 결합 조건과 신원 충돌 위험도를 명시한다. 사람이 읽기 편한 외부 요청 문자열은 화면 표시용 보조 칸일 뿐 정식 결합 열쇠가 아니다.
 
-둘째 표는 time domain이다. Event time, observed/ingest time, local monotonic, CUDA event duration, clock offset estimate/uncertainty와
-source age를 가진다. 서로 뺄 수 있는 timestamp pair를 표시한다. Incompatible clocks의 차이를 latency metric으로 만들지 않는다.
-Protocol order는 duration이 아니라 happens-before edge로 사용한다.
+두 번째 표는 **시간 영역(time domain)**이다. 사건 발생 시각, 관측 적재 시각, 로컬 단조 시계, CUDA 장치 이벤트 시간, 시계 오차 추정치 및 불확실성 폭, 오차 측정 나이를 담는다. 그리고 어떤 시각 쌍끼리 직접 뺄셈을 해도 되는지 허용 목록을 표시한다. 서로 호환되지 않는 시계 숫자를 빼서 지연 시간 지표로 둔갑시키지 않으며, 프로토콜 순서는 시간 길이가 아니라 선후 관계 화살표로만 사용한다.
 
-셋째 표는 telemetry fate다. Sampling decision, carrier propagation, recording start/end/abort, processor/export queue, collector receive,
-storage/index와 query scope를 span마다 기록한다. Missing은 한 값이 아니라 last positive stage다. Source instrumentation이 conditional이면
-expected predicate도 넣는다.
+세 번째 표는 **관측 신호의 운명(telemetry fate)**이다. 표본 추출 결정, 전달자 전파, 구간 기록 시작·종료·취소, 처리기 및 내보내기 대기열, 수집기 수신, 저장소 색인, 조회 범위를 기대 구간마다 따로 적는다. 누락은 단순한 빈칸이 아니라 마지막으로 통과한 양성 관문 위치로 기록하며, 조건부로 켜지는 계측 코드라면 기대 활성화 조건도 함께 적어 넣는다.
 
-Prometheus exemplar canary는 histogram observation에 known T7/S7을 연결하고 exact labelset/resource mapping을 검증한다. Exemplar
-retention과 query가 sampling policy에 따라 보이는지 확인한다. Exemplar가 없다고 anomaly request가 없었다고 결론내리지 않는다.
-Population metric은 계속 독립적으로 유효해야 한다.
+프로메테우스 표본 대표값 점검용 요청은 히스토그램 측정 시 미리 알고 있는 `T7/S7`을 심어 정확한 이름표 묶음과 자원 속성 매핑이 유지되는지 검증한다. 표본 대표값 보관 기한과 조회가 표본 추출 정책대로 화면에 나타나는지 확인하되, 표본 대표값이 비어 있다고 해서 이상 요청이 없었다고 단정하지 않는다. 모집단 지표는 표본 대표값 유무와 무관하게 언제나 독립적으로 정확해야 한다.
 
-Trace canary는 sync parent, async link, batch membership, process propagation과 orphan reason을 검증한다. CUDA/NCCL host events는
-operation identity로 trace에 연결하고 device completion과 application state를 구분한다. Full device kernel마다 span을 만들어 hot
-path를 압도하지 않고 representative/aggregated events와 sampled detail을 사용한다.
+추적 점검용 요청은 동기식 부모 상속, 비동기 연결 고리, 배치 소속 표시, 프로세스 간 전파, 고아 추적 생성 사유를 검증한다. CUDA와 NCCL의 호스트 측 사건은 연산 식별자를 통해 추적에 연결하고, 실제 장치 완료와 애플리케이션 상태 전이를 구분한다. 모든 미세 GPU 커널마다 일일이 추적 구간을 열어 핵심 실행 경로를 짓누르는 대신 대표 집계 사건과 표본 상세 기록을 조합한다.
 
-Log canary는 JSON schema, event name, correlation fields, event/observed/local time, process/schema generation과 bounded reason을 검증한다.
-Raw prompt, token list, pointer/rkey와 tenant 원문이 없는지 본다. Same request display ID 두 incarnations을 query해 별 rows로 남는지
-확인한다.
+로그 점검용 요청은 JSON 스키마, 사건 이름, 상관관계 필드, 발생·관측·로컬 단조 시각, 프로세스 및 스키마 세대, 유한 사유 코드를 검증한다. 프롬프트 원문이나 토큰 배열, 메모리 포인터와 원격 키(`rkey`), 테넌트 실명 원문이 섞여 들지 않았는지도 깐깐하게 살핀다. 똑같은 화면 표시용 요청 문자열을 가진 두 번의 실행 회차를 조회했을 때 두 줄로 또렷이 갈라져 나오는지도 확인한다.
 
-Cardinality terminal은 active Prometheus series가 request volume과 선형 증가하지 않고 exemplar/trace/log volume이 sampling/debug
-budget 안인 상태다. Log index field cardinality, exporter queue, collector CPU/storage와 retention을 함께 본다. Privacy terminal은
-incident sampling 자동 만료와 debug data access/retention 처리가 완료된 상태다.
+시계열 가짓수 종료 조건은 프로메테우스 활성 시계열 개수가 요청 물량에 비례해 선형 증가하지 않고 표본 대표값·추적·로그 발생량이 표본 추출 및 디버그 예산 안에 안착한 상태다. 로그 색인 필드 가짓수, 내보내기 대기열, 수집기 CPU와 저장 용량, 보관 기한을 함께 본다. 개인정보 종료 조건은 사건 조사 모드의 자동 만료와 디버그 데이터 열람·폐기 절차가 모두 마무리된 상태다.
 
-Clock terminal은 all hosts offset evidence fresh, step/restart generations known, local reversal0와 cross-host impossible order0 또는
-explained uncertainty다. 정확한 sub-millisecond alignment가 항상 필요한 것은 아니다. Competing hypotheses를 가를 만큼 interval이
-좁거나 protocol/local evidence가 순서를 대신하면 된다.
+시계 종료 조건은 모든 호스트의 시계 오차 근거가 최신이고 시계 점프·재시작 세대가 파악되어 있으며, 로컬 단조 순서 역전이 `0`건이고 호스트 간 불가능한 순서 역전 역시 `0`건이거나 오차 구간으로 명확히 해명된 상태다. 언제나 1밀리초 미만의 초정밀 시각 동기화가 필요한 것은 아니다. 경쟁 가설들의 승패를 가를 만큼 오차 구간이 충분히 좁거나 프로토콜·로컬 순번 증거가 순서를 대신 증명해 주면 충분하다.
 
-반증 matrix는 request attribution, service cause와 telemetry cause를 분리한다. T8/R8 identity가 H1을 반증하고 T7 carrier loss가
-H3를 지지해도 T7 latency 원인을 증명하지 않는다. 한 evidence가 설명하는 claim 범위를 표에 적는다. Telemetry recovery 후 service
-canary가 느리면 application incident는 남아 있다.
+반증 행렬은 요청 귀속 판정, 서비스 지연 원인, 관측 파이프라인 원인을 세 칸으로 분리한다. `T8/R8` 신원 대조가 `H1`을 기각하고 `T7` 전달자 유실이 `H3`을 입증했더라도 그것이 곧 `T7`의 실제 서비스 지연 원인을 밝혀낸 것은 아니다. 증거 하나가 정당하게 뒷받침할 수 있는 주장의 범위를 표에 선명히 긋는다. 관측 파이프라인을 말끔히 고친 뒤에도 서비스 점검용 요청이 여전히 느리다면 애플리케이션 지연 사건은 계속 열려 있는 상태다.
 
-Rollback drill은 sampling config, propagator/schema, exporter와 collector를 versioned bundle로 다룬다. New propagator만 내리고 old
-consumer가 fields를 잃지 않는지, rollback 후 buffered new-schema items가 처리되는지, duplicate export가 trace effect를 왜곡하지
-않는지 본다. Collector restart로 queue를 지웠다면 graceful drain 검증과 분리한다.
+롤백 훈련은 표본 추출 설정, 문맥 전파기 및 스키마, 내보내기 도구, 수집기를 버전이 매겨진 한 묶음(bundle)으로 다룬다. 신형 전파기만 먼저 내렸을 때 구형 소비자가 필수 필드를 놓치지 않는지, 롤백 직후 완충 대기열에 남아 있던 신형 스키마 기록들이 안전하게 소화되는지, 중복 내보내기가 추적 통계를 왜곡하지 않는지 점검한다. 수집기를 재시작해 대기열을 통째로 비웠다면 이를 정상 소진(graceful drain) 성공과 혼동하지 않고 별도로 기록한다.
 
-운영 dashboard에는 p99/exemplar jump, trace coverage by boundary, orphan/new-root reason, exporter drop/queue, log correlation collision,
-clock uncertainty와 service stage evidence gaps를 둔다. Request ID를 label로 넣지 않고 bounded deployment/role/schema generation을
-쓴다. Exact T7은 exemplar/trace drill-down이다.
-
-Alert는 `exemplar trace resource mismatch`, `cross-incarnation log join`, `propagation coverage drop`, `clock uncertainty threshold`,
-`export queue saturation`과 privacy/cardinality budget violation을 구분한다. 하나의 “tracing broken” alert로 합치지 않는다. Owner와
-safe degradation policy가 다르다.
-
-최종 packet은 anomaly series query, exemplar T7, trace/link graph, structured events, time-domain ledger, telemetry-fate matrix,
-hypothesis/falsifier와 cleanup/rollback evidence를 포함한다. Raw dashboard screenshot이 아니라 재실행 가능한 query, source/config pins와
-redacted artifact digest를 보존한다.
-
-좋은 terminal 문장은 이렇게 쓴다. “Exemplar T7은 R7 resource와 일치했고 duplicate display ID R8/T8 slow NCCL span은 process/request
-generation mismatch로 제외됐다. Router→scheduler sampling carrier loss를 수정해 API·scheduler·worker와 CUDA/NCCL operation links가
-canary에서 보존됐다. Host offset uncertainty로 wall-clock 역전을 interval 처리했고 active series/cardinality와 exporter drop이 budget으로
-복원됐다. T7 service cause는 completion evidence gap으로 별 조사에 인계했다.”
-
-이렇게 닫으면 timeline은 예쁜 waterfall이 아니라 반증 가능한 evidence graph가 된다. Metric은 population, exemplar는 sampled bridge,
-trace는 causal/context graph, log는 state transition, clock ledger는 비교 가능 범위를 제공한다. 어느 하나의 빈칸도 다른 도구의
-추측으로 채우지 않는다.
-
-실제 source review 순서도 evidence graph를 따른다. vLLM `ObservabilityConfig`에서 endpoint와 detailed trace option이 effective
-runtime config로 어떻게 전달되는지 보고, tracer initialization이 processor/exporter를 어떻게 구성하는지, `start_span` caller가
-어떤 attributes와 parent context를 주는지 읽는다. Configuration에 endpoint가 있다는 사실을 span delivery 성공으로 확대하지
-않는다.
-
-vLLM carrier injection/extraction은 API/router와 downstream request metadata의 context owner를 찾는 좌표다. Serializer가 sampling
-flag, trace state와 baggage 중 무엇을 보존하는지 확인한다. Baggage에 request 원문을 넣지 않는다. Async engine boundary에서 context를
-copy하지 않고 current thread-local만 읽으면 unrelated request parent를 잡을 수 있어 concurrency fixture를 둔다.
+평상시 운영 상황판에는 p99 및 표본 대표값 도약, 경계별 추적 확보율, 고아·새 최상위 추적 생성 사유, 내보내기 폐기 및 대기열 깊이, 로그 신원 충돌 건수, 시계 불확실성 폭, 서비스 단계별 증거 공백 지표를 배치한다. 요청 ID를 이름표로 박지 않고 유한한 배포판·역할·스키마 세대만 이름표로 쓰며, 구체적인 `T7` 확인은 표본 대표값에서 추적 화면으로 파고드는 드릴다운(drill-down) 경로에 맡긴다.
 
-SGLang synchronous trace source에서는 request context creation, span/event emission과 finish/abort를 잇는다. Async trace source에서는
-event buffer, replay, stale cleanup와 exporter span construction을 잇는다. Replay timestamp가 event 발생 시각인지 replay 시각인지
-확인한다. Observed/ingest time으로 실행 순서를 대신하지 않는다.
+경보(alert) 역시 `표본 대표값-추적 자원 불일치`, `실행 회차 간 로그 오결합`, `문맥 전파 확보율 급락`, `시계 불확실성 임계치 초과`, `내보내기 대기열 포화`, `개인정보·가짓수 예산 위반`을 제각기 분리해 울리게 한다. 뭉뚱그린 `"추적 시스템 고장"` 경보 하나로 합쳐 두면 담당 주체와 안전한 축소 대응책이 서로 달라 우왕좌왕하게 된다.
 
-Prometheus client/exposition 쪽에서는 exemplar가 실제 histogram observation에 붙는지, exporter/backend가 exemplar를 보존하는지 본다.
-Instrumentation source가 exemplar argument를 지원해도 scrape format, remote write와 query UI가 drop할 수 있다. Local exposition,
-collector receive, backend query를 단계별로 canary한다.
+최종 제출 묶음에는 이상 시계열 조회식, 표본 대표값 `T7`, 추적 및 연결 고리 그래프, 구조화 상태 사건, 시간 영역 원장, 관측 신호 운명 행렬, 가설 및 반증 결과, 정리 및 롤백 증거가 담긴다. 그림 파일 몇 장이 아니라 언제든 다시 돌려 볼 수 있는 조회식, 고정된 소스와 설정 버전, 민감 정보가 가려진 산출물 요약 해시를 보존한다.
 
-OpenTelemetry SDK sampling decision은 ParentBased/ratio/tail pipeline 설정에 따라 달라질 수 있다. Specification default를 deployment
-설정으로 추정하지 않는다. Head sampler가 drop한 span은 exporter queue에 나타나지 않는 것이 정상이다. Tail sampler는 collector
-buffer와 decision wait가 있어 observed delay를 service latency로 읽지 않는다.
+모범적인 사건 종결문은 다음과 같이 적는다. "표본 대표값 `T7`은 `R7` 자원 속성과 일치했으며, 화면 표시 문자열이 중복된 `R8/T8`의 느린 NCCL 구간은 프로세스 및 요청 실행 회차 불일치로 배제했다. 라우터→스케줄러 구간의 표본 추출 깃발 전달 누락을 수정해 API·스케줄러·작업자 구간과 CUDA/NCCL 연산 연결 고리가 점검용 요청에서 온전히 보존됨을 확인했다. 호스트 간 시계 오차 불확실성을 반영해 벽시계 역전을 구간으로 처리했고, 활성 시계열 가짓수와 내보내기 폐기율이 예산 안으로 복귀했다. `T7`의 실제 서비스 지연 원인은 완료 증거 공백 상태로 보강 계측과 함께 후속 도메인 조사에 인계했다."
 
-Batch span processor는 queue size, batch delay와 export timeout을 가진다. Queue full drop policy와 counters/warnings을 확인한다.
-Incident sampling을 올리기 전에 estimated spans/s×bytes×retention과 queue capacity를 계산한다. Sampling increase가 exporter
-backpressure로 service path를 느리게 만들어 원 사건을 변형할 수 있다.
+이렇게 매듭을 지으면 사건 시간축은 보기만 그럴듯한 폭포수 그림(waterfall)이 아니라 언제든 반증 가능한 증거 그래프가 된다. 지표는 모집단을, 표본 대표값은 표본 징검다리를, 추적은 인과 문맥 그래프를, 로그는 상태 전이를, 시계 원장은 비교 가능 범위를 각각 책임진다. 어느 한 도구가 남긴 빈칸을 다른 도구의 어림짐작으로 메우지 않는다.
 
-수치 예를 둔다. Normal100 requests/s, request당 8 spans, sample5%면 약 40 spans/s다. Incident100%면 800 spans/s다. Span average2KiB면
-약 1.56MiB/s이고 10분 raw 약 937.5MiB 후보이며 index overhead는 별도다. Decode iteration event가 request당 100개 추가되면 volume은
-훨씬 커진다. Request rate만으로 budget을 정하지 않는다.
+실전 소스 코드 검토 순서도 이 증거 그래프의 결을 그대로 따른다. vLLM의 `ObservabilityConfig`에서 수집 끝점과 상세 추적 옵션이 유효 런타임 설정으로 어떻게 건네지는지 확인하고, 추적기 초기화가 처리기와 내보내기 도구를 어떻게 조립하는지, `start_span` 호출부가 어떤 속성과 부모 문맥을 넘기는지 차례로 읽는다. 설정 파일에 끝점 주소가 적혀 있다는 정적 사실을 구간 전달 성공이라는 동적 결과로 부풀리지 않는다.
 
-Exporter queue2048 spans에 arrival800/s, service400/s면 net growth400/s라 약 5.12초에 찬다. Drop이 시작되면 tail incident traces가
-fragment된다. Sampling을 100%로 올린 뒤 missing spans가 늘었다고 instrumentation branch가 실행되지 않았다고 결론내리지 않는다.
-Queue/drop curve와 local event count를 본다.
+vLLM의 전달자 주입·추출 코드는 API·라우터와 하류 요청 메타데이터 사이에서 누가 문맥 소유권을 쥐는지 알려 주는 좌표다. 직렬화기가 표본 추출 깃발, 추적 상태, 부가 수하물(`baggage`) 가운데 무엇을 살려 보내는지 확인하되 수하물 칸에 프롬프트 원문을 싣지 않는다. 비동기 엔진 경계에서 문맥을 명시적으로 복사하지 않고 현재 스레드 로컬 저장소만 읽으면 전혀 무관한 옆 요청의 부모 문맥을 낚아채는 사고가 날 수 있으므로 동시성 시험을 반드시 곁들인다.
 
-Cardinality 사고도 숫자로 본다. Request ID label을 붙여 100 req/s, 10분 retention에서 다른 labels 조합이 고정이라도 60,000 series
-후보다. Replica/model/status 조합이 곱해지면 더 커진다. Exemplar/trace field로 옮기면 metric series는 bounded하면서 sampled request로
-drill-down할 수 있다. Log index 역시 unbounded field를 모두 index하지 않는다.
+SGLang의 동기 추적 소스에서는 요청 문맥 생성, 구간·사건 방출, 완료·취소의 연결을 읽고, 비동기 추적 소스에서는 사건 완충 공간, 재생, 낡은 문맥 정리, 내보내기 구간 조립의 연결을 읽는다. 재생된 구간의 시각이 원래 사건 발생 시각인지 재생 작업 시각인지를 코드로 확인하며, 관측 적재 시각으로 실제 실행 순서를 대신하지 않는다.
 
-Correlation collision probability를 hash 길이만으로 단정하지 않는다. Random trace IDs가 충분해도 application이 `req-77`을 join
-key로 사용하면 결정적으로 충돌한다. Server incarnation allocator와 process generation, retry semantics를 schema에 넣는다. Pseudonym
-rotation이 incident window 중 바뀌면 join mapping을 access-controlled artifact로 보존하거나 window를 나눈다.
+프로메테우스 클라이언트와 노출(exposition) 계층에서는 표본 대표값이 실제 히스토그램 관측치에 매달리는지, 내보내기 형식과 저장소가 이를 깎아 먹지 않고 보존하는지 살핀다. 계측 함수가 표본 인자를 받더라도 텍스트 노출 형식 설정이나 원격 쓰기(remote write), 조회 화면 도구가 중간에서 조용히 버릴 수 있기 때문이다. 로컬 노출 끝점, 수집기 수신, 저장소 조회 세 지점을 단계별로 점검한다.
 
-Batching은 one request→one CUDA span 가정을 깨뜨린다. Batch step B12에 R7,R9,R10 token rows가 있으면 CUDA launch L44는 batch span에
-속하고 request spans는 link로 연결한다. GPU duration12ms를 각 request에 12ms씩 합산해 fleet compute36ms라고 하지 않는다.
-Attribution은 shared cost allocation과 causal membership을 분리한다.
-
-NCCL collective도 ranks4개가 같은 sequence를 가진다. 각 rank local enqueue/completion과 group operation H20을 연결한다. Rank0
-duration18ms를 global duration 합 72ms로 쓰지 않는다. Critical completion은 required ranks 중 latest terminal이며 clock domains이
-다르면 local/protocol evidence와 synchronized GPU/host bounds를 쓴다.
-
-CUDA graph replay에서는 Python layer span이 매 kernel launch에 없을 수 있다. Graph replay host event, graph generation과 device
-markers를 연결한다. Missing individual kernel spans를 code 미실행으로 읽지 않는다. Eager/graph paths의 expected telemetry schema가
-다르면 path attribute와 conformance fixture를 둔다.
-
-Async scheduler에서 request event가 future/callback을 지나면 parent context lifetime과 cancellation을 본다. Request abort 뒤 callback이
-reused context에 event를 쓰지 않게 generation을 확인한다. Late log가 current R8에 붙는 사고는 telemetry-level stale completion이다.
-Application state와 같은 identity discipline이 필요하다.
-
-Log ordering은 append destination마다 다르다. Process stdout, journald, collector와 backend가 buffering/retry로 reorder할 수 있다.
-Local sequence number와 process generation을 먼저 사용한다. Duplicate delivery가 있을 수 있어 event ID로 dedupe하되 same name의
-distinct transitions을 지우지 않는다.
-
-Trace backend query가 partial trace를 incremental하게 보여 줄 수도 있다. UI를 처음 열었을 때 없는 span이 나중에 ingest돼 나타날
-수 있다. Evidence packet은 query time, backend watermark/index delay와 final query를 기록한다. Screenshot 시각만으로 span 생성 순서를
-판정하지 않는다.
-
-Clock offset source가 chrony/PTP인지 application ping estimate인지, 어느 interface/path와 시각에 측정됐는지 기록한다. Offset age가
-incident보다 오래됐으면 uncertainty를 키운다. VM/container는 host clock을 공유할 수 있지만 process monotonic origin은 restart마다
-다르다. GPU clock correlation도 calibration scope를 확인한다.
-
-Clock step fixture는 incident 중 A wall clock이+700ms 조정되는 경우다. Event wall timestamps가 역전해도 local monotonic sequence는
-계속 증가한다. Schema에 clock generation/step event를 남기고 affected interval의 wall duration을 폐기한다. Offset 보정 후에도
-uncertainty보다 작은 차이는 exact ordering으로 승격하지 않는다.
-
-Sampling bias 분석에는 population control이 필요하다. Error/tail traces100%, normal1%라면 sampled latency distribution을 fleet
-distribution으로 쓰지 않는다. Metric population과 sampling policy를 함께 제시한다. Exemplar는 anomaly point의 example이지 random
-representative가 아닐 수 있다.
-
-Trace absence alert의 denominator는 expected sampled requests다. Total requests 중 missing span 비율을 쓰면 head sampler drop을 오류로
-센다. Propagated sampling decision true이고 source predicate가 실행된 requests에서 boundary coverage를 계산한다. Conditional feature/path가
-span을 기대하지 않는 경우도 denominator에서 분리한다.
-
-Structured log coverage는 sampling과 다를 수 있다. Critical state logs는 모든 requests에 bounded하게 남고 verbose debug logs만
-sample될 수 있다. Which policy인지 field/schema generation으로 기록한다. Trace missing을 full logs 존재로 완전히 대체하지 않고 state
-partial order와 correlation evidence로만 사용한다.
-
-Rollback에서 schema field 제거는 query/dashboard compatibility를 깨뜨릴 수 있다. Old/new schemas를 dual-read하는 window 또는 versioned
-queries를 둔다. Cardinality 사고 때문에 offending label을 제거해도 stale series가 retention 동안 남을 수 있다. New series bound와
-old expiry를 별 terminal로 본다.
-
-Sampling config rollback은 collector tail policy와 application head policy를 함께 본다. 한쪽만 되돌리면 sample flag true traces가
-collector에서 drop되거나 unsampled requests가 orphan debug roots로 쌓일 수 있다. Effective config digest를 resource attributes와
-change annotations에 둔다.
-
-Privacy rollback은 유출 field export를 즉시 fence하고 storage access/retention을 처리한다. Schema를 고친 뒤 새 trace가 안전한지만
-보면 과거 data가 남는다. Incident evidence에 필요한 최소 redacted copy를 보존하고 raw sensitive field는 policy owner가 삭제/격리한다.
-Service 조사 때문에 privacy terminal을 미루지 않는다.
-
-Regression matrix는 normal sampled, tail sampled, unsampled, exporter queue full, collector delay, process restart, clock step, duplicate
-request string, batch shared CUDA와 multi-rank NCCL을 포함한다. 각 cell의 expected spans/log events, joins, missing reason과 service
-overhead bound를 미리 쓴다.
-
-Conformance canary가 통과해도 production T7 root cause는 자동 해결되지 않는다. Canary는 attribution pipeline이 다음 사건을 올바르게
-보게 한다. T7 service gap은 new completion/commit instrumentation으로 별 재현하거나 domain chapters evidence로 닫는다. Observability
-fix의 가치를 원인 수정으로 과장하지 않는다.
-
-반대로 service가 recovery돼도 telemetry gap이 남으면 incident를 완전히 닫지 않는다. 다음 recurrence에서 wrong attribution을 반복할
-수 있다. Service terminal과 evidence terminal, privacy/cardinality terminal을 checklist에서 별 rows로 둔다. Owner와 deadline도 다르다.
-
-Evidence certainty는 exact identity+local monotonic+source state가 가장 강하고, synchronized time interval과 protocol edge가 뒤를 잇고,
-display ID+wall proximity는 약한 후보다. UI waterfall 시각적 인접성을 proof로 쓰지 않는다. Packet의 각 edge에 certainty/evidence
-type을 표시한다.
-
-마지막 review 질문은 짧다. 이 peak와 exemplar가 같은 series population인가, trace가 같은 request incarnation인가, missing span의
-last positive stage는 어디인가, clocks를 뺄 수 있는가, shared batch/collective cost를 중복 귀속했는가, logs가 collision-free인가,
-instrumentation이 service를 바꿨는가, rollback 뒤 schema/queues/privacy가 terminal인가를 묻는다.
-
-모두 답할 수 있을 때 API→scheduler→CUDA/NCCL timeline은 조사 도구가 된다. 답할 수 없는 edge는 화려한 waterfall 안에서도 gap이다.
-Gap을 unknown으로 보존하고 가장 작은 instrumentation/falsifier를 추가하는 것이 임의의 request에 봉우리를 붙이는 것보다 정확하다.
-
-최종 회귀에서는 trace가 완전한 정상 case만 통과시키지 않는다. Scheduler span drop, worker orphan root, collector replay와 clock
-step을 각각 넣어 packet이 정확한 last-positive stage와 uncertainty를 보고하는지 확인한다. Missing을 자동 보간하거나 display ID로
-다른 trace를 끌어오면 test가 실패해야 한다.
-
-API→GPU timeline의 completion도 두 종류다. CUDA/NCCL operation terminal은 device/distributed work 증거이고 OUTPUT_READY는 engine
-state, client write는 API effect다. 앞 terminal을 뒤 effect로 승격하는 bridge와 generation을 trace/log에서 확인한다. 68장의
-latency 원인을 반복하지 않고 correlation boundary만 보존한다.
-
-Evidence packet rollback 후에는 debug sampling과 extra attributes가 자동 만료되고 base instrumentation이 계속 exemplar bridge와
-critical state logs를 제공하는지 본다. 모든 tracing을 꺼서 overhead를 없애면 다음 incident의 attribution terminal을 잃는다.
-Normal mode budget 안에서 최소 identity·fate·clock evidence를 유지한다.
-
-독자가 새 engine을 검토할 때도 같은 순서를 사용한다. Metric observation에서 exemplar를 찾고, carrier와 async links를 따라가며,
-structured state events와 device/collective operation IDs를 연결하고, time-domain compatibility를 판정한다. Source가 제공하지 않는
-edge는 runtime instrumentation requirement로 남긴다.
-
-결국 봉우리를 특정 request에 귀속하려면 값의 크기나 시간 근접성이 아니라 population match, collision-free identity와 causal
-edge가 필요하다. 셋 중 하나라도 없으면 candidate correlation이다. Incident 보고서는 candidate를 proof로 승격한 근거와 반증을
-명시해야 한다.
-
-최종 승인에서는 같은 fixture를 instrumentation normal mode에서도 실행한다. Debug mode에서만 correlation이 성공하면 평상시 사고에는
-쓸 수 없다. Normal sampling에서 exemplar가 선택된 요청은 필요한 identity와 critical state edge를 유지하고, 선택되지 않은 요청은
-bounded population metric과 structured terminal counter에 남아야 한다. 이 최소 보장이 운영 가능한 evidence contract다.
+오픈텔레메트리 SDK의 표본 추출 결정은 부모 기반(`ParentBased`), 고정 비율, 꼬리 선별 파이프라인 조합에 따라 미묘하게 달라진다. 명세서의 기본값을 현재 운영 배포판의 실제 설정일 것이라 넘겨짚지 않는다. 입구 추출기가 탈락시킨 구간은 내보내기 대기열에 나타나지 않는 것이 지극히 정상이며, 꼬리 추출기는 수집기 완충 대기 시간이 끼어 있으므로 적재 지연을 서비스 응답 지연으로 오독하지 않는다.
+
+묶음 구간 처리기에는 대기열 크기, 묶음 대기 시간, 내보내기 제한 시간이 걸려 있다. 대기열 포화 시 폐기 정책과 계수기·경고 로그를 미리 확인해 두고, 장애 조사 중 추출 비율을 올리기 전에 예상 `초당 구간 수 × 평균 바이트 × 보관 시간`과 대기열 수용량을 먼저 암산한다. 추출 비율 상향이 내보내기 배압을 일으켜 서비스 본업을 느리게 만들면 원래 조사하려던 사건 현장 자체를 훼손하게 된다.
+
+간단한 산술 예를 들어 보자. 평상시 초당 `100`개 요청이 들어오고 요청당 구간 `8`개가 생기며 추출 비율이 `5%`라면 초당 약 `40`개 구간이 발생한다. 이를 장애 조사라며 `100%`로 올리면 단숨에 초당 `800`개 구간이 쏟아진다. 구간 하나가 평균 `2KiB`라면 초당 약 `1.56MiB`, 10분이면 원시 용량만 약 `937.5MiB`에 이르고 색인 부하까지 별도로 얹힌다. 여기에 토큰 생성 반복 주기마다 세부 사건이 요청당 `100`개씩 더 붙으면 물량은 몇 배로 더 뛴다. 요청 유입률 숫자 하나만 보고 예산을 어림잡으면 안 되는 이유다.
+
+만약 내보내기 대기열 정원이 `2,048`개 구간인데 초당 `800`개가 밀려들고 수집기 처리 속도가 초당 `400`개뿐이라면 초당 `400`개씩 순증해 불과 `5.12`초 만에 대기열이 꽉 찬다. 그 순간부터 폐기가 시작되면서 정작 보고 싶었던 느린 꼬리 추적들이 갈기갈기 조각난다. 추출 비율을 `100%`로 올린 직후 오히려 누락 구간이 늘었다고 해서 "계측 코드 분기가 실행되지 않았다"고 엉뚱한 결론을 내리지 말고 대기열·폐기 곡선과 로컬 사건 계수기를 먼저 대조한다.
+
+시계열 가짓수 사고 역시 간단한 곱셈으로 체감할 수 있다. 초당 `100`개 요청이 들어오는 서버에서 프로메테우스 이름표에 요청 ID를 넣으면 다른 모든 이름표가 고정되어 있어도 10분 보관 창 안에 `60,000`개의 신규 시계열이 생겨난다. 여기에 복제본·모델·상태 코드 조합이 곱해지면 순식간에 수백만 시계열로 불어난다. 요청 신원을 표본 대표값과 추적 필드로 옮기면 지표 시계열 개수는 단단히 묶어 두면서도 필요할 때 언제든 개별 표본 요청으로 내려갈 수 있다. 로그 저장소 역시 끝없이 늘어나는 필드는 색인 대상에서 뺀다.
+
+신원 충돌 가능성을 해시 문자열 길이만으로 낙관하지도 않는다. 무작위 추적 ID 길이가 아무리 길어도 애플리케이션이 외부 문자열 `req-77`을 결합 열쇠로 쓰는 순간 충돌 확률은 `100%` 결정적 사고가 된다. 서버 실행 회차 발급기와 프로세스 세대, 재시도 구분 규칙을 스키마에 박아 넣고, 만약 사고 시간 창 한가운데서 가명 교체 주기가 돌아 열쇠가 바뀌었다면 접근 통제된 매핑 산출물을 한시 보존하거나 조사 창을 둘로 나누어 분석한다.
+
+배치 묶음 처리는 "요청 하나 = CUDA 구간 하나"라는 소박한 가정을 깨뜨린다. 배치 단계 `B12` 안에 요청 `R7, R9, R10`의 토큰 행들이 함께 들어 있다면 CUDA 실행 `L44`는 배치 구간에 귀속시키고 개별 요청 구간들은 연결 고리로 이어 준다. GPU가 `12ms` 동안 한 번 돌았는데 세 요청에 각각 `12ms`씩 더해 서버 총 연산 시간을 `36ms`라고 부풀려 적지 않는다. 비용 배분(shared cost allocation)과 인과 소속(causal membership)은 명확히 구분해 다룬다.
+
+다중 GPU 집합 통신인 NCCL 역시 네 개의 순번(`rank 0–3`)이 동일한 통신 순번을 공유한다. 각 순번의 로컬 대기열 등록·완료 기록을 그룹 연산 `H20`으로 엮되, `rank 0`에서 걸린 `18ms`를 네 번 더해 전체 통신 시간이 `72ms`였다고 적지 않는다. 집합 통신의 실질적 완료 시점은 필수 참여 순번들 가운데 가장 늦게 끝난 시점이며, 호스트 간 시계 영역이 다르면 로컬·프로토콜 증거와 동기화된 오차 범위를 함께 사용한다.
+
+70장에서 자세히 다룰 CUDA 그래프 재생(graph replay) 경로에서는 파이썬 계층의 개별 커널 구간 기록이 매번 찍히지 않을 수 있다. 이때는 그래프 재생 호스트 사건, 그래프 세대 번호, 장치 내부 표식을 서로 이어 준다. 개별 커널 구간이 화면에 안 보인다고 해서 커널이 실행되지 않았다고 오독하지 않으며, 일반 즉시 실행(eager) 경로와 그래프 재생 경로의 기대 관측 스키마가 다르다면 경로 속성과 적합성 시험을 따로 마련한다.
+
+비동기 스케줄러에서 요청 사건이 퓨처(future)나 콜백 함수를 타고 넘어갈 때는 부모 문맥의 수명과 취소 타이밍을 꼼꼼히 살핀다. 요청이 이미 취소되어 문맥 객체가 풀(pool)로 반환·재사용된 뒤 뒤늦게 실행된 콜백이 남의 문맥에 사건을 덮어쓰지 않도록 세대 번호를 검증한다. 철 지난 로그가 현재 실행 중인 `R8`에 달라붙는 사고는 관측 계층에서 벌어지는 '낡은 완료 오염(stale completion)'이므로 서비스 데이터 경로와 똑같은 신원 규율이 필요하다.
+
+로그 도착 순서는 기록 목적지마다 제각각일 수 있다. 프로세스 표준 출력(`stdout`), 시스템 저널(`journald`), 수집기, 원격 저장소가 저마다 완충과 재시도를 거치며 순서를 뒤섞을 수 있기 때문이다. 언제나 로컬 순번과 프로세스 세대를 첫 기준으로 삼고, 네트워크 재전송으로 똑같은 사건이 두 번 들어왔을 때는 고유 사건 ID로 중복을 걸러 내되 이름은 같아도 실제로 두 번 일어난 별개 상태 전이를 실수로 지우지 않도록 조심한다.
+
+추적 저장소 조회가 아직 모이고 있는 불완전한 추적을 조각조각 점진적으로 보여 줄 수도 있다. 장애 직후 처음 화면을 열었을 때는 안 보이던 구간이 몇 초 뒤 색인을 마치고 뒤늦게 나타나는 식이다. 따라서 증거 묶음에는 첫 조회 시각, 저장소 적재 수위(watermark) 및 색인 지연, 그리고 충분히 기다린 뒤의 최종 조회 결과를 함께 적는다. 화면 갈무리 시각 하나만 보고 구간 생성 순서를 단정하지 않는다.
+
+시계 오차의 측정 원천이 운영체제 `chrony`/PTP 데몬인지 애플리케이션 수준의 핑(ping) 추정치인지, 어느 네트워크 인터페이스 경로에서 언제 쟀는지도 기록해 둔다. 오차 측정 시각이 사고보다 한참 전이라면 불확실성 폭을 넓혀 잡는다. 가상 머신이나 컨테이너는 호스트 벽시계를 공유할 수 있어도 프로세스 단조 시계의 출발점은 재시작할 때마다 새로 잡히며, GPU 장치 시계 보정 역시 유효 범위를 반드시 확인한다.
+
+시계 점프 실습 시나리오는 사고 한복판에 호스트 A의 벽시계가 `+700ms` 앞으로 훌쩍 조정되는 상황이다. 벽시계 시각표들은 순간적으로 뒤집히더라도 호스트 A 내부의 로컬 단조 시계 순번은 흔들림 없이 계속 증가한다. 스키마에 시계 세대 및 점프 사건을 기록하고 해당 구간의 벽시계 뺄셈 소요 시간을 폐기한다. 오차를 보정한 뒤에도 불확실성 폭보다 작은 미세한 시차는 확정된 선후 순서로 승격시키지 않는다.
+
+표본 추출 편향 분석에는 모집단 대조군이 필수다. 오류 및 느린 꼬리 추적은 `100%` 남기고 정상 추적은 `1%`만 남기는 정책이라면, 추적 저장소에 모인 지연 시간 분포를 전체 서버 모집단의 실제 분포인 양 인용해서는 안 된다. 반드시 전체 모집단 지표와 표본 추출 정책을 나란히 제시한다. 표본 대표값은 이상 데이터 점에 매달린 한 가지 실례일 뿐 무작위 대표 표본이 아닐 수 있다.
+
+추적 누락 경보의 분모 역시 전체 요청 수가 아니라 "표본으로 뽑히기로 예정된 요청 수"로 잡아야 한다. 전체 요청 대비 구간 누락 비율을 계산하면 입구 추출기가 정상적으로 걸러 낸 `99%`의 비표본 요청까지 전부 누락 오류로 세게 된다. 표본 추출 결정이 참(`true`)으로 전파되었고 해당 코드 분기가 실제로 실행된 요청들을 분모로 삼아 경계별 확보율을 계산하며, 조건부 기능이라 원래 구간이 안 생기는 경로도 분모에서 깔끔히 덜어 낸다.
+
+구조화 로그의 확보 범위는 추적 표본 추출 비율과 다르게 설계될 수 있다. 핵심 상태 전이 로그는 모든 요청마다 가볍고 유한하게 남기고, 장황한 디버그 로그만 표본 추출하는 식이다. 현재 어느 정책이 적용 중인지 스키마 세대로 명시하며, 추적이 비어 있는 구간에서 로그가 존재한다고 해서 추적의 모든 세부 정보를 완벽히 대체했다고 치부하지 않고 상태 부분 순서와 상관 증거로만 절제해 활용한다.
+
+롤백 과정에서 새 스키마 필드를 덜컥 지우면 그 필드를 읽던 기존 조회식과 상황판이 한꺼번에 깨질 수 있다. 신구 스키마를 함께 읽는 과도기(dual-read window)나 버전별 조회식을 마련해 둔다. 또한 시계열 가짓수 사고를 수습하느라 문제의 이름표를 코드에서 제거했더라도 이미 생성된 낡은 시계열들은 보관 기한이 끝날 때까지 메모리에 남아 있을 수 있으므로, 신규 시계열 증가 차단과 구형 시계열 자연 만료를 별도의 종료 항목으로 추적한다.
+
+표본 추출 설정 롤백은 수집기의 꼬리 선별 정책과 애플리케이션의 입구 선별 정책을 한 쌍으로 묶어 다룬다. 한쪽만 옛날 설정으로 되돌리면 추출 깃발을 달고 간 추적이 수집기에서 통째로 버려지거나, 반대로 비표본 요청들이 고아 디버그 추적으로 수북이 쌓일 수 있다. 현재 실제로 적용 중인 설정 요약 해시를 자원 속성과 배포 변경 주석에 함께 남겨 둔다.
+
+개인정보 유출 롤백은 문제 필드의 외부 내보내기를 즉시 차단하는 동시에 이미 저장소에 적재된 데이터의 열람 차단과 폐기까지 완결해야 닫힌다. 스키마 코드를 고쳐 새 추적이 깨끗해졌는지만 확인하고 끝내면 과거에 새어 나간 원본 데이터가 저장소에 그대로 남는다. 사건 원인 조사에 꼭 필요한 최소한의 가림 처리 복사본만 남기고 민감 원문 필드는 정책 책임자가 즉시 삭제·격리하며, 기술 조사를 핑계로 개인정보 수습 종료를 미루지 않는다.
+
+최종 회귀 시험 행렬(regression matrix)에는 정상 표본 요청, 느린 꼬리 표본 요청, 비표본 요청, 내보내기 대기열 포화, 수집기 적재 지연, 프로세스 재시작, 벽시계 점프, 외부 요청 문자열 중복, 배치 공유 CUDA 실행, 다중 순번 NCCL 집합 통신 시나리오를 빠짐없이 담는다. 각 칸마다 기대되는 구간과 로그 사건, 결합 결과, 허용된 누락 사유, 그리고 서비스 연산 부담 상한선을 미리 못 박아 둔다.
+
+관측 적합성 점검용 요청이 모두 합격했다고 해서 운영 환경 `T7` 지연의 실제 서비스 근본 원인이 저절로 고쳐지는 것은 아니다. 점검용 요청 통과는 다음 사건이 터졌을 때 우리 눈이 범인을 잘못 지목하지 않고 정확히 볼 수 있게 되었다는 뜻일 뿐이다. `T7`에 남았던 서비스 완료 증거 공백은 보강된 완료·확정 계측을 켜고 다시 재현하거나 이어지는 도메인 장들의 증거로 끝까지 파서 닫아야 한다. 관측 파이프라인 수리의 가치를 서비스 버그 완치로 부풀려 보고하지 않는다.
+
+거꾸로 트래픽이 줄어 서비스 속도가 저절로 회복되었다고 해서 관측 공백이 그대로 열린 채 사건을 덮어 버려서도 안 된다. 다음에 똑같은 장애가 재발했을 때 또다시 엉뚱한 컴포넌트를 범인으로 몰며 시간을 허비할 것이기 때문이다. 서비스 정상화 종료, 관측 증거 종료, 개인정보 및 가짓수 예산 종료를 점검표의 별도 행으로 분리하고 담당 주체와 마감 기한도 각각 따로 매긴다.
+
+증거의 확신 등급은 `정확한 신원 + 로컬 단조 시계 + 소스 상태 전이` 삼박자가 맞을 때 가장 강력하고, 동기화된 시계 오차 구간과 프로토콜 선후 화살표가 그 뒤를 이으며, 화면 표시용 문자열과 벽시계 근접성은 가장 약한 참고 후보에 머문다. 추적 화면에서 두 막대가 위아래로 나란히 붙어 보인다는 시각적 인접성을 인과의 증거로 삼지 않으며, 증거 묶음의 모든 연결선마다 확신 등급과 증거 유형을 투명하게 적어 둔다.
+
+마무리 검토 질문은 여덟 가지로 압축된다. 이 봉우리와 표본 대표값이 같은 시계열 모집단에서 나왔는가, 추적이 동일한 요청 실행 회차를 가리키는가, 누락된 구간의 마지막 양성 관문은 어디인가, 두 시계 숫자를 서로 빼도 되는가, 배치나 집합 통신의 공유 비용을 중복 합산하지 않았는가, 로그 신원에 충돌이 없는가, 계측 행위가 서비스 자체를 흔들지 않았는가, 롤백 뒤 스키마·대기열·개인정보가 모두 종료 상태에 도달했는가다.
+
+이 여덟 질문에 모두 막힘없이 답할 수 있을 때 비로소 API→스케줄러→CUDA/NCCL로 이어지는 시간축은 믿을 수 있는 과학적 조사 도구가 된다. 답할 수 없는 화살표는 아무리 화려한 폭포수 차트 한가운데 놓여 있어도 여전히 공백일 뿐이다. 공백을 정직하게 미확정으로 남겨 두고 그것을 가를 가장 작고 날카로운 계측이나 반증 실험 하나를 더하는 태도가, 애꿎은 요청에 대충 봉우리 이름표를 갖다 붙이는 성급함보다 언제나 더 정확하고 빠르다.
+
+최종 회귀 검증에서는 모든 구간이 멀쩡히 다 찍힌 평온한 정상 사례만 통과시켜 주지 않는다. 스케줄러 구간 유실, 작업자 고아 최상위 추적, 수집기 비동기 재생, 벽시계 계단식 점프를 일부러 하나씩 집어넣어 증거 묶음 생성기가 정확한 마지막 양성 단계와 불확실성 폭을 보고하는지 시험한다. 만약 도구가 빈 구간을 마음대로 매끄럽게 보간해 메우거나 표시용 문자열만 보고 남의 추적을 끌어다 붙인다면 시험은 즉시 불합격 처리되어야 한다.
+
+API에서 GPU까지 이어지는 시간축에서 '완료(completion)' 역시 두 층위로 나뉜다. CUDA 커널이나 NCCL 연산 종료는 장치 및 분산 작업이 끝났다는 증거이고, `OUTPUT_READY`는 추론 엔진 내부 상태이며, 고객 소켓 쓰기(`client write`)가 비로소 바깥세상에 전달된 API 효과다. 앞 단계의 기술적 종료를 뒷단계의 사용자 체감 완료로 이어 주는 징검다리와 세대 번호를 추적·로그에서 끝까지 확인하되, 68장에서 다룰 지연 원인 분석을 미리 앞당겨 섞지 않고 상관 경계만 또렷이 보존한다.
+
+증거 묶음 롤백이 끝난 뒤에는 임시 디버그 추출 설정과 추가 속성들이 자동으로 만료되어 사라지고, 평상시 기본 계측만으로도 표본 대표값 다리와 핵심 상태 전이 로그가 꾸준히 유지되는지 확인한다. 연산 부담을 없애겠다며 아예 모든 추적을 완전히 꺼 버리면 다음번 사고에서 범인을 가려낼 눈까지 함께 잃게 된다. 평상시 운영 예산 안에서 감당할 수 있는 최소한의 신원·운명·시계 증거는 상시 켜 두어야 한다.
+
+독자가 앞으로 전혀 새로운 추론 엔진을 검토할 때도 똑같은 순서를 밟으면 된다. 지표 관측점에서 표본 대표값을 찾고, 전달자와 비동기 연결 고리를 따라가며, 구조화 상태 사건과 장치·집합 통신 연산 ID를 엮고, 시계 영역끼리 뺄셈이 가능한지 판정한다. 소스 코드가 아직 제공하지 못하는 연결 화살표는 런타임 계측 보강 요구사항으로 명확히 목록에 올린다.
+
+결국 그래프 위의 뾰족한 봉우리 하나를 특정 요청에 정당하게 귀속시키려면 숫자의 크기나 시각의 근접성이 아니라 **모집단 일치, 충돌 없는 고유 신원, 인과적 선후 화살표** 세 가지가 모두 갖추어져야 한다. 셋 중 하나라도 빠져 있다면 어디까지나 후보 상관관계일 뿐이며, 사건 보고서는 후보를 확정 증거로 승격시킨 근거와 기각된 반증 기록을 투명하게 밝혀야 한다.
+
+최종 배포 승인에서는 똑같은 실습 시나리오를 디버그 모드가 아닌 **평상시 기본 계측 모드(normal mode)**에서도 그대로 돌려 본다. 전수 디버그 모드를 켜야만 상관 연결이 성공한다면 예고 없이 찾아오는 실제 운영 사고에는 아무 쓸모가 없기 때문이다. 평상시 낮은 표본 추출 비율에서도 표본 대표값으로 뽑힌 요청은 필수 신원과 핵심 상태 화살표를 온전히 유지하고, 표본으로 뽑히지 않은 대다수 요청은 유한 모집단 지표와 구조화 종료 계수기 안에 빠짐없이 집계되어야 한다. 이 최소한의 보장이 바로 현장에서 살아 움직이는 운영 가능한 증거 계약이다.

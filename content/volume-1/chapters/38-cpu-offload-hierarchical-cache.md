@@ -1,8 +1,13 @@
 # 38장. CPU offload와 계층형 cache: 용량을 늘리고 시간을 잃지 않는 법
 
-GPU 메모리가 모자라면 일부 KV cache를 CPU 메모리로 옮기면 된다는 설명은 절반만 맞다. 옮긴 뒤에도 그 요청이 다시 선택될 수 있고, 그때 attention kernel은 CPU 주소가 아니라 GPU에서 읽을 수 있는 물리 주소를 요구한다. 따라서 offload는 단순한 `copy`가 아니다. 어느 블록을 내릴지 고르고, 복사가 끝날 때까지 원본을 보호하고, 호스트 사본의 소유권을 확정하고, 필요할 때 다시 올린 뒤, compute stream이 복원 완료를 관측하게 만드는 수명주기다.
+> **이 장의 킥** — CPU 메모리에 KV 사본이 있다는 '호스트 적중(host hit)'은 GPU 커널이 지금 당장 읽을 수 있다는 뜻이 아니다. 오프로드는 느린 창고를 덧붙이는 일이 아니라, 다시 쓸 확률과 PCIe 왕복 시간을 저울질해 마감 시간 전에 GPU 주소로 되돌려 놓는 시간 예약이다.
+>
+> - **왜 읽는가:** CPU 오프로드로 GPU OOM은 없앴는데 연속 토큰 지연(ITL p99)이 수백 밀리초씩 치솟거나, 페이지 고정(pinned) 메모리와 원격 NUMA 배치 착오로 재계산보다 복원이 더 느려지는 역전을 해결한다.
+> - **읽기 가이드:** **꼭 읽을 때** — 계층형 KV 캐시나 LMCache 연동을 켜기 전에 대역폭 손익분기와 스트림·이벤트 복원 순서를 계산해 보고 싶을 때 · **건너뛰어도 될 때** — 오프로드를 쓰지 않고 당장 현장에서 터진 캐시 미스·누수·오답 장애를 빠르게 분류해야 한다면 39장으로 넘어가도 좋다.
 
-이 장을 읽고 나면 독자는 “GPU OOM이 줄었다”는 한 줄짜리 성공 판정 대신 세 질문을 던질 수 있어야 한다. 내려 쓴 KV가 다시 쓰일 확률은 얼마인가. 다시 계산하는 것과 PCIe를 왕복하는 것 중 어느 쪽이 더 싼가. 그리고 복사가 끝났다는 사실을 어느 상태와 event가 증명하는가. 입문 경로의 독자는 38.1~38.4절을 먼저 읽고, 운영자는 38.7절에서 증상별 분기를 따라가면 된다. 소스 경로와 CUDA 경로의 독자는 38.5~38.6절에서 Python manager가 pointer, stream, event로 내려가는 지점을 확인한다.
+GPU 메모리가 꽉 차면 당장 안 쓰는 KV 캐시를 옆에 있는 넉넉한 CPU 메모리(RAM)로 잠시 옮겨 두면 된다는 설명은 절반만 맞다. 잠시 밀려났던 그 요청도 곧 다시 차례를 얻어 대화를 이어 가야 하는데, 정작 계산을 맡는 GPU 어텐션 커널은 CPU 메모리 주소를 직접 읽지 못하고 오직 GPU 안의 물리 주소만 요구하기 때문이다. 따라서 오프로드(offload)는 단순한 복사(`copy`) 명령 한 줄이 아니다. **어느 블록을 내릴지 고르고, 복사가 다 끝날 때까지 GPU 원본을 덮어쓰지 못하게 보호하고, CPU 쪽 사본의 소유권을 확정한 뒤, 다시 필요할 때 미리 GPU 빈칸을 잡아 끌어올리고, 계산 스트림이 복원 완료 신호(event)를 확인한 뒤에야 읽게 만드는 정교한 이사 수명 주기**다.
+
+이 장을 읽고 나면 "CPU 오프로드를 켰더니 GPU OOM이 사라졌다"는 한 줄짜리 보고서 앞에서 세 가지 질문을 곧장 던질 수 있게 된다. 첫째, 내려보낸 KV가 실제로 다시 쓰일 확률은 얼마인가? 둘째, 좁은 PCIe 다리를 왕복하며 짐을 나르는 시간과 그냥 GPU에서 처음부터 다시 계산하는 시간 중 어느 쪽이 더 싼가? 셋째, 복사가 완전히 끝났다는 사실을 어느 상태와 이벤트가 증명하는가? 입문 경로의 독자는 `38.1`–`38.4`절을 먼저 읽고, 운영자는 `38.7`절에서 증상별 분기를 따라가면 된다. 소스 경로와 CUDA 경로를 깊게 파고들 독자는 `38.5`–`38.6`절에서 파이썬 매니저가 실제 포인터, 스트림, 이벤트로 내려가는 지점을 확인하면 된다.
 
 ## 38.1 OOM은 사라졌는데 응답이 더 나빠진 밤
 
@@ -10,7 +15,7 @@ GPU 메모리가 모자라면 일부 KV cache를 CPU 메모리로 옮기면 된�
 
 처음 떠올리기 쉬운 가설은 “CPU가 느려서”다. 하지만 이 말은 조사에 거의 도움이 되지 않는다. CPU에서 attention을 실행한 것이 아니라, CPU 메모리에 있던 KV를 GPU로 복원하느라 compute가 기다렸을 수도 있다. 복원 자체는 비동기였지만 같은 PCIe 링크에서 여러 요청이 경쟁했을 수도 있다. scheduler가 host hit를 곧바로 runnable로 해석하여 아직 완료되지 않은 block을 기다리는 요청을 batch에 넣었을 수도 있다. 세 경우는 모두 ITL이 늘지만 고쳐야 할 상태와 관측점이 다르다.
 
-사건을 더 구체화해 보자. 요청 A는 긴 prefix를 prefill한 뒤 잠시 선점되었다. cache manager는 A의 뒤쪽 KV 2GiB를 host tier로 내리기 시작했다. 동시에 요청 B와 C도 2GiB씩 내렸다. A가 다시 선택됐을 때 metadata lookup은 host에 key가 있다고 답했다. scheduler는 이것을 cache hit로 집계했다. 그러나 A가 실제로 decode하려면 2GiB를 다시 GPU에 올려야 했다. 세 요청의 store와 한 요청의 load가 같은 링크와 copy engine을 다투었다. “hit”라는 논리 판정과 “kernel이 지금 읽을 수 있다”는 물리 판정 사이에 수십~수백 밀리초가 숨어 있었다.
+사건을 더 구체화해 보자. 요청 A는 긴 prefix를 prefill한 뒤 잠시 선점되었다. cache manager는 A의 뒤쪽 KV 2GiB를 host tier로 내리기 시작했다. 동시에 요청 B와 C도 2GiB씩 내렸다. A가 다시 선택됐을 때 metadata lookup은 host에 key가 있다고 답했다. scheduler는 이것을 cache hit로 집계했다. 그러나 A가 실제로 decode하려면 2GiB를 다시 GPU에 올려야 했다. 세 요청의 store와 한 요청의 load가 같은 링크와 copy engine을 다투었다. “hit”라는 논리 판정과 “kernel이 지금 읽을 수 있다”는 물리 판정 사이에 수십–수백 밀리초가 숨어 있었다.
 
 여기서 첫 번째 불변조건이 나온다. **host hit는 GPU-ready가 아니다.** host tier에서 logical key를 찾았다는 것은 복원 후보를 찾았다는 뜻일 뿐이다. GPU block을 예약하고 payload를 복사하고 block table 또는 이에 해당하는 metadata를 새 주소로 commit하고, compute stream이 copy 완료를 관측해야 비로소 사용할 수 있다. 이 중 하나라도 빠지면 느린 것이 아니라 오답이나 use-after-free가 된다.
 
@@ -102,50 +107,50 @@ offload를 eviction의 동의어로 쓰지 않는 이유도 여기 있다. evict
 
 vLLM의 `OffloadingManager` 추상 계약은 lookup 결과부터 단순한 참·거짓이 아니다. `HIT`, `MISS`뿐 아니라 발견했지만 아직 읽을 수 없는 `HIT_PENDING`, 나중에 다시 시도해야 하는 `RETRY`를 구분한다. 이 구분이 앞서 말한 “host hit는 GPU-ready가 아니다”라는 불변조건의 코드 표현이다. `prepare_load`는 선택한 key를 eviction에서 보호한 뒤 worker가 실제 위치를 찾을 `LoadStoreSpec`을 반환하고, `complete_load`가 와야 보호를 푼다. store도 `prepare_store`와 `complete_store(success)`로 나뉜다.
 
-성공 completion 뒤에야 block이 loadable해지고 실패하면 미완료 entry를 제거한다. [vLLM v0.27.1 — `vllm/v1/kv_offload/base.py:220-320` — `OffloadingManager.lookup/prepare_load/prepare_store/complete_store`](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/v1/kv_offload/base.py#L220-L320)
+성공 completion 뒤에야 block이 loadable해지고 실패하면 미완료 entry를 제거한다. [vLLM v0.36.0 — `vllm/v1/kv_offload/base.py:423-506` — `OffloadingManager.lookup/prepare_load/prepare_store/complete_store`](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/v1/kv_offload/base.py#L423-L506)
 
 이 인터페이스에서 가장 놓치기 쉬운 것은 요청 종료다. `on_request_finished`가 불렸다고 이미 제출한 transfer가 끝났다는 뜻이 아니다. 주석은 scheduler가 더 이상 새 submit-side 호출을 만들지 않지만, 기존 `complete_store`와 `complete_load` callback은 뒤늦게 올 수 있다고 명시한다. 여러 tier를 연쇄하는 manager는 아래 tier로 새 submit을 만들 가능성이 사라질 때까지 종료 전달도 늦춰야 한다.
 
-요청 객체의 종료와 I/O lifetime의 종료를 같게 놓으면 callback이 해제된 context를 만지거나, 아직 저장 중인 payload를 지울 수 있다. [vLLM v0.27.1 — `vllm/v1/kv_offload/base.py:322-382` — `on_request_finished/has_pending_work`](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/v1/kv_offload/base.py#L322-L382)
+요청 객체의 종료와 I/O lifetime의 종료를 같게 놓으면 callback이 해제된 context를 만지거나, 아직 저장 중인 payload를 지울 수 있다. [vLLM v0.36.0 — `vllm/v1/kv_offload/base.py:475-551` — `on_request_finished/has_pending_work`](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/v1/kv_offload/base.py#L475-L551)
 
 구체적인 CPU manager로 내려가면 상태가 숫자로 보인다. `_num_evictable_cache_blocks`는 `ref_cnt == 0`인 block 수이고, `_num_write_pending_blocks`는 store가 날아갔지만 아직 완료되지 않은 block 수다. lookup은 policy에서 block을 찾은 뒤 `is_ready`가 거짓이면 `HIT_PENDING`을 반환한다. `prepare_load`는 refcount가 0에서 1로 갈 때 policy에 non-evictable로 표시하고, `complete_load`가 refcount를 다시 내린다.
 
-따라서 load descriptor를 받은 순간부터 completion까지 host source slot은 eviction 후보가 아니다. [vLLM v0.27.1 — `vllm/v1/kv_offload/cpu/manager.py:30-164` — `CPUOffloadingManager`](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/v1/kv_offload/cpu/manager.py#L30-L164)
+따라서 load descriptor를 받은 순간부터 completion까지 host source slot은 eviction 후보가 아니다. [vLLM v0.36.0 — `vllm/v1/kv_offload/cpu/manager.py:70-186` — `CPUOffloadingManager`](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/v1/kv_offload/cpu/manager.py#L70-L186)
 
 store 경로는 실패 의미까지 읽어야 한다. `prepare_store`는 이미 저장된 key를 제외하고 필요한 host block 수를 센다. free block이 모자라면 evictable 수와 policy의 protected 집합을 확인한다. eviction이 불가능하면 `None`을 반환하지, GPU 원본을 잃으면서 억지로 진행하지 않는다. 새 host block을 배정해 policy에 넣는 시점에는 아직 ready가 아니며 pending 수만 증가한다. 성공한 `complete_store`가 `ref_cnt = 0`으로 바꾸고 evictable로 공개한다. 실패 completion은 policy entry를 제거하고 physical block을 free list에 돌려놓는다.
 
-여기서 metadata insert와 readiness publish가 분리되어 있으므로 lookup은 진행 중 entry를 식별할 수 있다. [vLLM v0.27.1 — `vllm/v1/kv_offload/cpu/manager.py:166-273` — `prepare_store/complete_store`](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/v1/kv_offload/cpu/manager.py#L166-L273)
+여기서 metadata insert와 readiness publish가 분리되어 있으므로 lookup은 진행 중 entry를 식별할 수 있다. [vLLM v0.36.0 — `vllm/v1/kv_offload/cpu/manager.py:524-659` — `prepare_store/complete_store`](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/v1/kv_offload/cpu/manager.py#L524-L659)
 
-manager의 block id는 아직 payload 주소가 아니다. GPU worker는 CPU shared region의 sub-block pointer와 GPU cache pointer를 transfer job으로 바꾸고, async copy를 제출하며, finished event를 수집한다. shared offload region은 mmap 영역을 만들고 tensor-page view를 제공한다. 이 구조를 읽을 때는 Python list의 block id가 최종 kernel에서 byte address와 stride로 어떻게 번역되는지 추적해야 한다.
+manager의 chunk/block id는 아직 payload 주소가 아니다(`CPUOffloadingManager`는 내부 할당 단위를 `_allocate_chunks` / `_free_chunk`로 관리한다). `CPUOffloadingWorker`와 `CopyPlanner`(`SingleDirectionOffloadingHandler`)는 CPU shared region의 sub-block pointer와 GPU cache pointer를 transfer descriptor로 바꾸고, 플랫폼별 런처(`platforms/cuda.py`의 `swap_blocks_batch`)로 async copy를 제출하며, finished event를 수집한다. shared offload region은 mmap 영역을 만들고 tensor-page view를 제공한다. 이 구조를 읽을 때는 Python list의 chunk/block id가 최종 kernel에서 byte address와 stride로 어떻게 번역되는지 추적해야 한다.
 
 역할별 고정 좌표와 판정 범위는 다음과 같다.
 
-- `swap_blocks_triton` launcher는 source와 destination cache, block mapping을 받아 device/host copy를 실행한다.
+- `CopyPlanner`와 CUDA 플랫폼 런처(`_swap_blocks_kernel`, `swap_blocks_batch`)는 source와 destination cache, block/chunk mapping을 받아 device/host copy를 실행한다.
 - mapping 순서가 KV layout과 다르면 transfer는 성공해도 논리 block이 바뀐다.
-- [vLLM v0.27.1 — `vllm/v1/kv_offload/cpu/gpu_worker.py:62-152` — worker와 sub-block 초기화](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/v1/kv_offload/cpu/gpu_worker.py#L62-L152) [vLLM v0.27.1 — `vllm/v1/kv_offload/cpu/swap_blocks_triton.py:25-73` — block copy launcher](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/v1/kv_offload/cpu/swap_blocks_triton.py#L25-L73)
+- [vLLM v0.36.0 — `vllm/v1/kv_offload/cpu/worker.py:39-147` — `CopyPlanner`와 sub-block 초기화](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/v1/kv_offload/cpu/worker.py#L39-L147) [vLLM v0.36.0 — `vllm/v1/kv_offload/cpu/platforms/cuda.py:43-94` — `swap_blocks_batch` launcher](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/v1/kv_offload/cpu/platforms/cuda.py#L43-L94)
 
 ### 38.5.2 SGLang: cache tree의 lock과 host page 수명을 같이 읽는다
 
-- SGLang의 HiRadix 경로에서는 prefix tree의 logical node와 device·host page pool의 physical allocation이 만난다.
+- SGLang `v1.0.1`의 통합 계층 캐시인 `UnifiedRadixCache` 경로에서는 prefix tree(`UnifiedTreeCore`)의 logical node와 device·host page pool의 physical allocation이 만난다.
 - tree node를 찾았다는 사실만으로 device residency가 보장되지 않는다.
 - backup을 제출할 때 node 또는 value의 lock reference가 eviction을 막고, transfer acknowledgement 뒤에서 host residency를 공개해야 한다.
 - load-back도 host page를 찾는 단계, device page를 예약하는 단계, copy 완료와 tree metadata 갱신 단계로 나눠 읽어야 한다.
-- [SGLang v0.5.18 — `python/sglang/srt/mem_cache/hiradix_cache.py:841-1128` — backup과 acknowledgement](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/mem_cache/hiradix_cache.py#L841-L1128)
+- [SGLang v1.0.1 — `python/sglang/srt/mem_cache/unified_radix_cache.py:5280-5460` — backup과 acknowledgement](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/mem_cache/unified_radix_cache.py#L5280-L5460)
 
 - 후반부의 device·host eviction과 load-back 경로는 “LRU node를 지운다”는 수준보다 많은 일을 한다.
 - logical key가 살아 있는지, host value가 준비됐는지, lock이 남아 있는지에 따라 candidate가 달라진다.
 - host에서 다시 읽는 동안 physical page를 재사용하지 않아야 하며, 완료 후에는 어느 tier의 value가 canonical인지 정리해야 한다.
 - tree lock 누락은 즉시 crash하지 않고 경쟁 시점에만 stale prefix나 오답으로 나타나므로 평균 hit rate로는 찾기 어렵다.
-- [SGLang v0.5.18 — `python/sglang/srt/mem_cache/hiradix_cache.py:1133-1455` — eviction과 load-back](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/mem_cache/hiradix_cache.py#L1133-L1455)
+- [SGLang v1.0.1 — `python/sglang/srt/mem_cache/unified_radix_cache.py:2959-3175` — eviction과 load-back](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/mem_cache/unified_radix_cache.py#L2959-L3175)
 
 `memory_pool_host.py`는 이름 그대로 “CPU tensor 하나”가 아니라 logical host pool과 paged host pool의 layout을 구현한다. allocation과 free를 볼 때 total RSS만 보면 안 된다. 논리적으로 free된 page가 allocator나 pinned region에 reservation으로 남아 있을 수 있고, page metadata가 physical offset과 엇갈릴 수도 있다. backup·restore 함수는 device block index와 host page index의 대응을 copy 경로에 넘긴다.
 
 - 따라서 host pool leak 조사는 live logical owner, free-list 회수, allocator reserved bytes를 분리해야 한다.
-- [SGLang v0.5.18 — `python/sglang/srt/mem_cache/memory_pool_host.py:61-182` — host pool layout](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/mem_cache/memory_pool_host.py#L61-L182) [SGLang v0.5.18 — `python/sglang/srt/mem_cache/memory_pool_host.py:183-581` — allocation·backup·restore](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/mem_cache/memory_pool_host.py#L183-L581)
+- [SGLang v1.0.1 — `python/sglang/srt/mem_cache/memory_pool_host.py:92-240` — host pool layout](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/mem_cache/memory_pool_host.py#L92-L240) [SGLang v1.0.1 — `python/sglang/srt/mem_cache/memory_pool_host.py:243-796` — allocation·backup·restore](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/mem_cache/memory_pool_host.py#L243-L796)
 
 더 느린 storage tier가 붙으면 batch get/set의 반환값이 다음 전환의 근거가 된다. file tier에 write를 제출했다는 사실과 page가 다시 읽을 수 있다는 사실을 구별해야 한다. 부분 실패가 가능한 batch에서 전체 key를 성공 처리하면 stale 또는 빈 page를 나중에 hit로 공개한다. 이 장에서는 원격 protocol을 다루지 않지만, 공통 원칙은 같다.
 
-하위 tier 결과를 key별로 확인하고, 성공 payload만 promotion 대상으로 만든다. [SGLang v0.5.18 — `python/sglang/srt/mem_cache/hicache_storage.py:95-328` — transfer result와 storage contract](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/mem_cache/hicache_storage.py#L95-L328)
+하위 tier 결과를 key별로 확인하고, 성공 payload만 promotion 대상으로 만든다. [SGLang v1.0.1 — `python/sglang/srt/mem_cache/hicache_storage.py:516-677` — transfer result와 storage contract](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/mem_cache/hicache_storage.py#L516-L677)
 
 ### 38.5.3 Transformers: 요청 block이 아니라 다음 layer를 미리 가져온다
 
@@ -171,11 +176,11 @@ K/Q/V 관련 graph node가 어느 backend에서 실행되는지 정하는 placem
 
 차이를 확실히 하려면 같은 2GiB라는 숫자를 네 구현에 넣어 보자. vLLM에서 이 2GiB는 여러 GPU block과 cache group에 걸친 요청별 KV 구간이다. manager가 logical key 집합을 `prepare_store`에 넘기면 CPU block을 배정하고, worker용 source·destination spec을 만든다. worker는 GPU 쪽 group size와 logical offset을 읽어 첫 CPU chunk의 중간부터 시작해야 하는 partial block을 계산한다. GPU block과 CPU chunk 크기가 다를 수 있으므로 단순히 `src[i]`를 `dst[i]`로 복사하지 않는다. 각 canonical KV tensor마다 sub-block pointer와 byte size descriptor를 채운다.
 
-2GiB는 결국 여러 개의 `(src pointer, dst pointer, size)` 연산으로 풀린다. [vLLM v0.27.1 — `vllm/v1/kv_offload/cpu/gpu_worker.py:240-360` — `transfer_async` descriptor construction](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/v1/kv_offload/cpu/gpu_worker.py#L240-L360)
+2GiB는 결국 여러 개의 `(src pointer, dst pointer, size)` 연산으로 풀린다. [vLLM v0.36.0 — `vllm/v1/kv_offload/cpu/worker.py:469-540` — `transfer_async` descriptor construction](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/v1/kv_offload/cpu/worker.py#L469-L540)
 
 GPU→CPU 제출 때 별도 transfer stream은 현재 compute stream을 기다린다. 이는 2GiB source가 attention 또는 cache write에 의해 아직 갱신되는 동안 copy가 앞질러 읽지 않게 한다. 같은 방향의 이전 transfer가 있다면 그 transfer의 end event도 기다린다. 즉 A, B, C의 store를 각각 다른 stream에 넣더라도 무제한 병행시키지 않고 제출 순서를 보존한다. descriptor batch copy를 호출한 앞뒤에는 timing event를 기록한다. 함수가 `True`를 반환하는 순간은 2GiB가 host에 존재하는 순간이 아니라 job이 유효하게 제출된 순간이다.
 
-`get_finished`가 queue 맨 앞의 end event를 query하여 완료를 확인하고 transfer result를 만들 때 비로소 manager가 성공 completion을 처리할 수 있다. [vLLM v0.27.1 — `vllm/v1/kv_offload/cpu/gpu_worker.py:362-441` — stream ordering과 `get_finished`](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/v1/kv_offload/cpu/gpu_worker.py#L362-L441)
+`get_finished`가 queue 맨 앞의 end event를 query하여 완료를 확인하고 transfer result를 만들 때 비로소 manager가 성공 completion을 처리할 수 있다. [vLLM v0.36.0 — `vllm/v1/kv_offload/cpu/worker.py:541-608` — stream ordering과 `get_finished`](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/v1/kv_offload/cpu/worker.py#L541-L608)
 
 그 2GiB를 다시 올릴 때는 방향이 바뀐다. host pinned memory는 동시에 다른 GPU stream이 쓰지 않는다는 전제 아래 source access ordering을 완화할 수 있지만, destination GPU block은 load 완료 전 attention이 읽어서는 안 된다. worker가 완료 결과를 내놓은 뒤 manager가 load 보호를 풀고, scheduler 또는 실행 경로가 compute 의존성을 닫아야 한다. 여기서 event query는 CPU가 완료를 관측하는 방법이고, compute stream wait는 GPU가 data readiness를 관측하는 방법이다. 둘은 같은 역할이 아니다.
 
@@ -183,7 +188,7 @@ CPU가 event를 query했다고 해서 이미 제출된 다른 compute stream에 
 
 SGLang에서 같은 2GiB는 HiRadix tree의 node·value와 host page pool 사이의 대응으로 풀린다. tree는 prefix identity와 공유 관계를 알고, memory pool은 device index와 host page index를 안다. backup을 시작할 때 tree lock reference가 logical entry를 보호하고, kernel 쪽에는 K/V source·destination pointer와 index가 전달된다. one-layer 경로는 cache tensor를 element dimension에 맞춰 평탄화한 뒤 element size와 unroll을 정하고 `launch_one`을 호출한다. all-layer 경로는 pointer tensor, source·destination index, 각 cache의 byte stride를 넘긴다.
 
-그러므로 2GiB라는 총량만 같아도 layer별 tensor layout과 stride가 틀리면 성공적으로 끝난 kernel이 엉뚱한 위치를 복사한다. [SGLang v0.5.18 — `python/sglang/kernels/ops/kvcache/hicache.py:127-198` — one/all-layer transfer dispatch](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/kernels/ops/kvcache/hicache.py#L127-L198)
+그러므로 2GiB라는 총량만 같아도 layer별 tensor layout과 stride가 틀리면 성공적으로 끝난 kernel이 엉뚱한 위치를 복사한다. [SGLang v1.0.1 — `python/sglang/kernels/ops/kvcache/hicache.py:252-329` — one/all-layer transfer dispatch](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/kernels/ops/kvcache/hicache.py#L252-L329)
 
 SGLang의 restore를 읽을 때는 “host page를 찾았다”에서 멈추지 않는다. device pool에 목적지 page를 배정하고, host·device index가 같은 logical token 범위를 가리키는지 확인하고, transfer completion 뒤에서 tree value를 갱신해야 한다. shared prefix를 여러 요청이 참조한다면 load-back 도중 lock count가 0이 되어 host node가 쫓겨나지 않아야 한다. 2GiB restore와 동시에 host eviction이 같은 page를 재사용하면 copy engine은 새 entry의 bytes를 읽을 수 있다. 이 경쟁은 작은 fixture에서는 잘 나타나지 않으므로, 운영자는 pending load 수와 eviction candidate 수가 동시에 증가한 시점의 generation을 기록해야 한다.
 
@@ -203,15 +208,17 @@ GPU와 CPU 사이의 전송을 설명할 때 “PCIe 대역폭” 하나만 쓰�
 
 ### 38.6.1 pinned memory는 공짜인 빠른 RAM이 아니다
 
-일반 pageable host memory는 운영체제가 page를 다른 물리 위치로 옮기거나 swap할 수 있다. GPU DMA가 안정된 physical page를 대상으로 전송하려면 드라이버가 staging 또는 pinning 작업을 해야 한다. 미리 page-locked, 즉 pinned memory를 준비하면 반복 전송에서 이 준비를 줄이고 비동기 copy 경로를 사용할 수 있다. 그렇다고 host RAM 전체를 pin하는 것이 정답은 아니다. pin된 page는 운영체제의 회수와 이동 자유를 제한하고, 큰 영역 등록·해제 자체가 비용이며, NUMA 위치가 GPU와 멀면 inter-socket 경로를 탈 수 있다.
+왜 CPU 메모리 중에서도 굳이 페이지 고정 메모리(pinned memory)를 따로 준비해야 할까? 우리가 흔히 쓰는 일반 메모리(pageable host memory)는 운영체제가 상황에 따라 물리 메모리 번지를 슬쩍 다른 곳으로 옮기거나 디스크로 스왑(swap)해 버릴 수 있는 유동 주소 공간이다. 하지만 CPU를 거치지 않고 메모리를 직접 실어 나르는 GPU의 고속 운송 엔진(DMA, Direct Memory Access)은 도중에 목적지 번지가 바뀌면 안 되므로 반드시 물리 주소가 못 박힌 땅만 출입할 수 있다. 만약 일반 메모리를 넘기면 드라이버가 뒤에서 몰래 고정된 임시 하역장(staging buffer)을 잡고 CPU 메모리를 한 번 더 옮겨 싣는 추가 작업이 끼어든다. 그래서 처음부터 물리 주소를 못 박아 둔 **페이지 고정(page-locked, pinned) 메모리**를 마련해 두면 이 헛수고를 덜고 진짜 비동기 복사 경로를 탈 수 있다.
+
+그렇다고 서버의 CPU RAM 전체를 통째로 못 박아 두는 것이 능사는 아니다. 못 박힌 메모리가 너무 많아지면 운영체제가 메모리를 융통할 여유를 잃어 다른 프로세스나 파일 캐시가 숨이 막히고, 거대한 영역을 등록·해제하는 시간 자체도 만만치 않으며, 만약 GPU와 먼 옆 소켓(원격 NUMA 노드)의 메모리를 잡으면 CPU 소켓 사이 다리를 한 번 더 건너느라 대역폭이 깎인다.
 
 vLLM CPU worker는 mmap region을 쓸 때 해당 영역을 pin하고, 그렇지 않으면 `torch.zeros(..., pin_memory=...)`로 CPU tensor를 만든다. GPU cache tensor는 byte view로 바꾸고, CPU page 크기는 GPU page 크기에 `blocks_per_chunk`를 곱한다.
 
-즉 host 96GiB라는 설정이 단일 contiguous object 하나를 뜻하지 않는다. canonical KV tensor별 view, block row stride와 worker 영역이 물리 layout을 이룬다. [vLLM v0.27.1 — `vllm/v1/kv_offload/cpu/gpu_worker.py:464-529` — `CPUOffloadingWorker.__init__`](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/v1/kv_offload/cpu/gpu_worker.py#L464-L529)
+즉 host 96GiB라는 설정이 단일 contiguous object 하나를 뜻하지 않는다. canonical KV tensor별 view, block row stride와 worker 영역이 물리 layout을 이룬다. [vLLM v0.36.0 — `vllm/v1/kv_offload/cpu/worker.py:695-769` — `CPUOffloadingWorker.__init__`](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/v1/kv_offload/cpu/worker.py#L695-L769)
 
 shared mmap region은 block row마다 worker slot을 배치한다. rank별 offset을 계산하고 각 canonical tensor view를 `(num_blocks, tensor_page_size)` 모양과 `(row_stride, 1)` stride로 만든다. dtype을 int8로 둔 까닭은 stride 값과 byte 주소 계산을 일치시키기 위해서다.
 
-이때 view가 contiguous라는 가정으로 pointer를 계산하면 다음 row에서 다른 worker 영역을 읽는다. secondary tier용 memoryview도 원본 mmap과 같은 data pointer인지 assert한다. [vLLM v0.27.1 — `vllm/v1/kv_offload/cpu/shared_offload_region.py:120-171` — strided view와 zero-copy memoryview](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/v1/kv_offload/cpu/shared_offload_region.py#L120-L171)
+이때 view가 contiguous라는 가정으로 pointer를 계산하면 다음 row에서 다른 worker 영역을 읽는다. secondary tier용 memoryview도 원본 mmap과 같은 data pointer인지 assert한다. [vLLM v0.36.0 — `vllm/v1/kv_offload/cpu/shared_offload_region.py:446-484` — strided view와 zero-copy memoryview](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/v1/kv_offload/cpu/shared_offload_region.py#L446-L484)
 
 host RSS가 pool 한도를 넘었다는 사건에서는 세 숫자를 구분한다. 첫째는 live logical entry가 소유한 payload bytes다. 둘째는 allocator나 mmap이 예약했지만 free list에 있어 재사용 가능한 bytes다. 셋째는 page table, descriptor buffer, object와 fragmentation 같은 overhead다. 요청이 끝날 때 live bytes가 줄었는데 RSS가 유지되는 것은 반드시 leak이 아니다. 반대로 RSS가 설정 한도 안에 있어도 refcount가 해제되지 않아 evictable block이 0으로 굳으면 논리 leak이다. “프로세스 RSS가 안 줄었다”와 “새 store가 계속 실패한다”를 같은 결함으로 묶지 않는다.
 
@@ -262,7 +269,7 @@ pinned bytes와 transfer bytes를 같은 단위로 비교한다. 96GiB를 pin했
 
 ### 38.7.1 사건 1: OOM은 줄었지만 ITL p99가 솟았다
 
-증상은 명확했다. offload 전에는 긴 prompt가 몰릴 때 admission 실패와 GPU OOM이 발생했다. offload 후에는 요청이 받아들여졌지만 decode ITL p50은 거의 그대로인 반면 p99만 180~300ms씩 튀었다. 평균 GPU utilization은 낮아졌고 host hit rate는 높았다. 처음에는 host hit가 높으므로 cache가 잘 작동하고, GPU utilization 저하는 CPU scheduler overhead 때문이라고 추측했다.
+증상은 명확했다. offload 전에는 긴 prompt가 몰릴 때 admission 실패와 GPU OOM이 발생했다. offload 후에는 요청이 받아들여졌지만 decode ITL p50은 거의 그대로인 반면 p99만 180–300ms씩 튀었다. 평균 GPU utilization은 낮아졌고 host hit rate는 높았다. 처음에는 host hit가 높으므로 cache가 잘 작동하고, GPU utilization 저하는 CPU scheduler overhead 때문이라고 추측했다.
 
 평균값을 버리고 요청 timeline을 맞추자 다른 그림이 보였다. 튄 token 직전에 해당 요청은 preemption 뒤 `HOST_RESIDENT`에서 발견됐다. lookup부터 submit까지는 짧았지만 H2D queue가 길었다. 앞서 여러 GPU→CPU store가 같은 방향 handler 또는 링크 자원을 차지했고, urgent restore가 뒤에 섰다. copy 자체의 event time은 90ms 안팎이었지만 submit 전 대기와 completion polling, 다음 scheduler step까지 합쳐 200ms가 노출됐다. host hit가 높은 것은 이득의 증거가 아니라 restore 의존 요청이 많다는 신호이기도 했다.
 
@@ -278,7 +285,7 @@ CPU scheduler 가설은 두 관측으로 반증됐다. ITL spike는 CPU run queu
 
 그러나 추가 16GiB는 별도 문제였다. 짧은 실험마다 새로운 pool을 만들고 옛 worker shutdown이 완료되기 전에 다음 engine을 시작했다. outstanding event를 기다리는 동안 mmap view와 descriptor buffer가 base storage reference를 붙들었다. cleanup에서 view를 base보다
 
-먼저 놓아야 하는 이유가 여기 있다. base를 먼저 닫으려 해도 view가 mmap buffer export를 잡고 있으면 해제가 지연되거나 실패한다. [vLLM v0.27.1 — `vllm/v1/kv_offload/cpu/shared_offload_region.py:173-190` — `cleanup` ownership order](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/v1/kv_offload/cpu/shared_offload_region.py#L173-L190)
+먼저 놓아야 하는 이유가 여기 있다. base를 먼저 닫으려 해도 view가 mmap buffer export를 잡고 있으면 해제가 지연되거나 실패한다. [vLLM v0.36.0 — `vllm/v1/kv_offload/cpu/shared_offload_region.py:545-558` — `cleanup` ownership order](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/v1/kv_offload/cpu/shared_offload_region.py#L545-L558)
 
 이 사건의 강한 leak 증거는 RSS가 높다는 사실이 아니라, 요청과 transfer가 모두 끝난 뒤에도 특정 generation의 logical owner/refcount가 0으로 내려가지 않고 free candidate가 되지 않는 것이다. allocator reservation 문제의 강한 증거는 live bytes가 낮고 동일 physical slot이 재사용되는데 OS RSS만 유지되는 것이다. deferred cleanup 문제의 강한 증거는 shutdown 대기 job, 남은 view와 mmap instance 수가 배포 반복 횟수에 비례하는 것이다. 세 경우의 복구가 다르므로 하나의 “CPU cache memory” 그래프로 합치지 않는다.
 
@@ -288,7 +295,7 @@ CPU scheduler 가설은 두 관측으로 반증됐다. ITL spike는 CPU run queu
 
 서비스는 cache hit ratio 82%를 성공 지표로 내세웠다. 그런데 짧은 공유 prefix 요청에서는 offload를 끈 쪽이 TTFT가 더 짧았다. 팀은 PCIe 링크 불량을 의심했다. 실제 event bandwidth는 예상에 가까웠기 때문에 조사도 막혔다. 문제는 hit ratio의 분모였다. block 개수 기준 hit는 높았지만 작은 block과 큰 block을 같은 한 건으로 셌고, 복원 queue와 metadata 비용을 포함하지 않았다.
 
-요청별로 `T_restore_exposed`와 `T_recompute`를 짝지어 보니 짧은 suffix는 prefill 재계산이 35~60ms인 반면 restore는 payload 하한만 80ms를 넘었다. GPU에 destination을 만들기 위한 eviction까지 발생하면 150ms가 넘었다. 반면 매우 긴 suffix는 재계산이 수백 밀리초여서 restore가 유리했다. “host hit이면 사용”이라는 정책이 서로 다른 손익분기 영역을 하나로 처리한 것이 원인이었다.
+요청별로 `T_restore_exposed`와 `T_recompute`를 짝지어 보니 짧은 suffix는 prefill 재계산이 35–60ms인 반면 restore는 payload 하한만 80ms를 넘었다. GPU에 destination을 만들기 위한 eviction까지 발생하면 150ms가 넘었다. 반면 매우 긴 suffix는 재계산이 수백 밀리초여서 restore가 유리했다. “host hit이면 사용”이라는 정책이 서로 다른 손익분기 영역을 하나로 처리한 것이 원인이었다.
 
 여기서 링크 불량 가설은 copy 구간 bandwidth가 정상이고, payload가 작은 집단에서도 고정 queue·commit 비용 때문에 역전된다는 관측으로 반증됐다. 개선 정책은 logical hit를 곧바로 load로 바꾸지 않는다. 예상 restore bytes, 현재 H2D queue, destination 확보 비용, 동일 suffix의 추정 recompute cost와 deadline을 비교한다. 작은 suffix나 queue가 긴 시점에는 host entry가 있어도 recompute를 고른다. 이는 cache data가 틀렸다는 뜻이 아니라 사용할 가치가 없는 hit를 거부하는 것이다.
 
@@ -452,8 +459,8 @@ pages는 원격일 수 있다. `numactl` 설정 문자열보다 actual page plac
 
 - vLLM 고정 source에서 이 원장은 실제 pointer consumer로 내려간다.
 - CPU offloading worker는 canonical GPU cache tensor를 byte view로 만들고 pinned CPU tensor 또는 pinned mmap region을 준비한다.
-- [vLLM CPU pool construction](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/v1/kv_offload/cpu/gpu_worker.py#L464-L529) transfer path는 source·destination pointer와 size descriptor를 만들고 async batch copy를 제출한다.
-- [vLLM transfer descriptor consumer](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/v1/kv_offload/cpu/gpu_worker.py#L240-L441) 설정된 host GiB가 latency로 변하는 경계는 pool의 실제 allocation/placement와 descriptor byte, queue/event 순서다.
+- [vLLM CPU pool construction](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/v1/kv_offload/cpu/worker.py#L695-L769) transfer path는 source·destination pointer와 size descriptor를 만들고 async batch copy를 제출한다.
+- [vLLM transfer descriptor consumer](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/v1/kv_offload/cpu/worker.py#L469-L608) 설정된 host GiB가 latency로 변하는 경계는 pool의 실제 allocation/placement와 descriptor byte, queue/event 순서다.
 - option help만 읽어서는 pinned 여부나 remote first-touch를 증명할 수 없다.
 
 - LMCache v0.5.4의 local CPU tier도 configured capacity를 ready capacity와 구분하게 해 준다.
@@ -492,7 +499,7 @@ prefix로 소비해도 되는 경계다. 각 frontier는 이전 것보다 작거
 provisional frontier를 폐기한다.
 
 vLLM offloading manager는 lookup 결과를 pending/retry와 구분하고 prepare/complete로 수명을 나눈다.
-[vLLM offloading manager contract](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/v1/kv_offload/base.py#L220-L320)
+[vLLM offloading manager contract](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/v1/kv_offload/base.py#L423-L506)
 LMCache와 통합된 경로에서는 LMCache lookup ID와 vLLM request/block generation, host MemoryObj와 GPU
 destination, scheduler computed frontier를 하나의 correlation record로 잇는다. 두 제품 metric의 timestamp를
 겹치는 것만으로 같은 object를 증명하지 않는다.
@@ -536,7 +543,7 @@ commit/scheduler 3.1ms, overlap 15ms여서 exposed 13ms였다. remote pageable r
 45.2ms였다. p99 queue와 staging을 넣으면 한 번에 91ms가 노출됐다.
 
 한 요청이 decode 20 token 동안 평균 2.4회 remote promotion을 겪었다. 모든 token에 고르게 분산되지 않고
-특정 token 앞에서 45~91ms가 추가되므로 p50은 거의 안 변하고 p99만 뛴다. scheduler는 host hit request를
+특정 token 앞에서 45–91ms가 추가되므로 p50은 거의 안 변하고 p99만 뛴다. scheduler는 host hit request를
 admit한 뒤 GPU destination이 날 때까지 기다렸고, destination을 만들려고 다른 request의 GPU block을 host로
 내렸다. urgent H2D 512MiB와 background D2H 512MiB가 같은 staging/링크 자원을 다투는 순간도 있었다.
 capacity 확대가 lookup hit, promotion 빈도와 cascade demotion을 동시에 늘린 것이다.

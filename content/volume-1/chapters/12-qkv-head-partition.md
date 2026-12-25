@@ -1,8 +1,15 @@
 # 12장. Q·K·V를 만들고 head로 나누는 법
 
-attention 설명은 흔히 “query와 key의 유사도로 value를 섞는다”에서 시작한다. 직관으로는 맞지만 실제 서빙 코드를 읽기에는 좌표가 부족하다. residual tensor `[T,H]`가 어느 weight와 곱해지고, packed output의 어느 구간이 Q·K·V인지, head·rank·token 축으로 어떻게 reshape되는지 알아야 RoPE, KV cache write와 attention kernel의 입력을 연결할 수 있다.
+> **이 장의 킥** — 하나의 토큰 벡터에서 `Q·K·V`를 만들고 여러 헤드(`head`)로 쪼개는 과정은 **한 장의 넓은 보고서를 수십 명의 전문 검색관(`Q`)과 참고 바인더(`K·V`)로 나누어 배정하는 일**이며, 여기서 메모리 보폭(`stride`), 패킹 오프셋, 다중 GPU(`TP`) 복제 매핑이 한 칸만 어긋나도 **모든 텐서 크기 검사를 무사통과한 채 옆 검색관의 엉뚱한 바인더를 읽는 조용한 오답**이 만들어진다.
+>
+> - **왜 읽는가:** 단일 GPU나 `eager` 모드에서는 멀쩡하던 모델이 `FlashAttention` 백엔드, `TP=8` 분산 배포, 혹은 `4-bit` 양자화·`LoRA` 어댑터 환경에서만 크래시 하나 없이 헛소리를 내뱉을 때, 거대한 최종 로짓만 쳐다보지 않고 정확히 어느 헤드·어느 메모리 주소에서 어긋났는지 20분 안에 잡아내게 해 준다.
+> - **읽기 가이드:** **꼭 읽을 때** — `GQA`/`MQA`의 헤드 공유와 `TP` 복제(`replication`)가 실제 GPU 메모리를 얼마나 쓰는지 계산하거나, `split`·`reshape`·`transpose` 뒤 커널이 읽는 실제 포인터·보폭(`stride`) 계약을 파헤치고 싶을 때 · **건너뛰어도 될 때** — 헤드 분할과 `TP` 로컬 소유권 계산이 이미 익숙하고 인과 마스크(`causal mask`)와 `online softmax` 수식이 궁금하다면 13장으로 바로 넘어가도 좋다.
 
-이 장은 attention score를 계산하기 직전까지 간다. dense MHA, GQA와 MQA에서 Q head와 KV head 수가 왜 다르고, tensor parallel이 head ownership을 어떻게 바꾸며, packed projection의 작은 offset 오류가 왜 shape-valid 오답을 만드는지 손으로 추적한다.
+어텐션(attention)을 소개할 때 흔히 “질문(`Query`)과 색인표(`Key`)의 유사도를 재서 실제 내용물(`Value`)을 섞어 온다”는 한 문장으로 출발한다. 비유하자면 도서관에서 현재 토큰이 **‘내가 지금 찾고 싶은 질문 쪽지(`Q`)’**를 들고, 과거 토큰들이 꽂아 둔 **‘파일철 표지 라벨(`K`)’**과 대조한 뒤, 가장 잘 맞는 파일철 속 **‘핵심 메모(`V`)’**를 비율대로 추려 읽는 과정이다. 이때 한 가지 관점으로만 찾으면 문법·지시어·주제 맥락을 동시에 놓치기 쉬우므로, 하나의 넓은 벡터를 수십 개의 작은 전문 렌즈, 즉 **헤드(`head`)**로 나누어 병렬로 탐색한다.
+
+직관으로는 이 설명이 맞지만, 실제 서빙 엔진 코드를 읽고 디버깅하기에는 이것만으로는 정확한 주소(좌표)가 부족하다. 입력 텐서 `[T,H]`가 어느 가중치 조각과 곱해지고, 하나로 묶여 나온(`packed`) 출력 배열의 몇 번 칸부터 몇 번 칸까지가 `Q`·`K`·`V`인지, 그리고 그것이 다시 헤드·GPU(`rank`)·토큰 축으로 어떻게 모양을 바꾸는지(`reshape`) 손에 잡히듯 추적할 수 있어야 위치 회전(`RoPE`), `KV cache` 기록, 어텐션 커널 입력을 한 줄로 이을 수 있다.
+
+이 장은 어텐션 점수를 실제로 곱하기 직전 단계까지 파고든다. 기본 다중 헤드 어텐션(`MHA`)에서 시작해 그룹 공유 방식(`GQA`, `MQA`)에서는 왜 질문 헤드(`Q head`) 수와 보관용 바인더 헤드(`KV head`) 수가 다른지, 텐서 병렬화(`TP`)가 GPU별 헤드 소유권을 어떻게 바꾸는지, 그리고 묶음 투영(`packed projection`)에서 오프셋 한 칸이나 행 보폭(`row stride`) 하나가 어긋났을 때 왜 에러 없이 그럴듯한 오답이 탄생하는지 손으로 직접 계산하며 확인한다.
 
 ```mermaid
 flowchart LR
@@ -45,7 +52,9 @@ normalized hidden이 같고 packed output부터 다르면 weight·GEMM·quantiza
 
 ### stride가 맞는데도 backend가 다른 head를 읽는 사건
 
-다음과 같은 장애를 상상해 보자. PyTorch eager attention에서는 reference와 logits가 맞는다. FlashAttention backend를 선택하면 shape assertion도 통과하고 CUDA illegal access도 없지만 답이 망가진다. `tensor.stride()`를 출력해 보아도 Q는 `[N_qD,D,1]`, K와 V는 `[N_{kv}D,D,1]`처럼 그럴듯하다. 여기서 “stride가 정상”이라는 말은 충분한 판정이 아니다. kernel이 읽는 주소는 base pointer, storage offset, logical shape, byte stride, head grouping과 kernel이 가정한 axis order를 모두 합쳐 결정되기 때문이다.
+여기서 ‘보폭(`stride`)’이 왜 무서운 함정이 되는지 엑셀 표 하나로 먼저 떠올려 보자. 가로로 16칸짜리 표 한 줄에 앞 8칸은 `Q`, 다음 4칸은 `K`, 마지막 4칸은 `V`가 나란히 적혀 있다고 하자. 우리가 메모리를 새로 복사하지 않고 “앞 8칸만 `Q` 표로 보겠다”고 창문(`view`)만 씌우면, 첫 번째 줄의 `Q`에서 두 번째 줄의 `Q`로 내려갈 때 메모리 주소를 몇 칸 건너뛰어야 할까? `Q`의 폭인 8칸이 아니라 원래 큰 표의 한 줄 폭인 **16칸**을 건너뛰어야 한다! 만약 뒤쪽 커널이 “`Q` 폭이 8칸이니까 8칸만 건너뛰면 다음 토큰의 `Q`겠지”라고 넘겨짚는 순간, 두 번째 토큰의 `Q` 대신 첫 번째 토큰의 `K`와 `V`를 읽어 버린다.
+
+다음과 같은 실제 장애를 상상해 보자. PyTorch 기본(`eager`) 어텐션에서는 기준 구현과 로짓이 정확히 맞는다. 그런데 고속 `FlashAttention` 백엔드를 켜는 순간, 모양 검사(`shape assertion`)도 통과하고 GPU 메모리 침범 오류(`illegal access`)도 전혀 안 뜨는데 모델 답변이 완전히 망가진다. `tensor.stride()`를 찍어 보아도 `Q`는 `[N_qD,D,1]`, `K`와 `V`는 `[N_{kv}D,D,1]`처럼 얼핏 멀쩡해 보일 수 있다. “`stride`가 정상처럼 보인다”는 말만으로는 충분한 판정이 아니다. 실제 커널이 읽는 물리 주소는 시작 포인터(`base pointer`), 시작 오프셋(`storage offset`), 논리적 모양(`logical shape`), 바이트 보폭(`byte stride`), 헤드 그룹 매핑, 그리고 커널이 기대하는 축 순서(`axis order`)가 모두 맞물려 결정되기 때문이다.
 
 `T=2,N_q=4,N_{kv}=2,D=2`인 작은 예를 손으로 펼쳐 보자. token 하나의 packed 폭은 `(4+2+2)×2=16`이다. row 0의 Q는 원소 offset `[0,8)`, K는 `[8,12)`, V는 `[12,16)`이고 row 1은 각각 16을 더한다. packed tensor `[2,16]`을 `split([8,4,4],-1)`하면 Q view의 logical shape는 `[2,8]`이지만 row stride는 여전히 16이다. 이것을 `[2,4,2]`로 reshape해도 stride는 `[16,2,1]`이다. K는 base storage offset 8과 stride `[16,2,1]`, V는 offset 12와 같은 stride를 갖는다. 이 view들은 모두 합법적이다.
 
@@ -102,11 +111,11 @@ K global rows: [4096, 5120)
 V global rows: [5120, 6144)
 ```
 
-TP=8에서 query head는 rank마다 4개, 즉 Q width 512를 소유한다. KV head도 rank마다 1개이므로 K와 V width는 각각 128이다. rank-local packed width는 `512+128+128=768`이다. rank 3의 논리 source 범위는 Q head 12~15, K/V head 3이다. 그러나 local destination은 전역 offset을 그대로 쓰지 않는다. local buffer 안에서 Q는 `[0,512)`, K는 `[512,640)`, V는 `[640,768)`이다. loader는 source tensor의 rank-local slice와 destination의 component-local offset을 동시에 계산해야 한다.
+TP=8에서 query head는 rank마다 4개, 즉 Q width 512를 소유한다. KV head도 rank마다 1개이므로 K와 V width는 각각 128이다. rank-local packed width는 `512+128+128=768`이다. rank 3의 논리 source 범위는 Q head 12–15, K/V head 3이다. 그러나 local destination은 전역 offset을 그대로 쓰지 않는다. local buffer 안에서 Q는 `[0,512)`, K는 `[512,640)`, V는 `[640,768)`이다. loader는 source tensor의 rank-local slice와 destination의 component-local offset을 동시에 계산해야 한다.
 
-이 계산이 중요한 이유는 `q`, `k`, `v`라는 shard identifier가 단순 label이 아니기 때문이다. vLLM의 [`QKVParallelLinear`](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/model_executor/layers/linear.py#L1022-L1120)는 total/local head 수와 replication을 construction에서 정하고, packed parameter의 loader는 component별 output partition을 소비한다. 실제 model loader는 checkpoint name을 destination parameter와 shard identifier에 연결한다.
+이 계산이 중요한 이유는 `q`, `k`, `v`라는 shard identifier가 단순 label이 아니기 때문이다. vLLM의 [`QKVParallelLinear`](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/model_executor/layers/linear.py#L1093-L1186)는 total/local head 수와 replication을 construction에서 정하고, packed parameter의 loader는 component별 output partition을 소비한다. 실제 model loader는 checkpoint name을 destination parameter와 shard identifier에 연결한다.
 
-SGLang의 Llama 구현도 [`qkv_proj` construction과 forward](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/models/llama.py#L184-L233)뿐 아니라 [`load_weights`의 stacked mapping](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/models/llama.py#L430-L486)을 함께 읽어야 한다. constructor만 보면 폭은 알 수 있지만 어느 checkpoint tensor가 어느 destination slice를 채우는지는 알 수 없다.
+SGLang의 Llama 구현도 [`qkv_proj` construction과 forward](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/models/llama.py#L215-L265)뿐 아니라 [`load_weights`의 stacked mapping](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/models/llama.py#L489-L538)을 함께 읽어야 한다. constructor만 보면 폭은 알 수 있지만 어느 checkpoint tensor가 어느 destination slice를 채우는지는 알 수 없다.
 
 이제 GQA replication이 필요한 config로 바꿔 보자. `N_q=32`, `N_{kv}=4`, `D=128`, `TP=8`이면 query는 rank마다 4 head를 나눌 수 있지만 KV head는 rank보다 적다. 흔한 정책은 각 logical KV head를 두 rank에 복제하는 것이다. replication factor는 `TP/N_{kv}=2`다. rank 0과 1이 logical KV head 0, rank 2와 3이 head 1을 가지는 식이다. 각 rank의 local Q width는 여전히 512이고 local K/V width는 각각 128이다. rank-local packed width도 768이므로 앞 config와 같다. shape만 비교하면 KV가 unique partition인지 두 번 복제됐는지 알 수 없다.
 
@@ -118,10 +127,10 @@ loader first divergence는 작은 sentinel로 가장 싸게 찾는다. Q global 
 
 | rank | Q logical heads | KV logical head | local Q range | local K range | local V range |
 |---:|---|---:|---|---|---|
-| 0 | 0~3 | 0 | `[0,512)` | `[512,640)` | `[640,768)` |
-| 1 | 4~7 | 0 | `[0,512)` | `[512,640)` | `[640,768)` |
-| 2 | 8~11 | 1 | `[0,512)` | `[512,640)` | `[640,768)` |
-| 3 | 12~15 | 1 | `[0,512)` | `[512,640)` | `[640,768)` |
+| 0 | 0–3 | 0 | `[0,512)` | `[512,640)` | `[640,768)` |
+| 1 | 4–7 | 0 | `[0,512)` | `[512,640)` | `[640,768)` |
+| 2 | 8–11 | 1 | `[0,512)` | `[512,640)` | `[640,768)` |
+| 3 | 12–15 | 1 | `[0,512)` | `[512,640)` | `[640,768)` |
 
 rank 1의 K sentinel이 head 1을 가리키면 replication mapping이 틀렸다. K와 V sentinel이 바뀌면 shard identifier 또는 packed offset이 틀렸다. local Q/K/V는 맞는데 O projection collective 뒤 residual부터 다르면 loader 가설을 기각하고 11장의 row-parallel collective로 이동한다. 이 순서가 first divergence다. 최종 logits만 비교해 tolerance를 넓히는 것은 semantic head order 오류를 수치 오차로 숨기는 일이다.
 
@@ -171,7 +180,13 @@ owner가 다른 이유는 Q가 현재 step 계산 뒤 사라질 수 있지만 K�
 
 ## 12.3 MHA에서 GQA·MQA로 KV ownership을 줄인다
 
-MHA는 보통 `N_q=N_{kv}`다. GQA는 여러 query head가 한 KV head를 공유해 `N_{kv}<N_q`이고, MQA는 극단적으로 `N_{kv}=1`일 수 있다. query head `h`가 사용할 KV head를 단순히 다음처럼 매핑할 수 있다.
+질문 헤드가 32개라고 해서 무거운 과거 기록 바인더(`K·V`)까지 꼭 32벌을 따로 들고 있어야 할까? 마치 32명의 조사관이 각자 다른 질문을 던지더라도, 4명씩 한 팀을 이루어 **공용 참고 바인더 1권**을 함께 펼쳐 보면 책장 공간을 4분의 1로 아낄 수 있는 것과 같다.
+
+- **`MHA` (Multi-Head Attention):** 조사관 1명당 전용 바인더 1권씩, 즉 보통 `N_q = N_{kv}`다.
+- **`GQA` (Grouped-Query Attention):** 여러 질문 헤드(`query head`)가 하나의 `KV head` 바인더를 공유해 `N_{kv} < N_q`로 줄인 구조다.
+- **`MQA` (Multi-Query Attention):** 이를 극단까지 밀어붙여 모든 질문 헤드가 단 한 권의 공용 바인더(`N_{kv} = 1`)만 함께 보는 구조다.
+
+이때 `h`번째 질문 헤드가 몇 번 `KV head` 바인더를 펼쳐야 하는지는 다음 나눗셈 몫으로 깔끔하게 정해진다.
 
 \[ h_{kv}=\left\lfloor\frac{h}{N_q/N_{kv}}\right\rfloor \]
 
@@ -192,9 +207,9 @@ weight loader가 checkpoint config와 runtime config를 다르게 해석하면 p
 
 Transformers v5.15.1의 Llama 구현은 [`LlamaAttention`](https://github.com/huggingface/transformers/blob/550d7b3834670483a4df436541272c055dc364bf/src/transformers/models/llama/modeling_llama.py#L217-L278)에서 model별 projection과 attention interface의 경계를 보여 준다. 이 좌표를 모든 model의 공통 구현으로 일반화하지 않는다. Qwen·Gemma class는 Q/K norm, bias, head dimension과 position 입력이 다를 수 있으므로 각 model file을 다시 읽는다.
 
-vLLM v0.27.1의 packed TP primitive는 [`QKVParallelLinear`](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/model_executor/layers/linear.py#L1022-L1120)에서 Q·K·V head와 shard ID를 다룬다. class가 존재한다는 사실만으로 특정 model이 이를 쓴다고 말하지 않는다. model constructor와 weight mapping, forward caller를 이어야 한다.
+vLLM v0.36.0의 packed TP primitive는 [`QKVParallelLinear`](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/model_executor/layers/linear.py#L1093-L1186)에서 Q·K·V head와 shard ID를 다룬다. class가 존재한다는 사실만으로 특정 model이 이를 쓴다고 말하지 않는다. model constructor와 weight mapping, forward caller를 이어야 한다.
 
-SGLang v0.5.18의 Llama model은 [`qkv_proj` 구성과 forward](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/models/llama.py#L184-L233), checkpoint의 분리된 projection 이름을 packed destination으로 보내는 mapping은 [`weight loader`](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/models/llama.py#L511-L547)에서 찾을 수 있다. 숫자 shard ID와 문자 `q/k/v`가 어느 layer helper에서 정규화되는지까지 본다.
+SGLang v1.0.1의 Llama model은 [`qkv_proj` 구성과 forward](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/models/llama.py#L215-L265), checkpoint의 분리된 projection 이름을 packed destination으로 보내는 mapping은 [`weight loader`](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/models/llama.py#L566-L602)에서 찾을 수 있다. 숫자 shard ID와 문자 `q/k/v`가 어느 layer helper에서 정규화되는지까지 본다.
 
 llama.cpp v0.2.0 계열의 Qwen2 graph는 [`src/models/qwen2.cpp`](https://github.com/ggml-org/llama.cpp/blob/bb4caa7540188872173c44d161602d9271386413/src/models/qwen2.cpp#L60-L103)에서 Q/K/V tensor와 RoPE node의 순서를 드러낸다. ggml tensor dimension ordering은 PyTorch의 `[T,N,D]` 표기와 그대로 같지 않으므로 logical axis를 먼저 번역한다.
 
@@ -292,9 +307,9 @@ Q/K/V destination range
 
 작은 손계산으로 오류를 드러낼 수 있다. Q 8 channel, K 4, V 4이고 group size 4인 별도 source를 가정한다. Q scale을 `[10,11]`, K를 `[20]`, V를 `[30]`으로 채운다. 올바른 destination scale sequence는 `[10,11,20,30]`이다. loader가 packed destination group index를 source에도 적용하면 K에서 source group 2, V에서 source group 3을 찾으려 하거나 잘못 clamp한 scale을 재사용한다. payload를 모두 같은 정수로 채워도 dequant 결과의 구간별 norm은 `10:11:20:30` 비율을 보여야 한다. 이 fixture는 real model의 허용 오차와 무관하게 mapping contract를 검증한다.
 
-TP replication은 KV scale도 함께 복제해야 한다. `N_{kv}=1,TP=4`인 MQA에서 네 rank가 같은 logical K/V head를 갖는다면 weight payload뿐 아니라 그 head의 scale과 zero point도 같아야 한다. rank별 local destination offset은 같아 보여도 global source shard 계산에서 rank를 더하면 rank 1~3이 존재하지 않는 KV shard를 읽을 수 있다. 일부 loader는 `output_partition_sizes`와 `replicate_kv_heads` 같은 metadata를 통해 이를 해결한다.
+TP replication은 KV scale도 함께 복제해야 한다. `N_{kv}=1,TP=4`인 MQA에서 네 rank가 같은 logical K/V head를 갖는다면 weight payload뿐 아니라 그 head의 scale과 zero point도 같아야 한다. rank별 local destination offset은 같아 보여도 global source shard 계산에서 rank를 더하면 rank 1–3이 존재하지 않는 KV shard를 읽을 수 있다. 일부 loader는 `output_partition_sizes`와 `replicate_kv_heads` 같은 metadata를 통해 이를 해결한다.
 
-감사자는 [`QKVParallelLinear`](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/model_executor/layers/linear.py#L1022-L1120)의 logical partition 정의에서 출발해, 실제 quant method의 weight loader가 문자 또는 숫자 shard ID를 어떻게 storage slice로 바꾸는지 호출 사슬을 끝까지 이어야 한다.
+감사자는 [`QKVParallelLinear`](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/model_executor/layers/linear.py#L1093-L1186)의 logical partition 정의에서 출발해, 실제 quant method의 weight loader가 문자 또는 숫자 shard ID를 어떻게 storage slice로 바꾸는지 호출 사슬을 끝까지 이어야 한다.
 
 LoRA는 다른 방식으로 같은 경계를 건드린다. 일반 linear의 low-rank update를 `ΔY=(X A^T) B^T`로 쓰면 A는 input projection, B는 output row 의미를 갖는다. Q/K/V source adapter가 분리되어 있다면 세 B matrix의 output row를 packed destination의 Q/K/V 구간에 정확히 배치해야 한다. base weight가 quantized여도 adapter activation과 B는 BF16/FP16일 수 있고, fused kernel은 base output에 adapter update를 어느 dtype에서 더할지 결정한다. dtype 차이는 작은 수치 차이를 만들 수 있지만 K adapter가 Q tail에 들어가는 mapping 오류와는 패턴이 다르다.
 
@@ -398,7 +413,7 @@ prefix hit가 있으면 query 시작 position은 0이 아니고 cache에는 이�
 
 TP와 PP를 함께 쓰면 “이 tensor는 어느 rank에 있는가”를 한 숫자로 답할 수 없다. process는 pipeline stage와 tensor-parallel rank의 곱으로 식별되고, request row는 scheduler가 정한 batch 위치와 sequence 위치를 가진다. QKV는 대개 해당 transformer layer를 소유한 PP stage 안에서 생성되고 소비된다. stage 경계를 건너가는 주된 activation은 layer 사이 hidden state다. K/V cache는 그 layer를 소유한 stage의 TP rank에 남는다. Q/K/V를 무조건 다음 stage로 전송한다고 그리면 실제 통신량과 장애 지점을 잘못 이해하게 된다.
 
-PP 2, TP 4, 32-layer model을 단순 분할해 stage 0이 layer 0~15, stage 1이 16~31을 갖는다고 하자. stage 0의 TP rank 2에서 layer 7의 local QKV를 만들면 그 K/V는 `(stage=0,tp=2,layer=7)`의 cache pool에 기록된다. stage 1은 같은 request의 layer 16 이상 cache를 별도로 갖는다. token 하나가 decode될 때 hidden activation은 stage 0의 마지막 layer와 필요한 TP collective를 거쳐 stage 1로 넘어가지만 layer 7의 KV page 자체는 넘어가지 않는다. request가 종료될 때 두 stage의 cache allocator가 모두 자기 page를 반환해야 한다.
+PP 2, TP 4, 32-layer model을 단순 분할해 stage 0이 layer 0–15, stage 1이 16–31을 갖는다고 하자. stage 0의 TP rank 2에서 layer 7의 local QKV를 만들면 그 K/V는 `(stage=0,tp=2,layer=7)`의 cache pool에 기록된다. stage 1은 같은 request의 layer 16 이상 cache를 별도로 갖는다. token 하나가 decode될 때 hidden activation은 stage 0의 마지막 layer와 필요한 TP collective를 거쳐 stage 1로 넘어가지만 layer 7의 KV page 자체는 넘어가지 않는다. request가 종료될 때 두 stage의 cache allocator가 모두 자기 page를 반환해야 한다.
 
 여기서 대표적인 장애는 stage별 scheduler metadata가 같은 request row 순서를 가리키지 않는 경우다. stage 0의 active rows가 `[req-A, req-C, req-D]`인데 stage 1이 이전 iteration의 `[req-A, req-B, req-C]` block table이나 adapter map을 재사용하면 activation tensor shape는 여전히 3이다. layer 16의 Q는 C의 hidden으로 계산되지만 cache slot은 B의 것으로 선택될 수 있다. output은 마지막 stage에서만 보이므로 최초 증상은 logits 오류지만, 첫 divergence는 stage 1의 request-row identity 또는 layer 16 cache write다.
 
@@ -635,7 +650,7 @@ Llama 계열 GQA를 검산할 최소 config를 정한다. hidden size H=4096, qu
 
 ### rank별 global head identity를 표로 만든다
 
-rank 0은 Q heads 0~7, KV heads 0~1을 소유한다. rank 1은 Q 8~15, KV 2~3, rank 2는 Q 16~23, KV 4~5, rank 3은 Q 24~31, KV 6~7이다. GQA group size는 `Nq/Nkv=4`이므로 query heads 0~3이 KV head 0, 4~7이 KV head 1을 참조한다. rank 경계가 group 경계와 맞는다.
+rank 0은 Q heads 0–7, KV heads 0–1을 소유한다. rank 1은 Q 8–15, KV 2–3, rank 2는 Q 16–23, KV 4–5, rank 3은 Q 24–31, KV 6–7이다. GQA group size는 `Nq/Nkv=4`이므로 query heads 0–3이 KV head 0, 4–7이 KV head 1을 참조한다. rank 경계가 group 경계와 맞는다.
 
 local packed ranges는 모든 rank에서 Q `[0,1024)`, K `[1024,1280)`, V `[1280,1536)`일 수 있지만 source checkpoint ranges는 rank마다 다른 global heads다. local offset equality가 global identity equality를 의미하지 않는다. loader manifest에는 `(semantic=K, global_head_start=2r, count=2, destination_offset=1024)` 같은 정보를 둔다.
 
@@ -643,7 +658,7 @@ sentinel weight는 global head h의 row를 Q는 `1000+h`, K는 `2000+h`, V는 `3
 
 #### KV heads가 TP보다 적을 때 replication을 계산한다
 
-Nq=32, Nkv=2, TP=4로 바꾸자. Q는 여전히 rank당 8 heads지만 KV를 0.5 head로 나눌 수 없다. 흔한 정책은 KV head 하나를 두 rank에 복제한다. query group size는 16이므로 Q 0~15는 KV0, Q16~31은 KV1을 참조한다. rank0·1은 KV0 replica, rank2·3은 KV1 replica를 가져야 한다.
+Nq=32, Nkv=2, TP=4로 바꾸자. Q는 여전히 rank당 8 heads지만 KV를 0.5 head로 나눌 수 없다. 흔한 정책은 KV head 하나를 두 rank에 복제한다. query group size는 16이므로 Q 0–15는 KV0, Q16–31은 KV1을 참조한다. rank0·1은 KV0 replica, rank2·3은 KV1 replica를 가져야 한다.
 
 local KV head count는 1이고 K/V width는 각 128이다. local packed width는 `1024+128+128=1280`이다. rank별 expected KV global identity는 `[0,0,1,1]`이다. 단순 `rank % Nkv`는 `[0,1,0,1]`을 만들어 shape는 맞지만 Q group과 identity가 틀린다. replication factor는 `TP/Nkv=2`, owner mapping은 query-head partition과 같은 group을 보존해야 한다.
 

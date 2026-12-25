@@ -1,74 +1,81 @@
 # 62장. 캐시 적중에서 GPU가 읽기까지: LMCache 객체의 일생
 
-38.10은 계층형 cache 전반에 필요한 readiness frontier만 preview했다. 이 장은 그 추상 경계를 LMCache의 chunk key, lookup ID, storage tier, promotion·eviction과 connector completion의 실제 owner에 붙여 제품별 lifecycle을 닫는다. 따라서 `host ready`와 `GPU ready`가 다시 등장해도 CPU offload 일반론의 반복이 아니라 구체 state transition 검증이다.
+> **이 장의 킥** — 도서관 검색대 화면에 "책이 소장돼 있다"고 뜬 조회 적중(`lookup` hit)은 사서가 지하 서고에서 책을 꺼내 내 열람실 책상(GPU 메모리) 위에 1권부터 순서대로 빠짐없이 펼쳐 놓은 소비 가능 상태(`consumer-ready`)와 전혀 다르다. 그 짧은 틈새에서 벌어지는 상위 계층 승격(`promotion`), 공간 확보를 위한 축출(`eviction`), 축출 금지 예약표(`pin`)와 사용 참조 수(`reference count`)의 세대 경합을 장부로 분리해 내야만 반쪽짜리 데이터나 낡은 기억을 읽는 오답 사고를 막을 수 있다.
+>
+> - **왜 읽는가:** 캐시 적중률은 95%인데 첫 토큰 응답 시간(TTFT)이 오히려 캐시를 껐을 때보다 느려지거나, 조회 때는 1,024토큰이 있다더니 중간 조각 하나가 축출돼 엉뚱한 빈 페이지를 읽고, 승격과 축출이 같은 열쇠에서 엇갈리며 새 캐시를 지워 버리거나 CPU 메모리 풀이 서서히 말라붙는 실무 장애를 뿌리부터 해결해 준다.
+> - **읽기 가이드:** **꼭 읽을 때** — vLLM과 LMCache 같은 다계층 KV 캐시를 붙여 운영하면서 적중률 착시, 고정 메모리 누수, 비동기 스트림 순서 버그, 오답 오염을 디버깅하거나 안전한 관측 원장을 설계할 때 정독한다 · **건너뛰어도 될 때** — 로컬 CPU·디스크 계층 수명주기는 이미 익숙하고 원격 분산 저장소에서 메타데이터 색인과 초고속 바이트 전송 엔진이 갈라지는 경계가 당장 궁금하다면 63장(Mooncake)으로 바로 넘어가도 좋다.
+
+앞선 38.10절에서는 계층형 캐시 전반에 필요한 '준비 완료 경계선(readiness frontier)'의 큰 그림만 미리 살펴보았다. 이 장은 그 추상적인 경계선을 LMCache의 조각 열쇠(chunk key), 조회 식별자(lookup ID), 저장소 계층(storage tier), 상위 계층 승격(promotion)과 공간 축출(eviction), 그리고 커넥터 완료 판정의 실제 코드 소유자(owner)에 하나씩 대입해 제품 수준의 수명주기를 빈틈없이 닫는다. 따라서 `호스트 메모리 준비 완료(host ready)`와 `GPU 읽기 준비 완료(GPU ready)`라는 개념이 다시 등장하더라도 일반적인 CPU 오프로딩 개론의 반복이 아니라 구체적인 상태 전이 검증으로 읽으면 된다.
 
 ## 62.1 lookup 1,024에서 consumer-ready 512로 줄어든 도입 사건
 
-캐시 대시보드에는 적중이라고 찍혔다. 스케줄러도 1,024개 토큰을 계산하지 않아도 된다고 판단했다. 그런데 첫 토큰은 늦었고 CPU 메모리는 줄지 않았으며, 잠시 뒤 같은 요청은 캐시가 없을 때보다 더 느려졌다. 이런 사건에서 “LMCache가 느리다”는 진술은 거의 쓸모가 없다. 키를 찾은 순간, 저장소에서 실제 객체를 얻은 순간, GPU 복사를 예약한 순간, 계산 스트림이 그 복사를 기다리게 된 순간은 서로 다르기 때문이다. 그 사이에는 승격, 고정, 참조권, eviction 경쟁이 있다.
+캐시 모니터링 대시보드에는 분명 '적중(hit)'이라고 찍혔다. 작업 배정기(스케줄러) 역시 앞부분 1,024개 토큰은 다시 계산하지 않아도 된다고 신나게 판정했다. 그런데 정작 첫 번째 토큰은 한참 늦게 나왔고, CPU 메모리 사용량은 줄어들 기미가 없으며, 잠시 뒤 들어온 똑같은 요청은 아예 캐시가 없을 때보다 더 느려졌다. 이런 현장에서 "LMCache가 원래 좀 느리다"라고 투덜대는 진술은 문제 해결에 아무런 도움이 되지 않는다.
 
-여기서 `lookup`은 key로 저장 후보를 찾는 일이며, 아직 GPU가 읽어도 된다는 뜻은 아니다. `consumer-ready`는 필요한 연속 prefix가 destination에 도착하고 계산 stream의 ordering까지 성립한 상태다. `key`는 model·layer·chunk 등 같은 KV 내용을 다시 찾는 논리 identity이고, `owner`는 그 key가 가리키는 실제 object의 reference·pin·generation을 끝까지 책임지는 주체다. Lookup은 key에서 시작하지만 consumer-ready 판정은 owner가 object와 복사 terminal을 확인한 뒤에만 나온다.
+여러 층으로 된 큰 도서관을 떠올려 보자. 지금 당장 책을 펼쳐 읽을 수 있는 **좁은 열람실 책상(GPU 메모리)** 옆에는 손만 뻗으면 닿는 **열람실 서가(로컬 CPU 계층)**가 있고, 한 층 아래에는 **보존 서고(로컬 디스크 계층)**, 건물 밖에는 트럭으로 실어 와야 하는 **별관 창고(원격 저장소 계층)**가 있다. 도서 검색대 컴퓨터에서 책 이름을 쳤을 때 '소장 중'이라고 뜬 순간(열쇠 조회), 사서가 서고 선반에서 실제 책을 손에 쥔 순간(객체 회수), 책을 열람실 책상으로 옮기라고 수레에 실은 순간(GPU 복사 예약), 그리고 독자가 수레가 도착할 때까지 기다렸다가 책을 펼치는 순간(계산 스트림 순서 보장)은 모두 서로 다른 사건이다. 그 사이에는 자주 찾는 별관 책을 열람실 서가로 옮겨 꽂는 **승격(promotion)**, 꽉 찬 서가에서 오래된 책을 빼내는 **축출(eviction)**, 내가 가지러 가는 동안 치우지 말라고 붙여 두는 **고정 예약표(pin)**, 지금 누군가 읽고 있음을 뜻하는 **참조권(reference count)** 경쟁이 쉴 새 없이 벌어진다.
 
-이 장은 객체 하나를 놓치지 않고 따라간다. 기준 요청 `req-62-A`의 prompt는 1,152 tokens다. chunk 크기는 256이므로 완전한 네 chunk와 128-token 꼬리가 생긴다. model은 `M`, tensor parallel world size는 2, 현재 worker는 0, KV dtype은 BF16, layer는 32개다. 처음 두 chunk는 CPU tier, 셋째는 disk tier, 넷째는 remote tier에 있고 불완전 꼬리는 없다. 숫자는 설명을 고정하기 위한 fixture이지 성능 측정값이 아니다.
+용어부터 또렷이 가르고 시작하자. 여기서 **조회(`lookup`)**란 열쇠(key)를 들고 어느 저장 계층에 후보 데이터가 있는지 찾아보는 일일 뿐, 아직 GPU가 그 메모리를 읽어도 안전하다는 뜻이 전혀 아니다. 반면 **소비 가능(`consumer-ready`)** 상태는 필요한 연속 앞부분 문맥(프리픽스, prefix)이 목적지 GPU 메모리에 빠짐없이 도착했고 연산 스트림(compute stream)이 그 복사가 끝난 뒤에야 읽도록 선후 순서(ordering)까지 단단히 맺어진 상태를 뜻한다. **열쇠(`key`)**는 모델·층·조각 등 똑같은 KV 기억 내용을 다시 찾아내기 위한 논리적 이름표이고, **소유자(`owner`)**는 그 이름표가 가리키는 실제 메모리 객체의 참조 수·고정 수·세대 번호를 마지막 반납 순간까지 책임지는 주체다. 조회는 이름표에서 출발하지만 소비 가능 판정은 오직 소유자가 실물 객체와 복사 종료를 모두 확인한 뒤에야 내릴 수 있다.
 
-앞 장에서 세운 전송 protocol은 전제로 삼는다. 여기서는 LMCache가 key, tier, `MemoryObj`, pin과 reference count로 그 원칙을 어떻게 구현하는지만 본다. 다음 장의 원격 저장소 내부 배치나 그 다음 장의 connector 제품 비교는 건드리지 않는다. 우리의 질문은 한 가지다. **“있다”던 KV가 어떤 증거를 거쳐 “지금 이 GPU가 안전하게 읽을 수 있다”가 되는가?**
+이 장은 기억 객체 하나를 처음부터 끝까지 한순간도 눈을 떼지 않고 따라간다. 기준 요청 `req-62-A`의 프롬프트 길이는 1,152토큰이다. 조각(청크, chunk) 하나의 크기가 256토큰이므로 꽉 찬 조각 네 개(`c0..c3`, 총 1,024토큰)와 자투리 꼬리 128토큰이 생긴다. 모델 이름은 `M`, 텐서 병렬화 전체 크기(TP world size)는 2, 현재 일꾼(worker) 번호는 0, KV 데이터 형식은 BF16, 모델 층(layer)은 32개다. 처음 두 조각(`c0, c1`)은 열람실 서가 격인 CPU 계층에, 셋째 조각(`c2`)은 디스크 계층에, 넷째 조각(`c3`)은 원격 계층에 들어 있고, 128토큰짜리 불완전한 꼬리 조각은 어디에도 캐시되어 있지 않다. 이 숫자들은 설명을 단단히 고정하기 위한 기준 모형(fixture)이지 실제 벤치마크 측정값이 아니다.
 
-**도입 사건: lookup 1,024에서 실제 consumer-ready 512까지.**
+61장에서 세운 일반 전송 프로토콜의 원칙은 이미 성립한 전제로 삼는다. 여기서는 LMCache가 열쇠, 계층, 메모리 객체(`MemoryObj`), 고정(`pin`)과 참조 수(`ref_count`)를 사용해 그 원칙을 코드 안에서 어떻게 구현하는지에만 집중한다. 다음 장(63장)에서 다룰 원격 저장소의 내부 배치 구조나 64장의 커넥터 제품 간 횡단 비교는 미리 끌어오지 않는다. 우리가 붙잡을 질문은 단 하나다. **"'거기 있다'고 했던 KV 기억이 어떤 증거들을 통과해야 '지금 당장 이 GPU가 안전하게 읽을 수 있다'로 바뀌는가?"**
 
-첫 사건은 dashboard hit 1,024와 scheduler external hit 1,024가 찍혔지만 worker가 512 tokens만 회수한 경우다. Disk c2가 contains 뒤 eviction됐고 remote c3은 성공했다. Actual callback은 연속 prefix를 512로 줄였지만 connector notification race로 scheduler는 이미 1,024 computed tokens를 commit했다.
+**도입 사건: 조회에서는 1,024토큰이라더니 실제 소비 가능 범위는 512토큰으로 줄어든 사고**
 
-**lookup hit가 consumer-ready가 아니었던 수치 timeline**
+첫 번째로 살펴볼 사건은 대시보드의 조회 적중량도 1,024토큰, 스케줄러가 기록한 외부 캐시 적중량도 1,024토큰으로 찍혔는데 정작 일꾼(worker)은 512토큰밖에 건져 오지 못한 경우다. 검색대에서 존재 확인(`contains`)을 마친 직후 디스크 계층에 있던 세 번째 조각 `c2`가 용량 부족으로 축출돼 버렸고, 원격 계층의 네 번째 조각 `c3`은 무사히 도착했다. 일꾼의 완료 콜백 함수는 중간에 이빨이 빠진 것을 보고 연속 사용 가능 범위를 앞쪽 512토큰(`c0, c1`)으로 정확히 줄였지만, 커넥터 알림 경합 때문에 스케줄러는 이미 "1,024토큰이 계산 완료됐다"고 성급히 최종 확정(`commit`)해 버린 뒤였다.
 
-| 상대 시각 | 상태 | token/chunk | ownership evidence |
+**조회 적중이 소비 가능 상태를 뜻하지 않았던 시간표**
+
+| 상대 시각 | 진행 상태 | 토큰 / 조각 범위 | 소유권 및 상태 증거 |
 |---:|---|---|---|
-| 0.00 ms | lookup planned/pinned | 1,024 / c0–c3 | L62-17, P62-17 |
-| 0.18 ms | local blocks reserved | 1,024 | dest G91 |
-| 0.25 ms | scheduler provisional skip | 1,024 | 아직 commit 아님이어야 함 |
-| 0.41 ms | disk c2 evicted before get | gap at 512 | victim gen E55 |
-| 1.20 ms | CPU c0,c1 get complete | 512 | objects O0,O1 |
-| 4.90 ms | remote c3 get complete | suffix only | O3 ref cleanup 대상 |
-| 5.10 ms | actual prefix callback | 512 | expected/actual mismatch |
-| 5.30 ms | GPU copy ordered | 512 | loaded mask M512 |
-| 5.32 ms | buggy scheduler commit | 1,024 | first consumer contract mismatch |
+| 0.00 ms | 조회 계획 수립 및 고정(`pin`) | 1,024 / `c0–c3` | 조회 `L62-17`, 대여권 `P62-17` |
+| 0.18 ms | 로컬 GPU 블록 예약 | 1,024 | 목적지 세대 `G91` |
+| 0.25 ms | 스케줄러의 잠정 계산 생략 계획 | 1,024 | 아직 확정(`commit`)이 아니어야 함 |
+| 0.41 ms | 실제 읽기(`get`) 직전 디스크 `c2` 축출 | 512 지점에 빈 구멍 발생 | 축출 희생양 세대 `E55` |
+| 1.20 ms | CPU `c0, c1` 실물 회수 완료 | 512 | 실물 객체 `O0, O1` 확보 |
+| 4.90 ms | 원격 `c3` 실물 회수 완료 | 구멍 뒤쪽 꼬리(사용 불가) | `O3` 참조 정리 대상 |
+| 5.10 ms | 실제 연속 프리픽스 콜백 보고 | 512 | 기대치(1,024)와 실물(512) 불일치 |
+| 5.30 ms | GPU 복사 및 스트림 순서 연결 | 512 | 실제 적재 마스크 `M512` |
+| 5.32 ms | 버그가 있는 스케줄러의 성급한 확정 | 1,024 | 첫 소비자 계약 위반 발생 |
 
-Attention은 positions 512–1,023의 KV가 채워졌다고 믿고 계산을 건너뛸 수 있다. Destination pages는 예약됐으므로 address는 valid할 수 있고, 이전 allocation 값이나 zero가 남아 finite wrong output을 만든다. Crash가 없다는 사실이 readiness 증거가 아니다.
+이 상태로 연산이 시작되면 어텐션 커널은 512번부터 1,023번 위치까지의 KV 기억도 이미 다 채워졌다고 철석같이 믿고 프리필 계산을 건너뛰어 버린다. 목적지 GPU 페이지(`G91`) 자체는 0.18 ms에 미리 할당받아 두었으므로 메모리 주소 자체는 유효하다. 그 결과 프로그램이 강제 종료(crash)되지도 않은 채, 예전에 다른 요청이 쓰고 남긴 쓰레기 값이나 0으로 채워진 빈칸을 읽으며 그럴듯한 오답을 조용히 만들어 낸다. "에러 없이 답변이 나왔다"는 사실은 결코 준비 완료의 증거가 아니다.
 
-첫 divergence를 c2 eviction이라고만 쓰면 부족하다. Eviction은 lookup 계획을 실행 중 무효화한 정상 경쟁일 수 있고 callback이 512로 줄였다. Correctness bug는 provisional 1,024를 actual mask commit 전에 computed tokens로 승격한 scheduler/connector 경계다.
+이 사고의 최초 분기점(first divergence)을 단순히 "디스크에서 `c2`가 축출됐기 때문"이라고 적으면 핵심을 놓친다. 다계층 캐시에서 조회와 실제 읽기 사이에 축출 경합이 일어나는 일 자체는 언제든 벌어질 수 있는 정상적인 상황이며, 실제로 하위 콜백은 연속 범위를 512로 올바르게 줄여 보고했다. 진짜 정합성 버그는 잠정 예상치(`provisional`)에 불과한 1,024토큰을 일꾼의 실제 적재 마스크(`actual mask`)가 확정되기도 전에 '계산 완료된 토큰'으로 승격시켜 버린 스케줄러와 커넥터 사이의 허술한 경계에 있다.
 
-**반증과 수정**
+**반증과 올바른 수정**
 
-Promotion을 끄거나 remote tier를 끄자 증상이 달라져도 scheduler early commit은 남을 수 있다. 모든 chunks를 CPU에 고정하면 race window가 사라지지만 contract를 고치지 않는다. Disk c2 get에 controlled miss를 주입하고 actual mask를 512로 만드는 fixture가 직접적이다.
+상위 계층 승격 기능을 끄거나 원격 계층을 꺼서 타이밍이 바뀌어 증상이 잠깐 사라지더라도 스케줄러의 성급한 확정 버그 자체는 코드에 그대로 남아 있다. 모든 조각을 CPU 메모리에 영구 고정해 두면 경합 시간 창은 닫히겠지만 정합성 계약을 고친 것이 아니다. 디스크 `c2` 읽기에 통제된 미적중(controlled miss)을 일부러 주입해 실제 적재 마스크를 512로 떨어뜨리는 시험 모형이야말로 버그를 직접 겨냥하는 검증이다.
 
-수정은 external hit를 `PROVISIONAL_EXPECTED`로 유지하고 worker load terminal의 contiguous actual mask만 `COMMITTED`로 바꾼다. Scheduler allocation은 provisional 수치로 capacity를 reserve할 수 있지만 compute skip/admission publication은 commit result를 따른다. Expected와 actual 차이는 miss/recompute 또는 명시적 request failure 정책으로 보낸다.
+올바른 수정은 스케줄러가 조회에서 얻은 외부 적중량을 어디까지나 **잠정 예상치(`PROVISIONAL_EXPECTED`)**로만 묶어 두고, 일꾼의 적재 작업이 끝난 뒤 확인된 연속 실제 마스크만을 **최종 확정(`COMMITTED`)**으로 승격시키는 것이다. 스케줄러가 잠정 예상치를 바탕으로 GPU 블록 용량을 미리 예약해 두는 것까지는 괜찮지만, 실제 연산 생략과 디코드 진입 공개는 반드시 확정된 결과만 따라야 한다. 기대치(1,024)와 실물(512) 사이에 생긴 512토큰의 빈틈은 재계산(recompute) 경로로 돌려 채우거나 정책에 따라 명시적 요청 실패로 처리한다.
 
-Destination G91의 unloaded suffix pages는 계산 경로가 정상적으로 채우거나 release돼야 한다. Partial loaded prefix와 recompute suffix의 position/block table을 검증한다. Suffix remote object O3는 prefix gap 뒤 사용하지 않으므로 reference와 pin을 정확히 회수한다.
+이때 목적지 `G91`에 미리 예약해 두었던 뒤쪽 미적재 페이지들은 재계산 경로가 정상적으로 새 KV를 채워 넣거나 깔끔하게 반납해야 한다. 앞쪽 512토큰의 적재된 프리픽스와 뒤쪽 재계산 구간의 위치 좌표 및 블록 테이블이 빈틈없이 이어지는지 검증하며, 앞의 `c2`가 빠지는 바람에 쓸모없어진 원격 조각 객체 `O3`은 참조 수와 고정 예약을 남김없이 회수한다.
 
-**promotion과 eviction이 같은 key에서 교차한 사건**
+**승격(promotion)과 축출(eviction)이 똑같은 열쇠에서 정면충돌한 두 번째 사건**
 
-두 번째 사건은 remote c3를 LocalCPU tier로 promotion하는 동안 기존 LocalCPU c3 entry가 eviction victim으로 선택된 경우다. 두 entry는 같은 logical key digest를 가졌지만 payload generation과 object allocation은 달랐다. Old resident는 `C3-G70/O-old`, promotion destination은 `C3-G71/O-new`였다. Backend index가 key 하나에 generation을 저장하지 않고 단순 overwrite/remove를 수행하면 late eviction completion이 new promotion entry를 지울 수 있다.
+두 번째로 추적할 사건은 원격 계층에 있던 `c3`을 빠른 로컬 CPU 계층으로 승격(promotion)시켜 저장하는 도중에, 마침 로컬 CPU 계층에 이미 들어 있던 옛날 `c3` 항목이 용량 부족으로 축출 희생양(eviction victim)에 뽑히며 엇갈린 사고다. 두 항목은 논리적 열쇠 요약값(key digest)은 똑같았지만 실제 데이터 세대 번호와 메모리 할당 객체는 서로 달랐다. 원래 서가에 꽂혀 있던 옛 주민은 `C3-G70 / O-old`였고, 새로 승격되어 들어오는 새 주민은 `C3-G71 / O-new`였다. 만약 저장소 색인(index)이 열쇠 하나에 세대 번호를 함께 적어 두지 않고 단순히 열쇠 이름으로만 덮어쓰거나 삭제(`remove(key)`)해 버리면, 뒤늦게 끝난 옛 항목의 축출 뒷정리가 방금 막 승격해 꽂아 놓은 따끈따끈한 새 항목의 색인표를 지워 버리는 참사가 벌어진다!
 
-사건 전 CPU pool은 1,024 MiB capacity 중 960 MiB를 사용했다. c3 payload는 fixture상 64 MiB다. Promotion은 64 MiB destination을 reserve해 pool을 capacity까지 채웠다. 동시에 다른 request가 128 MiB를 요구해 eviction policy가 old c3와 다른 victim을 골랐다. Old c3 mapping removal이 비동기 cleanup으로 이어지는 동안 promotion put이 같은 key를 publish했다.
+사건 직전 로컬 CPU 메모리 풀의 상태를 숫자로 보자. 전체 용량 `1,024 MiB` 가운데 이미 `960 MiB`가 차 있었다. `c3` 조각 하나의 크기는 `64 MiB`다. 승격 작업이 새 그릇 `O-new`용으로 남은 `64 MiB`를 예약하면서 풀이 `1,024 MiB`로 꽉 찼다. 바로 그 순간 옆으로 들어온 다른 요청이 `128 MiB`의 새 공간을 요구하는 바람에, 축출 정책이 고정되지 않은 옛 `c3`(`O-old`)와 다른 조각 하나를 희생양으로 골랐다. 옛 `c3`의 색인 제거가 비동기 뒷정리로 넘어가는 짧은 틈새에 승격 작업이 똑같은 열쇠 이름으로 새 등록(`put`)을 발행했다.
 
-| 상대 시각 | promotion G71 | eviction G70 | index/key 관측 |
+| 상대 시각 | 승격 작업(`G71`) | 축출 작업(`G70`) | 색인(`key`)에서 보이는 상태 |
 |---:|---|---|---|
-| 0.00 ms | reserve 64 MiB, O-new ref=1 | old O-old resident | key→G70 |
-| 0.20 ms | remote→O-new copy submit | victim G70 selected | key→G70 |
-| 0.35 ms | put transaction pending | index remove intent 생성 | key ambiguous |
-| 1.40 ms | O-new payload complete | O-old pin=0/ref=0 | publish 가능 |
-| 1.45 ms | key→G71 publish | old cleanup pending | key→G71 |
-| 1.62 ms | commit callback success | late remove by key only | key deleted |
-| 1.70 ms | promotion metric success | allocator frees O-old | lookup miss |
+| 0.00 ms | `64 MiB` 예약, `O-new` 참조 수 = 1 | 옛 `O-old` 서가에 거주 중 | `key → G70` |
+| 0.20 ms | 원격 → `O-new` 복사 제출 | 희생양으로 `G70` 선정 | `key → G70` |
+| 0.35 ms | 저장 트랜잭션 진행 중 | 색인 삭제 의도 생성 | 열쇠 소유 주체 모호해짐 |
+| 1.40 ms | `O-new` 본문 복사 완료 | `O-old` 고정 = 0 / 참조 = 0 확인 | 새 세대 공개 가능 |
+| 1.45 ms | 색인에 `key → G71` 정식 등록 | 옛 뒷정리 아직 대기 중 | `key → G71` |
+| 1.62 ms | 승격 확정 콜백 성공 기록 | **열쇠 이름만 보고 뒤늦은 삭제 실행** | **색인에서 열쇠 삭제됨!** |
+| 1.70 ms | 승격 성공 지표 +1 상승 | 할당기가 `O-old` 메모리 반환 | 다음 요청 조회는 허무하게 미적중 |
 
-이 version에서는 wrong output보다 false miss와 promotion 효과 부재가 먼저 보인다. 더 위험한 variant는 late eviction이 key만 삭제하는 것이 아니라 allocator handle을 잘못 재사용해 O-new storage를 free하는 경우다. 다음 lookup이 stale index나 external handle로 O-new를 얻으면 ref/pin shape는 정상이어도 payload가 다른 allocation에 덮일 수 있다.
+위 표대로 흘러가면 당장 오답이 나기보다 "분명 승격 성공 지표는 올라갔는데 다음 요청이 또 캐시 미적중(false miss)을 겪으며 원격 창고까지 다시 다녀오는" 헛수고가 먼저 나타난다. 하지만 여기서 한 발짝만 더 꼬이면 훨씬 치명적인 변종 사고가 터진다. 뒤늦은 축출 작업이 색인 열쇠만 지우는 데 그치지 않고 메모리 할당기 핸들까지 잘못 건드려 **새로 들어온 `O-new`의 실제 메모리 공간을 해제(free)해 버리는 경우**다. 직후에 들어온 다른 조회가 캐시된 옛 색인이나 외부 핸들로 `O-new`를 집어 들면, 겉보기 참조 수와 고정 수 모양은 멀쩡한데 그 안의 데이터 알맹이는 이미 다른 요청이 새로 할당받아 덮어쓴 남의 데이터로 바뀌어 있게 된다.
 
-최초 불일치는 eviction을 했다는 사실이 아니다. Capacity pressure에서 old unpinned entry를 evict하는 것은 정상이다. Generation-conditional remove 없이 `remove(key)`가 G71 mapping까지 제거한 1.62 ms가 첫 state violation이다. Promotion commit success metric은 1.45 ms transaction만 보았고 이후 late cleanup을 추적하지 못했다.
+이 사고의 최초 불일치 역시 "축출이 일어났다"는 사실 자체가 아니다. 메모리가 꽉 찼을 때 고정되지 않은 옛 항목을 축출하는 것은 캐시의 당연한 본분이다. 세대 조건부 삭제(generation-conditional remove) 없이 무턱대고 `remove(key)`를 호출해 새 세대인 `G71` 매핑까지 날려 버린 `1.62 ms` 시점이 첫 번째 상태 계약 위반이다. 승격 성공 지표는 `1.45 ms` 시점의 등록 완료만 보고 축배를 들었을 뿐 바로 직후에 덮친 뒤늦은 뒷정리를 추적하지 못했다.
 
-**generation-conditional publish·remove·free**
+**세대 조건부 등록·삭제·메모리 반환(generation-conditional publish·remove·free)**
 
-Backend index mutation은 `(key, expected_generation, new_generation)` compare-and-swap 의미를 가져야 한다. Promotion publish는 reservation G71이 아직 current transaction인지 확인한다. Eviction remove는 key가 여전히 victim G70을 가리킬 때만 mapping을 지운다. 실패하면 stale cleanup으로 분류하고 new entry를 건드리지 않는다.
+이 충돌을 근본적으로 막으려면 저장소 색인을 바꾸는 모든 연산이 `(열쇠, 기대하는 현재 세대, 바꿀 새 세대)`를 대조해 일치할 때만 바꾸는 **비교 후 교체(CAS, compare-and-swap)** 의미를 가져야 한다. 승격 등록은 예약해 둔 `G71`이 여전히 유효한 현행 트랜잭션인지 확인한 뒤 올리고, 축출 삭제는 색인의 열쇠가 **여전히 내가 지우려던 희생양 세대 `G70`을 가리키고 있을 때만** 매핑을 지운다. 만약 이미 `G71`로 바뀌어 있다면 삭제 CAS는 실패하며, 이를 시스템 오류가 아니라 '뒤늦은 옛 뒷정리(stale cleanup)'로 분류하고 새 항목 `G71`에는 털끝 하나 손대지 않고 물러난다.
 
-Allocator free도 object identity를 확인한다. Key digest가 같아도 O-old allocation generation과 O-new generation은 다르다. Eviction owner는 자신이 pin/ref terminal을 확인한 O-old만 반환한다. Mapping ownership과 storage ownership을 한 key boolean으로 합치지 않는다.
+메모리 할당기에 공간을 돌려주는 해제(`free`) 단계도 실물 객체 신원을 끝까지 확인한다. 열쇠 요약값은 똑같더라도 옛 그릇 `O-old`의 할당 세대와 새 그릇 `O-new`의 할당 세대는 엄연히 다르다. 축출 소유자는 자신이 직접 고정 수 0과 참조 수 0을 확인한 `O-old` 그릇만 할당기에 반납한다. '색인 이름표의 소유권'과 '실제 메모리 그릇의 소유권'을 열쇠 문자열 하나로 뭉뚱그리지 않는다.
 
-Promotion transaction은 다음 상태를 가진다.
+안전한 승격 트랜잭션은 다음 여섯 단계를 차례로 밟는다.
 
 ```text
 PENDING_RESERVATION(G71)
@@ -79,174 +86,161 @@ PENDING_RESERVATION(G71)
 → COMMITTED
 ```
 
-어느 단계에서 cancellation/eviction pressure가 생기면 아직 publish되지 않은 O-new를 rollback하고 source reference를 낮춘다. `INDEX_PUBLISHED` 뒤에는 old cleanup이 generation-conditional이어야 한다. `COMMITTED`는 next lookup이 같은 mapping을 관찰할 수 있다는 index terminal이며 GPU consumer readiness와는 다른 상태다.
+중간 어느 단계에서든 작업 취소나 심각한 용량 압박이 들어오면 아직 색인에 공개되지 않은 `O-new` 예약을 깔끔히 되돌리고(rollback) 원본 객체의 참조 수를 하나 내린다. `INDEX_PUBLISHED`를 지난 뒤부터는 옛 세대의 뒷정리가 반드시 세대 조건부로만 작동해야 새 등록을 지킬 수 있다. 여기서 `COMMITTED`는 '다음번 조회 요청이 로컬 CPU 색인에서 이 새 매핑을 볼 수 있게 됐다'는 색인 종결 상태일 뿐, 현재 요청의 GPU 소비 가능 상태와는 별개다.
 
-Eviction은 `CANDIDATE(G70)→LEASE_RECHECK→INDEX_REMOVE_IF_G70→STORAGE_RELEASE(O-old)`로 기록한다. Candidate 선택과 remove 사이에 pin/ref 또는 current mapping이 바뀔 수 있어 recheck가 필요하다. Remove CAS가 실패하면 storage owner가 O-old를 별도로 release할 수 있는지 current backend contract를 확인한다. New mapping O-new를 free하지 않는다.
+대칭이 되는 축출 상태 전이는 `후보 선정(CANDIDATE G70) → 대여권 재확인(LEASE_RECHECK) → G70일 때만 색인 삭제(INDEX_REMOVE_IF_G70) → 실물 메모리 반환(STORAGE_RELEASE O-old)` 순으로 기록한다. 후보로 점찍은 순간과 실제로 지우는 순간 사이에 다른 요청이 새로 고정(`pin`)이나 참조를 걸었을 수도 있고 새 승격 매핑으로 교체됐을 수도 있으므로 직전 재확인이 꼭 필요하다. 설령 색인이 이미 `G71`로 바뀌어 색인 삭제 CAS가 실패하더라도, 원래 쥐고 있던 옛 그릇 `O-old`의 참조가 모두 끝났다면 메모리 소유자가 `O-old` 그릇 자체는 안전하게 회수할 수 있는지 백엔드 계약을 확인하되, 새 매핑인 `O-new`는 절대 건드리지 않는다.
 
-**vLLM connector consumer 좌표를 실제 함수 역할로 읽는다**
+**vLLM 커넥터 소비자 좌표를 실제 함수 역할로 읽는다**
 
-고정 vLLM v0.27.1의 [`lmcache_connector.py` 136–334행](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/distributed/kv_transfer/kv_connector/v1/lmcache_connector.py#L136-L334)에서 scheduler-side connector와 worker-side connector가 어떤 metadata/result를 주고받는지 역할별로 찾는다. `get_num_new_matched_tokens`, request metadata 작성, worker load 시작/완료, finished request notification에 해당하는 current definitions와 call sites를 고정한다.
+고정 판본인 vLLM v0.36.0의 [`lmcache_connector.py` 153–350행](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/distributed/kv_transfer/kv_connector/v1/lmcache_connector.py#L153-L350)을 열면 스케줄러 쪽 커넥터와 일꾼 쪽 커넥터가 어떤 메타데이터와 실행 결과를 주고받는지 역할별로 또렷이 나뉘어 있다. `get_num_new_matched_tokens`(새로 일치한 토큰 수 조회), 요청 메타데이터 작성, 일꾼의 적재 시작 및 완료, 종료된 요청 알림에 해당하는 함수 정의와 호출 위치를 먼저 장부에 고정한다.
 
-로컬 source audit에서는 먼저 class/method inventory를 만든다. Scheduler가 외부 cache에서 일치한다고 예상한 tokens를 반환하는 함수, local KV block allocation 뒤 worker에게 넘길 metadata를 만드는 함수, worker가 LMCache load를 시작하는 함수, actual loaded 상태를 scheduler/runner에 전달하는 callback과 request 종료 cleanup을 각각 owner로 둔다. 이름이 버전에서 달라져도 state role은 유지한다.
+로컬 소스 코드를 감사(audit)할 때는 클래스와 메서드의 역할 재고표부터 만든다. ① 스케줄러가 외부 캐시에서 적중할 것으로 예상한 토큰 수를 돌려주는 함수, ② 로컬 GPU KV 블록을 할당한 뒤 일꾼에게 넘겨줄 작업 지시서(메타데이터)를 빚는 함수, ③ 일꾼이 실제 LMCache 적재를 출발시키는 함수, ④ 실제로 적재에 성공한 상태를 스케줄러·실행기에 되돌려주는 콜백, ⑤ 요청 종료 시 뒷정리를 맡는 함수를 각각의 상태 소유자로 지정한다. 나중에 버전이 올라가며 함수 이름이 조금 바뀌더라도 이 다섯 가지 상태 역할은 변하지 않는다.
 
-[`vllm_v1_adapter.py` 798–970행](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/distributed/kv_transfer/kv_connector/v1/lmcache_integration/vllm_v1_adapter.py#L798-L970)은 vLLM request/block metadata를 LMCache token/mask/load 호출로 번역하는 경계다. Token IDs, slot mapping/block IDs, request ID, skip-existing와 load mask가 어느 tensor/device로 만들어지는지 확인한다. Scheduler token count와 worker mask length가 같다는 것만으로 contiguous readiness를 증명하지 않는다.
+이어지는 [`vllm_v1_adapter.py` 810–981행](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/distributed/kv_transfer/kv_connector/v1/lmcache_integration/vllm_v1_adapter.py#L810-L981)은 vLLM의 요청·블록 메타데이터를 LMCache의 토큰·마스크·적재 호출로 통역해 주는 국경선이다. 토큰 ID 배열, 슬롯 매핑과 블록 ID, 요청 ID, 기존 계산분 건너뛰기 범위, 그리고 적재 마스크(load mask)가 어느 장치 위의 어떤 텐서로 만들어지는지 확인한다. 스케줄러가 기대한 토큰 개수와 일꾼이 만든 마스크 배열의 전체 길이가 같다는 사실만으로는 앞부분부터 빈틈없이 연속으로 채워졌다(contiguous readiness)는 사실이 증명되지 않는다(배열 길이는 1,024라도 앞의 512칸만 참이고 뒤의 512칸은 거짓일 수 있기 때문이다!).
 
-Connector ledger는 다음 열을 가진다.
+따라서 커넥터 감사 장부는 다음 여섯 단계의 경계 열을 나란히 세운다.
 
-| 경계 | 예정 값 | 실행 값 | commit guard |
+| 경계 단계 | 예정된 계획 값 | 실제 실행 결과 값 | 최종 확정 문지기(commit guard) |
 |---|---:|---:|---|
-| scheduler lookup | 1,024 tokens | provisional | key/snapshot generation |
-| local block reserve | 1,024 | block IDs/G91 | allocation generation |
-| LMCache actual get | 1,024 expected | 512 actual | first-gap prefix |
-| worker load mask | 1,024 slots | 512 true | destination G91 |
-| stream ordering | 32 layers | 32×512 complete | final generator/wait |
-| scheduler computed commit | provisional 1,024 | 512 | actual contiguous mask |
+| 스케줄러 조회(`scheduler lookup`) | 1,024토큰 | 잠정 예상치(`provisional`) | 열쇠 및 스냅샷 세대 번호 |
+| 로컬 GPU 블록 예약(`local block reserve`) | 1,024슬롯 | 블록 ID 목록 / 세대 `G91` | 메모리 할당 세대 번호 |
+| LMCache 실물 회수(`actual get`) | 1,024 기대 | 실제 `512` 회수 | 첫 빈 구멍 이전까지의 연속 프리픽스 |
+| 일꾼 적재 마스크(`worker load mask`) | 1,024칸 배열 | 앞 `512`칸만 참(`true`) | 목적지 세대 `G91` 일치 확인 |
+| 스트림 순서 보장(`stream ordering`) | 32개 층 전체 | `32 × 512` 복사 대기 연결 | 제너레이터 최종 전진 및 스트림 대기 |
+| 스케줄러 계산 생략 확정(`computed commit`) | 잠정치 1,024 | 최종 `512` 확정 | 실제 연속 적재 마스크 확인 |
 
-Connector가 actual mask를 worker-local optimization으로만 사용하고 scheduler computed tokens가 provisional 값에 머무르면 split-brain이다. Scheduler는 future scheduling에서 1,024가 cached라고 생각하고 worker는 512만 loaded했다고 안다. 두 state를 request generation과 acknowledgement로 합친다.
+만약 커넥터가 '실제 적재 마스크 512'라는 사실을 일꾼 내부의 복사 최적화에만 쓰고 정작 스케줄러의 계산 완료 토큰 수는 처음 잠정치였던 1,024에 그대로 방치해 두면, 두 주체가 서로 다른 현실을 믿는 **뇌 분열(스플릿 브레인, split-brain)** 상태에 빠진다. 스케줄러는 다음번 배정에서도 1,024토큰이 이미 다 계산되어 들어 있다고 믿고, 일꾼은 512토큰만 적재됐다고 아는 모순이 생기는 것이다. 반드시 요청 세대 번호와 명시적 확인 응답으로 두 주체의 장부를 하나로 합쳐야 한다.
 
-Finished request cleanup은 lookup ID pin leases, storage object refs, destination block ownership과 pending promotion tasks를 각각 닫는다. Request ID만으로 global remove를 호출해 newer retry generation의 lease를 해제하지 않는다. `(request_id, attempt_generation, lookup_id)`를 owner tuple로 둔다.
+요청이 끝났을 때의 뒷정리(finished request cleanup)는 ① 조회 ID 고정 대여권(`lookup_id` pin lease), ② 저장소 객체 참조 수, ③ 목적지 GPU 블록 소유권, ④ 백그라운드에서 돌고 있는 승격 작업을 각각 빠짐없이 닫아야 한다. 이때 요청 ID 문자열 하나만으로 전역 삭제 함수를 호출해 버리면 이미 새로 출발한 재시도 세대의 대여권까지 엉뚱하게 풀어 버릴 수 있으므로, 반드시 `(request_id, attempt_generation, lookup_id)` 세 항목 묶음을 소유자 식별자로 사용한다.
 
-**반증 matrix로 cache·connector·CUDA 후보를 가른다**
+**반증 시험표(falsification matrix)로 캐시·커넥터·CUDA 스트림 중 진짜 범인을 가른다**
 
-Hit-not-ready 사건에서 첫 intervention은 disk c2 get을 deterministic miss로 만든다. Expected lookup 1,024, actual 512, loaded mask 512와 scheduler commit 512가 나와야 한다. 이 fixture가 1,024를 commit하면 connector contract bug다. GPU copy를 동기화해도 token commit가 틀리면 CUDA ordering은 root가 아니다.
+첫 번째 '적중이라더니 준비 안 됨' 사건에서 가장 먼저 걸어 볼 실험(intervention)은 디스크 `c2` 읽기를 결정론적으로 실패(miss)하게 만드는 것이다. 정상 계약이라면 예상 조회 1,024, 실물 회수 512, 적재 마스크 512, 그리고 스케줄러 최종 확정도 정확히 512로 찍혀야 한다. 만약 이 시험에서 스케줄러 확정이 1,024로 찍힌다면 백 퍼센트 커넥터 계약 버그다. GPU 복사를 강제로 동기화시켜 봤자 토큰 확정 숫자가 틀려 있다면 CUDA 스트림 순서 문제는 근본 원인이 아니다.
 
-둘째 intervention은 contains/get 사이 eviction을 금지해 actual 1,024를 만든다. 증상이 사라져도 pin/eviction race 가능성을 지지할 뿐 early commit fix가 되지는 않는다. Pin을 무한히 유지하는 workaround는 pool capacity를 파괴한다. Controlled miss에서도 정확히 downgrade해야 한다.
+두 번째 실험은 존재 확인(`contains`)과 실물 읽기(`get`) 사이의 축출을 일시적으로 금지해 실물 회수를 1,024로 만들어 보는 것이다. 이렇게 했을 때 오답 증상이 사라진다면 '고정·축출 경합이 방아쇠였다'는 정황은 뒷받침해 주지만, 성급한 확정 버그 자체를 고친 해결책은 될 수 없다. 축출을 막겠다며 고정을 무한정 풀어 주지 않는 임시방편은 메모리 풀 전체를 고갈시켜 서버를 죽인다. 통제된 미적중이 일어났을 때도 512로 안전하게 눈높이를 낮추어(downgrade) 정확히 계산해야 진짜 수리다.
 
-셋째는 GPU load stream에 delay를 넣는다. Actual objects 1,024가 돌아와도 final stream dependency 전 consumer가 시작하면 stale page가 보인다. Scheduler commit가 1,024라도 `consumer-ready` terminal이 늦다. Object completeness와 CUDA ordering을 별 fixture로 검사한다.
+세 번째 실험은 GPU 적재 스트림(load stream)에만 인위적인 지연을 넣어 보는 것이다. 실물 객체 1,024토큰어치가 모두 무사히 돌아왔더라도 마지막 스트림 대기 연결(stream dependency)이 걸리기 전에 연산 스트림이 먼저 출발해 버리면 GPU는 아직 복사되지 않은 옛 페이지를 읽게 된다. 이때는 스케줄러 확정 숫자 1,024가 맞더라도 `소비 가능(consumer-ready)` 종결 시점이 어긋난 것이다. 따라서 '실물 객체 완전성'과 'CUDA 스트림 순서 보장'은 반드시 별도의 시험 모형으로 분리해 검증한다.
 
-Promotion/eviction 사건에서는 same key G70/G71을 사용해 eviction remove가 old generation에만 성공하는지 본다. Publish-before-remove, remove-before-publish, simultaneous completion과 cancellation을 deterministic barriers로 배열한다. 모든 순서에서 final mapping은 policy가 승인한 한 generation이고 freed object는 mapping current object가 아니어야 한다.
+두 번째 '승격·축출 교차' 사건에서는 똑같은 열쇠에 옛 세대 `G70`과 새 세대 `G71`을 붙여 축출 삭제가 오직 옛 세대 `G70`에만 먹히는지 시험한다. ① 등록 후 삭제 도착, ② 삭제 후 등록 도착, ③ 동시 완료, ④ 중간 취소라는 네 가지 순서를 결정론적 장벽(barrier)으로 차례로 연출한다. 어떤 순서로 부딪치든 최종 색인 매핑은 정책이 승인한 단 하나의 유효 세대만 가리켜야 하고, 할당기에 반납된 객체는 절대 현재 색인이 가리키고 있는 살아 있는 객체여서는 안 된다.
 
-Promotion을 끄면 false miss가 사라지는 것은 transaction branch를 좁히지만 eviction 자체나 consumer readiness를 증명하지 않는다. Eviction을 끄면 memory pressure가 사라져 race가 닫히므로 timing evidence다. Generation assertion을 유지한 채 양쪽 기능을 켠 fixture가 최종 proof다.
+승격 옵션을 껐더니 가짜 미적중이 사라졌다는 사실은 문제의 가지를 좁혀 줄 뿐 축출 자체나 소비자 준비 완료가 안전하다는 증명이 되지 못한다. 축출을 끄는 실험 역시 메모리 압박을 없애 경합 창을 닫아 버린 타이밍 정황일 뿐이다. 세대 검증 단언문(assertion)을 켠 상태에서 승격과 축출 양쪽 기능을 모두 힘껏 돌리는 시험 모형을 통과해야 최종 증명이다.
 
-Ref/pin counter는 negative와 leak 두 방향을 본다. Double unpin/ref-down은 current code가 warning/보정할 수 있지만 correctness가 보장됐다는 뜻이 아니다. Request terminal 뒤 expected zero, active promotion holder count와 backend cache lease count를 객체 generation별로 비교한다.
+참조 수와 고정 수 계수기는 '음수 보정 발생(중복 반납)'과 '양수 잔류(누수)' 양방향을 모두 감시한다. 누군가 실수로 고정 해제나 참조 감소를 두 번 호출했을 때 현재 코드가 경고만 찍고 0으로 보정해 준다고 해서 정합성이 지켜졌다고 안심하면 안 된다(첫 번째 잘못된 반납이 이미 다른 요청이 쓰던 객체를 조기 해제시켰을 수 있기 때문이다!). 요청이 완전히 종결된 뒤 기대되는 0 수렴 여부, 활성 승격 작업 보유자 수, 백엔드 캐시 대여권 수를 객체 세대별로 일대일 대조한다.
 
-**rollback terminal과 재승인**
+**되돌리기 종결(rollback terminal)과 재승인**
 
-Incident containment은 해당 cache generation의 new lookup commit를 중단한다. 이미 provisional hit를 받은 requests는 actual mask acknowledgement를 기다리거나 external skip을 0으로 되돌려 recompute한다. Unknown pages를 consumer-ready로 publish하지 않는다. Cache 전체를 무조건 지우기 전에 affected key/schema/generation 범위를 계산하지만 correctness가 불확실하면 broader invalidation을 택한다.
+장애가 감지됐을 때의 즉각적인 피해 봉쇄(containment)는 문제가 된 캐시 세대의 신규 조회 확정 승격을 멈추는 것이다. 이미 잠정 적중 판정을 받아 진행 중이던 요청들은 일꾼의 실제 마스크 확인 응답을 끝까지 기다리거나, 외부 캐시 생략분(`skip`)을 0으로 되돌려 안전하게 전체 재계산으로 돌린다. 정체가 불확실한 페이지를 소비 가능 상태로 공개하지 않는 것이 철칙이다. 캐시 전체를 무작정 초기화하기 전에 영향을 받은 열쇠·규격·세대 범위를 먼저 추산하되, 정합성 오염 범위가 조금이라도 불확실하면 과감히 더 넓은 무효화(broader invalidation)를 택한다.
 
-Promotion worker를 멈출 때 pending transactions를 `COMMITTED`, `ROLLED_BACK`, `UNKNOWN`으로 나눈다. Unknown destination은 index에서 publish하지 않고 allocator reclaim 전에 in-flight copy/put terminal을 확인한다. Eviction queue의 old G70 jobs가 new generation index를 mutate하지 않게 drain하거나 generation guard로 무효화한다.
+백그라운드 승격 일꾼을 멈출 때는 진행 중이던 트랜잭션들을 `확정됨(COMMITTED)`, `되돌려짐(ROLLED_BACK)`, `결과 미상(UNKNOWN)` 세 바구니로 나눈다. 결과 미상인 목적지 객체는 절대 색인에 공개하지 않으며, 메모리를 할당기에 회수하기 전에 진행 중인 복사·저장 작업이 완전히 멈췄는지 먼저 확인한다. 축출 대기열에 남아 있던 옛 `G70` 작업들이 새 세대 색인을 건드리지 못하도록 완전히 비워 내거나 세대 문지기로 무효화한다.
 
-Rollback generation `C90`을 새로 열고 old index entries, promotion reservations, lookup pin maps와 timeout cleanup queue를 분리한다. vLLM connector request attempts도 new generation을 snapshot한다. Old callbacks가 new request actual mask나 cleanup을 건드리지 않도록 generation/token check를 한다.
+이어서 깨끗한 새 복구 세대 `C90`을 열고 옛 색인 항목, 승격 예약, 조회 고정 지도(pin map), 시간 초과 정리 대기열을 옛 세대와 완전히 격리한다. vLLM 커넥터의 요청 시도들 역시 새 세대 `C90`을 스냅샷으로 찍어 출발한다. 뒤늦게 도착한 옛 세대 콜백이 새 요청의 실제 마스크나 뒷정리 장부를 건드리지 못하도록 세대 번호와 토큰을 대조해 차단한다.
 
-재승인 fixture는 네 단계다. 첫째 normal four-chunk hit가 actual mask 1,024와 stream-ready 32 layers를 만들고 output reference와 맞는다. 둘째 c2 miss가 expected 1,024를 actual/commit 512로 낮추고 suffix recompute가 맞다. 셋째 G70 eviction과 G71 promotion의 모든 ordering에서 final index/object가 일관된다. 넷째 abort/retry가 pin/ref/promotion/destination leases를 attempt별로 0에 수렴시킨다.
+서비스 재승인 시험 모형은 네 단계 관문을 통과해야 한다.
+1. 정상적인 네 조각 전체 적중이 실제 마스크 1,024와 32개 층 전체의 스트림 순서 준비를 마치고 기준 정답 출력과 일치한다.
+2. 중간 조각 `c2` 미적중 주입 시 예상치 1,024를 실제·확정 512로 정확히 낮추고 뒷부분 재계산 결과가 정답과 일치한다.
+3. 옛 `G70` 축출과 새 `G71` 승격의 모든 교차 순서에서 최종 색인과 실물 객체가 흔들림 없이 일관된다.
+4. 요청 취소와 재시도를 반복해도 고정·참조·승격·목적지 대여권이 모든 시도마다 남김없이 0으로 수렴한다.
 
-SLO는 correctness 뒤 평가한다. Lookup latency, actual retrieve bytes, promotion queue/commit, CPU resident/reuse와 GPU load completion을 분리한다. 38장의 host 비용 모델을 반복하지 않고 이번 incident에서는 generation guard/acknowledgement가 TTFT와 capacity에 추가한 overhead만 비교한다.
+성능 목표(SLO) 평가는 이 정합성 검증을 통과한 뒤에 수행한다. 조회 지연 시간, 실제 회수 바이트, 승격 대기열 및 확정 시간, CPU 상주 및 재사용률, GPU 적재 완료 시간을 구간별로 나누어 본다. 38장에서 다룬 호스트 메모리 비용 모델을 다시 반복하지 않고, 이번 사고 수리로 추가된 세대 문지기와 실제 마스크 확인 절차가 첫 토큰 지연 시간(TTFT)과 메모리 용량에 얼마만큼의 부가 비용을 더했는지만 깔끔하게 비교한다.
 
-최종 보고서는 이렇게 닫힌다. “Lookup L62-17은 1,024 tokens를 계획했지만 disk c2 eviction 뒤 actual prefix는 512였다. Worker M512를 반환하기 전 scheduler가 provisional 1,024를 commit한 것이 first consumer divergence였다. 별 사건에서는 G70 late remove가 G71 promotion mapping을 삭제했다. Actual-mask commit와 generation-conditional publish/remove/free를 도입하고 C90에서 partial-hit, ordering, abort fixtures를 통과했다.”
+모범적인 최종 사고 보고서는 이렇게 마무리된다.
+> "조회 `L62-17`은 1,024토큰 적중을 계획했으나 디스크 계층의 `c2` 축출로 실제 연속 프리픽스는 512토큰으로 줄었다. 일꾼이 실제 마스크 `M512`를 돌려주기 전에 스케줄러가 잠정치 1,024를 성급히 확정한 것이 최초 소비자 분기점이었다. 별도 사건에서는 옛 세대 `G70`의 뒤늦은 색인 삭제가 새 승격 세대 `G71`의 매핑을 지워 버렸다. 실제 마스크 기반 확정과 세대 조건부 등록·삭제·반환 규칙을 도입하고 새 세대 `C90`에서 부분 적중, 교차 순서, 취소 회수 시험 모형을 모두 통과했다."
 
-역할별 고정 좌표와 판정 범위는 다음과 같다.
+실제 코드에서 각 역할을 확인하는 고정 좌표와 판독 범위는 다음과 같다.
 
-- **vLLM adapter의 함수 좌표를 상태 장부에 고정한다.** 고정 source에서 scheduler 예상 적중을 계산하는 [`get_num_new_matched_tokens` 1141–1230행](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/distributed/kv_transfer/kv_connector/v1/lmcache_integration/vllm_v1_adapter.py#L1141-L1230)과 allocation 뒤 request state를 만드는 [`update_state_after_alloc` 1231–1409행](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/distributed/kv_transfer/kv_connector/v1/lmcache_integration/vllm_v1_adapter.py#L1231-L1409)을 나란히 읽는다.
-- 첫 함수의 token 수가 두 번째 함수에서 block/slot metadata로 어떻게 이어지는지 확인한다.
+- **vLLM 어댑터의 함수 좌표를 상태 장부에 고정한다.** 고정 판본 소스에서 스케줄러의 예상 적중 토큰을 계산하는 [`get_num_new_matched_tokens` 1149–1236행](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/distributed/kv_transfer/kv_connector/v1/lmcache_integration/vllm_v1_adapter.py#L1149-L1236)과 로컬 블록 할당 직후 요청 상태를 조립하는 [`update_state_after_alloc` 1239–1415행](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/distributed/kv_transfer/kv_connector/v1/lmcache_integration/vllm_v1_adapter.py#L1239-L1415)을 나란히 펼쳐 읽는다. 첫 함수가 내놓은 토큰 숫자가 두 번째 함수에서 어떤 블록·슬롯 메타데이터로 번역되는지 줄 단위로 확인한다.
+- 일꾼의 적재 진입점인 [`start_load_kv` 810–914행](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/distributed/kv_transfer/kv_connector/v1/lmcache_integration/vllm_v1_adapter.py#L810-L914)은 순방향 연산 문맥(forward context)과 요청 메타데이터를 읽어 실제 캐시 적재를 출발시킨다.
+- 층별 소비자 대기 경계는 [`wait_for_layer_load` 908행 이후](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/distributed/kv_transfer/kv_connector/v1/lmcache_integration/vllm_v1_adapter.py#L917-L981)에서 확인한다. 시작 함수인 `start_load_kv`가 반환됐다는 사실만으로 32개 층 전체가 읽을 준비를 마쳤다고 적어서는 절대 안 된다.
+- 작업 완료와 뒷정리는 [`get_finished` 1139–1148행](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/distributed/kv_transfer/kv_connector/v1/lmcache_integration/vllm_v1_adapter.py#L1139-L1148)과 [`request_finished` 1410행 이후](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/distributed/kv_transfer/kv_connector/v1/lmcache_integration/vllm_v1_adapter.py#L1416-L1435)를 요청·시도 세대 번호와 짝지어 읽는다. 함수 이름에 `finished`가 붙어 있다고 해서 조회 고정, 임시 징검다리 버퍼 참조, 백그라운드 승격 작업, 목적지 블록 네 가지가 모두 저절로 닫힌다고 넘겨짚지 말고 실제 해제 호출문을 끝까지 따라간다.
+- 바깥 포장 클래스(wrapper)에 있는 동명의 메서드들은 [`lmcache_connector.py` 153–350행](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/distributed/kv_transfer/kv_connector/v1/lmcache_connector.py#L153-L350)에서 내부 어댑터로 위임(delegate)된다. 포장 클래스 로그에 호출 흔적이 찍혔다는 사실과 내부 어댑터 및 LMCache 엔진 작업이 실제로 성공했다는 사실은 별개이므로, 관측 코드를 어느 층에 심었는지 소스 좌표를 함께 적어 둔다.
+- **LMCache 엔진 쪽 소스 좌표도 계획·실행·뒷정리 세 마디로 나눈다.** 동기 조회 계획은 [`cache_engine.py` 1130–1249행](https://github.com/LMCache/LMCache/blob/3e11b8ed191631e6f098b8038235823f1a410b24/lmcache/v1/cache_engine.py#L1130-L1249), 비동기 계획 및 읽기 작업 생성은 [`storage_manager.py` 655–788행](https://github.com/LMCache/LMCache/blob/3e11b8ed191631e6f098b8038235823f1a410b24/lmcache/v1/storage_backend/storage_manager.py#L655-L788), 실제 회수 결과 검증 및 접기는 [`prefetch_all_done_callback` 557–654행](https://github.com/LMCache/LMCache/blob/3e11b8ed191631e6f098b8038235823f1a410b24/lmcache/v1/storage_backend/storage_manager.py#L557-L654)이다. 이 세 함수가 다루는 토큰·객체 숫자를 똑같은 지표 이름 하나에 덮어쓰지 않는다.
+- 회수된 실물 객체를 층별 소비자에게 건네는 경계는 [`retrieve_layer` 974–1114행](https://github.com/LMCache/LMCache/blob/3e11b8ed191631e6f098b8038235823f1a410b24/lmcache/v1/cache_engine.py#L974-L1114)이고, 조회 시 걸어 둔 고정 예약 해제는 [`lookup_unpin` 1544행 이후](https://github.com/LMCache/LMCache/blob/3e11b8ed191631e6f098b8038235823f1a410b24/lmcache/v1/cache_engine.py#L1544-L1573)다. 파이썬 제너레이터(generator)가 중간에 일찍 닫히거나 예외를 만났을 때 고정 해제와 참조 감소가 어느 코드 경로를 타고 실행되는지 시험 모형으로 반드시 확인한다.
+- 상위 계층 승격은 저장소 읽기(`get`) 도중 로컬 저장(`put`) 작업을 제출하는 지점에서 갈라져 나오므로, 현재 요청을 위한 데이터 회수 완료와 다음 요청을 위한 로컬 상주 확정을 똑같은 완료 사건으로 뭉개지 않는다. 만약 현재 오픈소스 코드가 명시적인 승격 세대 번호를 기본 제공하지 않는다면 상위 통합·진단 계층에서 트랜잭션 토큰을 덧붙이되, '현재 코드에 구현된 사실'과 '안전을 위해 제안하는 불변 조건'을 글에서 정직하게 구별해 적는다.
 
-Worker load entry인 [`start_load_kv` 798–907행](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/distributed/kv_transfer/kv_connector/v1/lmcache_integration/vllm_v1_adapter.py#L798-L907)은 forward context와 request metadata에서 실제 load를 시작한다.
+**캐시 원장의 수치 보존식을 검산한다.** 도입 사건을 숫자로 맞추면 `계획 조각 = 4`, `실제 회수 조각 = 2`, `GPU 적재 조각 = 2`, `확정 조각 = 2`, `재계산 조각 = 2`, `버려진 뒤쪽 조각 객체 = 1`이다. 전체 프롬프트 1,152토큰 가운데 맨 끝 자투리 128토큰은 처음부터 캐시 미적중이었고 `c2, c3`에 해당하는 512토큰도 재계산으로 돌아갔으므로, 외부 캐시 확정분 `512`와 새로 계산한 `640`(`512 + 128`)이 더해져 정확히 `1,152`개 위치를 빈틈없이 덮는다.
 
-Layer consumer wait 경계는 [`wait_for_layer_load` 908행 이후](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/distributed/kv_transfer/kv_connector/v1/lmcache_integration/vllm_v1_adapter.py#L908-L970)에서 확인한다. Start 함수가 반환했다고 모든 layer가 ready라고 쓰지 않는다.
+32개 층을 개별 객체로 다루는 층별 모드(layerwise mode)라면 실제 채택된 두 조각의 실물 객체 수는 `2 × 32 = 64개`가 되고, 하위 GPU 복사 호출 횟수는 묶음 처리(batching) 방식에 따라 달라질 수 있다. 이때 원시 객체 수 64개를 64개 조각(청크)으로 잘못 세어서는 안 된다. 마찬가지로 구멍 뒤에 위치해 쓰지 않고 버린 원격 조각 `c3`이 32개 층 객체로 돌아왔다면 참조 감소와 고정 해제 역시 정확히 32개 객체 전부에 빠짐없이 실행되었는지 기대 정리 개수와 실제 정리 개수를 대조한다.
 
-Completion/cleanup은 [`get_finished` 1131–1140행](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/distributed/kv_transfer/kv_connector/v1/lmcache_integration/vllm_v1_adapter.py#L1131-L1140)과 [`request_finished` 1410행 이후](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/distributed/kv_transfer/kv_connector/v1/lmcache_integration/vllm_v1_adapter.py#L1410-L1429)을 request/attempt generation과 함께 읽는다.
+로컬 CPU 용량 원장도 맞춰 본다. 기존 상주 객체 `G70` `64 MiB`, 새 승격 예약 `G71` `64 MiB`, 다른 상주 객체들 `896 MiB`가 합쳐져 순간 정점(peak) `1,024 MiB`를 찍는다. 옛 `G70` 축출이 색인에서 이름표만 먼저 떼어 내고 아직 물리 메모리 반환 전이라면 짧은 순간 두 객체의 물리 바이트가 메모리에 공존한다. 따라서 '색인상 논리 바이트'와 '할당기상 물리 바이트'를 분리해 기록해야 하며, 이 숫자는 세대 교차 경합이 실제로 겹치는 시간 창이 존재함을 눈으로 보여 준다.
 
-Finished라는 이름이 lookup pin, staging refs, promotion future와 destination block 모두를 자동으로 닫는다고 가정하지 않고 실제 cleanup calls를 추적한다.
+고정 대여권 원장(pin ledger)은 조회 `L62-17`이 `c0–c3`에 걸었던 초기 대여권, 실제 채택된 `c0, c1`의 소비자 대여권, 쓰지 않고 버린 `c3`의 즉시 반납, 미적중한 `c2`의 대여 정리를 각각 기록한다. 요청이 종결됐을 때 조회 지도 항목이 깔끔히 사라지고 각 객체의 고정·참조 수가 원래 기대 소유자 수로 정확히 돌아오는지 본다. 전체 풀의 고정 총합이 우연히 0이 됐다는 사실만으로는 내 요청이 남의 요청 대여권을 잘못 깎아 먹은 버그를 가려낼 수 없다.
 
-외부 wrapper의 같은 이름 methods는 [`lmcache_connector.py` 136–334행](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/distributed/kv_transfer/kv_connector/v1/lmcache_connector.py#L136-L334)에서 adapter로 위임된다. Wrapper log에 함수가 호출됐다는 사실과 adapter/LMCache operation이 성공했다는 사실을 분리한다. Instrumentation을 어느 층에 넣었는지 source coordinate를 함께 남긴다.
+**관측 지표를 소유자 상태 단계에 맞춘다.** ① 조회 계획 토큰(`planned`), ② 실제 회수 토큰(`actual retrieved`), ③ GPU 복사 및 순서 연결 토큰(`loaded/ordered`), ④ 스케줄러 확정 외부 토큰(`committed`) 네 가지를 독립된 지표와 추적 칸으로 둔다. 두루뭉술한 '적중률(hit rate)' 숫자 하나로 뭉뚱그리지 않는다. 인접 단계 사이의 손실 계수기는 `계획 - 실물`, `실물 - 적재`, `적재 - 확정` 세 국경선마다 따로 세운다.
 
-- **LMCache source 좌표를 계획·실행·cleanup으로 나눈다.** Lookup 계획은 [`cache_engine.py` 1130–1249행](https://github.com/LMCache/LMCache/blob/3e11b8ed191631e6f098b8038235823f1a410b24/lmcache/v1/cache_engine.py#L1130-L1249), async 계획/작업 생성은 [`storage_manager.py` 655–788행](https://github.com/LMCache/LMCache/blob/3e11b8ed191631e6f098b8038235823f1a410b24/lmcache/v1/storage_backend/storage_manager.py#L655-L788), actual 결과 commit은 [`prefetch_all_done_callback` 557–654행](https://github.com/LMCache/LMCache/blob/3e11b8ed191631e6f098b8038235823f1a410b24/lmcache/v1/storage_backend/storage_manager.py#L557-L654)이다.
-- 세 함수의 token/object 수를 같은 metric에 덮어쓰지 않는다.
+승격 지표는 제출됨(`submitted`), 확정됨(`committed`), 구세대 폐기(`obsolete/stale-cleanup`), 실패(`failed`)로 나눈다. 확정된 뒤 실제로 다음번 조회에서 CPU 적중으로 이어졌는지는 별도의 '승격 재사용(reuse)' 지표로 잰다. 축출 지표는 후보 선정, 세대 CAS 성공·실패, 색인 제거, 물리 메모리 반환을 구분한다. 세대 CAS 실패가 자주 찍힌다면 코드 고장이라기보다 인기 열쇠(hot key)에서 승격과 축출이 치열하게 맞부딪치고 있다는 부하 신호일 수 있다.
 
-Actual object를 layerwise consumer에 넘기는 경계는 [`retrieve_layer` 974–1114행](https://github.com/LMCache/LMCache/blob/3e11b8ed191631e6f098b8038235823f1a410b24/lmcache/v1/cache_engine.py#L974-L1114)이고 lookup pin 정리는 [`lookup_unpin` 1544행 이후](https://github.com/LMCache/LMCache/blob/3e11b8ed191631e6f098b8038235823f1a410b24/lmcache/v1/cache_engine.py#L1544-L1573)다. Generator early exit와 exception에서 unpin/ref cleanup가 어느 path로 실행되는지 fixture로 확인한다.
+고정·참조 수 지표는 가짓수가 제한된 풀·계층별 합계와 경과 시간 분포표(age histogram)를 쓰고, 구체적인 열쇠와 요청 ID는 표본 추적 기록에 둔다. 음수 보정 경고, 시간 초과 강제 해제, 정상 종료 해제를 사유별로 쪼개어 본다. 시간 초과 강제 해제 비율이 슬금슬금 올라간다면 정상 경로 어딘가에서 소유권 반납이 새고 있다는 강력한 조기 경보다.
 
-Promotion은 storage get의 local put submission에서 시작하므로 current request retrieve와 background resident commit를 같은 completion으로 쓰지 않는다. Source가 explicit promotion generation을 제공하지 않는다면 application/diagnostic layer가 transaction token을 추가하되 구현 사실과 제안 invariant를 구별해 쓴다.
+GPU 준비 완료 추적은 적재 시작, 층별 대기 및 최종 스트림 대기 설치, 실제 마스크 확인 응답, 어텐션 소비자 연산 시작 시각을 한 줄로 잇는다. 지표를 재겠다며 매번 GPU 장치 전체를 멈춰 세우는 전역 동기화(`cudaDeviceSynchronize`)를 상시 호출하는 우를 범하지 않는다. 같은 스트림 안의 순서와 다른 스트림 사이의 이벤트 대기 연결이 올바른지 비동기 이벤트와 소스 코드 경로로 검증한다.
 
-**Cache ledger의 수치 보존식을 확인한다.** `planned_chunks=4`, `actual_chunks=2`, `loaded_chunks=2`, `committed_chunks=2`, `recomputed_chunks=2`, `unused_suffix_objects=1`이다. 완전 prompt 1,152 중 tail 128은 처음부터 miss였고 c2/c3 512도 recompute되므로 external commit 512와 newly computed 640이 합쳐져 1,152 positions를 덮는다.
+**되돌리기(rollback)가 실패하는 대표 반례들도 미리 막아 둔다.**
+- 캐시 색인 표만 싹 비우고(`clear`) 백그라운드에서 돌고 있던 승격 일꾼을 그대로 내버려 두면, 잠시 뒤 끝난 옛 `G71` 작업이 깨끗한 새 세대 `C90` 색인에 옛 항목을 다시 등록해 버릴 수 있다. 단순 색인 비우기는 세대 차단벽이 아니므로 일꾼 취소·종료 대기 또는 등록 토큰 거절 문지기가 반드시 필요하다.
+- vLLM 스케줄러 상태만 되돌리고 일꾼의 목적지 GPU 페이지들을 곧바로 재사용하면, 아직 끝나지 않은 뒤늦은 GPU 복사가 새 재시도 요청의 페이지를 덮어쓸 수 있다. 시도 세대 번호와 목적지 블록 세대 번호를 복사 완료 순간까지 확인하고, 옛 적재 스트림 작업이 완전히 끝났는지 확인한 뒤 CUDA 그래프·이벤트 캐시를 무효화한다.
+- LMCache 프로세스만 재시작하더라도 맞은편 vLLM 커넥터 메모리에 옛 잠정 토큰 수나 완료 지도가 그대로 남아 있을 수 있으므로 양쪽 세대를 반드시 함께 올린다. 다중 프로세스·분산 어댑터 구조라면 모든 참여 노드가 똑같은 새 캐시 세대(epoch)로 넘어왔음을 확인한 뒤 진입 문을 연다.
+- 반대로 작은 오류가 날 때마다 모든 계층의 캐시를 통째로 날리고 서버 전체를 재시작하는 과격한 되돌리기는 당장 정합성은 회복할지 몰라도 소중한 원인 증거와 따뜻하게 데워 둔 캐시 용량(warm capacity)을 몽땅 잃어버린다. 사고 직후에는 영향받은 산출물 스냅샷을 먼저 떠 두고, 재승인 시에는 빈 캐시 미적중, 부분 적중, 전체 적중, 경합 시험 모형을 차례로 통과시킨다.
 
-Layerwise 32 layers라면 actual object count는 64, consumer copy operations는 implementation batching에 따라 다를 수 있다. Raw objects 64를 chunks 64로 세지 않는다. Unused c3가 32 layer objects라면 ref-down/unpin도 32개 coverage를 가져야 한다. Expected cleanup count와 actual을 비교한다.
+**최종 승인 전 여덟 가지 자문.** 조회 결과가 어느 스냅샷 세대의 잠정 토큰 수인가? 실제 회수된 객체는 첫 빈 구멍 이전까지 몇 조각인가? 32개 층별 묶음은 하나도 빠짐없이 완전한가? 목적지 GPU 페이지는 어느 할당 세대인가? GPU 적재 스트림에 대한 최종 대기 연결이 걸렸는가? 스케줄러 확정 토큰 수는 실제 연속 마스크와 정확히 일치하는가? 승격 작업은 원본·목적지 참조와 색인 세대 번호를 지키는가? 옛 축출의 삭제·해제가 새 매핑과 새 객체를 건드리지 않으며, 요청 취소·재시도가 모든 대여권을 시도별로 깔끔히 0으로 닫는가? 이 질문 전부에 소스 좌표·추적 기록·시험 모형으로 답할 수 있을 때 비로소 '캐시 적중'을 '소비 가능'이라 부를 자격이 생긴다.
 
-CPU capacity ledger는 resident old G70 64 MiB, promotion reservation G71 64 MiB, other resident 896 MiB로 peak 1,024 MiB다. Eviction G70이 mapping만 제거하고 storage release 전이라면 physical bytes가 잠시 겹칠 수 있다. Logical index bytes와 allocated bytes를 분리한다. 이 수치는 비용 모델이 아니라 generation race의 overlap window를 증명한다.
+**현장 당직자를 위한 20분 장애 조사 순서**
+- **처음 3분(신원 고정)**: 문제의 요청·시도 번호, 조회 ID, 캐시 세대, 열쇠 규격, 기대 토큰·조각 범위를 고정한다. 대시보드 적중 숫자만 베껴 적지 말고 스케줄러가 어느 함수 반환값으로 잠정 토큰을 잡았는지 찾으며, 같은 문장이라도 모델·TP 일꾼 번호·데이터 형식·태그가 달라 다른 열쇠가 됐는지 먼저 확인한다.
+- **다음 4분(계획 대 실물 대조)**: 계층별 계획과 실제 회수 결과를 표로 맞댄다. CPU·디스크·원격별 기대 열쇠, 읽기 작업(`future`) 종료 여부, 실제 돌아온 객체 수, 첫 빈 구멍 위치를 적는다. 층별 모드라면 층 개수로 나누어 완전한 조각 수로 환산하고, 구멍 뒤에 도착한 뒤쪽 객체들이 소비 대상에서 제외되고 참조 정리됐는지 확인한다.
+- **다음 4분(목적지 및 GPU 스트림 순서)**: 예약된 블록 ID와 할당 세대, 적재 스트림 복사, 층별 대기 및 최종 대기 설치, 실제 마스크와 소비자 출발 시각을 잇는다. 파이썬 함수가 반환됐다는 기록이나 객체 리스트 완성 시각을 GPU 준비 완료로 착각하지 않으며, 목적지 세대 불일치나 최종 대기 누락이 보이면 스케줄러 토큰 계산을 따지기 전에 즉시 차단한다.
+- **다음 4분(승격·축출 대기열 점검)**: 동일 열쇠에 대한 현재 매핑 세대, 승격 예약·등록, 축출 후보·삭제·메모리 반환, 고정·참조 수를 시간순으로 나열한다. 열쇠 문자열만 같은 뒤늦은 콜백을 현행 소유자로 인정하지 않으며, 승격 제출 성공과 다음번 조회의 로컬 적중 여부를 분리해 확인한다.
+- **마지막 5분(봉쇄 및 종결 검증)**: `잠정 → 실물 → 적재 → 확정` 네 숫자 가운데 처음으로 갈라진 분기점을 찾아 그 이후의 의심스러운 출력 공개를 막는다. 옛 콜백·일꾼·복사를 비우거나 세대 문지기로 거절하고, 새 세대에서 부분 적중·전체 적중·미적중 시험 모형을 돌려 모든 대여권이 기대 종결 상태로 돌아오는지 확인한다.
 
-Pin ledger는 L62-17이 c0–c3에 건 expected leases, actual prefix c0,c1의 consumer leases, unused suffix c3의 release와 c2 miss cleanup을 기록한다. Request terminal에서 lookup map entry가 사라지고 object별 pin/ref가 expected owner count로 돌아오는지 본다. Global pin total 0만으로 다른 request lease를 잘못 내린 사실을 숨길 수 있다.
+**두 도입 사건을 막연한 '캐시 경합 버그' 하나로 뭉뚱그리지 말자.** 첫 번째 '적중이나 준비 안 됨' 사건의 최초 위반은 스케줄러가 실제 마스크 확인 전에 잠정 토큰을 성급히 확정한 것이고, 두 번째 '승격·축출 교차' 사건의 최초 위반은 옛 세대 삭제가 새 세대 매핑을 지워 버린 것이다. 앞의 사건은 **현재 요청의 연산 정합성**이 중심이고, 뒤의 사건은 **캐시 저장소의 상주 및 소유권 정합성**이 중심이다. 패치 하나로 두 문제를 다 고쳤다고 주장하려면 두 불변 조건과 두 시험 모형을 각각 통과한 증거를 내놓아야 한다.
 
-**관측 metric을 owner 상태에 맞춘다.** Lookup planned tokens, actual retrieved tokens, GPU loaded/ordered tokens와 scheduler committed external tokens를 네 metric/trace fields로 둔다. Hit rate 하나로 합치지 않는다. Difference counters는 `planned-actual`, `actual-loaded`, `loaded-committed` 경계별로 만든다.
+첫 사건을 입증하는 가장 강력한 결정적 증거는 단일 요청 시간표 안에서 `조회 1,024 / 실제 콜백 512 / 적재 마스크 512 / 스케줄러 확정 1,024`가 동시에 찍힌 기록이다. 두 번째 사건의 결정적 증거는 `key → G71 등록` 직후 `G70 삭제 의도`가 현행 매핑을 날렸거나 새 그릇 `O-new`를 잘못 해제한 세대 시간표다. 전체 평균 적중률이나 메모리 풀 사용량 그래프만 쳐다봐서는 이 두 결론에 절대 도달할 수 없다.
 
-Promotion metric은 submitted, committed, obsolete/stale-cleanup와 failed를 나눈다. Committed 뒤 next lookup CPU hit가 있었는지는 reuse metric이다. Eviction metric은 candidate, generation-CAS success/failure, mapping removal과 storage release를 구분한다. CAS failure가 많으면 단순 error라기보다 hot-key race/load signal일 수 있다.
+**장애 주입(failure injection)의 안전 수칙.** 실제 고객 트래픽이 흐르는 운영 캐시에서 임의로 본문 바이트를 지우거나 고정 숫자를 손으로 조작하지 않는다. 격리된 시험용 백엔드 모형에 결정론적 장벽을 세워 존재 확인 직후 `c2` 미적중, `G70` 삭제와 `G71` 등록의 순서 교차, 제너레이터 조기 종료와 취소를 안전하게 재현하고 시험 제한 시간과 뒷정리 책임자를 둔다.
 
-Pin/ref metric은 bounded pool/tier totals와 age histogram을 사용한다. Exact key와 request는 sampled trace에 둔다. Negative correction warning, timeout unpin과 request-normal unpin을 reason별로 나눈다. Timeout cleanup 비율이 늘면 정상 ownership leak를 의심한다.
+오답 검출 시험 모형에는 실제 사용자의 민감한 프롬프트 내용을 절대 쓰지 않고, 세대마다 구별되는 고유 숫자 무늬(pattern)나 작은 기준 모델을 사용한다. 빈 페이지를 전부 `0`으로만 채워 두면 우연히 옛 페이지를 읽고도 정상 출력과 비슷해 보여 버그를 놓칠 수 있으므로 세대별로 뚜렷이 다른 무늬를 심어 둔다. 최종 답변이 틀리기 전에 앞단의 세대·마스크 문지기가 먼저 감지해 즉시 안전 차단(fail-fast)하는 것이 기대 합격선이다.
 
-GPU readiness는 load start, layer waits/final wait, actual mask acknowledgement와 consumer start timestamps를 잇는다. Device-wide synchronize를 metric으로 정상화하지 않는다. Same-stream/cross-stream dependency가 올바른지 event/source trace로 검증한다.
+용량 압박 시험 모형 역시 서버가 실제 메모리 부족(OOM)으로 죽을 때까지 무모하게 밀어붙이지 않고 예약 회계 한도를 조절해 경계 상황을 정교하게 연출한다. 옛 `64 MiB`와 새 `64 MiB`의 겹침 및 희생양 선정을 통제된 객체로 재현하며, 실제 메모리 압박이 OS 스케줄링 타이밍까지 흔들 수 있으므로 '순서 교차 장벽 실험'과 '용량 한도 실험'은 분리해서 돌린다.
 
-**Rollback 실패 반례를 미리 검증한다.** Cache index만 clear하고 pending promotion worker를 그대로 두면 G71 late completion이 C90 index에 old entry를 다시 publish할 수 있다. Clear는 generation barrier가 아니다. Worker cancellation/join 또는 publish token rejection이 필요하다.
+**버전 업그레이드 코드 변경점(diff)에서 다시 점검할 핵심 함수들.** LMCache 버전을 올릴 때는 ① 토큰·열쇠 직렬화 규격, ② 조회 프리픽스 자르기 규칙, ③ 저장소 관리자의 기대치 대 실물 콜백, ④ `MemoryObj`의 참조·고정·해제 잠금 조건, ⑤ 승격 저장 소유권, ⑥ 회수 제너레이터의 뒷정리 범위를 집중 비교한다. vLLM 버전을 올릴 때는 ① 일치 토큰 수 계산과 1토큰 보정 분기, ② 할당 후 메타데이터 조립, ③ 적재 시작 및 층별 대기, ④ 완료 알림과 요청 종료 뒷정리를 비교한다.
 
-vLLM scheduler state만 되돌리고 worker destination pages를 그대로 재사용하면 late GPU copy가 retry attempt pages를 덮을 수 있다. Attempt generation과 destination block generation을 copy completion까지 검사한다. Old load stream work가 terminal인지 확인하고 graph/event cache를 invalidate한다.
+함수 이름이 다른 파일로 이사 갔는지보다 **반환값의 의미 계약이 슬그머니 바뀌었는지**를 매의 눈으로 본다. 반환된 일치 토큰 수가 잠정치인지 확정치인지, 적재 마스크가 실물 기준인지 기대치 기준인지, `finished`가 GPU 읽기 준비 완료인지 단순 작업 종료인지 문서·소스·시험으로 못 박는다. 새로운 비동기 최적화 경로가 추가됐다면 `존재 확인 → 실물 읽기 → GPU 복사 → 최종 확정` 사이의 경합 시간 창을 처음부터 다시 그려 본다.
 
-LMCache process를 재시작해도 vLLM connector가 old provisional tokens나 finished maps를 보유할 수 있다. 양쪽 generation을 함께 갱신한다. Distributed/multi-process adapter가 있으면 all participants가 same cache epoch을 확인한 뒤 admission을 연다.
+디스크나 원격 저장소에 영구 보존되는 승격·캐시 산출물이 있다면 규격과 세대 호환성도 확인한다. 구형 버전에서 돌던 미완료 작업이 신형 프로세스의 색인에 낡은 항목을 등록하지 못하도록 열쇠 이름공간에 세대(epoch)를 넣으며, 커넥터와 LMCache가 순차 배포 중 서로 다른 버전으로 맞물려 돌 때도 결과·마스크 프로토콜이 호환되는지 카나리아로 검증한다.
 
-반대로 모든 cache를 지우고 service를 재시작하는 broad rollback은 correctness를 회복할 수 있지만 원인 증거와 warm capacity를 잃는다. Incident 중에는 affected artifacts를 snapshot하고, 재승인은 empty-cache miss, partial hit, full hit와 race fixtures를 모두 통과시킨다.
+**운영 런북의 문장을 바꾸자.** 이제부터 장애 일지에 막연히 "적중 1,024"라고 적지 않고 **"조회 `L62-17`은 스냅샷 `G88`에서 1,024토큰을 잠정 조회했으며, 실물 회수·GPU 적재·최종 확정된 연속 프리픽스는 각각 512토큰이었다"**라고 정확히 적는다. "승격이 실패했다" 대신 **"`G71` 등록 직후 `G70`의 뒤늦은 삭제가 현행 매핑을 지웠다"**라고 적는다.
 
-**최종 승인 질문.** Lookup 결과가 어느 snapshot의 provisional token 수인가. 실제 objects는 first gap 뒤 몇 chunk인가. Layerwise set은 완전한가. Destination pages는 어느 generation인가. GPU load final wait가 설치됐는가. Scheduler commit는 actual contiguous mask와 같은가.
+복구 완료 기록 역시 "캐시 초기화로 해결"이 아니라 **"새 세대 `C90`에서 옛 승격·축출·적재 콜백이 모두 차단되고 `잠정 → 실물 → 적재 → 확정` 장부가 일치하며 모든 고정·참조·예약·목적지 대여권이 시도별 종결 상태에 도달했다"**라고 적는다. 이 문장을 증거로 뒷받침할 수 있을 때 비로소 캐시 적중과 소비자 준비 완료가 한 요청 안에서 안전하게 다시 이어진다.
 
-Promotion은 source/destination refs와 index generation을 가지고 있는가. Old eviction remove/free가 new mapping/object를 건드리지 않는가. Request abort/retry가 lookup pin, staging, promotion, destination과 connector maps를 attempt별로 닫는가. 이 질문 모두에 source/trace/fixture 답이 있어야 hit를 consumer-ready라고 부를 수 있다.
+**관측할 수 없는 공백도 정직하게 명시적 상태로 남긴다.** 만약 하위 저장소 백엔드가 승격 저장(`put`)의 실제 완료 시점을 밖으로 알려 주지 않는 구조라면, 제출(`submitted`) 직후 곧바로 확정(`committed`)됐다고 넘겨짚지 않는다. 정직하게 `완료 미확인(completion_unknown)` 상태로 남겨 두고, 다음번 조회에서 실제로 CPU 매핑이 잡히는지, 완료 객체(`future`)나 백엔드 이벤트 등 현재 코드가 줄 수 있는 가장 강한 간접 증거를 찾는다. 관측점을 더 심을 수 없는 외부 제품이라면 승격 효과와 되돌리기 보장 범위를 그만큼 보수적으로 제한해 적는다.
 
-**20분 incident 조사 순서.** 첫 3분에는 request/attempt, lookup ID, cache epoch, key schema와 expected token/chunk를 고정한다. Dashboard hit 수치만 복사하지 않고 scheduler가 어느 function result로 provisional tokens를 만들었는지 찾는다. Same prompt라도 model/TP worker/dtype/tag가 다른 key인지 확인한다.
+마찬가지로 실제 적재 마스크가 일꾼 내부 지역 변수로만 쓰이고 스케줄러로 되돌아가는 확인 통로가 없다면 그것은 명백한 커넥터 계약 공백이다. 일꾼 로그에 마스크 길이를 한 줄 찍어 둔다고 두 주체의 상태 분열이 고쳐지지는 않는다. 스케줄러가 연산 생략을 확정하기 전에 반드시 시도 세대 번호와 연속 마스크 결과를 건네받아 반영하도록 프로토콜을 보완해야 하며, 응답 시간 초과가 났을 때 잠정 상태를 어물쩍 성공으로 승격시켜서는 안 된다.
 
-다음 4분에는 tier plan과 actual을 비교한다. CPU/disk/remote별 expected keys, get future terminal, returned object count와 first gap을 표로 만든다. Layerwise면 keys-per-chunk로 완전 chunk를 환산한다. Suffix objects가 returned list에 있어도 first gap 뒤 consumer 대상에서 제외됐는지와 refs cleanup을 본다.
+내부 고정 수나 참조 수를 밖에서 직접 읽을 수 없는 원격 백엔드도 있다. 이 경우에는 로컬 핸들·대여권과 원격 요청 종료 시점만 추적하고 원격 메모리 회수 보장은 해당 API와 소스가 증명하는 범위까지만 주장한다. 로컬 CPU의 `MemoryObj` 규칙을 원격 저장소 전체에 임의로 확대 적용하지 않고 계층마다 소유자와 완료 증거를 구분한다.
 
-다음 4분에는 destination과 GPU ordering을 본다. Reserved block IDs와 allocation generation, load stream copy, layer waits/final wait, actual mask와 consumer start를 잇는다. Host function return이나 object list completion을 GPU ready로 쓰지 않는다. Destination generation mismatch나 final wait 누락이 있으면 scheduler token 수보다 먼저 차단한다.
+승격 지표와 축출 지표가 서로 다른 스레드나 프로세스 시계를 쓴다면 절대 벽시계 숫자만 보고 선후 순서를 단정하지 않는다. 프로세스 내부 단조 시계, 트랜잭션 메시지 사슬, 그리고 색인 CAS의 성공·실패 결과로 인과 순서를 복원하며 수집기 도착 순서와 벽시계 오차는 참고 주석으로만 남긴다.
 
-다음 4분에는 promotion과 eviction queue를 연다. Same key의 current mapping generation, promotion reservation/publish, eviction candidate/remove/free와 pin/ref를 시간순으로 둔다. Key만 같은 late callback을 current owner로 승인하지 않는다. Promotion success와 next lookup resident hit를 분리한다.
+성능 검토 회의에서는 안전 문지기가 추가한 조회·확정 왕복 비용과 CAS 재시도 비용을 정밀하게 측정한다. 하지만 그 비용을 아끼겠다며 잠정 토큰을 다시 성급히 확정으로 선반영하는 옛길로 되돌아가지는 않는다. 확인 응답 묶음 처리(batching), 로컬 고속 경로, 불변 스냅샷 활용으로 비용을 깎되 핵심 안전 불변 조건은 끝까지 지킨다. **정합성이 깨진 빠른 캐시 적중은 시간 절약이 아니라 빠른 오답 생성기일 뿐이다.**
 
-마지막 5분에는 containment과 terminal을 정한다. Provisional/actual/loaded/committed 가운데 first divergence를 찾고 그 이후 output을 publish하지 않는다. Old callbacks/workers/copies를 drain 또는 generation-reject하고 new cache/attempt epoch에서 partial/full/miss fixtures를 실행한다. Pin/ref/destination/reservation이 expected terminal로 돌아오는지 확인한다.
+최종적으로 완성된 캐시 원장은 '요청 가로줄(request row)'과 '객체 가로줄(object row)' 두 장의 시트를 함께 품는다. 요청 가로줄에는 `기대 / 실물 / 적재 / 확정` 토큰 수와 목적지·시도 세대 번호를 적고, 객체 가로줄에는 열쇠·계층·할당·참조·고정·승격·축출 세대 번호와 종결 상태를 적는다. 이 두 줄을 조회 ID와 세대 번호로 단단히 엮어 놓아야 스케줄러의 연산 결과와 메모리 누수·경합 사고를 하나의 일관된 이야기로 설명할 수 있다.
 
-**두 사건을 같은 “cache race”로 합치지 않는다.** Hit-not-ready 사건의 first invalid transition은 scheduler가 provisional tokens를 actual mask 전에 commit한 것이다. Promotion/eviction 사건의 first invalid transition은 old generation removal이 new mapping에 적용된 것이다. 전자는 request computation correctness, 후자는 cache residency/ownership correctness가 중심이다. 한 patch가 둘 다 해결한다고 주장하려면 각각의 invariant와 fixture를 통과해야 한다.
+일상 운영 점검에서는 한 요청 안에서 네 숫자가 항상 안전한 방향으로만 줄어드는지(`계획 ≥ 실물 ≥ 적재 ≥ 확정`) 확인한다. 만약 재조회나 재계산 경로가 개입해 숫자가 다시 늘어나는 구현이라면 반드시 새로운 세대·상태 전이로 분리해 기록하며, 똑같은 한 세대 안에서 확정 숫자가 적재 숫자보다 커지는 역전이 감지되면 즉시 차단 경보를 울린다.
 
-Hit-not-ready의 strongest evidence는 lookup 1,024, actual callback 512, loaded mask 512인데 committed computed tokens가 1,024인 같은 request timeline이다. Promotion race의 strongest evidence는 publish key→G71 뒤 remove intent G70이 key mapping을 삭제하거나 O-new를 잘못 free한 generation timeline이다. Aggregate miss/hit와 pool usage만으로 두 결론을 만들지 않는다.
+객체 원장 역시 소유권 보존 법칙을 상시 검산한다. 백그라운드 승격과 현재 요청의 GPU 적재가 똑같은 원본 객체를 함께 읽고 있다면 참조 보유자 합계가 실제 활성 소비자 수와 정확히 맞아떨어져야 한다. 축출 후보 명단에 올랐다는 이유만으로 누군가의 고정·참조 보유권을 임의로 빼앗지 않으며, 요청 종결 뒤에도 남아 있는 보유자는 누수이거나 아직 우리가 장부에 적지 못한 숨은 소유자다.
 
-**Failure injection의 안전 범위.** Production cache에서 실제 payload를 지우거나 pin을 조작하지 않는다. Isolated backend fixture에 deterministic barrier를 두고 contains 뒤 c2 miss, G70 remove와 G71 publish ordering, final generator early exit와 cancellation을 재현한다. Test timeout과 cleanup owner를 둔다.
+이 보존 법칙은 나중에 내부 코드 세부가 바뀌어도 흔들리지 않는 강력한 독해 도구다. 처음 보는 새로운 저장 계층이나 새 커넥터가 덧붙더라도 **계획 → 실물 회수 → 장치 순서 준비 → 소비자 확정 → 대여권 반납**이라는 다섯 국경선에서 언제나 똑같은 질문을 던질 수 있기 때문이다.
 
-Wrong-output fixture는 식별 가능한 KV/page pattern 또는 small reference model을 사용하되 실제 user content를 기록하지 않는다. Empty/zero pages는 stale read가 우연히 정상처럼 보일 수 있어 generation별 다른 pattern을 둔다. Output mismatch가 생기기 전에 generation/mask guard가 fail-fast하는 것이 expected terminal이다.
-
-Capacity fixture는 pool을 실제 OOM까지 몰지 않고 reservation accounting으로 boundary를 만든다. Old/new 64 MiB overlap과 victim selection을 controlled objects로 재현한다. Memory pressure가 scheduler timing까지 바꿀 수 있으므로 race ordering barrier와 capacity 변수를 별 실험으로 둔다.
-
-**Upgrade diff에서 다시 볼 함수.** LMCache upgrade에서는 token/key schema, lookup prefix semantics, storage manager expected/actual callback, MemoryObj ref/pin/free, promotion put ownership과 retrieve generator cleanup을 비교한다. vLLM upgrade에서는 matched-token calculation, allocation metadata, load start/wait, finished notification과 request cleanup을 비교한다.
-
-Function 이름 이동보다 반환 의미가 바뀌었는지 본다. Matched tokens가 provisional인지 committed인지, load mask가 actual or expected인지, finished가 GPU ready or task done인지 문서/source/test로 고정한다. New async path가 추가되면 contains/get/copy/commit 사이 race window를 다시 그린다.
-
-Persisted promotion/cache artifact가 있다면 schema/generation 호환을 확인한다. Old version pending task가 new process index에 publish하지 않게 epoch을 key에 넣는다. Connector와 LMCache가 rolling upgrade로 다른 versions라면 result/mask protocol compatibility를 canary로 검증한다.
-
-**최종 runbook 문장.** “Hit 1,024”라고 쓰지 않고 “L62-17은 G88에서 1,024를 provisional lookup했으며 actual get·loaded·committed contiguous prefix는 각각 512였다”라고 쓴다. “Promotion이 실패했다” 대신 “G71 publish 뒤 G70 late remove가 current mapping을 삭제했다”라고 쓴다.
-
-Recovery는 “cache clear”가 아니라 “C90 epoch에서 old promotion/eviction/load callbacks가 rejected되고 provisional→actual→loaded→committed ledger가 일치하며 pin/ref/reservation/destination leases가 attempt별 terminal에 도달했다”라고 쓴다. 이 문장을 증명할 수 있을 때 cache hit와 consumer readiness가 같은 request에서 다시 연결된다.
-
-**관측 공백도 명시적 상태다.** Backend가 promotion put completion을 노출하지 않으면 `submitted`에서 곧바로 `committed`로 추정하지 않는다. `completion_unknown`으로 두고 다음 lookup의 CPU mapping, put future나 backend event처럼 현재 source가 제공하는 strongest evidence를 찾는다. 관측을 추가할 수 없다면 promotion 효과와 rollback 보장을 제한해서 쓴다.
-
-Actual mask가 worker 내부에만 있고 scheduler acknowledgement가 없다면 connector contract gap이다. Log에 mask length를 찍는 것만으로 state split이 해결되지 않는다. Scheduler가 compute skip을 commit하기 전에 attempt/generation과 contiguous mask result를 소비하도록 protocol을 바꾼다. Timeout 시 provisional state를 success로 승격하지 않는다.
-
-Pin/ref 값을 직접 읽을 수 없는 remote backend도 있다. 이 경우 local handle/lease와 backend request terminal을 추적하며 storage reclaim guarantee를 API/source 범위에서만 주장한다. LocalCPU `MemoryObj` 규칙을 remote store 전체에 복사하지 않는다. Tier별 owner와 completion evidence를 구분한다.
-
-Promotion과 eviction metrics가 서로 다른 clocks를 쓰면 ordering을 절대 timestamp로 확정하지 않는다. Process-local monotonic time, transaction messages와 index CAS result로 causal order를 만든다. Collector receive order와 wall clock skew는 annotation으로 남긴다.
-
-성능 검토에서는 guard가 추가한 lookup/commit 왕복과 CAS retry를 측정한다. 하지만 이를 줄이려고 provisional token을 다시 computed로 선반영하지 않는다. Batching acknowledgement, local fast path와 immutable snapshot으로 비용을 줄이되 invariant를 유지한다. Correctness가 없는 빠른 hit는 절약이 아니다.
-
-최종적으로 cache ledger는 request row와 object row를 함께 가진다. Request row는 expected/actual/loaded/committed tokens와 destination/attempt generation을, object row는 key/tier/allocation/ref/pin/promotion/eviction generation과 terminal을 가진다. 두 row를 lookup ID와 generation으로 연결해야 scheduler 결과와 memory leak/race를 같은 사건에서 설명할 수 있다.
-
-운영 review에서는 네 숫자가 단조롭게 줄어드는지 확인한다. `planned ≥ actual ≥ loaded ≥ committed`가 기본 안전 방향이다. 일부 구현에서 재조회나 recompute로 값이 다시 늘 수 있다면 새 generation/transition으로 기록한다. 같은 generation에서 committed가 loaded보다 크면 즉시 차단한다.
-
-Object ledger도 owner conservation을 본다. Promotion과 GPU load가 source object를 공유하면 reference holders의 합이 실제 consumers와 맞아야 한다. Eviction candidate가 생겼다고 pin/ref holder를 빼지 않는다. Terminal 뒤 남은 holder는 leak이거나 아직 관측하지 못한 owner다.
-
-이 보존식은 구현 세부가 바뀌어도 유지되는 독서 도구다. 처음 보는 tier나 connector가 추가돼도 계획, actual object, device readiness, consumer commit와 release라는 경계에서 같은 질문을 던질 수 있다.
-
-경계마다 owner와 generation이 있어야 안전한 cache hit가 완성된다.
-
-그 terminal은 실제 consumer까지 이어져야 한다.
-
-그리고 모든 lease가 정확히 회수돼야 한다.
+모든 국경선마다 명확한 소유자와 세대 번호가 서 있어야 안전한 캐시 적중이 완성된다. 그 종결 증거는 반드시 실제 GPU 소비자까지 끊김 없이 이어져야 하고, 마지막에는 빌려 쓴 모든 대여권이 한 장도 빠짐없이 제자리로 회수되어야 한다.
 
 ## 62.2 적중은 상태가 아니라 약속의 시작이다
 
 ### 존재, 회수, 소비 가능성을 분리하라
 
-캐시 적중은 보통 boolean으로 보인다. 그러나 실제 조사 원장에는 적어도 네 칸이 필요하다. `contains`는 key가 어느 tier의 index에 보였다는 관측이다. `get complete`는 payload를 담은 객체가 실제로 돌아왔다는 관측이다. `copy ordered`는 그 객체에서 GPU KV page로 가는 복사와 계산 사이에 stream dependency가 생겼다는 관측이다. `consumer safe`는 attention kernel이 해당 page를 읽어도 된다는 상위 판단이다.
+사람들은 흔히 캐시 적중을 '있다 / 없다'로 나뉘는 단순한 참/거짓 스위치로 생각한다. 그러나 실제 현장의 조사 원장에는 최소한 네 개의 독립된 칸이 필요하다.
+1. **존재 확인(`contains`)**: 해당 열쇠가 어느 저장 계층의 색인 목록에 보였다는 관측이다.
+2. **실물 회수 완료(`get complete`)**: 실제 KV 바이트 알맹이를 담은 메모리 객체가 무사히 내 손에 돌아왔다는 관측이다.
+3. **복사 순서 연결(`copy ordered`)**: 그 객체에서 목적지 GPU KV 페이지로 가는 비동기 복사와 뒤따르는 어텐션 연산 사이에 스트림 대기 순서(stream dependency)가 단단히 걸렸다는 관측이다.
+4. **소비 안전(`consumer safe`)**: 어텐션 커널이 이제 그 GPU 페이지를 실제로 읽어도 안전하다는 최상위 판정이다.
 
-이 네 칸을 합치면 흔한 역설이 생긴다. contains 때는 있던 객체가 get 전에 eviction될 수 있다. get future는 끝났지만 32개 layer 중 31개만 돌아올 수 있다. host에서 GPU로 비동기 복사를 enqueue한 직후 source buffer를 재사용하면 복사가 끝나기 전에 내용이 바뀔 수 있다. 그래서 hit rate가 높으면서도 TTFT가 나쁘고, 때로는 잘못된 결과가 나오는 일이 논리적으로 가능하다.
+이 네 칸을 한 칸으로 뭉개 버리면 현장에서 겪는 기묘한 역설들을 절대 설명할 수 없다. 검색대에서 `contains`를 확인했을 때는 분명 서가에 있던 책이 내가 가지러 가는(`get`) 사이에 축출되어 사라질 수 있다. 비동기 읽기 작업(`get future`)은 끝났다고 돌아왔는데 열어 보니 32개 층 가운데 31개 층만 들어 있고 1개 층이 빠져 있을 수 있다. 호스트 CPU 메모리에서 GPU로 비동기 복사 명령만 대기열에 밀어 넣은(`enqueue`) 직후 성급히 CPU 원본 버퍼를 다른 요청에 재사용해 버리면, GPU가 미처 다 베껴 쓰기도 전에 원본 내용이 바뀌어 버릴 수 있다. **캐시 적중률은 95%로 껑충 뛰었는데 첫 토큰 응답 시간(TTFT)은 오히려 나빠지고, 가끔 엉뚱한 오답까지 튀어나오는 현상**이 논리적으로 얼마든지 벌어질 수 있는 이유다.
 
-기준 요청의 원장은 다음 순서로 열린다.
+기준 요청 `req-62-A`의 생애 원장은 다음 아홉 마디의 화살표 순서로 열린다.
 
 ```text
 token chunks 생성 → CacheEngineKey 생성 → tier별 contains(+pin)
@@ -255,68 +249,70 @@ token chunks 생성 → CacheEngineKey 생성 → tier별 contains(+pin)
 → unpin/ref-down → evictable 또는 allocator 반환
 ```
 
-각 화살표에는 owner가 있다. token database는 key identity를 만든다. storage manager는 검색 순서와 tier별 결과를 묶는다. memory object는 수명 숫자를 보유한다. GPU connector는 copy ordering을 건다. engine과 adapter는 요청 종료 때 lease를 회수한다. owner가 없는 화살표는 장애 때 아무도 마무리하지 않는 화살표다.
+화살표 하나하나마다 분명한 책임 소유자(owner)가 있다. 토큰 데이터베이스(`TokenDatabase`)는 문맥을 반영한 열쇠 신원을 빚어낸다. 저장소 관리자(`StorageManager`)는 계층별 검색 순서와 회수 결과를 총괄해 묶는다. 메모리 객체(`MemoryObj`)는 참조 수와 고정 수라는 두 개의 수명 숫자를 품고 지킨다. GPU 커넥터는 비동기 복사 순서를 걸어 준다. 마지막으로 엔진과 어댑터는 요청이 끝날 때 빌렸던 대여권을 회수한다. **주인이 정해지지 않은 화살표는 장애가 터졌을 때 아무도 뒷정리를 마무리하지 않는 고아 화살표가 된다.**
 
-**기준 원장을 먼저 채운다.**
+**기준 원장의 초기 표부터 먼저 채운다.**
 
-`req-62-A`의 lookup ID를 `lm-62-A-1`로 둔다. 처음부터 요청 ID와 lookup ID를 같은 것으로 가정하지 않는다. 동기 lookup에서는 adapter가 임시 UUID를 만들 수 있고 비동기 loading에서는 request ID를 쓸 수 있기 때문이다. 운영 trace는 둘을 별도 column으로 보존하고 연결한다.
+기준 요청 `req-62-A`에 발급된 조회 식별자(lookup ID)를 `lm-62-A-1`이라고 하자. 처음부터 '요청 ID'와 '조회 ID'가 당연히 같은 문자열일 것이라고 단정하지 않는다. 동기식 조회 경로에서는 어댑터가 일회용 임시 식별자(UUID)를 새로 만들어 넘길 수도 있고, 비동기 적재 경로에서는 요청 ID를 그대로 쓸 수도 있기 때문이다. 따라서 운영 추적 기록에는 두 식별자를 별도 열로 나란히 보존해 연결 고리를 유지한다.
 
-| chunk | token 범위 | 예상 tier | contains | 실제 get | 최종 사용 |
+| 조각 | 토큰 구간 | 실험상 예상 계층 | 존재 확인(`contains`) | 실물 회수(`get`) | 최종 채택 여부 |
 |---|---:|---|---|---|---|
-| c0 | `[0,256)` | CPU | 미정 | 미정 | 미정 |
-| c1 | `[256,512)` | CPU | 미정 | 미정 | 미정 |
-| c2 | `[512,768)` | disk | 미정 | 미정 | 미정 |
-| c3 | `[768,1024)` | remote | 미정 | 미정 | 미정 |
-| tail | `[1024,1152)` | 없음 | miss | 없음 | recompute |
+| `c0` | `[0, 256)` | CPU | 미정 | 미정 | 미정 |
+| `c1` | `[256, 512)` | CPU | 미정 | 미정 | 미정 |
+| `c2` | `[512, 768)` | 디스크 | 미정 | 미정 | 미정 |
+| `c3` | `[768, 1024)` | 원격 | 미정 | 미정 | 미정 |
+| 꼬리(`tail`) | `[1024, 1152)` | 없음 | 미적중(`miss`) | 없음 | 직접 계산(`recompute`) |
 
-여기서 `예상 tier`는 진실이 아니라 실험 입력이다. 실제 lookup 결과와 다르면 cache 자체보다 key identity, tier bypass, eviction 또는 오래된 metadata를 먼저 의심한다. `최종 사용`은 contains 값으로 미리 채우지 않는다. 실제 객체 수와 GPU ordering까지 통과해야 채운다.
+여기서 '실험상 예상 계층' 열은 확정된 진실이 아니라 우리가 실험 전에 기대한 초기 조건일 뿐이다. 실제 조회 결과가 예상과 다르게 나왔다면 캐시 엔진이 고장 났다고 단정하기 전에 열쇠 신원 불일치, 특정 계층 우회 설정, 중간 축출, 혹은 낡은 메타데이터부터 차례로 의심한다. 맨 오른쪽 '최종 채택 여부' 칸은 `contains` 적중을 봤다고 미리 '사용'으로 채워 넣지 않으며, 실물 객체 개수 검증과 GPU 스트림 순서 연결까지 모두 통과한 뒤에야 비로소 채운다.
 
 ## 62.3 key는 token hash 하나가 아니다
 
 ### 같은 문장도 다른 KV일 수 있다
 
-LMCache v0.5.4의 [`CacheEngineKey`](https://github.com/LMCache/LMCache/blob/3e11b8ed191631e6f098b8038235823f1a410b24/lmcache/utils.py#L400-L456)는 model name, world size, worker ID, chunk hash, dtype과 선택적 tags를 묶는다. 이 tuple은 장식이 아니다. 같은 token sequence라도 model revision이나 dtype, sharding 위치가 다르면 byte의 의미와 shape가 달라질 수 있다. 반대로 호환되는 배치를 불필요하게 다른 key로 만들면 안전 문제는 없더라도 재사용률이 무너진다.
+똑같은 한국어 문장 "오늘 서울 날씨 어때?"를 입력했다고 해서 언제나 똑같은 KV 바이트 열이 나오는 것은 아니다. LMCache v0.5.4의 [`CacheEngineKey`](https://github.com/LMCache/LMCache/blob/3e11b8ed191631e6f098b8038235823f1a410b24/lmcache/utils.py#L400-L456) 구현을 열어 보면 모델 이름(`model_name`), 전체 병렬 크기(`world_size`), 현재 일꾼 번호(`worker_id`), 조각 해시(`chunk_hash`), 데이터 형식(`dtype`), 그리고 선택적 사용자 태그(`tags`)까지 여섯 가지 요소를 한 묶음으로 묶어 열쇠를 만든다. 이 항목들은 멋으로 붙인 장식이 아니다. 똑같은 토큰 배열이라도 모델 가중치 판본이 다르거나, BF16과 FP8처럼 데이터 형식이 다르거나, 텐서 병렬화로 쪼개진 조각 순번이 다르면 바이트 하나하나가 뜻하는 숫자와 행렬 모양이 완전히 달라진다. 반대로 완벽히 호환되는 같은 조건인데도 불필요하게 다른 열쇠 이름을 붙여 버리면 정합성 사고는 안 날지 몰라도 캐시 재사용률이 바닥으로 추락한다.
 
-따라서 false miss 조사에서는 “hash가 같나?”보다 다음 질문을 순서대로 묻는다.
+따라서 "분명 아까 넣은 문장인데 왜 캐시 미적중(false miss)이 날까?"를 조사할 때는 막연히 "해시 함수가 고장 났나?"라고 묻기 전에 다음 여섯 가지 질문을 순서대로 짚어 본다.
 
-1. tokenization과 chat template 결과가 byte-for-byte 같은 token IDs인가.
-2. model 식별자가 실제 weight와 KV layout revision을 충분히 구분하는가.
-3. world size와 worker ID가 producer와 consumer의 shard 의미에 맞는가.
-4. dtype 문자열이 실제 저장 payload와 같은가.
-5. request config에서 `lmcache.tag.*`가 추가되거나 누락되지 않았는가.
-6. layerwise key라면 layer ID까지 같은가.
+1. 토크나이저와 대화 템플릿(chat template, 공백·줄바꿈·시스템 프롬프트 포함)을 거친 최종 토큰 ID 배열이 바이트 단위로 완벽히 똑같은가?
+2. 모델 식별자 문자열이 실제 가중치 판본과 KV 배치 구조 판본을 빠짐없이 구분해 주는가?
+3. 전체 병렬 크기(`world_size`)와 일꾼 번호(`worker_id`)가 저장한 쪽(생산자)과 읽는 쪽(소비자)의 텐서 분할 조각 의미와 정확히 일치하는가?
+4. 데이터 형식(`dtype`) 표기 문자열이 실제 저장된 텐서 형식과 똑같은가?
+5. 요청 설정에서 격리용 태그(`lmcache.tag.*`)가 한쪽에만 추가되거나 빠지지 않았는가?
+6. 층별 저장 모드(layerwise mode)라면 층 번호(`layer_id`)까지 정확히 일치하는가?
 
-[`to_string`과 `from_string`](https://github.com/LMCache/LMCache/blob/3e11b8ed191631e6f098b8038235823f1a410b24/lmcache/utils.py#L442-L502)을 보면 이 필드들이 `@`로 직렬화된다. 로그에 전체 key를 무작정 남기라는 뜻은 아니다. 긴 hash와 tenant tag는 민감할 수 있으므로 운영 로그에는 key digest와 별도의 model/layout digest를 둔다. 중요한 것은 producer와 consumer가 어떤 tuple을 비교했는지 사후에 재구성할 수 있다는 점이다.
+같은 파일의 직렬화 함수인 [`to_string`과 `from_string`](https://github.com/LMCache/LMCache/blob/3e11b8ed191631e6f098b8038235823f1a410b24/lmcache/utils.py#L442-L502)을 보면 이 필드들이 골뱅이 기호(`@`)로 이어 붙여져 하나의 문자열 열쇠가 되는 모습을 볼 수 있다. 그렇다고 운영 로그에 이 긴 열쇠 원문 전체를 무작정 다 찍어 남기라는 뜻은 아니다. 긴 해시와 고객 식별 태그는 보안상 민감할 수 있으므로 운영 로그에는 열쇠 요약값과 모델·배치 요약값만 깔끔하게 남기되, 나중에 문제가 생겼을 때 저장한 쪽과 읽은 쪽이 정확히 어떤 여섯 항목 묶음을 비교했는지 사후에 재구성할 수 있게 해 두는 것이 핵심이다.
 
 ### rolling prefix가 chunk의 문맥을 만든다
 
-chunk hash는 해당 256 tokens만 독립적으로 요약한 값이라고 생각하기 쉽다. 그러나 transformer KV는 앞 문맥의 영향을 받는다. 똑같은 “서울의 날씨” token chunk가 서로 다른 앞 문맥 뒤에 놓이면 hidden state와 KV가 달라진다. [`_hash_tokens`](https://github.com/LMCache/LMCache/blob/3e11b8ed191631e6f098b8038235823f1a410b24/lmcache/v1/token_database.py#L256-L299)는 prefix hash, 현재 tokens tuple과 extra keys를 canonical tuple로 만들어 hash한다. 앞 chunk의 정체성을 다음 chunk에 잇는 이유가 여기에 있다.
+초심자가 가장 빠지기 쉬운 오해는 조각 해시(`chunk_hash`)가 그 조각 안에 들어 있는 256개 토큰만 독립적으로 요약한 값이라고 생각하는 것이다. 하지만 트랜스포머 모델의 셀프 어텐션(self-attention) 구조에서 뒤쪽 단어의 KV 기억은 **그 앞에 어떤 문맥이 놓여 있었는지**에 따라 값이 통째로 바뀐다. 똑같은 "서울의 날씨"라는 256토큰 조각이라도 앞문장이 "1980년대 여름 기록을 보면"일 때와 "내일 주말 여행 계획을 세우는데"일 때 만들어지는 은닉 상태(hidden state)와 KV 텐서는 전혀 다른 숫자가 된다.
 
-기준 요청의 key chain을 `h0=H(none,c0)`, `h1=H(h0,c1)`, `h2=H(h1,c2)`, `h3=H(h2,c3)`로 적자. c2의 tokens가 우연히 다른 요청과 같아도 h1이 다르면 h2가 다르다. 이것은 cache 재사용 범위를 줄이는 낭비가 아니라 문맥 의존적인 KV를 잘못 공유하지 않게 하는 안전 조건이다.
+그래서 LMCache의 [`_hash_tokens`](https://github.com/LMCache/LMCache/blob/3e11b8ed191631e6f098b8038235823f1a410b24/lmcache/v1/token_database.py#L256-L299) 함수는 현재 조각의 토큰 배열만 해시하지 않고, **(직전 조각까지의 누적 프리픽스 해시, 현재 조각의 토큰 배열, 추가 구분 열쇠)**를 표준 묶음으로 합쳐 연쇄적으로 해시를 굴린다(누적 프리픽스 해시, rolling prefix hash). 앞 조각의 정체성을 뒷조각의 열쇠 속에 사슬처럼 엮어 넣는 이유가 바로 여기에 있다.
 
-다만 hash equality 자체가 payload 검증이나 암호학적 인증은 아니다. 운영에서 wrong-answer를 조사할 때 key digest가 같다는 사실은 “같은 lookup identity로 분류됐다”는 증거일 뿐이다. tokenizer/model/layout digest, 저장 시점과 payload shape를 함께 확인해야 한다. Python hash 일관성 같은 환경 의존성도 별도의 configuration evidence로 남긴다.
+기준 요청의 네 조각 열쇠 사슬을 수식으로 적으면 `h0 = H(없음, c0)`, `h1 = H(h0, c1)`, `h2 = H(h1, c2)`, `h3 = H(h2, c3)`가 된다. 설령 세 번째 조각 `c2`의 256개 단어가 다른 요청의 세 번째 조각과 우연히 글자 하나 안 틀리고 똑같더라도, 그 앞 문맥인 `h1`이 다르면 `h2` 역시 전혀 다른 열쇠가 된다. 이것은 캐시 공유 범위를 좁히는 아까운 낭비가 아니라, 앞 문맥이 다른 남의 기억을 잘못 가져다 붙여 엉뚱한 답을 내는 참사를 막아 주는 필수 안전장치다.
+
+다만 해시 요약값이 같다는 사실 자체가 데이터 본문의 무결성 검증이나 암호학적 신원 인증을 대신해 주지는 못한다. 현장에서 오답 사고를 조사할 때 두 요청의 열쇠 요약값이 같았다는 기록은 단지 "캐시 색인이 두 요청을 같은 조회 대상으로 분류했다"는 사실만 말해 줄 뿐이다. 토크나이저·모델·배치 요약값, 저장된 시점과 실제 텐서 모양을 함께 대조해야 하며, 파이썬 프로세스 간 해시 시드(hash seed) 일관성 같은 실행 환경 조건도 별도의 설정 증거로 확인해 남겨 둔다.
 
 ### layerwise key는 완전한 묶음이어야 한다
 
-일반 key 하나를 32개 layer key로 나누면 저장과 전송을 layer pipeline으로 겹칠 수 있다. 대신 readiness 조건이 강해진다. c2의 layer 0~31 중 layer 17만 사라졌다면 31/32를 성공으로 평균내서는 안 된다. attention은 한 layer라도 과거 KV가 없으면 그 지점부터 동일한 forward를 재현할 수 없다.
+조각 하나를 통째로 다루는 일반 열쇠 대신 32개 층마다 개별 열쇠를 쪼개어 붙이는 층별 모드(layerwise mode)를 켜면, 앞쪽 층을 연산하는 동안 뒤쪽 층의 캐시를 미리 가져오는 파이프라인 겹침(overlap) 최적화를 노릴 수 있다. 하지만 그 대가로 준비 완료 판정 조건은 훨씬 더 까다로워진다. 조각 `c2`를 이루는 0번부터 31번까지의 32개 층 열쇠 가운데 17번 층 딱 하나만 축출되어 사라졌다면 어떨까? "32개 중 31개나 맞았으니 96.9% 성공이네!"라고 평균을 내서 써먹을 수는 없다. 트랜스포머 연산은 중간에 단 한 층이라도 과거 KV 기억이 비어 있으면 그 층부터 뒤따르는 모든 층의 순방향 계산을 똑같이 재현할 수 없기 때문이다.
 
-동기 [`lookup`](https://github.com/LMCache/LMCache/blob/3e11b8ed191631e6f098b8038235823f1a410b24/lmcache/v1/cache_engine.py#L1130-L1249)은 한 chunk의 모든 layer가 hit이고 그 mapping이 정확히 한 location일 때만 hit로 인정한다. 이 조건은 두 종류의 위험을 막는다. 일부 layer 누락은 계산 불완전성을, 여러 location으로 갈라진 결과는 뒤따르는 layerwise retrieve가 어느 backend generator를 사용해야 하는지의 모호성을 뜻한다.
+실제로 동기식 [`lookup`](https://github.com/LMCache/LMCache/blob/3e11b8ed191631e6f098b8038235823f1a410b24/lmcache/v1/cache_engine.py#L1130-L1249) 코드를 읽어 보면, 한 조각에 속한 **모든 층이 빠짐없이 적중하고 그 매핑 위치가 정확히 단일 저장 위치(location)로 일치할 때만** 그 조각을 적중으로 인정한다. 이 엄격한 조건은 두 가지 위험을 동시에 차단한다. 일부 층이 빠진 채 연산에 들어가는 불완전성 위험과, 한 조각의 층들이 여러 저장 백엔드에 뿔뿔이 흩어져 있을 때 뒤따르는 층별 회수 제너레이터가 도대체 어느 백엔드에서 순서대로 꺼내 와야 할지 모호해지는 위험이다.
 
 ## 62.4 prefix lookup은 첫 구멍에서 멈춘다
 
 ### 왜 전체 hit 개수를 더하면 안 되는가
 
-기준 요청에서 CPU가 c0,c1을 갖고 disk가 c2를 가지며 remote가 c3을 가진다면 네 chunk는 연속 prefix를 이룬다. 그러나 disk의 c2가 사라지고 remote c3만 남았다면 재사용 가능한 prefix는 c0,c1, 즉 512 tokens다. c3은 내용이 있어도 c2가 없으므로 그 자체로 768~1024 구간을 바로 소비할 수 없다. 일반적인 causal forward에서 c3의 KV를 쓰려면 그 앞 위치까지 일관된 cache와 위치 좌표가 있어야 하기 때문이다.
+기준 요청에서 CPU 계층이 `c0, c1`을, 디스크 계층이 `c2`를, 원격 계층이 `c3`을 각각 온전히 가지고 있다면 네 조각은 끊김 없이 이어진 `1,024토큰`짜리 연속 앞부분 문맥(프리픽스)을 이룬다. 그런데 만약 디스크에 있던 `c2`가 사라지고 원격 계층의 `c3`만 남아 있다면 이번 요청에서 재사용할 수 있는 유효 프리픽스는 어디까지일까? 총 세 조각(`c0, c1, c3`)이 남아 있으니 768토큰이라고 더하면 틀린다. 정답은 첫 번째 빈 구멍(`c2`) 바로 앞인 `c0, c1`, 즉 **512토큰**뿐이다! 소설책의 1장과 2장은 책상에 있고 4장은 별관에 있는데 3장이 통째로 찢어져 없다면, 3장을 읽지 않고 4장으로 바로 건너뛰어 줄거리를 이해할 수 없는 것과 같다. 일반적인 인과적 순방향 연산(causal forward)에서 768번부터 1,024번 위치(`c3`)의 KV를 활용하려면 그 앞인 512번부터 768번 위치(`c2`)까지 일관된 캐시와 위치 좌표가 먼저 채워져 있어야 하기 때문이다.
 
-[`StorageManager.batched_contains`](https://github.com/LMCache/LMCache/blob/3e11b8ed191631e6f098b8038235823f1a410b24/lmcache/v1/storage_backend/storage_manager.py#L972-L1012)는 첫 backend가 맞힌 앞부분을 mapping에 넣고, 그만큼 key list의 앞을 잘라 다음 backend로 넘긴다. 모든 tier의 임의 hit 집합을 union하지 않는다. `LMCacheEngine.lookup`도 chunk 순서를 따라 hit 개수보다 앞선 chunk의 end offset만 결과로 갱신한다.
+[`StorageManager.batched_contains`](https://github.com/LMCache/LMCache/blob/3e11b8ed191631e6f098b8038235823f1a410b24/lmcache/v1/storage_backend/storage_manager.py#L972-L1012) 코드는 바로 이 원리를 깔끔하게 구현한다. 가장 빠른 첫 번째 백엔드가 맨 앞에서부터 연속으로 맞힌 구간만큼만 결과 매핑에 담고, 맞힌 앞부분을 열쇠 목록에서 잘라 낸 뒤 남은 뒷부분 열쇠 목록만 다음 백엔드에 물어본다. 여러 계층에 흩어진 임의의 적중 조각들을 마구잡이로 합집합(union)하지 않는 것이다. `LMCacheEngine.lookup` 역시 조각 순서를 앞에서부터 짚어 내려가며 연속 적중이 끊기기 직전 조각의 끝 위치(end offset)까지만 최종 결과로 갱신한다.
 
-이 구현을 읽을 때 “hit chunks”라는 변수명을 임의 적중 수로 번역하면 안 된다. 이 문맥의 값은 현재 남은 key sequence에서 연속으로 맞은 수다. 반환되는 token 수 역시 chunk 수×256으로만 계산하지 않는다. 마지막 완전 chunk가 아닐 수 있는 일반 경우를 위해 token database가 준 exclusive end offset을 사용한다.
+따라서 코드를 읽을 때 `hit_chunks` 같은 변수 이름을 보고 '어디서든 맞은 조각의 총합'이라고 오역하면 안 된다. 이 문맥에서 그 숫자는 '현재 남은 열쇠 사슬의 맨 앞에서부터 끊기지 않고 연속으로 맞은 조각 수'를 뜻한다. 최종 반환되는 토큰 수 역시 단순히 `조각 수 × 256`으로 어림짐작해 곱하지 않고, 마지막 조각이 256토큰보다 짧은 일반 경우까지 정확히 처리하기 위해 토큰 데이터베이스가 매겨 준 배타적 끝 위치(`exclusive end offset`)를 그대로 사용한다.
 
 ### pin=True는 조회 결과에 lease를 건다
 
-vLLM 연동 lookup은 찾은 key가 실제 load되기 전에 eviction되는 창을 줄이기 위해 pin을 요청할 수 있다. 동기 경로는 `lookup_id`별로 location과 key 목록을 기록한다. 이제 “이 key가 있다”는 index 관측에 “이 lookup이 끝날 때까지 victim으로 고르지 말라”는 lease가 더해진다.
+vLLM과 연동된 조회는 "검색대에서 책이 있는 것을 확인하고 서고로 걸어가는 그 짧은 사이에 다른 직원이 책을 축출해 치워 버리는 시간 창"을 줄이기 위해 `pin=True`(고정 요청) 옵션을 함께 건다. 동기식 조회 경로는 `lookup_id`(조회 식별자)별로 어느 저장 위치의 어떤 열쇠들을 고정했는지 장부에 적어 둔다. 이제 단순한 "이 열쇠가 색인에 보였다"는 관측 위에 **"이번 조회가 끝날 때까지 이 객체를 축출 희생양으로 고르지 말라"는 기한부 보호 대여권(lease)**이 한 겹 더 얹힌 셈이다.
 
-pin은 payload를 복사하거나 참조권을 얻는 동작이 아니다. 그렇기 때문에 pin된 key를 찾았다는 로그만으로 get이 완료됐다고 쓸 수 없다. 또한 lookup ID를 잃으면 누가 unpin해야 하는지 잃는다. 요청 종료 시 ID mapping과 pin count가 맞지 않는 사건은 단순 metric 누락이 아니라 pool 고갈로 이어지는 ownership 장애다.
+하지만 꼭 기억할 점은 고정(`pin`)이 데이터를 GPU로 미리 복사해 주거나 실물 참조권을 손에 쥐여 주는 동작은 아니라는 사실이다. 따라서 로그에 "고정된 열쇠를 찾았다"고 찍혔다고 해서 실물 읽기(`get`)까지 완료됐다고 적을 수는 없다. 또한 중간에 조회 식별자(`lookup_id`)를 잃어버리면 나중에 누가 그 고정 예약표를 떼어 주어야(`unpin`) 하는지 주인을 잃게 된다. 요청이 끝날 때 조회 ID 매핑과 실제 고정 수 아귀가 맞지 않는 사건은 사소한 지표 오차가 아니라 메모리 풀이 영구 고정 객체들로 꽉 막혀 죽는 심각한 소유권 장애다.
 
 ```mermaid
 flowchart LR
@@ -325,34 +321,34 @@ flowchart LR
     D --> R[remote contains c3 + pin]
     R --> P[prefix 1024 tokens]
     D -. c2 miss .-> G[first gap: prefix 512]
-    G -. c3는 있어도 사용 안 함 .-> X[suffix 제외]
+    G -. c3은 있어도 사용 안 함 .-> X[suffix 제외]
 ```
 
 ### 동기 lookup과 비동기 prefetch의 약속 차이
 
-동기 lookup은 현재 존재성 결과를 즉시 token count로 돌려준다. 비동기 경로는 lookup과 실제 loading을 겹치며 future를 만든다. 둘 다 prefix 의미를 지켜야 하지만 failure surface는 다르다. 비동기에서는 contains 결과가 scheduler에 도착하는 동안 객체가 사라질 수 있고, 여러 tier future의 완료 순서가 key 순서와 다를 수 있다.
+동기식 조회(synchronous lookup)는 지금 당장 색인에 존재하는 연속 토큰 수를 즉시 정수로 돌려준다. 반면 비동기식 사전 인출(asynchronous prefetch) 경로는 조회와 실제 데이터 읽어 오기를 동시에 겹쳐 돌리며 비동기 미래 작업 객체(`future`)를 만든다. 두 방식 모두 '첫 구멍에서 멈추는 연속 프리픽스' 원칙을 지켜야 한다는 점은 같지만 장애가 터지는 표면(failure surface)은 꽤 다르다. 비동기 경로에서는 존재 확인 결과가 스케줄러에 전달되는 동안 밑에서 객체가 사라질 수도 있고, 동시에 출발한 여러 계층의 비동기 작업들이 원래 조각 순서(`c0 → c1 → c2 → c3`)와 전혀 다른 시간 순서로 완료될 수도 있기 때문이다.
 
-그래서 “async가 sync보다 빠르다”는 설명보다 “어느 시점의 결과를 누가 다시 검증하는가”가 중요하다. async lookup ID, tier별 expected chunks, future 상태, 실제 returned objects를 한 trace로 묶지 못하면 높은 lookup hit와 낮은 retrieve hit 사이의 손실 위치를 찾을 수 없다.
+그래서 실무에서는 막연히 "비동기가 동기보다 빠르다"는 홍보 문구보다 **"어느 시점에 돌아온 결과를 누가 다시 검증해 최종 프리픽스로 확정하는가"**를 따지는 일이 훨씬 중요하다. 비동기 조회 ID, 계층별 기대 조각 수, 비동기 작업 상태, 그리고 실제로 돌아온 실물 객체 목록을 하나의 추적 기록으로 묶어 두지 못하면, 왜 조회 적중률은 높은데 실제 회수 적중률은 반 토막이 났는지 손실 지점을 영영 찾을 수 없다.
 
 ## 62.5 여러 tier에서 실제 객체를 회수한다
 
 ### 예상 적중과 실제 회수 사이의 경쟁
 
-[`async_lookup_and_prefetch`](https://github.com/LMCache/LMCache/blob/3e11b8ed191631e6f098b8038235823f1a410b24/lmcache/v1/storage_backend/storage_manager.py#L655-L788)는 backend별로 아직 남은 prefix를 묻고 hit 구간에 대해 get task를 만든다. 기준 요청에서는 CPU task가 c0,c1, disk task가 c2, remote task가 c3을 담당한다. 이 배치는 “각 tier가 어디까지 책임진다고 말했는가”를 보존한다.
+[`async_lookup_and_prefetch`](https://github.com/LMCache/LMCache/blob/3e11b8ed191631e6f098b8038235823f1a410b24/lmcache/v1/storage_backend/storage_manager.py#L655-L788) 함수는 빠른 백엔드부터 차례로 아직 남는 프리픽스 구간을 물어보고, 적중한 구간마다 즉시 실물 읽기 작업(`get task`)을 생성해 띄운다. 우리의 기준 요청에서는 CPU 작업이 `c0, c1`을, 디스크 작업이 `c2`를, 원격 작업이 `c3`을 각각 분담해 출발한다. 이 작업 배치는 "각 저장 계층이 처음에 어디까지 책임지겠다고 약속했는가"를 고스란히 담고 있다.
 
-contains 뒤 disk eviction이 발생해 c2 get이 빈 결과를 돌려준다고 하자. remote task가 c3을 성공적으로 가져왔더라도 최종 prefix는 c0,c1에서 멈춰야 한다. [`prefetch_all_done_callback`](https://github.com/LMCache/LMCache/blob/3e11b8ed191631e6f098b8038235823f1a410b24/lmcache/v1/storage_backend/storage_manager.py#L566-L653)은 tier별 실제 결과 수를 expected count와 비교하고, 짧아진 첫 tier에서 계산을 멈춘다. 이후 tier 객체는 사용할 prefix 밖이므로 reference를 낮춘다.
+그런데 앞서 도입 사건에서 본 것처럼 존재 확인 직후 디스크 축출이 끼어들어 디스크 `c2` 읽기 작업이 빈손(`0 objects`)으로 돌아왔다고 하자. 설령 동시에 출발했던 원격 작업이 `c3`을 무사히 건져 왔더라도 최종 채택 가능한 연속 프리픽스는 `c0, c1`에서 깔끔히 멈춰야 한다. 완료 후 검수 역할을 맡은 [`prefetch_all_done_callback`](https://github.com/LMCache/LMCache/blob/3e11b8ed191631e6f098b8038235823f1a410b24/lmcache/v1/storage_backend/storage_manager.py#L566-L653) 코드를 보면, 계층별로 실제 돌아온 객체 개수를 처음 기대했던 개수와 일일이 대조하다가 기대치보다 짧아진 첫 번째 계층에서 즉시 프리픽스 누적을 멈춘다. 그리고 그 빈 구멍보다 뒤쪽 계층에서 이미 건져 올려 버린 객체(`c3`)들은 어차피 이번 연산에 쓸 수 없는 꼬리 조각이므로 잊지 않고 참조 수를 하나씩 내려(`ref_count_down`) 반납한다.
 
-이 재검사는 contains를 무의미하게 만들지 않는다. contains는 불필요한 get을 줄이고 작업을 배치하는 계획 단계다. 완료 callback은 그 계획이 실행 중에도 유효했는지 확인하는 commit 전 검증이다. 둘을 하나로 합치면 race가 사라지는 것이 아니라 관측되지 않게 된다.
+이렇게 마지막에 다시 검사한다고 해서 앞단의 `contains` 조회가 쓸모없는 헛수고가 되는 것은 아니다. `contains`는 없는 열쇠에 무거운 읽기 요청을 보내는 낭비를 막고 계층별 작업을 효율적으로 배분하는 **계획 단계**이고, 완료 콜백은 그 계획이 거친 비동기 실행 도중에도 끝까지 무너지지 않았는지 확인하는 **확정 전 검수 단계**다. 두 단계를 하나로 뭉개 버리면 경합 사고가 사라지는 것이 아니라 우리 눈에만 보이지 않게 숨어 버릴 뿐이다.
 
 ### layerwise 결과는 key 수를 chunk 수로 환산한다
 
-32-layer mode에서 backend가 반환하는 raw key 수 63은 “거의 두 chunk”가 아니다. 완전한 한 chunk와 31-layer 꼬리다. 코드는 `actual_chunks = len(tier_result) // keys_per_chunk`처럼 내림해 완전 chunk만 센다. 나머지 object는 결과 목록에 존재하므로 reference를 정확히 한 번 낮춰야 한다.
+32개 층별 모드에서 어떤 백엔드가 원시 열쇠 결과로 `63개`의 객체를 돌려주었다고 해 보자. 64개에 딱 하나 모자라니 "거의 두 조각 다 왔네"라고 봐줄 수 있을까? 절대 안 된다. 63개 객체는 **완전한 한 조각(32개 층)과 쓸 수 없는 31개 층짜리 불완전 꼬리**일 뿐이다. 실제 코드 역시 `actual_chunks = len(tier_result) // keys_per_chunk`처럼 정수 나눗셈 내림(`//`)을 사용해 32개 층이 모두 모인 완전한 조각만 인정한다. 그리고 채택되지 못하고 결과 목록 끝에 남는 31개의 꼬리 객체들은 이미 메모리에 올라와 참조권을 쥐고 있으므로 반드시 참조 수를 정확히 한 번씩 내려 놓아주어야 한다.
 
-lookup 단계에서도 backend가 63개 key를 pin했다면 완전 chunk에 쓰지 않을 31개 key를 즉시 unpin해야 한다. 이 꼬리 cleanup이 빠지면 요청은 256 tokens만 재사용하면서 31개 객체의 eviction을 계속 막는다. 기능 테스트는 정답을 통과해도 장기 부하에서 pool이 마르는 이유다.
+마찬가지로 앞선 조회 단계에서 백엔드가 63개 열쇠 전부에 고정 예약표(`pin`)를 붙여 두었다면, 완전한 한 조각에 채택되지 못한 나머지 31개 열쇠는 그 즉시 고정 해제(`unpin`)해 주어야 한다. 만약 이 자투리 31개에 대한 고정 해제를 깜빡 빼먹으면, 요청은 고작 앞쪽 256토큰만 재사용해 쓰고 떠났는데도 뒤에 남은 31개 층 객체가 영원히 축출 금지 상태로 서가에 박제되어 버린다. 짧은 기능 단위 테스트에서는 정답이 잘 나와 통과하더라도, 며칠 동안 장기 부하를 걸었을 때 캐시 메모리 풀이 소리 없이 말라붙는 전형적인 원인이 바로 이런 자투리 누수다.
 
-**object count를 token count로 바꾸는 경계.**
+**원시 객체 개수를 토큰 개수로 환산하는 경계 규칙**
 
-관측 schema는 raw keys, complete chunks, token end를 따로 저장한다. `63 keys → 1 complete chunk → 256 tokens`처럼 변환식을 로그나 trace attribute로 재현할 수 있어야 한다. 서로 다른 layer 수나 마지막 chunk 길이를 섞는 환경에서 `objects × chunk_size`만 쓰면 hit metric이 부풀 수 있다.
+따라서 관측 기록 규격에는 ① 원시 열쇠(객체) 개수, ② 완전한 조각 개수, ③ 최종 토큰 끝 위치를 세 칸으로 따로 저장해야 한다. `63개 열쇠 → 1개 완전 조각 → 256토큰`으로 이어지는 환산 과정을 로그나 추적 속성만 보고도 누구나 똑같이 검산할 수 있어야 한다. 모델마다 층 개수가 다르거나 마지막 조각 길이가 짧은 요청들이 섞여 도는 운영 환경에서 단순히 `돌아온 객체 수 × 조각 크기`로 어림잡아 곱하면 적중 지표가 실제보다 부풀어 오르는 착시가 생긴다.
 
 ```mermaid
 sequenceDiagram
@@ -374,26 +370,26 @@ sequenceDiagram
 
 ### reference count는 현재 사용권을 센다
 
-`MemoryObj`를 받은 consumer는 객체가 사라지지 않을 참조권을 가져야 한다. reference count를 올리고 내리는 이유는 allocator가 아직 사용 중인 storage를 재활용하지 못하게 하기 위해서다. reference를 내린다는 말은 “payload를 지운다”가 아니라 현재 holder가 자신의 사용권을 반납한다는 뜻이다.
+저장소에서 실물 메모리 객체(`MemoryObj`)를 건네받은 소비자는 내가 읽고 복사하는 도중에 그 메모리가 갑자기 회수되어 사라지지 않을 확실한 사용권을 쥐어야 한다. 참조 수(`reference count`)를 1 올리고 다 쓴 뒤 1 내리는 이유는, 밑바탕 메모리 할당기가 아직 누군가 읽고 있는 살아 있는 공간을 빈 공간으로 착각해 다른 요청에 재활용하지 못하게 붙잡아 두기 위해서다. 참조 수를 내린다는 말은 "내가 직접 바이트 내용을 지운다"는 뜻이 아니라 "현재 이 객체를 쥐고 있던 보유자 한 명이 자기 사용권을 반납한다"는 뜻이다.
 
-기준 c2가 disk에서 CPU staging object로 올라왔다고 하자. get result list가 한 reference를 보유하고 GPU connector에 객체를 넘긴다. connector가 source에서 copy를 예약한 뒤 engine은 자신이 가진 reference를 반납할 수 있다. 단, copy가 source를 읽는 동안 객체를 보호하는 다른 수명 조건과 ordering이 있어야 한다. 그래서 ref count 한 숫자만 보고 안전을 판정할 수 없다.
+기준 조각 `c2`가 디스크에서 읽혀 CPU 임시 징검다리 객체(staging object)로 올라왔다고 하자. 먼저 읽기 결과 목록이 참조권 1개를 쥐고 있다가 GPU 커넥터에 객체를 넘긴다. 커넥터가 원본에서 GPU로 가는 복사를 예약한 뒤 엔진은 자기가 쥐고 있던 참조권을 반납할 수 있다. 단, 비동기 GPU 복사가 아직 CPU 원본 메모리를 읽고 있는 동안 그 객체가 재활용되지 않도록 지켜 주는 다른 수명 조건과 스트림 순서가 반드시 함께 맞물려 있어야 한다. 그래서 참조 수 숫자 하나만 달랑 보고 메모리 안전성을 단정할 수는 없다.
 
 ### pin count는 eviction 금지 lease를 센다
 
-pin은 cache policy가 객체를 victim으로 선택하지 못하게 한다. 여러 lookup이 같은 object를 동시에 pin할 수 있으므로 boolean보다 count가 필요하다. 첫 lookup이 끝났다고 count를 0으로 덮으면 두 번째 lookup이 사용 중인데 eviction될 수 있다. 반대로 요청마다 unpin이 빠지면 count가 영원히 양수로 남는다.
+반면 고정 수(`pin count`)는 캐시 축출 정책이 해당 객체를 공간 확보용 희생양으로 고르지 못하게 막는 예약표 개수를 센다. 동시에 들어온 여러 조회 요청이 똑같은 인기 객체를 나란히 점찍어 고정할 수 있으므로 단순한 참/거짓 스위치 대신 정수 계수기(count)가 필요하다. 만약 참/거짓 스위치 하나만 쓰다가 첫 번째 조회가 끝났다고 값을 `거짓(0)`으로 덮어써 버리면, 아직 두 번째 조회가 가지러 오고 있는 도중에 객체가 축출되어 날아갈 수 있다. 거꾸로 요청이 끝날 때마다 고정 해제가 하나씩 빠지면 고정 수가 영원히 양수(`> 0`)로 남아 절대 지울 수 없는 불사신 객체가 된다.
 
-[`TensorMemoryObj`](https://github.com/LMCache/LMCache/blob/3e11b8ed191631e6f098b8038235823f1a410b24/lmcache/v1/memory_management.py#L754-L815)는 ref와 pin을 독립적으로 관리한다. `ref_count_down` 뒤 ref가 0이고 pin도 0이면 parent allocator로 반환한다. `unpin` 역시 두 값이 모두 비양수일 때 free를 고려한다. 음수가 나오면 경고하고 0으로 보정하지만, 보정은 double release 버그가 없었다는 뜻이 아니다. 경고 count와 stack/context를 incident evidence로 보존해야 한다.
+LMCache의 [`TensorMemoryObj`](https://github.com/LMCache/LMCache/blob/3e11b8ed191631e6f098b8038235823f1a410b24/lmcache/v1/memory_management.py#L754-L815) 코드는 이 참조 수(`ref`)와 고정 수(`pin`) 두 숫자를 서로 독립된 축으로 관리한다. `ref_count_down`(참조 감소)을 실행한 뒤 참조 수가 0이 **되고 동시에** 고정 수도 0일 때만 부모 할당기로 메모리를 최종 반납한다. `unpin`(고정 해제) 역시 두 숫자가 모두 0 이하일 때만 메모리 해제를 고려한다. 만약 버그 때문에 숫자가 0 밑으로 내려가 음수가 되면 코드가 경고 로그를 찍고 0으로 보정해 주지만, 이 친절한 보정이 '중복 반납(double release) 버그가 없었다'는 면죄부는 절대 아니다. 음수 보정 경고 발생 횟수와 호출 위치(stack context)는 반드시 심각한 장애 증거로 보존해 추적해야 한다.
 
-**네 상태로 보면 free 조건이 선명하다.**
+**두 숫자가 만드는 네 가지 상태 조합을 보면 해제 조건이 한눈에 선명해진다.**
 
-| ref | pin | 의미 | 허용되는 일 |
+| 참조 수(`ref`) | 고정 수(`pin`) | 현재 상태의 의미 | 허용되는 동작과 금지 사항 |
 |---:|---:|---|---|
-| `>0` | `>0` | active holder와 eviction lease 모두 있음 | 사용, 추가 참조; free 금지 |
-| `>0` | `0` | holder는 있으나 cache pin은 없음 | holder 완료 전 free 금지 |
-| `0` | `>0` | 직접 holder는 없지만 lookup lease가 보존 | eviction/free 금지 |
-| `0` | `0` | owner와 lease가 없음 | allocator 반환 가능 |
+| `> 0` | `> 0` | 실제 사용 보유자와 축출 금지 대여권이 모두 살아 있음 | 읽기 및 추가 참조 가능; 축출·메모리 해제 절대 금지 |
+| `> 0` | `0` | 조회 예약은 풀렸으나 현재 읽고 있는 보유자가 남아 있음 | 보유자 작업이 완전히 끝날 때까지 메모리 해제 금지 |
+| `0` | `> 0` | 당장 손에 쥔 보유자는 없으나 조회 대여권이 보호 중임 | 곧 읽으러 올 예정이므로 축출 및 메모리 해제 금지 |
+| `0` | `0` | 활성 보유자도 없고 보호 대여권도 모두 반납됨 | 축출 또는 메모리 할당기 반환 가능 |
 
-eviction eligibility는 allocator 반환과 완전히 같은 말도 아니다. backend map에서 victim을 떼고 storage를 회수하는 정책 단계가 있을 수 있다. [`can_evict`](https://github.com/LMCache/LMCache/blob/3e11b8ed191631e6f098b8038235823f1a410b24/lmcache/v1/memory_management.py#L894-L903)의 조건을 읽되, 실제 victim 선택과 backend 제거 시점은 trace에서 구분한다.
+물론 두 숫자가 `0, 0`이 되어 '축출 가능 자격(eviction eligibility)'을 얻었다는 말이 곧바로 '그 즉시 메모리가 비워졌다'는 뜻과 완전히 같지는 않다. 아직 공간에 여유가 있다면 캐시 색인에 그대로 남아 다음 손님을 기다릴 수도 있고, 공간이 부족해질 때 비로소 축출 정책이 희생양으로 골라 백엔드 지도에서 떼어 내고 메모리를 회수하는 단계가 뒤따른다. [`can_evict`](https://github.com/LMCache/LMCache/blob/3e11b8ed191631e6f098b8038235823f1a410b24/lmcache/v1/memory_management.py#L894-L903) 코드의 판정 조건을 읽되, 실제 희생양 선정 시점과 백엔드 제거 시점은 추적 기록에서 구분해 본다.
 
 ```mermaid
 stateDiagram-v2
@@ -412,113 +408,94 @@ stateDiagram-v2
 
 ### staging은 현재 요청을 위한 임시 다리다
 
-disk나 remote payload를 GPU paged KV에 넣으려면 흔히 CPU 또는 GPU 임시 buffer가 필요하다. 이 staging object는 현재 요청의 transfer source다. 그것이 이후 요청을 위한 local cache entry로 남는지는 별도 정책과 put completion에 달려 있다. “remote에서 CPU로 읽었다”를 곧 “CPU tier로 승격됐다”고 표현하면 resident cache와 일회성 buffer를 혼동한다.
+디스크나 원격 저장소에 있는 KV 바이트를 GPU의 페이지형 KV 메모리에 밀어 넣으려면 대개 호스트 CPU(또는 GPU)에 잠시 거쳐 가는 임시 징검다리 버퍼(스테이징 객체, staging object)가 필요하다. 이 징검다리 객체의 본분은 어디까지나 **'지금 당장 처리 중인 현재 요청'의 복사 출발지** 역할이다. 그렇게 읽혀 올라온 데이터가 다음번 요청도 재사용할 수 있도록 로컬 CPU 캐시 서가에 정식 상주 항목(resident cache entry)으로 남느냐 마느냐는 전혀 별개의 승격 정책과 저장(`put`) 완료 여부에 달려 있다. 따라서 "원격 저장소에서 CPU 메모리로 읽어 왔다"는 현상을 곧바로 "로컬 CPU 계층으로 승격 완료됐다"고 적어 버리면 일회성 징검다리 버퍼와 정식 상주 캐시를 혼동하게 된다.
 
-[`StorageManager.get`과 `batched_get`](https://github.com/LMCache/LMCache/blob/3e11b8ed191631e6f098b8038235823f1a410b24/lmcache/v1/storage_backend/storage_manager.py#L431-L537)은 특정 remote backend 결과가 완전할 때 LocalCPU backend에 put task를 제출하는 경로를 보여 준다. 여기서 확실한 사건은 submit이다. put task가 durable하게 완료됐는지, 다음 lookup이 CPU에서 맞는지는 추가 관측이 필요하다.
+[`StorageManager.get`과 `batched_get`](https://github.com/LMCache/LMCache/blob/3e11b8ed191631e6f098b8038235823f1a410b24/lmcache/v1/storage_backend/storage_manager.py#L431-L537) 코드를 살펴보면 특정 원격 백엔드에서 읽어 온 결과가 완전할 때 로컬 CPU 백엔드(`LocalCPUBackend`)에 저장 작업(`put task`)을 제출하는 승격 경로가 보인다. 여기서 소스 코드만 보고 확실히 말할 수 있는 사건은 **'승격 저장 작업이 대기열에 제출(submit)됐다'**는 사실까지다. 그 저장 작업이 무사히 완료됐는지, 그리고 뒤따라온 다음 요청이 실제로 CPU 계층에서 그 데이터를 적중시켰는지는 반드시 별도의 런타임 관측으로 확인해야 한다.
 
 ### promotion의 효과를 byte 원장으로 증명한다
 
-promotion의 목적은 다음 요청이 느린 tier를 다시 읽지 않게 하는 것이다. 따라서 효과는 첫 요청의 remote get latency만으로 평가하지 않는다. 같은 key의 후속 lookup tier, LocalCPU resident bytes, put completion, eviction 전 체류 시간과 재사용 횟수를 묶는다.
+상위 계층 승격(promotion)을 하는 유일한 목적은 똑같은 문맥을 쓰는 다음 요청이 또다시 느린 디스크나 원격 창고까지 다녀오지 않게 해 주는 데 있다. 따라서 승격이 정말로 이득이었는지는 첫 번째 요청의 원격 읽기 속도만 봐서는 전혀 알 수 없다. 동일 열쇠에 대한 후속 요청들의 실제 조회 적중 계층, 로컬 CPU 상주 바이트, 승격 저장 완료율, 축출되기 전까지 서가에 머문 체류 시간, 그리고 실제 재사용 횟수를 한 묶음으로 따져야 한다.
 
-예를 들어 c3가 64 MiB라고 가정하자. 첫 요청은 remote→CPU 64 MiB와 CPU→GPU 64 MiB를 지불한다. CPU promotion copy가 별도로 필요하면 물리 이동은 더 늘 수 있다. 다음 요청이 CPU에서 hit하면 remote 왕복을 피하지만, 재사용 전에 eviction되면 promotion은 bandwidth와 CPU 용량만 소비했다. 따라서 유용성은 대략 `회피한 느린-tier bytes/latency - promotion bytes/queue/eviction cost`로 해석하되 실제 값은 측정으로 채운다.
+숫자로 손익계산서를 써 보자. 조각 `c3` 하나가 `64 MiB`라고 가정하자. 첫 번째 요청은 어차피 `원격 → CPU 징검다리 64 MiB`와 `CPU → GPU 64 MiB` 이동 비용을 치른다. 이때 로컬 CPU 캐시 상주용으로 별도의 메모리 복사가 한 번 더 필요하다면 물리적 바이트 이동량은 더 늘어난다. 만약 잠시 뒤 두 번째 요청이 들어와 로컬 CPU 서가에서 바로 적중하면 느린 원격 왕복 `64 MiB`를 통째로 아끼게 되지만, 아무도 다시 찾지 않은 채 다른 데이터에 밀려 금세 축출되어 버린다면 승격 작업은 공연히 CPU 메모리 대역폭과 서가 자리만 축낸 셈이 된다. 즉 승격의 실질적 효용은 대략 **`아낀 느린 계층 전송 바이트 및 지연 시간 - 승격에 든 추가 복사 바이트·대기열·기존 인기 항목 밀어내기 비용`**으로 결정되며, 이 값은 추측이 아니라 실제 운영 측정으로 채운다.
 
 ### store fan-out의 reference를 추적한다
 
-새로 계산한 KV를 여러 backend에 저장할 때 allocator 형식이 같지 않으면 각 allocator용 object를 만들고 copy할 수 있다. [`batched_put`](https://github.com/LMCache/LMCache/blob/3e11b8ed191631e6f098b8038235823f1a410b24/lmcache/v1/storage_backend/storage_manager.py#L386-L430)은 backend별 allocator class에 맞춘 객체 묶음을 만들고 put task를 제출한 뒤 local references를 내린다.
+거꾸로 GPU가 새로 계산해 낸 따끈따끈한 KV 기억을 여러 하위 저장 백엔드(예: 로컬 CPU와 원격 저장소 동시 저장)에 부채살처럼 퍼뜨려 저장(store fan-out)할 때는 어떨까? 백엔드마다 요구하는 메모리 할당기 규격이 다르면 각 백엔드 전용 객체를 따로 만들고 바이트를 복사해야 할 수 있다. 실제로 [`batched_put`](https://github.com/LMCache/LMCache/blob/3e11b8ed191631e6f098b8038235823f1a410b24/lmcache/v1/storage_backend/storage_manager.py#L386-L430) 코드는 백엔드별 할당기 종류에 맞춘 객체 묶음을 빚어 저장 작업을 제출한 뒤 로컬 참조 수를 내린다.
 
-이 구조의 핵심은 “한 put 호출=한 payload copy”가 아니라는 점이다. logical KV bytes와 physical copy bytes를 따로 세야 한다. backend가 object ownership을 인수하는 지점이 불명확하면 submit 직후 ref-down이 조기 free인지 정상 handoff인지 판정할 수 없다. 본문은 API 이름을 외우게 하지 않고 각 put task가 reference를 언제 얻고 terminal 때 언제 반납하는지 원장으로 확인하게 한다.
+이 구조에서 놓치지 말아야 할 핵심은 **"상위 저장(`put`) 호출 1번 = 물리 메모리 복사 1번"이 아니라는 사실**이다. 논리적 KV 크기와 실제 메모리 버스를 오간 물리적 복사 바이트를 따로 세어야 숨은 대역폭 병목이 보인다. 또한 하위 백엔드가 객체 소유권을 언제 정확히 인수하는지 계약이 모호하면, 작업 제출 직후 호출하는 참조 감소(`ref-down`)가 정상적인 소유권 인계인지 아니면 복사 도중 메모리를 날려 버리는 위험한 조기 해제인지 판정할 수 없게 된다. 함수 이름을 외우는 대신 각 저장 작업이 언제 참조권을 얻고 종료 시 언제 반납하는지를 원장으로 추적해야 하는 이유다.
 
 ## 62.8 GPU 완료는 stream 사이의 순서다
 
 ### enqueue는 복사 완료가 아니다
 
-CUDA 비동기 copy 호출이 반환됐다는 것은 host thread가 작업을 stream에 넣었다는 뜻일 수 있다. source staging buffer를 즉시 free하거나 compute stream이 기다리지 않고 KV page를 읽으면 race가 생긴다. 반대로 매 layer마다 device 전체를 synchronize하면 안전해 보이지만 overlap을 지우고 latency를 늘린다.
+파이썬이나 C++ 코드에서 CUDA 비동기 메모리 복사 함수를 호출하고 다음 줄로 넘어갔다는 사실은, 호스트 CPU 스레드가 GPU의 작업 대기열(스트림, stream)에 "이것 좀 복사해 다오"라는 명령표 한 장을 밀어 넣었다(`enqueue`)는 뜻일 뿐 복사가 끝났다는 뜻이 절대 아니다. 만약 명령표만 던져 놓은 직후 CPU 원본 징검다리 버퍼를 해제해 버리거나, 옆 차선을 달리는 GPU 어텐션 연산 스트림이 복사가 끝나기를 기다리지 않고 목적지 KV 페이지를 곧바로 읽어 버리면 심각한 데이터 경합이 터진다. 그렇다고 겁을 먹고 매 층을 복사할 때마다 GPU 장치 전체를 멈춰 세워 동기화(`cudaDeviceSynchronize`)해 버리면 안전은 지킬지 몰라도 연산과 전송을 겹쳐 돌리는 비동기 파이프라인의 속도 이점을 다 날려 먹게 된다.
 
-LMCache layerwise connector는 별도의 load stream에서 객체를 GPU buffer 또는 paged KV로 복사한다. [`VLLMPagedMemLayerwiseGPUConnector.batched_to_gpu`](https://github.com/LMCache/LMCache/blob/3e11b8ed191631e6f098b8038235823f1a410b24/lmcache/v1/gpu_connector/gpu_connectors.py#L1247-L1304)의 sync 경로는 current compute stream이 load stream을 기다리도록 dependency를 enqueue한다. 마지막 layer 뒤에도 wait를 건다. 이것은 `cudaDeviceSynchronize`가 아니라 필요한 두 stream의 happens-before다.
+그래서 LMCache의 층별 GPU 커넥터는 연산 스트림과 분리된 전용 **적재 스트림(load stream)** 위에서 객체를 GPU 버퍼나 페이지형 KV로 복사한다. [`VLLMPagedMemLayerwiseGPUConnector.batched_to_gpu`](https://github.com/LMCache/LMCache/blob/3e11b8ed191631e6f098b8038235823f1a410b24/lmcache/v1/gpu_connector/gpu_connectors.py#L1247-L1304)의 동기화 경로를 보면, 현재 어텐션 연산을 수행할 연산 스트림(compute stream)이 적재 스트림의 복사 완료 이벤트를 기다리도록 스트림 간 의존성(dependency)만 정교하게 걸어 준다. 그리고 마지막 층 복사가 들어간 뒤에도 빠짐없이 대기 명령을 건다. 이는 GPU 전체를 세우는 무거운 정지 신호가 아니라 꼭 맞물려야 할 두 차선 사이에만 정확한 선후 관계(happens-before) 다리를 놓는 기술이다.
 
 ### generator advance가 protocol 사건이다
 
-layerwise retrieve는 generator를 통해 layer마다 object를 넘기고 connector를 진행시킨다. [`retrieve_layer`](https://github.com/LMCache/LMCache/blob/3e11b8ed191631e6f098b8038235823f1a410b24/lmcache/v1/cache_engine.py#L974-L1114)는 각 layer object를 connector에 전달한 뒤 reference를 낮추고, consumer를 마지막으로 한 번 더 진행해 최종 stream dependency를 enqueue한 다음 pinned staging object를 unpin한다.
+층별 회수 경로는 파이썬의 제너레이터(`generator`, `yield`로 한 번에 한 단계씩 값을 내어주는 반복 함수)를 이용해 층마다 객체를 건네고 GPU 커넥터를 한 발짝씩 전진시킨다. [`retrieve_layer`](https://github.com/LMCache/LMCache/blob/3e11b8ed191631e6f098b8038235823f1a410b24/lmcache/v1/cache_engine.py#L974-L1114) 코드를 자세히 읽어 보면, 각 층의 객체를 커넥터에 넘긴 뒤 참조 수를 내리고, 마지막 층까지 다 넘긴 다음 **소비자 제너레이터를 마지막으로 한 번 더 전진(`next`)시켜 최종 스트림 대기 명령을 걸어 준 뒤에야** 비로소 고정돼 있던 징검다리 객체들의 고정을 해제(`unpin`)한다.
 
-따라서 generator의 마지막 `next`는 단순 Python 반복 종료가 아니다. 마지막 layer의 ordering을 설치하는 protocol step일 수 있다. caller가 조기 종료하거나 예외로 그 advance를 건너뛰면 “모든 layer object를 받았다”와 “compute가 안전하게 읽는다” 사이가 열린다. trace에는 layer index, copy enqueue, wait enqueue, generator terminal을 각각 남긴다.
+즉 이 코드에서 제너레이터의 **마지막 `next` 호출**은 단순한 파이썬 반복문 마무리 문법이 아니라, 마지막 층의 GPU 읽기 안전 순서를 설치하고 원본 보호를 해제하는 결정적 **프로토콜 사건**이다! 만약 상위 호출자가 중간에 반복문을 일찍 빠져나오거나 예외가 터져 이 마지막 전진 단계를 건너뛰어 버리면, "32개 층 객체를 모두 전달받았다"는 사실과 "GPU 연산 스트림이 안전하게 읽을 수 있다"는 보장 사이에 위험한 틈이 벌어진다. 따라서 추적 기록에는 층 번호, 복사 명령 등록, 스트림 대기 등록, 제너레이터 정상 종결 네 가지를 각각 별도 사건으로 남겨야 한다.
 
 ### 네 단계 completion 표
 
-| 단계 | 증거 | 아직 보장하지 않는 것 |
+| 완료 단계 | 확인되는 증거 | 이 단계만으로는 아직 보장되지 않는 것 |
 |---|---|---|
-| backend future done | future terminal과 actual object list | GPU 배치, object 완전성 |
-| object count valid | complete chunk/layer set 검증 | copy 완료 |
-| stream dependency enqueued | compute waits load stream | host 전체 동기화, kernel 성공 |
-| consumer safe | scheduler/worker가 해당 KV 사용 허용 | 이후 request 종료와 cache 보존 |
+| 백엔드 비동기 작업 종료(`backend future done`) | 비동기 `future` 종료 및 실제 돌아온 객체 목록 | GPU 메모리 배치 여부, 32개 층 묶음의 완전성 |
+| 객체 개수 유효성 통과(`object count valid`) | 완전한 조각 및 전체 층 집합 개수 검수 완료 | 실제 GPU 메모리로의 바이트 복사 완료 |
+| 스트림 대기 순서 등록(`stream dependency enqueued`) | 연산 스트림이 적재 스트림을 기다리도록 연결됨 | 호스트 CPU 전체 동기화 여부, 이후 어텐션 커널 실행 성공 |
+| 소비 안전 확정(`consumer safe`) | 스케줄러와 일꾼이 해당 KV 구간 사용을 정식 허용 | 이후 요청 종료 시의 뒷정리와 캐시 장기 보존 여부 |
 
-비-layerwise [`retrieve`](https://github.com/LMCache/LMCache/blob/3e11b8ed191631e6f098b8038235823f1a410b24/lmcache/v1/cache_engine.py#L780-L938)는 `batched_to_gpu` 뒤 original object를 unpin/ref-down한다. 그러나 정적 제어 흐름을 보면 GPU 전달 함수가 예외를 던질 때 leader substitute를 비우는 `finally`와 original object의 후속 cleanup loop가 동일 보호 범위가 아니다. 이것은 실제 leak이 재현됐다는 결론이 아니라 반드시 fault injection으로 확인할 lifecycle gap이다.
+층별 모드가 아닌 일반 일괄 회수 함수 [`retrieve`](https://github.com/LMCache/LMCache/blob/3e11b8ed191631e6f098b8038235823f1a410b24/lmcache/v1/cache_engine.py#L780-L938)에서는 `batched_to_gpu` 호출이 끝난 뒤 원본 객체들의 고정 해제와 참조 감소를 수행한다. 그런데 정적 코드의 제어 흐름을 꼼꼼히 뜯어보면, 만약 GPU 전달 함수 내부에서 예외가 던져질 경우 대체 객체(substitute)를 비우는 `finally` 블록과 그 아래쪽에서 원본 객체들을 순회하며 해제하는 뒷정리 반복문이 똑같은 예외 보호 범위 안에 묶여 있지 않음을 발견할 수 있다. 이는 정적 독해만으로 "실제 운영에서 무조건 누수가 터진다"고 단정하는 결론은 아니지만, 반드시 장애 주입 시험으로 실제 누수 여부를 확인해야 할 수명주기 점검 지점(lifecycle gap)이다.
 
-**timeline을 읽는 연습.**
+**추적 시간표(timeline)를 올바르게 읽는 다섯 가지 습관**
 
-운영 trace에 다음과 같은 다섯 span이 있다고 하자. lookup은 2 ms, CPU get은 1 ms, disk get은 14 ms,
-remote get은 9 ms, GPU load는 6 ms다. 이를 단순히 더해 32 ms라고 보고하면 틀릴 수 있다. 세 get이 동시에
-시작됐다면 critical path는 가장 늦게 끝난 disk 쪽일 수 있고, GPU load가 앞서 도착한 CPU chunk부터
-layerwise로 시작됐다면 일부가 겹칠 수 있다. 반대로 callback이 모든 tier future를 모을 때까지 GPU load를
-시작하지 않는 경로라면 최대 get 시간 뒤에 6 ms가 붙는다. 필요한 것은 span 합계가 아니라 dependency graph다.
+운영 추적 화면에 다섯 개의 작업 구간(span)이 찍혀 있다고 해 보자. 조회 2 ms, CPU 읽기 1 ms, 디스크 읽기 14 ms, 원격 읽기 9 ms, GPU 적재 6 ms다. 이 숫자들을 순진하게 전부 더해 "총 캐시 소요 시간은 32 ms입니다"라고 보고하면 완전히 틀릴 수 있다. 세 계층의 읽기 작업이 동시에 병렬로 출발했다면 전체 대기 시간을 지배한 임계 경로(critical path)는 가장 늦게 끝난 디스크 읽기(14 ms) 쪽일 수 있고, 앞서 1 ms 만에 도착한 CPU 조각부터 층별로 GPU 적재가 겹쳐 돌았다면 6 ms의 일부도 그 안에 숨었을 수 있다. 반대로 완료 콜백이 세 계층의 비동기 결과를 모두 한자리에 모을 때까지 GPU 적재를 출발시키지 않는 경로라면 가장 늦은 14 ms 뒤에 고스란히 6 ms가 더해져 20 ms가 된다. 우리에게 필요한 것은 단순 덧셈이 아니라 **작업 간 선후 의존성 그래프(dependency graph)**다.
 
-먼저 각 span에 parent를 붙인다. `contains`가 `get submit`보다 앞서는지, `get complete`가 해당 source를 쓰는
-copy보다 앞서는지, `wait enqueue`가 attention kernel보다 앞서는지 확인한다. host timestamp가 다른 process에서
-왔다면 clock uncertainty도 적는다. CUDA event timestamp와 host monotonic clock을 직접 뺄 수 있다고 가정하지
-않는다. 같은 stream의 순서는 enqueue order로 설명하고, 서로 다른 stream은 event 또는 wait edge로 연결한다.
+첫째, 모든 작업 구간에 부모-자식 인과 고리를 붙인다. `존재 확인`이 `읽기 제출`보다 앞서는지, `읽기 완료`가 그 원본을 쓰는 `GPU 복사`보다 앞서는지, `스트림 대기 등록`이 `어텐션 커널 출발`보다 앞서는지 확인한다. 서로 다른 프로세스에서 찍힌 호스트 시각이라면 시계 오차 범위를 함께 적고, GPU 내부의 CUDA 이벤트 시계와 호스트 CPU 단조 시계를 보정 없이 직접 뺄 수 있다고 가정하지 않는다. 같은 스트림 안의 순서는 등록 순서로 설명하고, 다른 스트림 사이는 이벤트 대기 연결선으로 설명한다.
 
-두 번째로 “반환”이라는 단어를 없앤다. Python 호출 반환, future result, backend payload 완성, CUDA API host
-return, device work completion을 각각 고유 event name으로 쓴다. 예를 들어 `gpu_copy_api_return`은
-`gpu_copy_device_done`과 다르다. 전자만 있는 trace에서 후자를 추정하면 source buffer release가 정상인지
-판정할 수 없다.
+둘째, 애매모호한 "반환됐다(returned)"라는 단어를 로그에서 추방한다. 파이썬 함수 반환, 비동기 `future` 결과 도착, 백엔드 본문 완성, CUDA API 호스트 반환, 실제 GPU 장치 작업 완료에 각각 혼동 없는 고유 이벤트 이름을 붙인다. 예를 들어 `gpu_copy_api_return`(호스트가 복사 명령만 던지고 돌아온 시각)과 `gpu_copy_device_done`(GPU가 실제로 복사를 끝낸 시각)은 전혀 다르다. 앞의 기록만 있는 로그를 보고 뒤의 완료까지 끝났다고 추측하면 원본 버퍼 해제가 안전했는지 판정할 길이 없다.
 
-세 번째로 object 단위와 request 단위를 연결한다. request span이 성공이어도 c0~c3 가운데 하나가 suffix로
-폐기됐을 수 있다. object span에는 `adopted_into_prefix=true/false`와 exclusion reason을 둔다. 폐기된 object의
-latency와 bytes도 비용에서 빼지 않는다. 사용자에게 쓰이지 않은 remote c3가 64 MiB를 옮겼다면 goodput에는
-기여하지 않았지만 network와 allocator에는 실제 부담을 줬다.
+셋째, 개별 객체 단위 기록과 상위 요청 단위 기록을 끈으로 이어 둔다. 요청 전체는 성공으로 끝났더라도 `c0–c3` 가운데 `c3` 하나는 중간 구멍 때문에 버려진 꼬리였을 수 있다. 따라서 객체 구간 기록에는 `프리픽스 채택 여부(adopted_into_prefix=true/false)`와 제외 사유를 적어 둔다. 그리고 채택되지 못하고 버려진 객체가 쓴 시간과 바이트도 절대 비용 장부에서 슬그머니 빼지 않는다. 사용자 답변에는 한 글자도 기여하지 못한 원격 `c3`이 `64 MiB`를 싣고 날아왔다면 유효 처리량(goodput)에는 보탬이 안 됐으면서도 네트워크 선로와 메모리 할당기에는 어김없이 실제 부담을 안겼기 때문이다.
 
-네 번째로 overlap을 과장하지 않는다. disk get 14 ms와 remote get 9 ms가 겹쳤다는 사실은 둘이 공짜가
-됐다는 뜻이 아니다. 같은 CPU memory bandwidth, serialization thread, PCIe root complex 또는 staging pool을
-경쟁했을 수 있다. 이 장은 장치 topology를 다시 설명하지 않지만, object ledger에 queue wait와 service를
-나누어 남기도록 요구한다. service가 그대로인데 queue가 늘면 shared worker나 admission 문제이고, service
-자체가 늘면 bandwidth 또는 backend 내부 문제라는 다음 조사 가설을 세울 수 있다.
+넷째, 병렬 겹침(overlap)의 효과를 과장하지 않는다. 디스크 읽기 14 ms와 원격 읽기 9 ms가 시간축에서 나란히 겹쳐 돌았다고 해서 둘 중 하나가 공짜가 된 것은 아니다. 두 작업이 똑같은 CPU 메모리 대역폭, 직렬화 스레드, PCIe 통로, 징검다리 버퍼 풀을 놓고 서로 팔꿈치로 밀치며 경쟁했을 수 있다. 따라서 객체 원장에는 순수 작업 시간(service time)과 차례를 기다린 대기열 시간(queue wait)을 나누어 적는다. 순수 작업 시간은 그대로인데 대기열 시간만 길어졌다면 공용 일꾼 스레드나 진입 통제 문제이고, 순수 작업 시간 자체가 늘어났다면 물리 대역폭 포화나 백엔드 내부 지연이라는 명확한 다음 가설로 나아갈 수 있다.
 
-마지막으로 정상 요청 하나와 장애 요청 하나를 같은 그림에 겹치지 않는다. 정상 baseline에서 lifecycle edge를
-먼저 완성하고, 장애 run에는 first divergence를 표시한다. 여러 race를 한 번에 주입하면 어떤 cleanup branch가
-원인이었는지 알 수 없다. 재현은 한 번에 한 edge를 끊는 것에서 시작한다.
+다섯째, 평온한 정상 요청 그래프와 장애가 난 요청 그래프를 한 그림 위에 뭉뚱그려 겹쳐 놓지 않는다. 먼저 장애가 전혀 없는 깨끗한 기준선(baseline)에서 수명주기 연결선을 완성해 두고, 장애 실행 기록에서는 기준선과 처음으로 갈라진 최초 분기점 하나를 정확히 찍는다. 한꺼번에 서너 가지 경합 장애를 동시에 주입하면 어느 뒷정리 분기가 진짜 범인이었는지 가려낼 수 없으므로 재현 실험은 언제나 한 번에 연결선 하나만 끊는 것에서 출발한다.
 
 ## 62.9 eviction, abort와 timeout은 서로 다른 종료다
 
 ### 정상 종료는 명시적 unpin으로 닫힌다
 
-동기 lookup에서 기록한 pin은 요청이 load/save 단계를 마칠 때 [`lookup_unpin`](https://github.com/LMCache/LMCache/blob/3e11b8ed191631e6f098b8038235823f1a410b24/lmcache/v1/cache_engine.py#L1544-L1555)으로 location별 해제된다. 비동기 loading event가 있으면 cleanup 경로로 분기한다. 정상 원장에는 lookup ID별 `pins_acquired == pins_released`가 보여야 한다.
+동기식 조회 때 걸어 두었던 고정 예약표(`pin`)는 해당 요청이 적재나 저장 단계를 무사히 마칠 때 [`lookup_unpin`](https://github.com/LMCache/LMCache/blob/3e11b8ed191631e6f098b8038235823f1a410b24/lmcache/v1/cache_engine.py#L1544-L1555) 함수를 통해 저장 위치별로 깔끔하게 해제된다. 비동기 적재 이벤트가 걸려 있는 경우에는 전용 비동기 뒷정리 경로로 분기한다. 정상적으로 닫힌 원장에서는 모든 조회 ID마다 **획득한 고정 수와 반납한 고정 수가 정확히 일치(`pins_acquired == pins_released`)**해야 한다.
 
-vLLM adapter의 [`wait_for_save`](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/distributed/kv_transfer/kv_connector/v1/lmcache_integration/vllm_v1_adapter.py#L1033-L1052)는 layerwise storer 진행과 lookup unpin을 잇는다. 이름만 보고 모든 backend 저장의 durability fence라고 확대하지 않는다. 이 장에서 필요한 증거는 adapter가 어떤 lookup ID들을 언제 engine의 release 경로로 넘겼는가다.
+vLLM 어댑터 쪽의 [`wait_for_save`](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/distributed/kv_transfer/kv_connector/v1/lmcache_integration/vllm_v1_adapter.py#L1044-L1060) 함수는 층별 저장 제너레이터 진행과 조회 고정 해제를 이어 준다. 함수 이름만 보고 모든 하위 원격 저장소의 영구 디스크 기록 완료까지 보증하는 울타리라고 과대해석하지 않는다. 이 장에서 우리가 확인할 핵심 증거는 어댑터가 어떤 조회 ID들을 어느 시점에 엔진의 해제 경로로 넘겨주었는가이다.
 
 ### abort cleanup은 완료된 결과의 후처리다
 
-비동기 prefetch 중 scheduler가 더 이상 그 요청을 쓰지 않기로 할 수 있다. [`cleanup_memory_objs`](https://github.com/LMCache/LMCache/blob/3e11b8ed191631e6f098b8038235823f1a410b24/lmcache/v1/cache_engine.py#L1380-L1418)는 loading event가 `DONE`인 경우 future 결과를 꺼내 모든 tier object를 unpin하고 reference를 낮춘다. 이것은 실행 중 native I/O를 취소하는 일반 cancel primitive가 아니다. 이미 끝나서 도착한 결과를 소비하지 않을 때 정리하는 후처리다.
+비동기 사전 인출(prefetch)이 한창 돌아가는 도중에 사용자가 연결을 끊어 스케줄러가 그 요청을 취소(abort)하기로 결정할 수 있다. 이때 호출되는 [`cleanup_memory_objs`](https://github.com/LMCache/LMCache/blob/3e11b8ed191631e6f098b8038235823f1a410b24/lmcache/v1/cache_engine.py#L1380-L1418) 코드를 열어 보면, 비동기 적재 이벤트가 이미 완료(`DONE`) 상태에 도달한 경우에만 `future` 결과를 꺼내 모든 계층 객체의 고정을 풀고 참조 수를 낮춘다. 즉 이 함수는 한창 날아오고 있는 하위 네이티브 I/O 작업을 공중에서 즉시 멈춰 세우는 강제 취소 명령이 아니라, **이미 다 끝나서 도착해 버렸지만 소비자가 더 이상 쓰지 않기로 한 결과물을 치우는 사후 정리 함수**다.
 
-더 날카로운 경계가 있다. cleanup이 loading `DONE` 전에 오면 이 함수는 즉시 반환한다. 함수 내부에서 cleanup 의도를 보존하거나 완료 callback에 다시 등록하는 동작은 보이지 않는다. 상위 계층이 반드시 재호출한다는 별도 증거가 없다면 “조기 cleanup도 언젠가 처리된다”고 단정할 수 없다.
+여기서 아주 날카로운 경계 조건 하나가 눈에 띈다. 만약 스케줄러의 취소 정리 요청이 비동기 적재가 아직 완료(`DONE`)되기 **전에** 너무 일찍 도착하면 이 함수는 아무것도 하지 않고 그 즉시 반환해 버린다! 해당 함수 안에는 "취소 의도를 따로 메모해 두었다가 나중에 비동기 작업이 끝나는 콜백 순간에 자동으로 정리해 주겠다"는 재등록 동작이 보이지 않는다. 따라서 상위 계층이 완료될 때까지 반복해서 다시 호출해 준다는 별도의 코드 증거가 확인되지 않는 한, "일찍 도착한 취소 요청도 언젠가는 알아서 깔끔히 정리된다"고 낙관해서는 절대 안 된다.
 
 ### timeout monitor는 누수 차단막이다
 
-[`PinMonitor`](https://github.com/LMCache/LMCache/blob/3e11b8ed191631e6f098b8038235823f1a410b24/lmcache/v1/pin_monitor.py#L120-L192)는 제한 시간을 넘긴 object를 찾아 lock 밖에서 pin count가 0이 될 때까지 unpin한다. 빠진 release 때문에 cache 전체가 영구 고정되는 것을 막는 안전망이다. 하지만 timeout은 GPU copy가 끝났다는 event가 아니다. consumer가 여전히 source를 읽고 있는데 monitor가 pin을 풀면 정상 protocol이 이미 깨진 상태다.
+혹시라도 그런 빈틈으로 인해 주인을 잃고 영원히 고정된 채 방치된 객체가 생기면 어떻게 될까? 이를 막기 위해 LMCache의 [`PinMonitor`](https://github.com/LMCache/LMCache/blob/3e11b8ed191631e6f098b8038235823f1a410b24/lmcache/v1/pin_monitor.py#L120-L192)는 주기적으로 메모리를 순찰하며 정해진 제한 시간(timeout)을 넘겨 붙잡혀 있는 객체를 찾아내 고정 수가 0이 될 때까지 강제로 고정 해제(`unpin`)를 실행한다. 빠진 반납 하나 때문에 캐시 풀 전체가 돌처럼 굳어 버리는 참사를 막아 주는 최후의 안전망인 셈이다. 하지만 명심해야 한다. **제한 시간이 흘렀다는 사실은 GPU 복사가 안전하게 끝났다는 완료 신호가 아니다.** 만약 느린 네트워크나 긴 대기열 때문에 정당한 소비자가 아직도 원본 버퍼를 읽고 있는 중인데 감시자가 시간 초과라며 고정을 강제로 풀어 버렸다면, 이미 정상 보호 프로토콜은 깨진 상태다.
 
-그러므로 timeout 값을 짧게 줄여 메모리 문제를 “고치는” 것은 위험하다. pin age histogram, lookup ID owner, loading future와 stream completion을 먼저 연결한다. timeout recovery count가 증가하면 성공적인 자동 치유율로 자랑할 것이 아니라 release protocol 누락의 선행 지표로 다룬다.
+그러므로 현장에서 CPU 메모리가 차오른다고 원인 조사 없이 고정 제한 시간 설정값만 짧게 줄여서 메모리 부족을 "해결했다"고 하는 것은 시한폭탄의 심지를 짧게 자르는 위험천만한 일이다. 값을 건드리기 전에 고정 경과 시간 분포표, 조회 ID 소유자, 비동기 적재 `future` 상태, GPU 스트림 완료 시각을 먼저 이어 보아야 한다. 시간 초과 강제 회수 건수(`forced_unpin_total`)가 늘어나고 있다면 "자동 치유 기능이 잘 돌고 있구나"라고 뿌듯해할 것이 아니라, 정상 반납 프로토콜 어딘가에 구멍이 뚫렸음을 알리는 긴급 경보로 다루어야 한다.
 
 ## 62.10 vLLM scheduler의 약속을 worker가 검증한다
 
 ### external hit token은 allocation 입력이다
 
-vLLM scheduler 측 [`get_num_new_matched_tokens`](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/distributed/kv_transfer/kv_connector/v1/lmcache_integration/vllm_v1_adapter.py#L1141-L1229)는 prompt token IDs와 request config로 lookup하고, 이미 로컬에서 계산한 token 수를 뺀 추가 적중량을 반환한다. LMCache가 prompt 전체를 맞혔더라도 마지막 token 하나를 다시 계산하도록 보정하는 branch가 있다. 그래서 `requested=1152, LMCache hit=1152, allocated load=1151` 같은 기록은 자동으로 false miss가 아니다.
+vLLM 스케줄러 쪽에서 호출하는 [`get_num_new_matched_tokens`](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/distributed/kv_transfer/kv_connector/v1/lmcache_integration/vllm_v1_adapter.py#L1149-L1236) 함수는 프롬프트 토큰 ID 배열과 요청 설정으로 LMCache를 조회한 뒤, 이미 로컬 GPU 프리픽스 캐시에서 적중한 토큰 수를 뺀 '추가 외부 적중 토큰 수'를 돌려준다. 이때 코드를 자세히 보면 흥미로운 보정 분기가 하나 있다. 설령 LMCache가 프롬프트 전체(예: 1,152토큰 전부)를 백 퍼센트 맞혔더라도, 디코드에 들어갈 다음 토큰 로짓(logits)을 뽑기 위해 **맨 마지막 토큰 딱 하나는 다시 계산하도록 적중량을 1 줄여 보정하는 분기**다. 이 규칙을 알고 있으면 운영 로그에 `요청 = 1,152, LMCache 적중 = 1,152, 할당된 적재량 = 1,151`이라고 찍혀 있어도 "어, 왜 1토큰이 누락됐지?"라고 헛된 오진 경보를 울리지 않게 된다.
 
-이 숫자는 scheduler가 GPU block을 얼마나 마련할지 정하는 약속이다. 아직 worker가 payload를 얻었다는 뜻은 아니다. scheduler trace에는 `vllm_cached_tokens`, `lmcache_cached_tokens`, `need_to_allocate`를 함께 남겨야 한다. 하나만 남기면 local prefix cache와 external cache의 기여를 섞는다.
+스케줄러가 받은 이 숫자는 로컬 GPU 블록을 몇 개나 미리 마련해 둘지 정하는 '배정 입력 약속'일 뿐 아직 일꾼이 데이터 알맹이를 손에 넣었다는 뜻이 아니다. 따라서 스케줄러 추적 기록에는 `vllm_cached_tokens`(로컬 GPU 적중분), `lmcache_cached_tokens`(외부 LMCache 적중분), `need_to_allocate`(새로 할당할 블록분) 세 숫자를 항상 나란히 남겨야 로컬 캐시와 외부 캐시의 실제 기여도를 섞지 않고 분석할 수 있다.
 
 ### worker load가 실제 token mask를 돌려준다
 
-worker의 [`start_load_kv`와 wait_for_layer_load`](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/distributed/kv_transfer/kv_connector/v1/lmcache_integration/vllm_v1_adapter.py#L798-L931)는 engine retrieve를 시작하고 실제 retrieved token mask를 확인한다. 예상 token보다 적으면 경고할 수 있다. 이것이 scheduler의 존재성 약속과 worker의 물리적 회수 사이를 관측할 지점이다.
+바통을 이어받은 일꾼(worker)의 [`start_load_kv`와 `wait_for_layer_load`](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/distributed/kv_transfer/kv_connector/v1/lmcache_integration/vllm_v1_adapter.py#L810-L941) 구간은 엔진 회수를 실제로 출발시키고 실제로 건져 올린 토큰 마스크(`retrieved token mask`)를 확인한다. 처음 스케줄러가 예상했던 토큰 수보다 적게 돌아오면 경고를 남길 수 있는데, 바로 이 지점이 **스케줄러의 존재 약속과 일꾼의 물리적 실물 회수가 맞대면하는 진실의 순간**이다.
 
-요청 ID를 중심으로 다음 식을 기록한다.
+요청 ID를 중심에 놓고 다음 두 개의 뺄셈식을 장부에 기록한다.
 
 ```text
 external promised tokens
@@ -530,44 +507,29 @@ actual retrieved tokens
 = GPU-ordering pending tokens
 ```
 
-첫 차이는 eviction, partial layer, tier failure를 가리킨다. 둘째 차이는 GPU copy backlog나 generator 진행 문제를 가리킨다. 둘을 합쳐 “cache miss”로 세면 어느 팀이 고쳐야 할지 알 수 없다.
+첫 번째 뺄셈값(`조회 약속 토큰 - 실제 회수 토큰`)이 양수로 벌어졌다면 조회 직후 일어난 중간 축출, 불완전한 층 묶음, 혹은 하위 저장 계층 읽기 실패가 범인이다. 두 번째 뺄셈값(`실제 회수 토큰 - 스트림 순서가 보장된 소비 가능 토큰`)이 벌어졌다면 GPU 복사 대기열 적체나 층별 제너레이터 전진 누락이 범인이다. 이 두 차이를 뭉뚱그려 '캐시 미적중' 하나로 세어 버리면 저장소 팀과 GPU 커넥터 팀 중 누가 코드를 고쳐야 할지 알 길이 없다.
 
 ### 운영 dashboard는 요청과 객체를 함께 본다
 
-요청 수준에는 TTFT, promised/retrieved/consumable tokens가 있다. 객체 수준에는 key digest, tier, bytes, pin/ref, future와 stream 사건이 있다. 두 수준을 `request_id`, `lookup_id`, chunk/layer index로 join해야 한다. label cardinality 때문에 Prometheus에 raw request ID를 넣기 어렵다면 trace/log에는 ID를, metric에는 outcome/tier/reason 집계를 둔다.
+좋은 운영 대시보드는 '요청 시선'과 '객체 시선' 두 층을 동시에 비춘다. 요청 시선에는 첫 토큰 지연 시간(TTFT)과 `약속 / 회수 / 소비 가능` 토큰 수가 놓이고, 객체 시선에는 열쇠 요약값, 저장 계층, 바이트 크기, 고정·참조 수, 비동기 `future`와 GPU 스트림 사건이 놓인다. 이 두 층은 `request_id`, `lookup_id`, 조각·층 번호로 언제든 이어 붙일(join) 수 있어야 한다. 프로메테우스(Prometheus) 같은 시계열 지표 저장소에 고유 요청 ID를 라벨로 그대로 넣으면 시계열 개수가 폭발하므로, 추적 로그에는 상세 ID를 남기고 실시간 지표에는 결과·계층·사유별 집계만 남긴다.
 
-필수 histogram은 tier별 contains/get latency, promotion submit-to-complete, H2D copy와 wait, pin age, eviction age다. counter는 partial-layer tail, contains/get shortfall, cleanup-before-DONE, forced unpin, double unpin/ref, GPU load exception을 가진다. gauge는 tier resident/allocated/pinned bytes와 in-flight lookup 수를 가진다. 분모가 0이거나 telemetry가 누락된 window는 정상 0%로 채우지 않는다.
+꼭 갖추어야 할 분포표(histogram)는 계층별 존재 확인·읽기 지연 시간, 승격 제출부터 완료까지의 시간, 호스트→장치(H2D) 복사와 스트림 대기 시간, 고정 유지 경과 시간, 축출 전 생존 시간이다. 누적 계수기(counter)에는 불완전 층 꼬리 발생 수, 조회 대 회수 부족분(shortfall), 완료 전 조기 정리 도착(`cleanup-before-DONE`), 시간 초과 강제 고정 해제, 중복 해제·참조 감소 경고, GPU 적재 예외 수를 둔다. 현재 상태 계기판(gauge)에는 계층별 상주·할당·고정 바이트와 현재 진행 중인 조회 수를 둔다. 요청이 0건이어서 분모가 0인 구간이나 수집기가 잠깐 끊긴 구간을 '오류율 0% 정상'으로 거짓 채움하지 않는다.
 
-**metric을 경보가 아닌 반증 도구로 쓴다.**
+**모니터링 지표를 단순 경보기가 아닌 '가설 반증 도구'로 설계하라**
 
-좋은 dashboard는 미리 정한 가설을 반박할 수 있어야 한다. “remote tier가 느리다”는 가설에는 remote get
-latency뿐 아니라 remote queue wait, payload bytes, 동시에 진행한 request 수와 CPU staging wait가 필요하다.
-remote service는 안정적인데 staging allocation만 길다면 가설은 기각된다. “eviction이 너무 공격적이다”는
-가설에는 victim age와 재사용 거리, pin/ref 상태, contains/get shortfall이 필요하다. victim이 충분히 오래됐고
-재사용되지 않았다면 단순 miss 증가는 정책 실패의 증거가 아니다.
+훌륭한 대시보드는 회의실에서 누군가 던진 그럴듯한 추측을 데이터로 즉시 기각할 수 있어야 한다.
+- 예를 들어 **"원격 저장소가 느려진 게 원인이다"**라는 가설을 검증하려면 원격 읽기 전체 시간만 봐서는 안 되고 원격 대기열 대기 시간, 전송 바이트 크기, 동시 진행 요청 수, 그리고 로컬 CPU 징검다리 버퍼 할당 대기 시간을 나란히 보아야 한다. 만약 원격 서버 응답 속도는 평소처럼 빠른데 로컬 CPU 징검다리 버퍼가 꽉 차 할당 대기만 길어진 것이라면 '원격 서버 지연' 가설은 그 자리에서 기각된다.
+- **"축출 정책이 너무 성급하게 데이터를 지운다"**는 가설을 검증하려면 축출된 희생양의 생존 나이(victim age), 다음 재사용까지의 시간 거리, 고정·참조 상태, 조회 대 회수 부족분을 함께 본다. 지워진 객체들이 한참 동안 아무도 찾지 않은 오래된 기억이었다면 단순 미적중률 상승은 축출 정책의 잘못이 아니라 들어오는 질문 문맥 자체가 다양해진 탓이다.
 
-counter 이름도 상태 기계를 보존해야 한다. `lmcache_hit_total` 하나보다 `lookup_prefix_tokens`,
-`retrieve_prefix_tokens`, `stream_ordered_tokens` 세 누적량이 낫다. 세 값의 차이는 서로 다른 queue다.
-`lookup-retrieve` 차이는 존재성 경쟁과 부분 결과, `retrieve-ordered` 차이는 GPU load backlog다. 단, counter를
-직접 빼려면 같은 request population, reset 시점과 sampling coverage라는 조건이 맞아야 한다. 그렇지 않으면
-request trace에서 차이를 계산한다.
+계수기 이름도 상태 기계의 단계를 고스란히 살려 짓는다. `lmcache_hit_total` 하나만 두는 대신 `lookup_prefix_tokens`, `retrieve_prefix_tokens`, `stream_ordered_tokens` 세 누적량을 나란히 둔다. 단, 서로 다른 두 누적 계수기를 직접 빼서 차이를 구하려면 집계 대상 요청 집단, 계수기 초기화 시점, 표본 추출 비율이 완벽히 일치해야 하므로, 조건이 조금이라도 다르면 개별 요청 추적 기록 안에서 직접 빼서 집계한다.
 
-histogram bucket도 workload에 맞춘다. CPU lookup은 microsecond~millisecond, remote get은 millisecond~second,
-pin age는 request lifetime~timeout 범위를 가질 수 있다. 하나의 선형 bucket으로 세 분포를 담으면 대부분이
-첫 칸이나 마지막 칸에 몰린다. 이 장에서는 특정 bucket 값을 처방하지 않고, baseline p50/p95/p99와 SLO
-경계 주변을 분해할 수 있게 설계하라고 요구한다.
+분포표의 눈금 구간(bucket)도 작업의 물리적 시간 척도에 맞춰 따로 잡아야 한다. 로컬 CPU 조회는 마이크로초에서 밀리초(`µs–ms`) 단위이고, 원격 저장소 읽기는 밀리초에서 초(`ms–s`) 단위이며, 고정 유지 경과 시간은 요청 전체 수명에서 제한 시간까지 걸쳐 있다. 똑같은 등간격 눈금 하나로 이 세 분포를 다 담으려 하면 모든 데이터가 첫 번째 눈금이나 맨 끝 눈금 한 칸에 몽땅 몰려 쓸모없는 그래프가 된다. 각 구간의 평소 중앙값(p50)·상위 95%(p95)·상위 99%(p99)와 목표 응답 시간(SLO) 경계선 주변을 촘촘히 분해해 볼 수 있도록 눈금을 설계한다.
 
-label cardinality에는 현실적 제약이 있다. `request_id`, 전체 key, chunk hash를 Prometheus label로 넣으면
-시계열 수가 폭발한다. aggregate metric에는 tier, outcome, reason, mode(layerwise 여부)처럼 제한된 label만
-둔다. 고유 ID와 key digest, layer 목록은 sampled trace나 구조화 log로 보낸다. exemplar나 trace ID를 통해
-집계 spike에서 개별 원장으로 이동한다. tenant와 model label도 cardinality와 정보 노출 정책을 검토한다.
+라벨 가짓수 제한 원칙도 철저히 지킨다. `request_id`, 열쇠 원문, 조각 해시를 지표 라벨로 넣지 않고 계층, 결과, 사유, 층별 모드 여부 같은 유한한 라벨만 둔다. 고유 ID와 열쇠 요약값, 층 목록은 구조화 로그나 표본 추적으로 보내고 대표 표본(exemplar) 링크를 타고 집계 그래프의 뾰족한 봉우리에서 개별 요청 원장으로 한 번에 점프해 내려간다. 고객 이름이나 세부 모델 라벨 역시 기수 폭발과 보안 노출 정책을 미리 검토한다.
 
-metric 누락은 별도 상태다. exporter restart 동안 `forced_unpin_total`이 0이었다고 정상으로 보지 않는다.
-scrape success, process start time, dropped trace count와 sampling rule을 결과에 붙인다. rate 계산 window가
-request lifetime보다 짧으면 시작만 보고 종료를 놓칠 수 있으므로 cohort를 arrival time 또는 terminal time 중
-하나로 고정한다.
+지표 수집 누락 역시 독립된 상태로 표시한다. 지표 수집기(exporter)가 재시작되느라 5분 동안 죽어 있던 구간의 `forced_unpin_total` 증가량이 0이었다고 해서 그 5분이 평화로웠다고 읽어서는 안 된다. 수집 성공 여부, 프로세스 시작 시각, 누락된 추적 건수, 표본 추출 규칙을 결과표 옆에 함께 붙인다. 또한 비율을 계산하는 시간 창이 요청 하나의 평균 수명보다 짧으면 '출발만 찍히고 아직 종료가 안 찍힌 요청' 때문에 숫자가 출렁이므로, 코호트(집단) 기준을 유입 시각이나 종결 시각 중 하나로 명확히 고정한다.
 
-다음 세 invariant는 dashboard에서 지속적으로 검사할 만하다.
+다음 세 가지 보존 부등식은 대시보드에서 24시간 상시 자동 검산할 가치가 있다.
 
 ```text
 0 <= stream_ordered_tokens <= retrieved_prefix_tokens <= lookup_prefix_tokens
@@ -575,478 +537,229 @@ pins_released + active_pins + explicitly_orphaned == pins_acquired
 promotion_reused_bytes <= promotion_completed_bytes <= promotion_submitted_bytes
 ```
 
-첫 식이 깨지면 계측 join 또는 lifecycle 자체가 잘못됐다. 둘째 식의 `explicitly_orphaned`는 누수를 정상화하는
-항목이 아니라 incident budget이다. 셋째 식은 submitted promotion을 실제 이득으로 부풀리는 오류를 잡는다.
-counter reset과 sampling이 있으면 request-level reconciliation로 확인한다.
+첫째 부등식이 깨졌다면 지표 조인 로직이 틀렸거나 앞서 본 성급한 확정 같은 치명적 수명주기 버그가 터진 것이다. 둘째 등식에 들어 있는 `explicitly_orphaned`(명시적으로 고아 처리된 고정 수)는 누수를 당연시하는 면죄부 칸이 아니라 0을 목표로 관리해야 할 장애 예산 칸이다. 셋째 부등식은 제출만 해 놓은 승격 작업을 마치 실제 재사용 이득인 것처럼 부풀려 보고하는 착시를 막아 준다. 계수기 초기화나 표본 추출 때문에 전역 합계가 흔들릴 때는 요청 단위 정산으로 교차 확인한다.
 
 ### byte 회계로 숨은 복사를 찾는다
 
-KV 한 chunk의 논리 크기는 model의 layer, K/V, KV heads, head dimension, dtype과 chunk tokens에서 계산한다.
-기준 fixture는 모델 shape 숫자를 일부러 고정하지 않았으므로 64 MiB 같은 예시는 측정값으로 승격하지 않는다.
-실제 configuration digest에서 shape를 읽어 `logical_chunk_bytes`를 만든다. layerwise라면 layer 하나의 bytes와
-32-layer 합이 일치하는지 확인한다.
+KV 조각 하나의 논리적 바이트 크기는 모델의 층 수, K와 V 두 텐서, KV 헤드 수, 헤드 차원, 데이터 형식 바이트, 그리고 조각당 토큰 수를 곱해 정확히 계산한다. 이 장의 기준 모형(`req-62-A`)에서는 수명주기 흐름에 집중하기 위해 모델의 세부 헤드 차원을 일부러 못 박지 않았으므로 본문에 예시로 든 `64 MiB` 같은 숫자를 모든 모델의 고정 상수로 오해하지 않는다. 실제 운영에서는 설정 요약값에서 모델 모양을 읽어 정확한 `logical_chunk_bytes`를 산출하고, 층별 모드라면 단일 층 바이트의 32배가 전체 조각 바이트와 일치하는지 검산한다.
 
-물리 bytes는 logical bytes보다 클 수도 작을 수도 있다. padding과 alignment, metadata, serialization,
-replication, retry가 더한다. compression이나 quantization은 줄인다. remote→CPU staging 뒤 CPU→GPU copy가
-있으면 같은 logical payload가 두 link를 지난다. promotion용 별도 copy까지 있으면 세 번째 이동이 생길 수
-있다. 따라서 request에 `logical_hit_bytes` 하나만 두지 말고 edge별 `physical_bytes`를 기록한다.
+실제 선로와 메모리 버스를 오간 물리 바이트는 논리 크기보다 커질 수도 있고 작아질 수도 있다. 메모리 정렬 패딩, 메타데이터 헤더, 직렬화 포장, 다중 복제, 재시도는 물리 바이트를 키우고, 압축이나 양자화는 물리 바이트를 줄인다. 특히 `원격 저장소 → CPU 징검다리 버퍼` 복사 뒤에 `CPU 징검다리 → GPU 페이지` 복사가 이어지면 똑같은 논리 데이터 하나가 물리 통로를 두 번 지나간다. 여기에 로컬 CPU 캐시 상주용 승격 복사가 한 번 더 따로 일어난다면 세 번째 물리 이동이 덧붙는다. 따라서 요청 기록에 `logical_hit_bytes` 하나만 달랑 적어 두지 말고 이동 구간(edge)마다 실제 `physical_bytes`를 따로 적어야 한다.
 
-사용된 bytes와 버린 bytes도 나눈다. c2 gap 뒤 c3가 도착해 폐기되면 `retrieved_physical_bytes`에는 포함되고
-`consumed_logical_bytes`에는 포함되지 않는다. 둘의 차이는 race와 speculative prefetch의 낭비를 보여준다.
-이 낭비가 높으면 bandwidth만 늘리는 것보다 contains/get window, pin 정책 또는 cancellation ordering을 먼저
-고칠 이유가 생긴다.
+또한 **실제로 연산에 쓰인 바이트**와 **가져왔으나 버려진 바이트**도 냉정히 가른다. 앞서 디스크 `c2` 구멍 때문에 원격에서 다 가져온 `c3`이 폐기됐다면, 그 `c3`의 크기는 `회수된 물리 바이트(retrieved_physical_bytes)`에는 더해지지만 `소비된 논리 바이트(consumed_logical_bytes)`에는 들어가지 않는다. 이 두 숫자의 격차가 바로 중간 축출 경합과 추측성 사전 인출(speculative prefetch)이 빚어낸 순수 낭비량이다. 이 낭비 비율이 높다면 무작정 네트워크 대역폭만 증설할 것이 아니라 존재 확인과 실물 읽기 사이의 시간 창, 고정 대여 정책, 취소 정리 순서를 먼저 손보는 것이 정답이다.
 
-allocator 회계에서는 resident와 live를 구분한다. backend map에 등록된 resident object, in-flight future가
-보유한 object, GPU copy source, eviction victim이지만 아직 reclaim되지 않은 object를 각각 센다. process RSS나
-pinned host bytes 한 값만 보면 fragmentation과 ownership leak을 구분하지 못한다. `allocated - sum(live object
-physical sizes)`가 커지면 allocator metadata, slab fragmentation 또는 계측 누락을 별도로 조사한다.
+메모리 할당기 회계에서는 **상주(`resident`)**와 **활성 생존(`live`)**을 구분해 센다. 백엔드 색인 지도에 정식 등록된 상주 객체, 지금 날아오고 있는 비동기 `future`가 쥐고 있는 객체, GPU 복사의 출발지로 묶여 있는 객체, 축출 희생양으로 뽑혀 색인에서는 빠졌으나 아직 메모리가 회수되지 않은 객체를 각각 따로 센다. 운영체제가 보여 주는 프로세스 전체 메모리(RSS)나 고정 호스트 메모리 총량 숫자 하나만 쳐다봐서는 메모리 단편화(fragmentation) 때문인지 소유권 누수(leak) 때문인지 가려낼 수 없다. `할당기 총 사용량 - 활성 객체들의 물리 크기 합계`가 비정상적으로 벌어진다면 할당기 내부 메타데이터, 슬랩(slab) 단편화, 혹은 계측 누락을 별도로 파고든다.
 
-**최소 trace schema.**
+**한 요청의 일생을 복원하는 최소 추적 규격(minimal trace schema)**
 
-한 request를 재구성할 최소 event는 다음과 같다. 모든 event는 `request_id`, `lookup_id`, `key_digest`, chunk,
-layer 또는 layer-set, tier와 attempt를 공통 field로 가진다.
+요청 하나가 겪은 일을 사후에 빈틈없이 재구성하려면 최소한 아래 열한 가지 이벤트를 기록해야 한다. 모든 이벤트에는 공통 열쇠로 `request_id`, `lookup_id`, `key_digest`, 조각 번호, 층(또는 층 집합), 저장 계층, 시도 번호를 붙인다.
 
-| event | 추가 field | terminal 조건 |
+| 이벤트 이름 | 추가로 기록할 세부 항목 | 해당 단계의 종결 조건 |
 |---|---|---|
-| `key_created` | identity/config digest, token range | key tuple 직렬화 완료 |
-| `contains_result` | hit keys, pinned keys, backend | 현재 lookup 응답 완료 |
-| `get_submitted` | expected keys/chunks, future ID | backend가 task 인수 |
-| `get_completed` | actual keys, bytes, error | future terminal |
-| `prefix_validated` | first gap, adopted keys | 실제 연속 prefix 결정 |
-| `promotion_submitted` | src/dst, object ID | destination task 인수 |
-| `promotion_completed` | visible/durable 범위, error | backend가 정의한 terminal |
-| `gpu_copy_enqueued` | load stream, destination slots | copy op enqueue |
-| `gpu_wait_enqueued` | compute stream, layer | dependency enqueue |
-| `object_released` | ref/pin delta, reason | 해당 owner의 release 완료 |
-| `eviction_terminal` | victim/reclaim result | map/storage transition 완료 |
+| `key_created` | 신원·설정 요약값, 담당 토큰 구간 | 열쇠 여섯 항목 묶음 직렬화 완료 |
+| `contains_result` | 적중 열쇠, 고정(`pin`)된 열쇠, 응답 백엔드 | 현재 계층의 존재 확인 응답 도착 |
+| `get_submitted` | 기대 열쇠·조각 수, 비동기 `future` ID | 하위 백엔드가 읽기 작업 정식 인수 |
+| `get_completed` | 실제 돌아온 열쇠 수, 바이트, 오류 사유 | 비동기 `future` 작업 종결 |
+| `prefix_validated` | 첫 빈 구멍 위치, 최종 채택된 열쇠 목록 | 끊김 없는 실제 연속 프리픽스 확정 |
+| `promotion_submitted` | 출발·목적 계층, 대상 객체 ID | 로컬 목적지 백엔드가 승격 저장 작업 인수 |
+| `promotion_completed` | 조회 공개·영속화 확인 범위, 오류 사유 | 해당 백엔드가 정의한 저장 종결 도달 |
+| `gpu_copy_enqueued` | 적재 스트림 ID, 목적지 GPU 슬롯 목록 | 비동기 GPU 복사 명령 스트림 등록 완료 |
+| `gpu_wait_enqueued` | 연산 스트림 ID, 대상 층 번호 | 연산 스트림에 적재 대기 의존성 등록 완료 |
+| `object_released` | 참조·고정 증감량(`delta`), 반납 사유 | 해당 소유자의 사용권·대여권 반납 완료 |
+| `eviction_terminal` | 희생양 세대 및 실제 메모리 회수 결과 | 색인 제거 및 할당기 공간 반환 전이 완료 |
 
-`visible/durable 범위`는 backend가 제공하는 증거까지만 기록한다. 알 수 없으면 `unknown`이지 `true`가 아니다.
-같은 object가 여러 tier에 복제되면 object ID와 replica ID를 분리한다. key가 같다는 이유로 두 allocation을
-한 객체로 합치면 reference와 physical bytes가 맞지 않는다.
+표에서 승격의 '공개·영속화 범위'는 하위 백엔드가 실제로 돌려주는 증거 범위까지만 정직하게 적으며, 확인할 수 없으면 `unknown`(미확인)으로 두지 임의로 `true`라고 적지 않는다. 똑같은 논리 데이터가 여러 계층에 복제되어 있을 때는 객체 할당 ID와 복제본 ID를 분리한다. 열쇠 요약값이 같다는 이유로 서로 다른 두 메모리 그릇을 한 객체로 합쳐 집계하면 참조 수와 물리 바이트 회계가 완전히 틀어진다.
 
-trace 검증기는 event 순서를 무조건 total order로 만들 필요가 없다. 서로 독립적인 CPU와 remote get은
-동시일 수 있다. 대신 필요한 partial order를 검사한다. `get_completed → prefix_validated`, adopted object에
-대해 `prefix_validated → gpu_copy_enqueued`, source release에 대해 `gpu_wait_enqueued → object_released` 같은
-edge를 요구한다. 사용하지 않은 suffix object에는 GPU copy 대신 discard release가 있어야 한다.
+추적 검증기는 모든 이벤트를 억지로 한 줄짜리 절대 시간 순서(total order)로 세울 필요가 없다. 병렬로 출발한 CPU 읽기와 원격 읽기는 동시에 일어나는 것이 자연스럽기 때문이다. 대신 반드시 지켜져야 할 **부분 순서(partial order)** 사슬만 엄격히 검사한다. `get_completed → prefix_validated`, 프리픽스에 채택된 객체에 대한 `prefix_validated → gpu_copy_enqueued`, 원본 버퍼 해제에 대한 `gpu_wait_enqueued → object_released` 같은 인과 화살표가 제대로 이어져 있는지 본다. 채택되지 못하고 버려진 뒤쪽 꼬리 객체에는 GPU 복사 대신 폐기 반납(`discard release`) 화살표가 찍혀 있어야 한다.
 
 ## 62.11 여덟 사건으로 수명주기를 디버깅한다
 
-다음 사건들은 서로 다른 첫 divergence를 갖는다. 공통 절차는 증상에서 거꾸로 추측하는 대신 기준 상태 기계의 앞에서부터 `expected`와 `observed`가 처음 갈라지는 지점을 찾는 것이다.
+아래의 여덟 가지 현장 사건은 저마다 처음으로 어긋나는 지점(최초 분기점)이 다르다. 공통 디버깅 원칙은 결과 증상만 보고 거꾸로 소설을 쓰는 대신, 우리가 세운 기준 상태 기계의 맨 앞단에서부터 '기대한 상태'와 '관측된 상태'가 처음으로 갈라지는 마디를 짚어내는 것이다.
 
 ### 사건 1: hit인데 TTFT가 느리다
 
-대시보드 hit rate가 95%인데 TTFT p99가 악화됐다. 먼저 hit의 정의를 확인한다. contains token만 분자라면 disk와 remote get, CPU staging, H2D copy가 모두 뒤에 숨어 있다. `req-62-A`에서 c0,c1은 CPU지만 c2,c3은 느린 tier다. 네 chunk 모두 맞아도 1,024 tokens의 물리 이동이 critical path에 남을 수 있다.
+대시보드 캐시 적중률은 95%로 아주 훌륭한데 고객의 첫 토큰 지연 시간 상위 99%(TTFT p99)가 오히려 나빠졌다. 가장 먼저 저 '적중률 95%'의 분자가 무엇인지 정의부터 열어 본다. 만약 `contains`(존재 확인) 토큰 수만 분자로 삼아 계산한 적중률이라면, 그 뒤에서 벌어지는 느린 디스크·원격 읽기, CPU 징검다리 할당 대기, 호스트→GPU 복사 지연이 모두 '적중 성공'이라는 장막 뒤에 가려져 있다. 기준 요청 `req-62-A`에서도 앞의 `c0, c1`은 빠른 CPU에 있지만 뒤의 `c2, c3`은 디스크와 원격에 있으므로, 네 조각 모두 100% 적중하더라도 1,024토큰을 실어 나르는 물리 이동 시간이 고스란히 응답 임계 경로에 남을 수 있다.
 
-원장을 key lookup, tier별 actual get, movement bytes, GPU wait 순서로 연다. 첫 divergence가 contains가 아니라 remote get latency라면 cache identity를 바꿀 이유가 없다. safe containment는 느린 tier timeout과 fallback budget, in-flight 제한 또는 workload별 admission을 적용하는 것이다. promotion이 도움이 될지는 후속 재사용과 CPU capacity 증거가 있어야 한다. 정적 source만으로 어느 tier가 실제 TTFT를 지배하는지는 알 수 없으므로 trace와 fault-free baseline이 필요하다.
+원장을 `열쇠 조회 → 계층별 실제 읽기 시간 → 물리 이동 바이트 → GPU 대기` 순서로 펼쳐 본다. 최초 분기점이 조회가 아니라 원격 읽기 지연에 있다면 애꿎은 열쇠 해시 규격을 고칠 이유가 전혀 없다. 안전한 즉각 봉쇄 조치는 느린 계층에 짧은 읽기 시간 초과와 재계산 우회 예산을 걸거나, 동시 읽기 개수 제한 및 작업별 진입 통제를 적용하는 것이다. 상위 계층 승격을 켜는 것이 약이 될지 독이 될지는 후속 재사용 빈도와 로컬 CPU 여유 용량 증거를 먼저 확인한 뒤에 결정한다. 정적 소스 코드만 봐서는 어느 계층이 현장의 TTFT를 지배하는지 알 수 없으므로 실행 추적 기록과 무장애 기준선이 필수다.
 
 ### 사건 2: lookup 1,024 tokens, retrieve 512 tokens
 
-이 경우 scheduler의 약속과 worker 실물이 갈라졌다. tier expected/actual 표를 펼치면 CPU 2/2, disk 1/0, remote 1/1일 수 있다. 첫 divergence는 disk get이다. remote c3 성공은 gap 뒤 suffix라서 사용하지 않는다. c3 object의 reference가 내려갔는지도 함께 확인한다.
+스케줄러가 약속받은 1,024토큰과 일꾼이 실제로 건져 올린 512토큰이 반 토막으로 갈라진 사건이다. 계층별 `기대 / 실물` 대조표를 펼치면 `CPU 2/2, 디스크 1/0, 원격 1/1` 모양이 드러난다. 최초 분기점은 디스크 읽기 실패이며, 멀쩡히 도착한 원격 `c3`은 첫 구멍(`c2`) 뒤에 놓인 꼬리 조각이라 규칙대로 제외된 것이다. 이때 버려진 `c3` 객체의 참조 수와 고정 수가 빠짐없이 내려갔는지도 잊지 않고 함께 확인한다.
 
-원인은 contains/get 사이 eviction일 수 있고, layerwise라면 c2의 일부 layer 누락일 수 있다. containment는 실제 512 tokens까지만 load하고 나머지를 recompute하는 것이다. c3을 억지로 붙이면 위치가 연속이라는 불변식을 깨뜨린다. 재현은 contains 직후 특정 key를 제거하고 callback의 actual count, suffix cleanup과 scheduler 응답을 관측하는 failure injection으로 한다.
+원인은 조회와 읽기 사이에 끼어든 디스크 축출일 수도 있고, 층별 모드라면 `c2`의 32개 층 가운데 한두 개 층만 유실된 불완전 묶음일 수도 있다. 안전한 처리는 실제로 건져 올린 앞쪽 512토큰까지만 GPU에 적재해 확정하고 나머지 구간은 정상 재계산으로 메우는 것이다. 아깝다고 중간이 빈 채로 `c3`을 억지로 이어 붙이면 트랜스포머의 연속 위치 불변 조건이 깨져 오답이 난다. 재현 실험은 `contains` 직후 디스크에서 특정 열쇠를 지워 버린 뒤 완료 콜백의 실제 조각 수, 뒤쪽 꼬리 참조 정리, 스케줄러 확정 값 하향을 확인하는 장애 주입으로 수행한다.
 
 ### 사건 3: 트래픽 후 CPU pool이 회복되지 않는다
 
-resident bytes보다 pinned bytes가 오래 유지되고 allocator free가 늘지 않는다. 첫 질문은 “eviction이 약한가”가 아니라 pin과 ref 중 어느 축이 0이 아닌가다. lookup ID별 acquire/release 차이, partial layer 꼬리, abort cleanup 시점, generator terminal을 검사한다.
+한바탕 요청 폭주가 지나가 서버가 한산해졌는데도 로컬 CPU 풀의 고정 바이트(`pinned bytes`)가 내려가지 않고 할당기의 가용 메모리가 전혀 회복되지 않는 사고다. 이때 던질 첫 질문은 "축출 알고리즘이 너무 소극적인가?"가 아니라 **"참조 수(`ref`)와 고정 수(`pin`) 두 축 가운데 어느 숫자가 0으로 돌아오지 못하고 묶여 있는가?"**이다. 조회 ID별 고정 획득 대 반납 차이, 불완전 층 묶음의 31개 자투리 꼬리, 완료 전 도착한 조기 취소(`cleanup-before-DONE`), 층별 제너레이터의 마지막 전진 누락을 차례로 수색한다.
 
-pin만 남으면 명시적 unpin 누락을, ref만 남으면 result list나 copy holder의 release 누락을 의심한다. 둘 다 남으면 request lifecycle이 중간에서 끊겼을 가능성이 높다. PinMonitor 강제 회수는 일시적으로 용량을 되돌릴 수 있으나 근본 해결로 분류하지 않는다. 안전한 containment는 새 cache admission을 줄이고 오래된 lookup owner를 격리하며, active GPU copy 여부를 확인한 뒤에만 회수하는 것이다.
+고정 수만 양수로 남아 있다면 명시적 `lookup_unpin` 호출 누락을, 참조 수만 양수로 남아 있다면 읽기 결과 목록이나 GPU 복사 보유자의 반납 누락을 의심한다. 두 숫자가 모두 양수로 남았다면 요청 수명주기가 중간 예외로 뚝 끊겼을 가능성이 크다. `PinMonitor`의 시간 초과 강제 해제가 잠시 숨통을 틔워 줄 수는 있어도 절대 근본 해결로 치부하지 않는다. 안전한 봉쇄는 신규 캐시 진입을 줄이고 오래 묶인 조회 소유자를 격리한 뒤, 현재 진행 중인 GPU 복사가 전혀 없음을 확인한 뒤에야 메모리를 회수하는 것이다.
 
 ### 사건 4: eviction 직후 출력이 달라진다
 
-단순 cache miss라면 계산량은 늘어도 정답 의미가 바뀌어서는 안 된다. 출력 divergence가 생겼다면 stale/wrong payload나 조기 reuse를 의심한다. key tuple 전체, rolling prefix chain, model/tokenizer/layout digest, layer와 worker shard를 비교한다. 이어 eviction 시점에 ref/pin이 정말 0이었는지, 같은 address가 새 객체에 재할당됐는지 본다.
+단순히 캐시 데이터가 축출되어 미적중이 난 것뿐이라면 GPU가 처음부터 다시 계산하느라 속도는 조금 느려질지언정 **답변의 내용(정답 의미)이 달라져서는 절대 안 된다.** 그런데 축출이 활발히 일어난 직후부터 모델 출력이 미묘하게 틀어지기 시작했다면 낡거나 엉뚱한 데이터가 섞여 읽혔거나 메모리가 너무 일찍 재사용된 정합성 사고를 의심해야 한다. 열쇠 여섯 항목 묶음 전체, 누적 프리픽스 해시 사슬, 모델·토크나이저·배치 요약값, 층 번호와 일꾼 분할 순번을 먼저 대조하고, 이어서 축출 순간 참조 수와 고정 수가 정말로 `0, 0`이었는지, 방금 비운 메모리 주소가 곧바로 새 객체에 재할당되며 복사 중 덮어쓰기가 일어났는지 추적한다.
 
-첫 divergence가 key 생성이면 cache를 우회하고 서로 다른 configuration namespace를 분리한다. key는 맞지만 source buffer가 copy 완료 전 재사용됐다면 stream dependency와 release 순서를 고친다. hash equality만으로 payload 정합성을 선언하지 않는다. 재현에는 동일 tokens/다른 prefix, 동일 model name/다른 revision, eviction 직후 allocator address reuse를 각각 분리한 시험이 필요하다.
+최초 분기점이 열쇠 생성 규칙의 충돌(서로 다른 모델 설정인데 같은 열쇠가 만들어진 경우)이라면 즉시 캐시를 우회시키고 설정별 이름공간을 분리한다. 열쇠는 정확했는데 GPU 복사가 끝나기 전에 원본 버퍼가 재할당됐다면 스트림 대기 의존성과 반납 순서를 바로잡는다. 해시값이 같다는 사실만으로 알맹이 정합성을 선언하지 않으며, 재현 시험에서는 ① 동일 단어·다른 앞 문맥, ② 동일 모델 이름·다른 가중치 판본, ③ 축출 직후 동일 메모리 주소 즉시 재할당을 세 개의 독립 실험으로 쪼개어 검증한다.
 
 ### 사건 5: promotion을 켰는데 remote traffic이 줄지 않는다
 
-remote get 로그 뒤 LocalCPU put submit이 보여서 승격 성공으로 판단했지만 다음 요청도 remote를 읽는다. first divergence는 promotion submit과 complete 사이, 또는 complete와 다음 lookup visibility 사이에 있다. put queue 실패, 너무 이른 eviction, allocator 형식 copy 실패, 서로 다른 key tuple을 확인한다.
+원격 읽기 로그 바로 아래에 로컬 CPU 저장 제출(`put submit`) 로그가 잘 찍히는 것을 보고 승격이 잘 돌아간다고 믿었는데, 뒤이어 들어오는 똑같은 요청들이 여전히 매번 원격 저장소를 다시 읽고 있는 현상이다. 최초 분기점은 `승격 제출 → 승격 저장 완료` 사이, 또는 `승격 완료 → 다음번 조회 색인 공개` 사이에 숨어 있다. 로컬 저장 대기열 거절, 재사용되기도 전에 너무 빨리 다시 밀려난 조기 축출, 할당기 규격 변환 복사 실패, 혹은 저장할 때와 조회할 때의 미세한 열쇠 불일치를 차례로 점검한다.
 
-관측값은 key별 promotion bytes, submit/complete timestamp, CPU resident insertion, 다음 lookup tier와 reuse-before-eviction이다. 안전한 containment는 CPU 용량이 부족할 때 promotion fan-out을 제한하고, completion이 불명확한 객체를 hit로 광고하지 않는 것이다. 실제 backend별 durability와 정책은 이 장이 추론하지 않는다. 여기서는 LMCache 내부에서 submit을 완료로 오해하지 않는 데 그친다.
+확인할 관측치는 열쇠별 승격 바이트, 제출 시각과 완료 시각, 로컬 CPU 색인 등록 여부, 다음 요청이 실제로 맞힌 계층, 그리고 축출 전 재사용 횟수다. 로컬 CPU 서가가 이미 비좁을 때는 무분별한 승격 제출을 줄여 기존 인기 항목이 밀려나는 역효과(cache thrashing)를 막고, 완료가 확인되지 않은 객체를 성급히 적중 후보로 광고하지 않는다. 하위 백엔드 내부의 영속화 보장은 추측하지 않고 LMCache 안에서 '제출'을 '완료'로 착각하는 고리만 정확히 끊어 낸다.
 
 ### 사건 6: GPU load 예외 뒤 staging object가 샌다
 
-GPU connector가 세 번째 chunk에서 예외를 던졌고 이후 pinned/ref bytes가 남는다. 정적 제어 흐름상 비-layerwise retrieve의 original-object cleanup loop는 `batched_to_gpu` 예외가 발생하면 도달하지 않을 수 있다. 첫 divergence는 copy exception이고, 그 뒤 기대했던 unpin/ref-down 사건이 없다.
+세 번째 조각을 GPU로 옮기던 도중 커넥터에서 예외가 터졌고, 그 뒤로 고정·참조 바이트가 영영 줄어들지 않는 사건이다. 앞서 62.8절의 정적 코드 독해에서 살펴보았듯 비-층별 일괄 회수 경로에서는 `batched_to_gpu` 도중 예외가 튀어 오를 때 원본 객체들을 풀어 주는 뒷정리 반복문에 도달하지 못할 위험 경로가 존재한다. 최초 분기점은 복사 도중 발생한 예외이고, 그 직후 당연히 찍혀야 할 `object_released`(고정 해제 및 참조 감소) 이벤트가 비어 있는 것이 증거다.
 
-운영에서는 해당 request를 실패 처리하되 같은 object를 즉시 강제 free하지 않는다. CUDA 작업이 일부 enqueue됐는지 먼저 확인한다. fault injection은 첫 copy 전, 일부 copy 뒤, 마지막 copy 뒤 예외를 따로 넣어 object별 counter와 stream 상태를 기록해야 한다. source audit은 위험 경로를 찾았을 뿐 실제 allocator leak과 장치 작업 상태를 증명하지 않는다.
+실제 운영에서는 해당 요청을 즉시 실패 처리하되, 예외가 난 원본 버퍼를 그 자리에서 무작정 강제 해제(free)해서는 안 된다. 예외가 터지기 직전 앞쪽 두 조각에 대한 비동기 CUDA 복사 명령이 이미 스트림에 올라가 돌고 있을지 모르기 때문이다. 장애 주입 시험은 ① 첫 복사 등록 전 예외, ② 일부 복사 등록 직후 예외, ③ 모든 복사 등록 직후 호스트 후처리 예외의 세 지점으로 나누어 객체별 계수기와 스트림 정지 상태를 확인해야 한다. 정적 코드 감사는 위험한 길목을 짚어 줄 뿐 실제 할당기 누수와 GPU 작업 잔류 여부는 이 실행 시험으로 확정한다.
 
 ### 사건 7: abort했는데 pin이 timeout까지 남는다
 
-scheduler cleanup message가 loading future 완료 전에 도착했다. cleanup 함수는 DONE이 아니어서 반환했고, 나중에 future는 결과를 만들었다. 상위 계층의 재호출이 없다면 결과 object는 명시적 정리를 만나지 못할 수 있다. 첫 divergence는 cleanup 요청 시각과 loading DONE 시각의 순서다.
+스케줄러의 취소 정리 메시지가 비동기 적재 `future`가 완료되기 전에 먼저 도착한 사건이다. 앞서 62.9절에서 확인했듯 정리 함수는 아직 `DONE`이 아니라는 이유로 그냥 발길을 돌렸고, 몇 밀리초 뒤 비동기 작업은 묵묵히 객체를 건져 올려 완료됐다. 상위 호출자가 끝까지 다시 정리 함수를 불러 주지 않는다면 이 결과 객체들은 누구에게도 소비되지 않은 채 `PinMonitor` 제한 시간이 찰 때까지 메모리에 고아로 묶여 남는다. 최초 분기점은 '취소 정리 요청 도착 시각'이 '적재 `DONE` 시각'을 앞지른 순서 역전이다.
 
-trace에는 cleanup received, event status, future done, retry/re-registration 여부를 남긴다. containment는 완료 callback에 cleanup intent를 결합하거나 상위에서 terminal까지 재호출하는 명시적 protocol을 두는 것이지만, 구체적 수정은 별도 구현 작업이다. timeout monitor가 결국 pin을 내렸다는 사실은 정상 cleanup 성공으로 세지 않는다.
+추적 기록에는 정리 요청 수신 시각, 당시 이벤트 상태, 실제 `future` 종료 시각, 사후 재호출이나 콜백 재등록 여부를 남긴다. 근본 해결 방향은 완료 콜백에 '취소 예약 표식(pending cleanup intent)'을 매달아 작업이 끝나는 즉시 스스로 정리하게 만들거나 상위 계층이 종결 시점까지 책임지고 재호출하는 프로토콜을 세우는 것이다. 한참 뒤 `PinMonitor`가 제한 시간 초과로 고정을 강제 해제해 주었다는 사실은 안전망이 터진 흔적이지 정상 취소 정리가 성공했다는 뜻이 아니다.
 
 ### 사건 8: full prompt hit인데 한 token을 다시 계산한다
 
-요청 전체 1,152 tokens가 external cache에 있는데 scheduler는 1,151만 load하도록 잡았다. 앞의 일곱 사건과 달리 이것은 의도된 adapter 보정일 수 있다. full-prompt-hit에서 마지막 token을 recompute하는 branch를 확인하고 `lmcache_cached_tokens`, `num_computed_tokens`, `need_to_allocate`를 비교한다.
+1,152토큰짜리 프롬프트 전체가 외부 캐시에 다 들어 있는데 스케줄러가 1,151토큰만 적재하고 마지막 1토큰을 다시 계산하도록 배정한 경우다. 앞의 일곱 사건과 달리 이것은 고장이 아니라 62.10절에서 본 **어댑터의 의도된 정상 보정 동작**일 가능성이 높다. 전체 프롬프트 적중 시 마지막 토큰 하나를 재계산용으로 남겨 두는 소스 코드 분기를 확인하고 `lmcache_cached_tokens=1152`, `num_computed_tokens`, `need_to_allocate` 숫자가 설계 산식과 정확히 맞아떨어지는지 대조한다.
 
-첫 divergence가 없고 source branch와 숫자가 맞으면 false miss alert를 닫는다. 반면 actual retrieve가 1,150으로 더 짧다면 그 한 token 보정과 별도의 load shortfall을 구분한다. metric은 recompute adjustment를 reason label로 따로 세어 cache 정확도와 scheduler 호환 동작을 섞지 않는다.
+예상 분기와 숫자가 한 치의 오차 없이 일치한다면 가짜 미적중 경보를 안심하고 닫는다. 반대로 일꾼의 실제 회수량이 1,151이 아니라 1,150 이하로 더 짧게 돌아왔다면 '의도된 1토큰 보정'과 '실제 데이터 회수 부족분'을 섞지 않고 분리해 조사한다. 운영 지표에서도 이 1토큰 재계산 보정은 별도 사유 라벨(`recompute_adjustment`)로 분리해 세어야 캐시 저장소 신뢰성 지표가 왜곡되지 않는다.
 
 ## 62.12 재현 실험과 변경 리뷰
 
-여덟 사건을 실제로 검증할 때는 먼저 변하지 않을 조건을 봉투에 넣는다.
-LMCache와 vLLM revision, model weight와 tokenizer/template digest, dtype, TP world/worker mapping, chunk size,
-layerwise 여부, tier 순서와 각 tier 용량, CUDA/driver/GPU, request tokens와 lookup ID 생성 규칙을 고정한다.
-warm-up 방법과 cache 초기 상태도 기록한다. 같은 key를 반복한다고 하면서 첫 run의 promotion이 다음 run의
-초기 상태를 바꾸면 대조 실험이 아니다. 각 run 전에 무엇을 비우고 무엇을 남기는지 명시한다.
+위 여덟 사건을 실험실에서 엄밀하게 재현하고 검증할 때는 실험 도중 흔들리지 말아야 할 모든 환경 변수를 하나의 **재현 봉투(immutable envelope)** 안에 먼저 고정해 넣는다. LMCache와 vLLM의 정확한 커밋 판본, 모델 가중치와 토크나이저·대화 템플릿 요약값, 데이터 형식, TP 병렬 배치와 일꾼 매핑, 조각 크기, 층별 모드 켜짐 여부, 저장 계층 순서와 각 계층 용량 한도, CUDA·드라이버·GPU 모델, 입력 요청 토큰 배열, 조회 ID 생성 규칙을 모두 적는다. 사전 예열(warm-up) 방식과 매 실행 직전의 캐시 초기 상태도 반드시 명시해야 한다. "똑같은 열쇠로 두 번 반복 실험했다"고 말하면서 첫 번째 실행이 일으킨 백그라운드 승격이 두 번째 실행의 초기 서가 상태를 바꿔 놓았다면 그것은 공정한 대조 실험이 아니다. 매회 시작 전에 어느 계층을 비우고 무엇을 남겨 두는지 못 박는다.
 
-정상 대조군은 c0~c3가 계약한 tier에서 발견되고 실제로 회수되며, 네 chunk가 GPU에 배치되고, 모든 pin과
-reference가 terminal에서 균형을 이루는 run이다. tail 128 tokens는 cache 결과에 포함하지 않는다. 이 baseline이
-안정적으로 재현되지 않으면 장애 주입을 시작하지 않는다. 불안정한 baseline 위에 eviction을 추가하면 기존
-race와 주입 효과를 분리할 수 없다.
+가장 먼저 돌릴 정상 대조군(baseline)은 `c0–c3` 네 조각이 약속한 계층에서 차례로 발견되고 실물로 회수되어 GPU에 안전하게 적재되며, 종결 시점에 모든 고정 수와 참조 수가 한 치의 오차 없이 균형을 맞추는 실행이다(자투리 꼬리 128토큰은 캐시 적중 대상에서 제외). 이 평온한 기본 실행조차 백 번 돌려 백 번 깔끔하게 닫히지 않는다면 성급히 장애 주입 실험으로 넘어가지 않는다. 흔들리는 지반 위에 인위적인 축출 경합까지 얹으면 원래 있던 숨은 버그와 내가 주입한 장애 효과가 뒤엉켜 원인을 가릴 수 없기 때문이다.
 
-contains/get race는 c2 contains가 성공했다는 event를 받은 직후, disk get이 payload를 잡기 전에 그 key를
-victim으로 만드는 방식으로 설계한다. 정확한 hook이 없다면 backend 지연과 용량 압박을 조절하되 결과를
-결정론적이라고 쓰지 않는다. 기대 결과는 lookup expected 4 chunks, actual prefix 2 chunks, c3 suffix release다.
-검사는 반환 token 512만 하지 않는다. c3 ref delta, c2 pin delta, event terminal과 다음 요청에서 allocator가
-회복됐는지까지 본다.
+세부 재현 실험들은 각각 한 가지 경계만 정밀하게 겨냥한다.
+- **존재 확인 대 실물 읽기 경합 실험**: `c2`의 `contains` 성공 이벤트 직후, 디스크 `get`이 본문을 집어 들기 직전 타이밍에 그 열쇠를 강제 축출 희생양으로 만든다(정확한 코드 훅이 없다면 백엔드 지연과 용량 압박으로 유도하되 그 경우 비결정론적 실험임을 명시한다). 합격 기준은 조회 계획 4조각, 실제 채택 프리픽스 2조각, 원격 `c3` 꼬리 반납이며, 반환 토큰 수 `512`뿐만 아니라 `c3` 참조 감소, `c2` 고정 정리, 다음 요청에서의 할당기 용량 완벽 회복까지 모두 확인한다.
+- **불완전 층 묶음 실험**: `c2`를 이루는 32개 층 열쇠 가운데 17번 층 딱 하나만 지운다. 조회 전에 미리 지워 두는 실행(조회 단계 완전성 검증 시험)과 `contains` 직후 지우는 실행(완료 콜백 재검수 시험)을 나누어 돌린다. 두 실행 모두 `c2`를 적중에서 배제해야 하지만 뒷정리 경로는 다르다. 조회가 고정해 둔 31개 열쇠의 해제와 읽기가 건져 올린 31개 실물 객체의 참조 반납이 각자 정확한 위치에서 딱 한 번씩만 실행되고 같은 계수기를 두 번 깎지 않는지 본다.
+- **GPU 복사 예외 실험**: ① 첫 객체 복사 등록 전, ② 두 객체 복사 등록 직후, ③ 마지막 복사 등록 직후 호스트 후처리 지점의 세 위치에 나누어 예외를 심는다. 세 실행에서 원본·대체 객체, 적재·연산 스트림, 대기 연결선과 뒷정리 결과를 비교하며, 실제 장치 작업 제출 여부가 서로 다른 CUDA 메모리 부족(OOM), 잘못된 인자 오류, 인위적 파이썬 예외를 한 바구니로 뭉뚱그리지 않는다.
+- **비동기 취소(`abort`) 실험**: ① 사전 인출 제출 전, ② 첫 계층만 완료된 직후, ③ 모든 비동기 작업 종료 직전, ④ `DONE` 직후의 네 시점으로 쪼개어 취소를 넣는다. 일찍 온 취소가 예약 의도로 남는지, 콜백과 경합할 때 누가 이벤트를 꺼내 정리하는지, 시간 초과 감시자(`PinMonitor`)가 개입하기 **전에** 정상 프로토콜만으로 고정 수가 0으로 닫히는지를 분리해 판정한다.
+- **승격 효과 실험**: 똑같은 열쇠를 가진 두 요청을 연달아 보낸다. 첫 요청에서 원격 읽기와 로컬 CPU 저장 제출을 관찰하고 짧은 간격 뒤 두 번째 요청을 넣되, 로컬 CPU 공간이 넉넉한 경우·압박된 경우·저장 실패 경우를 나눈다. 첫 요청의 응답 속도보다 두 번째 요청이 실제로 로컬 CPU 계층에서 적중해 원격 전송 바이트를 아꼈는지가 핵심이며, 승격 저장이 끝나기 전에 두 번째 요청이 너무 빨리 도착한 실행은 '승격 가시성 경합'으로 따로 분류한다.
+- **오답 검출 실험**: 정합성 위험이 있으므로 운영 트래픽에서는 절대 돌리지 않고 격리된 시험 환경에서 ① 동일 단어·다른 앞 문맥, ② 동일 모델 표시 이름·다른 가중치 판본, ③ 축출 직후 동일 메모리 주소 재사용을 각각 시험한다. 출력 비교 시 확률적 샘플링 무작위성을 끄고(greedy decoding) 로짓 값이나 KV 체크섬 같은 결정론적 좌표를 쓰며, 만약 엉뚱한 데이터가 적중으로 채택되면 즉시 시험을 멈추고 현장 증거를 보존한다.
+- **전체 프롬프트 적중 1토큰 보정 실험**: 꼬리가 남는 1,152토큰 모형과 꼬리 없이 딱 떨어지는 1,024토큰 완전 조각 모형을 구분해 돌린다. 뒤의 1,024토큰 모형에서만 어댑터의 '마지막 1토큰 재계산 보정 분기'가 순수하게 관찰되므로, 로컬 GPU 기존 적중분이 0일 때와 일부 있을 때로 나누어 할당 산수를 검산한다.
 
-partial-layer 실험은 c2의 32 keys 중 layer 17 하나만 제거한다. lookup 전에 제거하는 run과 contains 뒤
-제거하는 run을 나눈다. 전자는 lookup readiness branch를, 후자는 completion 재검사를 시험한다. 기대 결과는
-모두 c2를 완전 hit로 채택하지 않는 것이지만 cleanup 경로는 다르다. lookup이 pin한 31-key tail과 get이
-반환한 31 objects가 각각 어디서 해제되는지 구별한다. 같은 counter를 두 번 낮추지 않는다.
+**모호한 합격/불합격 대신 쓰는 네 칸 실패 판정표.** 모든 실험 실행은 다음 네 등급 중 하나로 판정한다.
+- `SAFE_FALLBACK`(안전한 재계산 전환): 첫 구멍부터 정확히 재계산하고 쓰지 않은 모든 객체를 남김없이 정리함.
+- `SAFE_RETRY_REQUIRED`(안전한 재시도 대기): 불확실한 데이터를 소비하지 않았고 새 재시도 신원이 명확히 분리됨.
+- `UNKNOWN_OUTCOME`(결과 미상): 백그라운드 저장·복사의 진행 범위나 뒷정리 책임자가 끝까지 증명되지 않음(임의로 성공이나 단순 미적중으로 세탁 금지!).
+- `UNSAFE_CONSUME_OR_REUSE`(위험한 소비 또는 조기 재사용): 불완전·낡은 데이터를 읽었거나 아직 복사 중인 원본 버퍼를 재사용함.
 
-GPU exception은 세 위치에 둔다. 첫 object copy 전에 실패하면 어떤 payload도 device 작업에 들어가지 않았다.
-두 object 뒤 실패하면 일부 DMA가 이미 enqueue됐을 수 있다. 마지막 copy enqueue 뒤 host 함수가 실패하면
-payload 작업과 error 보고의 순서가 더 까다롭다. 세 run에서 original/substitute objects, load/compute streams,
-wait edge와 cleanup을 비교한다. CUDA OOM, invalid argument, artificial Python exception을 한 결과로 합치지
-않는다. 각 오류는 device 작업 제출 여부가 다를 수 있다.
+판정서에는 최초 분기점 이벤트 ID와 직전 마지막 정상 이벤트, 소스 코드 줄 번호, 지표·추적 증거, 피해 봉쇄 조치, 남은 런타임 관측 공백을 나란히 붙인다. 예컨대 마지막에 "메모리 부족(OOM)으로 종료됨"이라고 찍혔더라도 그것이 최초 원인이 아닐 수 있다. 앞선 요청들의 고정 누수 때문에 가용 풀이 쪼그라들어 OOM이 터졌다면 최초 분기점은 훨씬 앞선 '반납 누락'이며, 반납은 완벽했는데 순수 동시 요청 부하가 물리 용량을 넘었다면 그때만 OOM이 첫 원인이다. 시간표를 맨 앞에서부터 대조해야 둘을 가려낼 수 있다.
 
-async abort는 prefetch submit 전, 첫 tier 완료 뒤, 모든 future done 직전, DONE 직후 네 시점으로 나눈다.
-조기 cleanup이 pending intent로 보존되는지, callback과 경합해 event를 누가 pop하는지, 결과 object를 누가
-release하는지 확인한다. timeout보다 실험 window가 짧으면 pin leak이 뒤늦게 가려질 수 있으므로 정상 cleanup
-판정은 timeout monitor 개입 전후를 분리한다.
+**현장에서 자주 던지는 다섯 가지 실전 질문**
 
-promotion 실험은 동일 key 두 요청을 쓴다. 첫 요청에서는 remote get과 LocalCPU put을 관찰하고, 둘째 요청은
-충분히 짧은 간격 뒤 제출한다. destination capacity가 넉넉한 run, 압박된 run, put failure run을 나눈다.
-첫 request TTFT 개선보다 둘째 request의 실제 lookup tier와 remote avoided bytes가 핵심이다. promotion task가
-완료되기 전에 둘째 요청이 도착한 run은 visibility race로 별도 분류한다.
+1. **"이 객체는 왜 아직도 메모리에서 못 지우고 있나요?"** — 객체 ID를 안다면 백엔드 색인에 남아 있는지보다 `ref_count`, `pin_count`, 각각의 현재 보유자 명단과 마지막 증감 시각부터 열어 본다. 참조 보유자가 비동기 `future`인지, 결과 리스트인지, GPU 커넥터인지 표시하고, 고정 보유자는 조회 ID 목록과 획득 시각을 본다. 숫자가 `1`밖에 안 돼도 보유자 명단이 비어 있다면 위험한 고아 누수이고, 숫자가 `3`이어도 지금 활발히 돌고 있는 세 개의 조회 ID가 증명된다면 지극히 건강한 상태다. 그다음에야 축출 정책이 이 객체를 후보로 스캔했는지, 희생양으로 뽑았는지, 색인에서 뗐는지, 할당기가 회수했는지 본다. `can_evict=false`는 축출 정책이 게을러서가 아니라 수명 대여권이 아직 살아 있어서일 수 있고, 반대로 `can_evict=true`인데도 상주 바이트가 안 줄어든다면 희생양 스캔 주기나 백엔드 제거·할당기 단편화를 조사한다.
+2. **"세 가지 적중 토큰 수 가운데 어느 숫자를 서비스 목표(SLO) 보고서에 넣어야 하나요?"** — `조회 프리픽스(lookup)`는 캐시에 데이터가 존재할 잠재력을, `회수 프리픽스(retrieved)`는 저장소 백엔드의 실제 인출 실행력을, `스트림 순서 완료 프리픽스(stream-ordered)`는 이번 GPU 연산이 실제로 아낀 계산량을 뜻한다. 첫 토큰 지연 시간(TTFT) 단축 효과와 직접 연결해 보고할 때는 반드시 맨 마지막 숫자를 써야 한다. 캐시 보관 정책의 검색 품질을 평가할 때는 첫째 숫자를, 저장소 신뢰성을 볼 때는 첫째와 둘째의 차이를 쓴다. 목적이 서로 다른 분자들을 하나의 '평균 적중률'로 짬뽕하지 않는다. 바이트 적중률 역시 모델 층 그룹이나 혼합 어텐션 구조에 따라 토큰당 바이트 크기가 다를 수 있으므로 실제 객체 물리 크기로 별도 집계해 토큰 적중률과 나란히 보여 준다.
+3. **"사전 인출(prefetch)이 고장 난 건가요, 승격(promotion)이 고장 난 건가요?"** — 사전 인출은 '지금 또는 곧 도착할 현재 소비자'를 위해 느린 계층에서 데이터를 미리 끌어올리는 일이고, 승격은 '다음에 올 미래 요청'이 빠른 계층에서 바로 쓰도록 로컬 서가에 복제본을 꽂아 두는 일이다. 원격 읽기 한 번이 두 목적을 동시에 겸할 수는 있지만 성공 판정 기준은 완전히 다르다. 현재 요청의 GPU 적재는 성공했는데 로컬 CPU 저장이 실패했다면 '사전 인출 성공 / 승격 실패'다. 거꾸로 로컬 서가에 복제본은 잘 남았는데 정작 현재 요청이 시간 초과로 취소됐다면 '승격 산출물 생성 / 현재 소비자 실패'다. 따라서 추적 결과는 `현재 적재(current_load)`, `승격(promotion)`, `요청 종결(request_terminal)` 세 축으로 나누어 적는다.
+4. **"시간 초과 강제 해제(`forced unpin`)로 메모리가 돌아왔으니 자동 복구 성공으로 세도 되나요?"** — 단연코 아니다. 강제 해제는 정당한 소유자가 작업 완료를 증명하고 열쇠를 반납한 것이 아니라 감시자가 비상 도끼로 자물쇠를 부수고 누수 확산을 막은 비상사태다. `forced_unpin_total`이 오르며 가용 메모리가 살아났더라도 바로 그 시각에 GPU 오류나 미묘한 오답이 함께 나지 않았는지 반드시 확인해야 한다. 원본 읽기가 끝났다는 울타리 없이 시간만으로 자물쇠를 부쉈다면 회수 시점의 안전성은 별도 검증 대상이며, 어떤 조회 ID가 반납을 빼먹었는지 소유자 이름표를 함께 기록해 근본 누수를 잡아야 한다.
+5. **"당장 코드에 로그를 딱 한 줄만 더 넣을 수 있다면 무엇을 찍어야 하나요?"** — 실속 없는 `"cache hit!"` 문자열 대신 상태 전이 한 줄을 남긴다. `lookup_id, key_digest, 조각/층, 계층, 이전_상태, 새_상태, 실제_개수, 참조_증감, 고정_증감, 사유`에 시각과 프로세스 순번(rank)을 붙이고 민감한 본문이나 원시 포인터는 뺀다. 이 한 줄만 있어도 기대 대 실물 프리픽스, 소유권 대차대조표, 최초 분기점의 대부분을 복원할 수 있으며, 부족한 GPU 스트림 순서는 적재·연산 스트림 ID와 복사·대기 등록 추적 이벤트로 보강한다.
 
-wrong-answer 실험은 correctness 위험이 있으므로 production traffic에서 하지 않는다. 격리 환경에서 동일
-tokens/다른 prefix, 동일 표면 model name/다른 revision, 동일 address 재사용을 각각 시험한다. output 비교는
-sampling randomness을 없애거나 logits/KV checksum 같은 결정적 좌표를 쓴다. key mismatch가 예상대로 miss를
-만드는지 검증하고, 의심 payload가 hit로 채택되면 즉시 실험을 중단해 artifact를 보존한다.
+**설계 검토 회의에서 추방해야 할 다섯 가지 안이한 문장**
+- "캐시에 들어 있으니 바로 읽으면 된다" → 존재 확인과 소비 안전 사이의 모든 관문을 지워 버리는 말이다.
+- "고정(`pin`)해 두었으니 안전하다" → 참조 수와 GPU 스트림 대기 순서를 잊어버린 말이다.
+- "비동기 `future`가 끝났으니 GPU 복사도 다 끝났다" → 백엔드 회수와 GPU 장치 완료를 하나로 뭉갠 말이다.
+- "승격 저장을 호출했으니 다음 요청은 무조건 CPU 적중이다" → 작업 제출과 색인 공개 가시성을 혼동한 말이다.
+- "타임아웃 모니터가 다 정리해 주었다" → 정상 소유자의 반납 프로토콜이 깨졌다는 사실을 덮어 버리는 말이다.
 
-full-hit 보정 실험은 1,152-token fixture와 1,024-token 완전-chunk fixture를 구분한다. 전자는 tail 때문에
-prompt 전체 hit가 아니다. 후자에서만 adapter의 one-token recompute branch를 정확히 관찰할 수 있다. local
-computed tokens가 0인 run과 일부 local prefix가 있는 run을 나누어 external match에서 allocation까지의 산술을
-검증한다.
+그 대신 모든 사건을 **명확한 주어와 시점**을 갖추어 적는 습관을 들인다. "CPU 백엔드 `contains`가 `c0, c1`을 고정과 함께 보고했다", "디스크 `future`가 `c2`의 32개 중 31개 층 객체만 담고 종결됐다", "완료 콜백이 `c2`를 완전 조각 0개로 내리고 원격 `c3`의 참조를 반납했다", "연산 스트림 대기 명령이 마지막 적재 스트림 복사 뒤에 등록됐다"처럼 적으면 문장은 조금 길어질지 몰라도 누가 어디까지 책임지고 보장했는지가 수정처럼 투명해진다.
 
-**실패 판정표.** 모든 run은 pass/fail 대신 네 결과를 낸다. `SAFE_FALLBACK`은 첫 gap부터 재계산하고 모든
-불사용 object를 정리했다. `SAFE_RETRY_REQUIRED`는 payload를 소비하지 않았고 재시도 identity가 명확하다.
-`UNKNOWN_OUTCOME`은 put/copy가 일부 진행됐는지 또는 cleanup owner가 누구인지 증명되지 않는다.
-`UNSAFE_CONSUME_OR_REUSE`는 불완전/stale payload를 읽었거나 active source를 재사용했다. unknown을 success나
-miss로 억지 변환하지 않는다.
+**배포 전 카드 모의훈련(tabletop exercise).** 회의실 책상에 담당자 네 명을 앉히고 각각 스케줄러, 엔진·저장소 관리자, GPU 커넥터, 메모리 할당기 역할을 맡긴다. 종이 카드 네 장(`c0–c3`)을 만들어 뒷면에 열쇠, 계층, 참조 수, 고정 수를 적고 정상 흐름을 한 단계씩 밟을 때마다 직접 연필로 숫자와 현재 소유자를 고쳐 적게 한다. 그러다 중간에 갑자기 `c2` 카드를 빼 버리면 `c3` 카드가 누구 손을 거쳐 어디로 가는지, GPU 복사 도중 요청 취소를 외치면 누가 뒷정리를 보류하고 기다리는지 입으로 말하게 해 본다.
 
-판정에는 최초 divergence의 event ID와 이전 정상 event, source anchor, metric/trace evidence, containment,
-남은 runtime gap을 붙인다. “OOM으로 실패”는 최초 divergence가 아닐 수 있다. allocator pin leak 때문에
-용량이 줄어 OOM이 났다면 최초 divergence는 더 앞선 missing release다. 반대로 정상 release인데 workload가
-capacity를 넘었다면 OOM이 첫 relevant failure다. timeline을 앞에서부터 비교해야 둘을 구분한다.
+이 소박한 모의훈련의 목적은 함수 이름을 외우게 하는 데 있지 않고 **"내 함수가 값을 반환했으니 내 책임은 거기서 끝났다"고 서로 미루는 무주공산**을 찾아내는 데 있다. 저장소 관리자가 `future` 결과를 넘겼을 때 엔진이 참조권을 정식으로 인수했는지, 커넥터가 비동기 복사를 등록했을 때 원본 대여권을 정확히 언제 돌려줘도 되는지, 스케줄러가 취소했을 때 뒤늦게 도착할 결과물을 치울 당번이 남아 있는지가 카드 위에서 적나라하게 드러난다. 모든 카드가 ① 소비자가 사용한 GPU 페이지, ② 재사용 가능한 캐시 상주 항목, ③ 할당기에 안전하게 반납된 빈 공간 셋 중 하나로 깔끔히 수렴하면 합격이고, 누군가의 책상 구석에 주인 모를 카드가 남거나 한 카드를 두 사람이 동시에 해제했다면 실제 장애가 터지기 전에 가장 값싼 비용으로 설계 모순을 잡아낸 것이다.
 
-**현장 질의 1—이 객체는 왜 아직 못 지우는가.** object ID를 알고 있다면 backend map 존재 여부보다
-`ref_count`, `pin_count`, 각 owner와 마지막 변화 시각을 먼저 묻는다. ref owner가 get future인지 result list인지
-GPU connector인지 표시한다. pin owner는 lookup ID 목록과 acquire 시각을 가진다. count가 1이어도 owner가
-없으면 orphan이고, count가 3이어도 세 active lookup이 증명되면 정상일 수 있다.
+**방대한 오픈소스 코드 리뷰에서 상태 전이를 빠르게 추적하는 요령.** 처음부터 저장소 파일 수백 개를 다 읽으려 들지 않는다. 우리 원장의 빈칸 하나(예: 고정 소유자인 `lookup_id`)를 딱 찍어 그 값을 처음 만드는 지점과 읽는 지점만 실로 꿰듯 이어 본다. 어댑터에서 ID가 생성되는 줄 → 엔진 `lookup`으로 넘어가는 줄 → 고정 지도에 저장되는 분기 → 마지막 `unpin`으로 되돌아오는 줄을 먼저 한 줄로 이은 다음, 순탄한 꽃길(happy path)에서 벗어나는 조기 `return`, 예외(`exception`), 취소, 시간 초과 분기들을 하나씩 흔들어 본다. 이렇게 읽으면 흩어진 함수 목록이 아니라 '한 생명체의 일생'이 입체적으로 보인다.
 
-그 다음 eviction policy가 해당 object를 후보로 보았는지, victim으로 골랐는지, map에서 제거했는지,
-allocator가 reclaim했는지를 확인한다. `can_evict=false`는 정책이 약해서가 아니라 수명 lease가 남아서일 수
-있다. 반대로 `can_evict=true`인데 resident bytes가 줄지 않으면 victim scan, backend removal, allocator
-fragmentation을 조사한다. 이 장의 owner ledger가 다음 단계의 출발점을 준다.
+코드를 읽다 개수(`count`) 변수를 만나면 옆에 **단위**부터 적어 둔다. `hit_chunks`가 논리 조각 수인지 원시 층 열쇠 수인지, `res`가 개수인지 배타적 토큰 끝 위치인지, `ref_count`에 백엔드 색인 지도의 기본 보유분 1개가 포함되어 있는지 확인한다. 특히 `// keys_per_chunk` 같은 정수 내림 나눗셈 한 줄은 사소한 산수가 아니라 불완전한 층 묶음을 쳐내는 핵심 정합성 경계선이다.
 
-**현장 질의 2—어느 hit 수를 SLO 분석에 넣는가.** lookup prefix는 재사용 가능성을, retrieved prefix는
-backend 실행 결과를, stream-ordered prefix는 이번 forward가 사용할 수 있는 범위를 뜻한다. TTFT 절감과
-직접 연결할 때는 마지막 값을 사용한다. cache policy의 검색 품질에는 첫 값을, backend 신뢰성에는 첫째와
-둘째 차이를 쓴다. 서로 다른 목적의 분자를 하나의 hit rate로 만들지 않는다.
+목록(`collection`) 변수를 만나면 **순서 보장 규칙**을 적는다. 열쇠 리스트가 토큰 우선 순서인지 층 우선 순서인지, 계층을 거치며 앞부분이 잘려 나가는지, 비동기 콜백 결과가 처음 제출한 순서를 그대로 유지해 돌려주는지 확인한다. 연속 프리픽스 알고리즘에서 리스트의 순서는 곧 데이터의 의미 자체다. 무심코 순서 없는 집합(`set`)에 넣었다 빼거나 완료된 순서대로 이어 붙이면 똑같은 열쇠들을 가지고도 전혀 다른 재사용 범위가 나온다.
 
-byte hit rate도 같은 원칙을 따른다. token 하나의 KV bytes가 model/layer group마다 같지 않을 수 있고 hybrid
-attention에서는 layer별 cache shape가 다를 수 있다. 이 장의 fixture는 dense 32-layer 묶음으로 lifecycle을
-설명하지만 운영 계산은 실제 object physical size를 쓴다. token hit와 byte hit가 반대 방향으로 움직일 수
-있음을 dashboard에 드러낸다.
+비동기 `future`와 콜백을 만나면 세 가지를 묻는다. ① 콜백이 정상 완료와 예외 발생 양쪽을 모두 처리하는가? ② 콜백 내부에서 예외가 터지면 누가 객체를 놓아주는가? ③ 취소 호출이 실제 하위 작업을 멈추는가, 아니면 다 끝난 결과만 버리는가? `task.result()` 한 줄은 숨어 있던 예외를 그 자리에서 다시 던질 수 있으므로 그 아랫줄에 적힌 뒷정리 코드가 무조건 실행된다고 믿지 말고 상위 호출자의 `try / finally`까지 거슬러 올라가 확인한다.
 
-**현장 질의 3—promotion과 prefetch 중 무엇이 문제인가.** prefetch는 현재 또는 곧 올 consumer를 위해
-느린 tier에서 payload를 앞당겨 회수한다. promotion은 후속 lookup이 더 빠른 tier에서 재사용하도록 복제본을
-남긴다. 하나의 remote get이 두 목적을 동시에 수행할 수 있지만 completion과 성공 조건은 다르다. 현재 GPU
-load가 성공하고 LocalCPU put이 실패하면 prefetch는 성공, promotion은 실패다. 반대 방향으로 local copy가
-남았지만 현재 request가 취소됐다면 promotion artifact는 있을 수 있어도 current consumer success는 아니다.
+파이썬 제너레이터(`yield`)를 만나면 일반 함수와 달리 여러 번 멈췄다 다시 출발하는 다중 경계를 의식한다. 첫 `next`를 부르기 전에는 본문 첫 줄조차 실행되지 않으며, 매 `yield` 뒤에는 호출자가 다시 전진시켜 주어야 하고, 중간에 닫히거나 예외가 나면 `finally` 블록만 실행된다. 마지막 전진 한 걸음에 최종 스트림 대기 설치나 고정 해제가 걸려 있다면 호출자의 반복문 탈출 조건까지 한 세트로 읽어야 한다.
 
-따라서 trace outcome을 `current_load`, `promotion`, `request_terminal` 세 축으로 기록한다. request 취소 뒤
-promotion을 유지할지 버릴지는 policy 결정이며 이 장에서 정답을 강요하지 않는다. 다만 object ownership과
-tenant isolation, 불필요 bytes를 계산할 수 있어야 한다.
+잠금(`lock`)을 만나면 그 잠금이 지켜 주는 불변 조건을 적는다. 참조 수와 고정 수를 똑같은 잠금 안에서 함께 바꾸고 확인하는 이유는 두 숫자가 동시에 0이 되는 해제 순간을 쪼개지지 않게(원자적으로) 판정하기 위해서다. 단, 감시자 콜백이나 무거운 할당기 해제 함수가 잠금을 쥔 채로 안에서 호출되는지 잠금 밖에서 호출되는지에 따라 교착 상태(deadlock)와 재진입 위험이 달라지므로 추적 기록에서 불가능한 숫자 조합이 보이면 임계 구역(critical section) 범위를 대조한다.
 
-**현장 질의 4—강제 unpin을 성공으로 세도 되는가.** 답은 아니다. 강제 unpin은 정상 owner가 completion을
-증명하고 lease를 반납한 사건이 아니라 timeout이 누수 확산을 막은 사건이다. `forced_unpin_total`이 늘면서
-available bytes가 회복됐더라도 동시에 GPU error나 wrong answer가 없는지 확인한다. source read가 끝났다는
-fence가 없다면 회수 시점의 안전성은 별도 검증 대상이다.
+`finally` 블록을 만나면 **정확히 어느 줄부터 어느 줄까지만 보호하는지** 밑줄을 긋는다. 대체 객체를 정리하는 작은 `try / finally`가 그 바깥 아래쪽의 원본 객체 해제 반복문까지 마법처럼 지켜 주지는 않으며, 반대로 너무 넓게 감싼 `finally`가 정상 경로에서 이미 반납한 객체를 한 번 더 반납해 중복 해제(double release)를 일으키지 않는지도 함께 살핀다.
 
-PinMonitor가 반복적으로 한 object를 unpin해 count를 0으로 만드는 형태라면 acquire/release cardinality가
-이미 깨진 것이다. 어느 lookup이 빠졌는지 찾기 위해 pin owner를 count와 함께 기록해야 한다. owner 없는
-integer만 남기면 timeout 뒤 원인을 재구성할 수 없다.
+마지막으로 코드 속 로그 출력문은 어디까지나 보조 정황으로만 읽는다. `"loaded"`, `"stored"`, `"cleanup"` 같은 반가운 과거형 동사가 실제 작업 제출 직후에 찍혀 있는지 완료 검증 뒤에 찍혀 있는지 줄 위치를 확인하고, 코드 분기문이 실제로 검사한 반환 코드·객체 수·`future` 상태에 맞춰 운영 용어를 더 엄격하게 고쳐 부른다.
 
-**현장 질의 5—로그 한 줄만 추가한다면 무엇을 남기는가.** `cache hit`보다 상태 전이 한 행이 낫다.
-`lookup_id, key_digest, chunk/layer, tier, from_state, to_state, actual_count, ref_delta, pin_delta, reason`을 남긴다.
-payload나 raw pointer는 남기지 않는다. timestamp와 process/rank도 포함한다. 이 행이면 expected/actual prefix,
-owner balance와 first divergence를 상당 부분 복원할 수 있다.
+**고정 근거와 정직한 검증 범위**
 
-한 줄로 부족한 GPU ordering은 trace event로 보강한다. load stream ID, compute stream ID, copy enqueue와 wait
-enqueue를 연결한다. stream ID 문자열만 같다고 동기화가 증명되는 것은 아니며, 어떤 layer/object dependency를
-위한 wait인지 correlation을 둔다.
+이 장의 모든 코드 설명은 LMCache 태그 `v0.5.4`(커밋 `3e11b8ed191631e6f098b8038235823f1a410b24`)와 vLLM 태그 `v0.36.0`(커밋 `770a0d5eab903ce8c34f7fd24334cb190dabae94`) 고정 판본에 못 박아 두었다. 정적 소스 코드 독해로 확정한 것은 제어 흐름과 상태 전이 구조이며, 실제 현장의 지연 시간 수치, 경합 발생 빈도, GPU 하드웨어 완료 타이밍, 하위 백엔드의 영구 저장 내구성은 실제 실행 없이 단정하지 않았다.
 
-**검토 회의에서 버릴 문장.** “캐시에 있으므로 바로 쓴다”는 contains와 consume 사이를 삭제한다. “pin했으니
-안전하다”는 reference와 stream ordering을 삭제한다. “future가 끝났으니 GPU copy도 끝났다”는 backend와
-device completion을 합친다. “promotion을 요청했으니 다음 요청은 CPU hit다”는 submit과 visibility를 합친다.
-“timeout이 정리했다”는 정상 owner protocol이 빠진 사실을 숨긴다.
+각 링크의 줄 번호 범위는 그 조건문과 상태 변화가 놓인 앞뒤 문맥을 보존하기 위한 좌표이므로, 수시로 변하는 최신 `main` 브랜치나 최신 문서의 동명 함수와 섞어 읽지 않는다. 나중에 새 버전이 나와 뒷정리나 열쇠 규격, 어댑터 보정 규칙이 바뀌면 옛 설명을 슬그머니 현재형으로 두지 않고 판본 간 차이(delta)를 명확히 기록한다. 이 책은 언제나 ① 고정 소스에서 직접 관찰한 사실, ② 그 사실에서 논리적으로 도출한 불변 조건, ③ 실제 장비를 돌려 측정해야만 알 수 있는 실행 가설을 엄격히 구분한다.
 
-대신 사건을 주어와 시점까지 적는다. “CPU backend contains가 c0,c1을 pin과 함께 보고했다”, “disk future가
-c2의 31/32 layer objects로 terminal했다”, “completion callback이 c2를 0 complete chunks로 내리고 remote c3
-reference를 반납했다”, “compute stream wait가 마지막 load stream copy 뒤에 enqueue됐다”처럼 쓴다. 문장은
-길어지지만 누가 무엇을 보장했는지 분명해진다.
+장비를 직접 돌려 보지 않은 범위를 솔직히 밝히는 것은 약점을 감추는 일이 아니라 과학적 정직성을 지키는 일이다. 조회 대 읽기 경합이 실제로 몇 퍼센트나 터지는지, 복사 예외 직후 할당기가 어떤 상태에 놓이는지, 조기 취소를 상위 계층이 다시 불러 주는지, 승격이 실제 응답 시간을 얼마나 줄여 주는지는 정적 코드 산책만으로 결론 내릴 수 없으며, 본문에 설계해 둔 장애 주입 모형과 추적 규격이 바로 그 빈칸을 런타임 실험으로 메우기 위한 실험 계약서다. 마찬가지로 원격 저장소 내부의 복제본 배치와 네트워크 메모리 등록 세부는 다음 장(63장)의 근거에 맡긴다.
 
-**배포 전 tabletop.** 담당자 네 명에게 scheduler, engine/storage manager, GPU connector, allocator 역할을
-준다. 종이에 c0~c3 카드를 놓고 각 카드 뒤에 key, tier, ref, pin을 적는다. 정상 사건을 진행할 때마다 카드의
-숫자와 owner를 바꾼다. 중간에 c2를 제거하면 suffix 카드가 어디로 가는지, GPU copy 중 abort하면 누가
-cleanup을 보류하는지 말하게 한다.
+**설정(configuration) 하나를 바꿀 때 함께 흔들리는 연쇄 효과를 따져 보자**
+- **조각 크기(`chunk_size`) 변경**: 열쇠 사슬의 마디 경계, `contains` 호출 횟수, 메타데이터 크기, 끝에 남는 불완전 자투리 꼬리 길이, 한 조각 미적중 시 날아가는 토큰 범위, 객체 하나당 이동·고정 바이트가 한꺼번에 바뀐다. 조각을 크게 잡으면 조회 부가 비용은 줄지만 앞문장 한 단어만 달라도 큰 덩어리가 통째로 미적중하고 고정 메모리 발자국이 커진다. 조각을 작게 쪼개면 세밀한 문맥 공유에는 유리하지만 열쇠·백엔드 호출 횟수와 매핑 관리 부담이 치솟는다. 평균 적중률 숫자 하나만 보고 고르지 않는다.
+- **층별 모드(`layerwise`) 전환**: 층간 파이프라인 겹침 기회가 열리지만 관리할 열쇠 개수가 층 수(예: 32배)만큼 불어나고 완전성 검수와 제너레이터 전진·뒷정리 조건이 훨씬 까다로워진다. 불완전 층 자투리 정리와 층별 스트림 대기 관측이 준비되지 않은 상태에서 켜면 속도 옵션 하나가 정합성 사각지대를 만든다.
+- **계층 검색 순서(`tier order`) 변경**: 단순히 '더 빠른 서가를 먼저 뒤진다'는 효과에 그치지 않고 프리픽스의 어느 구간을 어느 계층이 소유할지, 고정 예약표를 어디에 붙일지, 뒤따르는 계층에 어떤 잔여 열쇠 목록이 넘어갈지가 통째로 바뀐다. 바꾸기 전에는 기준 모형 조각들을 여러 계층에 일부러 중복 배치해 실제 선택과 우회 동작을 확인한다.
+- **캐시 총용량 및 축출 파라미터 증설**: 용량을 키우면 당장 미적중은 줄어들지 몰라도 서서히 새고 있던 고정·참조 누수가 넓은 풀 속에 한동안 가려질 수 있다. 큰 물통에서 물이 늦게 마른다고 구멍이 저절로 메워진 것은 아니므로 장기 부하 시험(soak test)에서는 요청 종료 후 설명되지 않는 잔류 바이트가 시간에 따라 우상향하는지 수명 대차대조표로 감시한다.
+- **비동기 적재(`async loading`) 활성화**: 스케줄러 대기와 백엔드 I/O를 겹칠 수 있는 대신 조기 취소 경합과 미완료 `future` 적체라는 새 과제가 생긴다. 특히 중간 취소 비율이 높은 서비스에서는 버려지는 꼬리 바이트와 고정 유지 시간이 늘어날 수 있으므로 `lookup returned None` 같은 보류 표현, 뒤늦은 응답과 할당 상태를 요청 추적 기록에 그대로 보존하며 동기 경로와 비동기 경로의 지연 시간을 한 그래프에 섞지 않는다.
+- **고정 제한 시간(`pin timeout`) 단축**: 이는 성능 튜닝이 아니라 비상 복구 정책 변경이다. 정상 요청의 상위 99% 수명, 원격 지연, GPU 대기열 시간보다 짧게 줄이면 한창 읽고 있는 살아 있는 원본을 축출시켜 오답을 부를 수 있고, 너무 길게 늘리면 고아 누수가 풀을 오래 점유한다. 정상 고정 수명 분포와 고아 누수 분포가 뚜렷이 분리되는지부터 먼저 확인해야 하며, 두 분포가 겹친다면 제한 시간 숫자 놀음으로는 정합성을 고칠 수 없다.
+- **승격(`promotion`) 확대**: 원격 적중이 많다고 무조건 전부 로컬 CPU로 승격시키면 딱 한 번만 쓰고 버릴 일회성 조각들이 정작 자주 쓰이는 기존 인기 CPU 항목들을 밖으로 밀어낼 수 있다. 재사용 거리, 승격 완료 바이트, 재사용 전 축출 비율, 회피한 원격 전송 바이트를 집단별로 따져 보아야 한다.
 
-이 연습의 목적은 사람에게 구현 이름을 암기시키는 것이 아니다. “내 함수가 반환했으니 내 책임은 끝났다”는
-빈틈을 찾는 것이다. storage manager가 future 결과를 넘겼다면 engine이 reference를 인수했는지, connector가
-copy를 enqueue했다면 source lease를 언제 반환해도 되는지, scheduler가 request를 취소했다면 완료 뒤 cleanup
-owner가 남아 있는지 확인한다.
+**코드 변경 리뷰 승인표.** 코드를 고친 사람은 정상 기준 모형과 영향을 받는 사건 번호를 콕 집어 회귀 시험 세트로 묶는다. 열쇠 규격 변경이면 사건 4, 조회·계층 변경이면 사건 1·2, 할당기·고정 변경이면 사건 3·6·7, 어댑터 토큰 산수 변경이면 사건 8, 승격 변경이면 사건 5와 바이트 회계 원장을 최소 필수 시험으로 돌린다. 리뷰어는 새로 추가된 비동기 경로마다 정상·빈 결과·짧은 결과·예외·취소·시간 초과 여섯 갈래에서 모든 객체와 고정 소유자가 빠짐없이 종결 상태에 도달하는지, 새 계수기나 플래그가 한쪽 분기에서만 지도에 들어가고 다른 분기에서 빠지지 않는지 매의 눈으로 확인한다. 배포 후 카나리아에서도 오답 신호는 지연 시간 회귀보다 훨씬 엄격한(낮은) 임계치로 다루며, 조금이라도 의심스러운 데이터는 캐시를 쓰지 않고 재계산으로 우회하는 안전 우선 원칙을 지킨다.
 
-tabletop 종료 조건은 모든 카드가 consumer가 사용한 GPU page, reusable cache entry, 또는 freed staging 중
-하나의 terminal에 도달하는 것이다. 어느 owner의 책상에도 출처 모를 카드가 남으면 수명주기가 열린 것이다.
-반대로 같은 카드를 두 사람이 free했다면 double release다. 실제 장애 전에 이 모순을 언어로 발견하는 것이
-가장 값싼 fault injection이다.
-
-**코드 리뷰에서 상태 전이를 찾는 법.** 처음부터 repository 전체를 읽지 않는다. 독자 원장의 빈칸 하나를
-고르고 그 값을 쓰는 지점과 읽는 지점을 찾는다. 예를 들어 `lookup_id`가 pin owner라면 ID가 만들어지는 adapter,
-engine에 전달되는 lookup, pin mapping에 저장되는 branch, unpin에 되돌아오는 지점을 잇는다. 그 다음 happy
-path를 벗어나는 return, exception, cancel과 timeout을 찾는다. 이렇게 읽으면 함수 목록이 아니라 한 값의
-생애가 보인다.
-
-count를 발견하면 단위부터 적는다. `hit_chunks`가 logical chunks인지 raw layer keys인지, `res`가 count인지
-exclusive token offset인지, `ref_count`가 backend map의 소유권을 포함하는지 확인한다. 같은 변수명이 branch에
-따라 다른 단위로 바뀌면 conversion line을 anchor로 잡는다. `// keys_per_chunk` 같은 내림은 사소한 산술이
-아니라 partial layer를 버리는 correctness boundary다.
-
-collection을 발견하면 ordering을 적는다. key list가 token-major인지 layer-major인지, tier를 지나며 앞이
-잘리는지, callback result가 submit order를 유지하는지 본다. prefix algorithm에서 list order는 의미다.
-set으로 바꾸거나 backend 결과를 임의 union하면 같은 keys를 가지고도 다른 재사용 범위가 된다. 성능을 위해
-batching할 때도 logical order를 복원할 metadata가 필요하다.
-
-future와 callback을 발견하면 세 질문을 한다. callback은 성공과 exception을 모두 처리하는가. callback이
-실패하면 누가 object를 release하는가. cancel request가 future를 실제 취소하는가 아니면 완료 결과만 버리는가.
-`task.result()`는 exception을 다시 던질 수 있으므로 그 아래 cleanup이 실행된다고 자동 가정하지 않는다.
-정적 gap을 찾으면 실제 상위 caller의 try/finally까지 올라가되, 증거 없이 leak을 확정하지 않는다.
-
-generator는 함수처럼 보이지만 여러 번의 protocol boundary를 가진다. 첫 `next` 전에는 body가 실행되지 않을
-수 있고, 각 yield 뒤에는 caller가 다시 진행시켜야 하며, 조기 close/exception 때 `finally`만 실행된다. layerwise
-load/store의 마지막 advance가 ordering이나 release를 수행한다면 caller의 loop 구조까지 읽는다. “generator를
-만들었다”는 “load를 시작했다”와 다를 수 있다.
-
-lock을 발견하면 보호하는 invariant를 적는다. ref와 pin을 같은 lock 아래 바꾸는 것은 둘의 free 조건을
-원자적으로 검사하려는 이유가 있다. 그러나 monitor callback이나 allocator free가 lock 안팎 어디서 실행되는지에
-따라 deadlock과 재진입 가능성이 달라진다. 이 장은 lock 구현을 깊이 파지 않지만, incident trace에서 count가
-불가능한 조합을 보이면 단순 scrape race인지 실제 state corruption인지 source critical section과 대조한다.
-
-`finally`를 발견하면 무엇만 보호하는지 정확히 표시한다. try block 안의 substitute cleanup이 뒤따르는 original
-object loop까지 보호한다고 착각하지 않는다. 반대로 넓은 finally가 모든 branch에서 같은 object를 release하면
-정상 경로의 명시적 release와 double 처리되지 않는지 본다. cleanup은 존재 여부보다 적용 범위가 중요하다.
-
-로그 메시지는 보조 evidence다. “loaded”, “stored”, “cleanup” 같은 동사가 어느 line 앞뒤에 있는지 확인한다.
-작업 submit 직후 찍힌 “stored”는 durable completion을 뜻하지 않을 수 있다. source branch가 실제로 검사한
-return code, object count와 future state를 함께 본다. 운영 용어는 이 코드 의미에 맞춰 고치거나 event 이름을
-더 제한적으로 정한다.
-
-**고정 근거와 검증 범위.**
-
-이 장의 구현 설명은 LMCache tag `v0.5.4`, commit `3e11b8ed191631e6f098b8038235823f1a410b24`와 vLLM tag `v0.27.1`, commit `6e448d0ea9bf3d88d898b65449ca6dc2aec170ac`에 고정했다. 소스에서 확인한 것은 제어 흐름과 상태 변화다. latency, race 발생 빈도, CUDA 장치 완료와 backend durability는 실행 없이 단정하지 않았다.
-
-링크의 line range는 함수 전체를 권위로 삼기 위한 것이 아니라 해당 조건과 상태 변화의 주변 문맥을 보존하기
-위한 것이다. reader는 mutable `main`이나 최신 문서의 같은 함수명과 섞지 않는다. 이후 revision에서 cleanup,
-key identity 또는 adapter 보정이 바뀌면 기존 설명을 조용히 현재형으로 유지하지 않고 revision별 delta를 만든다.
-이 책의 문장은 고정 소스에서 관찰한 사실, 그 사실에서 도출한 invariant, 실제 실행으로만 확인할 수 있는
-가설을 구분한다.
-
-실행하지 않았다는 제한은 약점 숨기기가 아니다. contains/get race 빈도, copy exception 뒤 allocator 상태,
-early cleanup의 상위 재호출, promotion visibility와 효과는 이 source walk만으로 결정할 수 없다. 본문에 제시한
-fault injection과 trace schema는 바로 이 공백을 닫기 위한 실험 계약이다. 결과가 나오면 환경 digest와 raw
-ledger를 함께 보존하고, source claim 자체와 측정 결과를 같은 문장으로 합치지 않는다.
-
-이 장에는 원격 backend의 내부 배치, replica, network registration을 설명하는 근거를 의도적으로 넣지 않았다.
-LMCache가 caller-provided object를 어느 lifecycle slot에서 다루는지는 여기의 범위지만, 그 아래 제품이 어떤
-durability와 failure semantics를 제공하는지는 다음 장의 근거가 필요하다. 마찬가지로 여러 connector의 우열은
-같은 fixture와 metric을 적용한 뒤 별도 비교에서 판단한다.
-
-**구성 변경 리뷰.** chunk size를 바꾸면 key chain의 경계, contains 호출 수, metadata overhead, partial tail,
-한 번의 miss가 잃는 token 범위와 object bytes가 동시에 바뀐다. 큰 chunk는 key와 lookup overhead를 줄이지만
-작은 prefix 차이도 큰 miss로 만들 수 있고, object 하나의 이동과 pin footprint를 키운다. 작은 chunk는 sharing
-granularity를 높이지만 key/backend operations와 mapping 수를 늘린다. 평균 hit rate 하나로 선택하지 않는다.
-
-layerwise mode를 켜면 layer pipeline overlap 가능성이 생기지만 key 수가 layer 배수로 늘고 readiness와 cleanup
-조건이 복잡해진다. 일부 layer tail, generator advance, per-layer stream wait 관측이 준비되지 않았다면 성능
-옵션 하나가 correctness blind spot을 만든다. 전환 전후에 complete chunks, raw keys, trace volume과 pinned
-objects를 함께 비교한다.
-
-tier order를 바꾸면 가장 빠른 저장소를 먼저 찾는다는 단순 효과만 생기지 않는다. prefix의 어느 구간을 어느
-tier가 소유하게 되는지, pin을 어디서 잡는지, 후속 tier가 보는 remaining keys가 달라진다. 같은 key가 여러
-tier에 있을 때 먼저 선택된 replica가 request latency와 promotion 행동을 정한다. 변경 전에는 canonical
-fixture를 각 tier에 의도적으로 중복 배치해 실제 선택과 fallback을 확인한다.
-
-cache 용량이나 eviction parameter를 늘리면 miss가 줄 수 있지만 pinned/ref leak은 가려질 수 있다. 큰 pool에서
-문제가 늦게 나타난다고 수명주기가 고쳐진 것은 아니다. 장기 soak에서는 requests가 끝난 뒤 active owner와
-resident policy가 설명하지 못하는 bytes가 시간에 따라 누적되는지 본다. 용량 증설 전후를 절대 bytes뿐 아니라
-object lifecycle balance로 비교한다.
-
-async loading을 켜면 scheduler wait와 backend I/O를 겹칠 수 있지만 cleanup race와 future backlog가 새로
-생긴다. throughput이 좋아져도 abort 비율이 높은 workload에서는 사용되지 않은 payload bytes와 pinned age가
-늘 수 있다. `lookup returned None` 같은 pending 표현, later response와 allocation state를 요청 trace에 보존한다.
-동기/비동기 결과를 같은 latency histogram에 섞지 않는다.
-
-pin timeout을 줄이는 변경은 recovery policy 변경이다. 정상 request p99 lifetime, remote stall, GPU queue와
-abort cleanup 지연보다 짧으면 active source의 eviction 가능성을 열 수 있다. 늘리면 누수가 pool을 더 오래
-점유한다. 값 선택 전에 정상 pin age와 orphan pin age가 분리되는지 확인한다. 분포가 겹치면 timeout 숫자로
-correctness를 해결할 수 없다.
-
-promotion을 늘리는 변경은 CPU capacity와 memory bandwidth를 소비한다. remote hit가 많다는 이유만으로 모두
-승격하면 한번만 쓰는 chunks가 hot CPU entries를 밀어낼 수 있다. reuse distance, completed promotion bytes,
-evicted-before-reuse와 avoided remote bytes를 cohort별로 본다. admission은 current request priority와 후속 reuse
-예측이 달라도 될 수 있으므로 하나의 global boolean으로 설명하지 않는다.
-
-**리뷰 승인표.** 변경자는 정상 fixture와 영향을 받는 incident를 지정한다. key 관련 변경이면 incident 4,
-lookup/tier 변경이면 1·2, allocator/pin 변경이면 3·6·7, adapter token 계산이면 8을 최소 회귀 세트로 둔다.
-promotion 변경은 5와 byte ledger를 포함한다. 각 시험은 expected first divergence가 없거나 의도한 곳에만
-있음을 증명한다.
-
-reviewer는 새 비동기 경로의 terminal을 찾는다. success, empty/short result, exception, cancellation, timeout마다
-object와 pin owner가 terminal에 도달하는지 본다. 새로운 counter나 flag가 있으면 생성, 전달, consume, cleanup을
-잇는다. 한 branch에서만 mapping에 넣고 다른 branch에서 꺼내지 않으면 장기 leak 후보다.
-
-성능 결과에는 workload와 cache state를 붙인다. warm cache에서 TTFT가 줄었어도 physical bytes, CPU pressure,
-tail latency와 aborted work가 늘었는지 본다. correctness 결과에는 deterministic output과 key/config digest를
-붙인다. “테스트 통과”라는 말 대신 어떤 lifecycle edge와 incident를 반증했는지 적는다.
-
-배포 후에는 canary의 lookup→retrieve divergence, forced unpin, double release warning, promotion reuse와 GPU load
-exception을 이전 revision과 비교한다. 값이 악화되면 cache를 우회하는 안전한 fallback과 rollback 기준을
-미리 둔다. wrong-answer 신호는 latency 회귀보다 낮은 threshold로 다룬다. cache는 최적화이므로 의심 payload를
-사용하지 않고 재계산하는 편이 느리지만 안전하다.
-
-**독자가 완성할 최종 artifact.** 첫 sheet에는 configuration과 key chain이 있다. 둘째에는 c0~c3의 tier별
-expected/actual prefix가 있다. 셋째에는 object마다 ref/pin owner timeline이 있다. 넷째에는 logical/physical
-byte movement와 promotion visibility가 있다. 다섯째에는 backend future, object validation, stream dependency,
-consumer-safe 네 completion 칸이 있다. 여섯째에는 사고별 first divergence와 containment가 있다.
-
-이 artifact를 다른 사람이 받아 `req-62-A`를 설명할 수 있어야 한다. “LMCache 내부에서 알아서 한다”거나
-“connector가 성공했다”는 빈칸이 남으면 완료가 아니다. 반대로 모든 backend 구현 세부를 복사할 필요도 없다.
-이 장이 소유하는 것은 LMCache key, tier 선택, object 수명과 GPU handoff의 경계다. 원격 제품 내부와 일반
-전송 protocol은 인접 장의 artifact를 참조한다.
+**독자가 직접 완성해 볼 여섯 장짜리 최종 산출물.** ① 설정 및 누적 열쇠 사슬 시트, ② `c0–c3`의 계층별 기대 대 실제 프리픽스 시트, ③ 객체별 참조·고정 소유자 시간표 시트, ④ 논리·물리 바이트 이동 및 승격 가시성 시트, ⑤ 백엔드 `future`·객체 검수·스트림 순서·소비 안전 네 단계 완료 시트, ⑥ 사건별 최초 분기점과 피해 봉쇄 시트다. 이 여섯 시트를 옆 동료에게 건넸을 때 `"LMCache가 안에서 알아서 해 준다"`거나 `"커넥터가 성공을 반환했다"`는 모호한 빈칸 하나 없이 `req-62-A`의 일생을 완벽히 설명할 수 있다면 이 장의 목표는 달성된 것이다.
 
 ## 62.13 한 장의 lifecycle 원장으로 commit과 recovery를 닫는다
 
-마지막으로 artifact 자체의 일관성을 검사한다. key sheet의 chunk 수와 prefix sheet의 requested chunks가
-같아야 하고, actual complete chunks와 retrieved token end가 맞아야 한다. adopted object들의 bytes 합은 GPU
-movement ledger의 source bytes와 비교 가능해야 한다. 모든 pin/ref 증감은 terminal snapshot과 reconcile돼야
-한다. stream-ordered로 표시한 layer에는 반드시 wait edge가 있어야 한다. promotion reused로 센 key는 그보다
-앞선 completed와 후속 local lookup evidence를 가져야 한다.
+마지막으로 작성한 여섯 시트 자체의 앞뒤 숫자가 서로 아귀가 맞는지 자체 일관성을 검산한다. 열쇠 시트의 조각 개수와 프리픽스 시트의 요청 조각 개수가 같아야 하고, 실제 채택된 완전 조각 수와 회수 토큰 끝 위치가 맞아떨어져야 한다. 채택된 객체들의 바이트 합계는 GPU 이동 장부의 출발지 바이트와 비교 가능해야 하며, 모든 고정·참조 증감 내역은 종결 시점 스냅샷과 정확히 정산(reconcile)되어야 한다. 스트림 순서가 보장됐다고 표시한 모든 층에는 반드시 대기 연결선(`wait edge`) 기록이 있어야 하고, 승격 재사용으로 집계한 열쇠에는 그보다 앞선 승격 완료 기록과 뒤따른 로컬 CPU 조회 적중 증거가 둘 다 있어야 한다.
 
-불일치가 발견되면 가장 그럴듯한 숫자로 맞추지 않는다. 단위를 적고 최초 producer로 돌아간다. raw layer key와
-logical chunk를 섞었는지, exclusive end와 count를 섞었는지, logical bytes와 physical edge bytes를 섞었는지,
-동일 key의 replica를 한 object로 합쳤는지 확인한다. 계측 오류도 lifecycle incident다. 잘못된 hit metric은
-잘못된 capacity와 eviction 결정을 만들기 때문이다.
+만약 두 시트의 숫자가 어긋난다면 대충 비슷해 보이는 평균값으로 뭉개 맞추지 않는다. 단위를 다시 적어 보고 숫자를 처음 만든 생산자 코드로 거슬러 올라간다. 원시 층 열쇠 수(64개)와 논리 조각 수(2개)를 섞었는지, 배타적 끝 위치와 개수를 섞었는지, 논리 크기와 물리 복사 바이트를 섞었는지, 같은 열쇠를 가진 두 계층 복제본을 한 객체로 합쳐 세었는지 확인한다. **계측 오류 역시 어엿한 수명주기 장애다.** 잘못된 적중 지표가 잘못된 메모리 증설과 엉뚱한 축출 정책 결정을 부르기 때문이다.
 
-artifact에는 `unknown`을 허용한다. backend put durability나 device completion을 관측하지 못했다면 false로
-단정하는 대신 어떤 probe가 빠졌는지 쓴다. 다만 unknown object를 consumer-safe나 freed로 승격하지 않는다.
-다음 실험은 unknown을 줄이는 가장 작은 관측점을 추가한다. 이렇게 해야 source에서 확인한 제어 흐름과
-runtime에서 측정한 결과의 경계가 유지된다.
+원장에는 확인되지 않은 `unknown`(미확인) 칸을 당당히 허용한다. 하위 백엔드의 영구 기록 완료나 GPU 하드웨어 완료 순간을 직접 찍지 못했다면 거짓으로 `false`나 `true`를 적어 넣는 대신 어떤 관측 탐침(probe)이 빠져 있는지 적는다. 단, 미확인 상태인 객체를 소비 안전(`consumer-safe`)이나 해제 완료(`freed`) 상태로 승격시키는 일만은 절대 금지하며, 다음 실험에서 그 미확인 칸을 메울 가장 작은 관측점을 하나 추가해 나가면 된다.
 
-캐시는 공간을 빌려 시간을 사는 장치다. 그래서 lookup만 보면 절반만 본다. 어떤 key가 어느 tier에 있었다는 사실은 시작점이고, 실제 객체가 완전한 prefix로 회수됐는지, 임시 staging과 resident promotion이 구분됐는지, pin과 reference의 owner가 누구인지, GPU stream 사이의 순서가 생겼는지, 마지막에 eviction 가능한 상태로 돌아왔는지가 한 생애다.
+**캐시는 결국 '메모리 공간을 빌려 계산 시간을 사는 장치'다.** 그래서 앞단의 조회(`lookup`)만 쳐다보면 절반밖에 보지 못한다. 어떤 열쇠가 어느 층 서가에 꽂혀 있었다는 사실은 이야기의 첫 줄일 뿐이고, 실물 객체가 이빨 빠진 곳 없는 연속 프리픽스로 건져졌는지, 일회성 징검다리 버퍼와 정식 상주 승격이 구분됐는지, 고정 예약표와 참조 사용권의 주인이 누구인지, GPU의 두 스트림 사이에 명확한 선후 다리가 놓였는지, 그리고 다 읽은 뒤 다시 축출 가능한 자유의 몸으로 돌아갔는지까지가 비로소 완결된 한 객체의 일생이다.
 
-이 생애를 세 축으로 다시 접어 보자. 첫째는 **의미의 축**이다. token sequence와 rolling prefix, model과
-sharding/dtype이 합쳐져 key가 된다. 이 축이 틀리면 빠르게 읽어도 잘못된 KV다. 둘째는 **물질의 축**이다.
-index의 key가 실제 CPU/disk/remote object가 되고, staging을 거쳐 GPU page의 byte가 된다. 이 축이 끊기면
-높은 contains hit가 TTFT를 줄이지 못한다. 셋째는 **시간과 소유의 축**이다. pin, reference, future와 stream
-dependency가 object를 언제까지 보존하고 언제 release할지 결정한다. 이 축이 틀리면 누수, 조기 eviction,
-use-after-reuse가 생긴다.
+이 일생을 머릿속에 오래 남도록 세 개의 축으로 깔끔하게 접어 보자.
+1. **의미의 축**: 토큰 배열과 누적 프리픽스 해시, 모델 판본과 병렬 분할·데이터 형식이 하나로 엮여 열쇠가 된다. 이 축이 틀어지면 아무리 빛의 속도로 읽어 와도 남의 엉뚱한 기억을 읽는 오답이 난다.
+2. **물질의 축**: 색인 속의 추상 열쇠가 실제 CPU·디스크·원격 메모리의 실물 객체로 건져 올려지고, 징검다리를 거쳐 GPU 페이지의 물리 바이트로 안착한다. 이 축이 도중에 끊기면 99%의 존재 확인 적중률도 첫 토큰 응답 시간을 1밀리초조차 줄여 주지 못한다.
+3. **시간과 소유의 축**: 고정(`pin`), 참조(`ref`), 비동기 `future`, 스트림 대기 의존성이 객체를 언제까지 지켜 주고 언제 놓아줄지 결정한다. 이 축이 흐트러지면 메모리 누수, 성급한 조기 축출, 재활용 후 덮어쓰기 오염이 터진다.
 
-세 축 가운데 하나만 고치는 최적화는 나머지를 악화시킬 수 있다. 더 큰 chunk는 lookup metadata를 줄이지만
-miss 손실과 pin footprint를 키운다. aggressive prefetch는 backend latency를 겹치지만 gap 뒤 suffix bytes와
-abort cleanup을 늘린다. promotion은 후속 remote read를 피할 수 있지만 CPU bandwidth와 eviction pressure를
-쓴다. timeout unpin은 고갈을 늦추지만 정상 completion을 대신하지 못한다. 그러므로 옵션의 효과는 “켜면
-빨라진다”가 아니라 어느 lifecycle edge의 시간·공간·위험을 다른 edge로 옮기는지 설명해야 한다.
+세 축 가운데 어느 한 축만 외곬으로 밀어붙이는 최적화는 십중팔구 나머지 두 축을 해친다. 조각을 키우면 조회 메타데이터는 줄지만 미적중 손실과 고정 발자국이 커지고, 공격적인 사전 인출은 읽기 지연을 가려 주지만 구멍 뒤 버려지는 꼬리 바이트와 취소 뒷정리 부담을 늘린다. 공격적인 승격은 다음번 원격 읽기를 줄여 주지만 CPU 메모리 대역폭과 축출 압박을 키우며, 시간 초과 강제 해제는 풀 고갈은 늦춰 주지만 정상 반납 계약을 대신하지 못한다. 그러므로 모든 튜닝 옵션의 효과는 "이걸 켜면 무조건 빨라진다"가 아니라 **"어느 수명주기 마디의 시간·공간·위험을 어느 마디로 옮겨 놓는가"**로 설명해야 한다.
 
-운영자가 처음 볼 화면도 이 구조를 따라야 한다. 첫 줄은 request 결과다. promised, retrieved,
-stream-ordered tokens와 TTFT를 보여 준다. 둘째 줄은 tier와 bytes다. 어디서 몇 bytes를 실제로 가져왔고 얼마를
-버렸으며 promotion이 재사용됐는지 보여 준다. 셋째 줄은 수명 balance다. active/orphan pin과 ref, cleanup과
-forced recovery를 보여 준다. 넷째 줄은 first divergence가 있는 trace로 연결한다. dashboard가 class 이름과
-함수 호출 수만 보여 주면 독자는 증상에서 원인으로 이동하지 못한다.
+운영자가 매일 아침 마주하는 첫 대시보드 화면도 이 세 축을 그대로 비추어야 한다. 첫째 줄은 요청 결과(`약속 / 회수 / 스트림 순서 완료` 토큰 수와 TTFT), 둘째 줄은 계층과 물질 이동(어디서 몇 바이트를 가져왔고 얼마를 버렸으며 승격이 실제 재사용됐는가), 셋째 줄은 시간과 소유 대차대조표(활성·고아 고정 및 참조 수, 정상 정리와 강제 회수), 넷째 줄은 최초 분기점이 찍힌 상세 추적 링크다. 대응 역시 똑같은 순서로 흐른다. 가용 토큰이 예상보다 짧으면 첫 구멍을 찾아 안전하게 재계산하고, 바이트가 늦으면 계층 대기열과 징검다리·GPU 구간을 분리하며, 메모리가 안 돌아오면 숫자 자체보다 이름표를 잃은 소유자를 찾고, 답변 내용이 달라지면 모든 속도 지표를 내려놓고 열쇠 신원과 원본 버퍼 수명부터 최우선으로 조사한다.
 
-장애 대응도 같은 네 줄에서 시작한다. 사용 가능 token이 expected보다 짧으면 첫 gap을 찾고 안전하게
-recompute한다. bytes가 늦으면 tier queue와 staging/GPU edge를 분리한다. memory가 돌아오지 않으면 count 자체보다
-owner를 찾는다. 출력이 달라지면 성능 경보를 잠시 내려놓고 key identity와 source lifetime을 우선한다. 어떤
-경우에도 unknown payload를 성능을 위해 소비하지 않는다. cache는 계산을 생략하는 최적화이므로 의심될 때
-계산으로 돌아갈 수 있어야 한다.
+여기서 거듭 강조하듯 **'안전한 재계산 우회(safe fallback)'**란 단순히 설정 파일에서 캐시 스위치를 `off`로 내리는 명령 한 줄이 아니다. 이미 던져 놓은 비동기 읽기와 GPU 복사가 끝까지 안전하게 비워지는지(drain), 고정된 객체가 주인을 잃지 않는지, 스케줄러가 건너뛰려던 토큰 구간을 다시 계산하도록 블록 배정을 올바르게 고쳤는지까지 모두 확인해야 한다. 현재 요청 하나가 캐시를 포기하고 재계산으로 돌아섰다고 해서 이미 선로를 달리고 있던 비동기 객체들이 공중에서 저절로 사라지지는 않으므로, 실패 원장에는 사용자 응답 결과와 백그라운드 뒷정리 종결을 반드시 둘 다 남겨야 한다.
 
-여기서 “안전한 fallback”은 단순히 cache flag를 끄는 명령이 아니다. 이미 제출된 get/copy가 terminal로
-drain되는지, pinned object가 owner를 잃지 않는지, scheduler가 생략하려던 token을 다시 계산하도록 allocation을
-수정했는지 확인해야 한다. 현재 request가 fallback했다고 in-flight object가 자동으로 사라지지 않는다. 실패
-원장에는 사용자 결과와 background cleanup의 terminal을 둘 다 남긴다.
+재시도 역시 단순한 초기 미적중과 다르다. 처음부터 `contains` 미적중이었다면 곧바로 깔끔하게 계산으로 넘어가면 그만이지만, 읽기 시간 초과나 저장 결과 미상은 밑에서 작업이 절반쯤 진행됐을 가능성이 있다. 기존 조회 ID와 객체를 이어 쓸지 새 시도를 열지, 뒤늦게 도착할 옛 `future` 결과를 누가 받아 버릴지 정해 두어야 하며 새 시도가 옛 시도의 고정·참조 소유자와 뒤섞여 중복 해제를 일으키지 않는지 확인한다.
 
-재시도 역시 miss와 다르다. contains가 miss면 계산으로 진행하면 된다. get timeout이나 put unknown outcome은
-작업이 일부 진행됐을 수 있다. 같은 lookup ID와 object를 재사용할지 새 attempt를 만들지, 이전 future 결과를
-누가 버릴지 명시해야 한다. 일반 retry protocol 자체는 앞 장의 소유지만, LMCache 안에서는 새 attempt가 같은
-pin/ref owner로 합쳐져 double release되지 않는지 확인한다.
+성능 평가 회의에서도 겉보기 적중률 숫자에 현혹되지 않고 ① 소비 가능 프리픽스가 실제로 덜어 준 순방향 연산량, ② 그 대가로 치른 물리 바이트 이동과 대기열 비용, ③ CPU·GPU 메모리 상주 점유량, ④ 실패·취소로 버려진 낭비량을 동일한 요청 집단 위에서 나란히 저울질한다. 새로운 백엔드를 붙이거나 새 GPU 복사 경로, 새 승격 정책을 코드 리뷰할 때도 언제나 "어디서 빠르게 복사하는가?" 옆에 **"누가 원본을 언제까지 붙잡고 언제 안전하게 놓아주는가?"**를 나란히 묻는다.
 
-성능 회의에서는 hit rate를 목표로 두지 않는다. consumable prefix가 줄인 forward work, 그 대가로 지불한
-physical movement와 queue, CPU/GPU memory residency, 실패·abort waste를 한 request cohort에서 비교한다. 높은
-lookup hit가 낮은 consumable hit로 이어진다면 policy보다 lifecycle 신뢰성을 먼저 고친다. consumable hit는
-높지만 TTFT가 줄지 않으면 tier와 GPU load critical path를 고친다. TTFT는 좋지만 pinned bytes가 누적되면 짧은
-benchmark가 수명 leak을 가린 것이다.
+이 책을 덮고 직접 오픈소스 코드를 파헤칠 독자는 언제든 다음 여섯 걸음을 그대로 재사용할 수 있다. ① 기준 요청과 기준 객체를 하나 고른다 → ② 열쇠와 토큰 구간을 고정한다 → ③ 존재 확인부터 소비자 읽기까지의 상태 칸을 적고 각 칸을 기록하는 코드 분기를 찾는다 → ④ 개수의 단위와 목록의 순서 규칙을 적는다 → ⑤ 정상 종결 사슬을 먼저 이은 뒤 조기 반환·예외·취소·시간 초과를 하나씩 끊어 본다 → ⑥ 정적 코드만으로 안 보이는 마디는 런타임 공백으로 표시하고 가장 작은 탐침이나 장애 주입 시험을 설계한다. 또한 장부의 각 문장 옆에 `소스 직접 관찰(source-observed)`, `논리 도출 불변식(derived invariant)`, `실행 측정치(runtime-measured)`, `문서 권장 계약(documented contract)` 네 가지 확신 등급을 구분해 적어 두면 나중에 코드가 바뀌거나 실험 결과가 다르게 나올 때 어느 줄을 고쳐야 할지 한눈에 보인다.
 
-코드 리뷰에서는 “어디서 copy하는가”와 함께 “누가 source를 언제 놓는가”를 묻는다. 새로운 backend는 key
-contains와 get API만 구현했다고 integration이 끝난 것이 아니다. short result, exception, cancel과 timeout에서
-object count와 ownership이 어떻게 terminal로 가는지 필요하다. 새로운 GPU path는 kernel이나 copy throughput만
-볼 것이 아니라 마지막 dependency와 source release 순서를 증명해야 한다. 새로운 promotion policy는 submit
-수가 아니라 visibility와 reuse를 증명해야 한다.
+마침내 우리는 조각 하나(`c2`)의 일생을 모호한 '성공'이라는 단어 한 번 쓰지 않고도 이렇게 사람 말로 또렷이 들려줄 수 있게 된다.
+> "`c2`는 디스크 계층 색인에서 발견되어 조회 대여권으로 고정(`pin`)됐다. 이어진 읽기 작업이 32개 층 전체가 온전히 모인 실물 객체를 돌려주어 연속 프리픽스에 정식 채택됐다. 호스트 징검다리 객체가 적재 스트림 복사의 출발지가 되었고, 연산 스트림 대기 명령이 등록된 직후 엔진 참조권과 조회 고정이 차례로 반납됐다. 백그라운드 승격 복제본의 저장 완료는 별도 기록으로 관리되며, 원본 징검다리 객체는 참조 수와 고정 수가 모두 0에 도달해 안전한 축출 후보로 돌아갔다."
 
-책을 읽고 source를 파는 독자는 다음 순서를 재사용할 수 있다. 먼저 canonical request와 object를 고른다.
-그 다음 key와 token range를 고정한다. contains부터 consumer까지 상태를 적고 각 상태를 쓰는 source branch를
-찾는다. count의 단위와 collection order를 기록한다. 정상 terminal을 만든 뒤 return/exception/cancel/timeout을
-하나씩 끊는다. 관측할 수 없는 edge는 runtime gap으로 남기고 가장 작은 probe 또는 fault injection을 설계한다.
-이 방법은 함수가 재배치돼도 유지된다.
+기준 요청 `req-62-A` 전체의 정상 결말도 한 폭의 그림처럼 명쾌하게 닫힌다. `c0, c1`은 CPU에서, `c2`는 디스크에서, `c3`은 원격에서 끊김 없이 발견되고 조회 ID 아래 고정된다. 실물 회수 결과가 네 개의 완전한 조각임을 재확인한 뒤 느린 계층 객체들은 호스트 징검다리를 거쳐 GPU 페이지로 복사되며 승격 저장 완료는 별도로 기록된다. 연산 스트림이 적재 스트림을 기다리도록 다리가 놓인 직후 엔진 참조와 조회 고정이 해제되고, 두 수명 숫자가 모두 0이 된 객체만 축출·반환 후보가 되며, 캐시에 없던 자투리 꼬리 128토큰(과 전체 적중 시의 보정 1토큰)은 스케줄러가 정확히 계산해 채운다.
 
-원장에는 확신 수준도 있다. pinned source line이 직접 보여 준 조건은 source-observed다. 여러 조건에서 논리적으로
-따라오는 “partial layer를 complete chunk로 쓰면 안 된다”는 derived invariant다. 실제 latency와 race 빈도는
-runtime-measured가 필요하다. 문서가 말하는 추천 구성은 documented contract다. 네 등급을 섞지 않으면 소스가
-바뀌거나 측정이 반대 결과를 낼 때 어느 문장을 수정해야 하는지 선명하다.
+이 깔끔한 원장은 다음 장으로 어설픈 추측을 넘기지 않는다. 63장의 원격 저장소에는 열쇠·객체 바이트 규격과 호출자 버퍼 수명, 시간 초과 결과 질문만 또렷이 넘기고, 64장의 커넥터 비교에는 동일한 수명주기 칸과 증거 공백만 넘기며, 앞선 경제성 분석에는 계층별 실제 회수·승격 지연 시간과 물리 바이트, 취소 낭비량, 소비 가능 적중이 실제 줄여 준 TTFT 측정치만 정직하게 돌려준다.
 
-마지막으로 한 객체의 terminal을 사람 말로 설명할 수 있어야 한다. “c2는 disk에서 찾았고 lookup lease로
-pin됐다. get이 complete 32-layer object를 돌려주어 prefix에 채택됐다. host object가 load stream copy source가
-됐고 compute stream wait가 enqueue된 뒤 engine reference와 lookup pin이 반납됐다. promotion replica의 완료는
-별도 기록이며, source object는 ref와 pin이 모두 0이어서 eviction 후보가 됐다.” 이 문장에 성공이라는 모호한
-단어는 한 번도 필요하지 않다.
+실무자가 벽에 붙여 둘 최종 점검표는 여덟 줄이면 충분하다.
 
-`req-62-A`의 정상 결말을 다시 적어 보자. c0,c1은 CPU, c2는 disk, c3은 remote에서 연속으로 발견된다. contains 때 잡은 pin은 lookup ID에 귀속된다. 실제 get 결과가 네 complete chunks임을 다시 확인한다. 느린 tier 객체는 host staging을 거쳐 GPU page로 복사되고, promotion을 했다면 local put 완료를 별도로 기록한다. compute stream은 load stream을 기다린다. 마지막 dependency 뒤 engine holder가 reference를 반납하고 lookup pin도 해제한다. ref와 pin이 모두 0인 객체만 eviction 또는 allocator 반환 후보가 된다. tail 128 tokens와 full-hit 보정 token은 scheduler가 계산한다.
+- 열쇠 여섯 항목 묶음과 누적 프리픽스 해시 사슬을 똑같이 재현할 수 있는가.
+- 존재 확인(`contains`) 프리픽스와 실물 회수(`retrieved`) 프리픽스를 따로 기록하는가.
+- 불완전한 층 묶음과 첫 빈 구멍 뒤의 꼬리 조각을 버리며 참조·고정을 정확히 한 번씩만 해제하는가.
+- 일회성 징검다리 적재와 상주용 승격, 작업 제출과 실제 완료를 엄격히 구분하는가.
+- 참조 수와 고정 수의 현재 소유자를 조회 ID까지 역추적할 수 있는가.
+- 백엔드 종료, 객체 개수 검수, 스트림 순서 연결, 소비 안전 확정을 네 개의 개별 사건으로 기록하는가.
+- 요청 취소, 예외 발생, 시간 초과 강제 해제의 뒷정리 의미를 하나로 섞지 않는가.
+- 축출 직후 오답이 났을 때 단순 미적중 탓이 아니라 열쇠 신원과 메모리 수명부터 최우선으로 조사하는가.
 
-이 원장의 값은 다음 장으로 제품 내부 추측을 넘기지 않는다. 원격 backend에는 key/object byte envelope와 caller buffer, timeout outcome 질문만 전달한다. connector 비교에는 동일한 lifecycle slot과 evidence gap만 전달한다. 그리고 앞의 경제성 판단에는 tier별 get/promotion latency, physical bytes, aborted/retry work, 실제 consumable hit가 TTFT를 얼마나 바꿨는지만 돌려준다.
+이 여덟 질문에 막힘없이 답할 수 있다면 "LMCache가 적중했다"는 건조한 로그 한 줄이 현장을 살리는 생생한 디버깅 지도로 바뀐다. 아직 답할 수 없는 질문이 남아 있다면 더 높은 적중률 옵션이나 더 큰 CPU 메모리를 사들이기 전에 먼저 관측 원장부터 바로잡아야 한다.
 
-실무 체크리스트는 짧다.
-
-- key tuple과 rolling prefix를 재현할 수 있는가.
-- contains prefix와 actual retrieved prefix를 따로 기록하는가.
-- partial layer와 첫 gap 이후 suffix를 버리며 정확히 한 번 release하는가.
-- staging과 promotion, submit과 complete를 구분하는가.
-- ref와 pin owner를 lookup ID까지 역추적할 수 있는가.
-- backend done, object validation, stream ordering, consumer-safe를 네 사건으로 기록하는가.
-- abort, 예외와 timeout의 cleanup 의미를 섞지 않는가.
-- eviction 뒤 wrong answer라면 miss가 아니라 identity와 lifetime부터 조사하는가.
-
-이 여덟 질문에 답할 수 있다면 “LMCache가 적중했다”는 건조한 한 줄이 실제 디버깅 가능한 설명으로 바뀐다. 답할 수 없다면 더 높은 hit rate나 더 큰 CPU cache를 시도하기 전에 관측 원장부터 고쳐야 한다.
 ## 62.14 Reference — lookup·reserve·load·promote·pin·evict source catalog
 
-기존 절에서 각 함수의 역할을 나눠 읽었다. 이제 한 요청을 실제 호출 순서로 다시 묶는다. 목적은 함수 이름 암기가 아니라 key 계획, storage reservation, object ownership, GPU copy와 scheduler commit 사이에서 같은 token prefix가 유지되는지 증명하는 것이다. `req-62-A`는 1,152 tokens이고 완전 chunk c0–c3의 1,024 tokens를 lookup 대상으로 삼는다.
+앞선 절들에서는 각 함수의 역할과 위험 경계를 주제별로 나누어 깊게 파고들었다. 마지막 참고 절에서는 기준 요청 `req-62-A`(전체 1,152토큰, 완전 조각 `c0–c3` 1,024토큰 조회 대상) 하나를 실제 코드 호출 순서대로 처음부터 끝까지 다시 한 줄로 꿰어 정리한다. 목적은 함수 이름 암기가 아니라 **열쇠 계획 → 공간 예약 → 객체 소유권 → GPU 복사 → 스케줄러 확정**으로 이어지는 사슬 전체에서 똑같은 연속 토큰 프리픽스가 한 치의 흐트러짐 없이 유지되는지 한눈에 대조하는 참조 카탈로그를 제공하는 것이다.
 
-**lookup은 계획을 만들 뿐 page를 채우지 않는다**
+**1. 조회(`lookup`)는 회수 계획을 세울 뿐 GPU 페이지를 채우지 않는다**
 
-LMCache v0.5.4 고정 source에서 [`LMCacheEngine.lookup`](https://github.com/LMCache/LMCache/blob/3e11b8ed191631e6f098b8038235823f1a410b24/lmcache/v1/cache_engine.py#L1130-L1249)은 token database가 만든 ordered keys를 storage manager에 묻고 연속 prefix end를 계산한다. Layerwise mode에서는 한 chunk의 모든 layer key와 단일 location 조건을 확인한다. 이 결과는 “이 prefix를 회수할 계획이 성립했다”는 상태다.
+LMCache v0.5.4 고정 소스의 [`LMCacheEngine.lookup`](https://github.com/LMCache/LMCache/blob/3e11b8ed191631e6f098b8038235823f1a410b24/lmcache/v1/cache_engine.py#L1130-L1249)은 토큰 데이터베이스가 빚어낸 순서 있는 열쇠 사슬을 저장소 관리자에 물어보고 첫 구멍 이전까지의 연속 프리픽스 끝 위치를 계산한다. 층별 모드에서는 한 조각의 모든 층 열쇠 적중과 단일 저장 위치 조건을 함께 확인한다. 이 반환값의 정확한 의미는 **"이 프리픽스 구간을 회수할 초기 계획이 성립했다"**는 상태다.
 
-Lookup record는 `L62-17`이라 하자. 다음 tuple을 가진다.
+조회 기록 `L62-17`은 다음 여덟 항목 묶음을 가진다.
 
 ```text
 request=req-62-A
@@ -1059,50 +772,37 @@ pin_lease=P62-17
 snapshot_generation=G88
 ```
 
-여기에는 GPU block address, actual objects와 stream event가 없다. 그러므로 scheduler가 `expected_tokens=1024`를 곧바로 computed tokens로 commit하면 안 된다. Lookup 결과는 reservation/admission input이고 worker load 결과가 commit evidence다.
+보시다시피 이 기록 안에는 아직 목적지 GPU 블록 주소도, 실물 객체도, CUDA 스트림 완료 이벤트도 들어 있지 않다. 그러므로 스케줄러가 `expected_tokens=1024`만 보고 곧바로 '계산 완료된 토큰'으로 확정(`commit`)해서는 절대 안 된다. 조회 결과는 어디까지나 블록 예약과 진입 배정을 위한 잠정 입력이고, 일꾼의 실제 적재 결과만이 확정 증거가 된다.
 
-`pin=True`라면 storage locations별 keys와 lookup ID가 unpin owner를 만든다. Pin은 contains→get 경쟁에서 victim 선택을 막지만 object를 GPU에 복사하지 않는다. Pin이 성공해도 backend get failure, partial layer set와 consumer copy failure가 남는다. `PINNED`를 `READY`의 동의어로 쓰지 않는다.
+`pin=True` 옵션이 켜져 있다면 저장 위치별 열쇠 목록과 조회 ID가 짝지어져 향후 고정 해제(`unpin`)의 책임 소유자를 만든다. 고정은 `존재 확인 → 실물 읽기` 사이의 희생양 선정을 막아 주지만 데이터를 GPU로 옮겨 주지는 않으며, 고정이 성공한 뒤에도 백엔드 읽기 실패, 일부 층 누락, GPU 복사 실패 가능성이 여전히 남아 있으므로 `PINNED`(고정됨)를 `READY`(준비 완료)의 동의어로 쓰지 않는다.
 
-**reserve와 allocate를 logical/physical로 분리한다**
+**2. 논리적 공간 예약(`reserve`)과 물리적 메모리 할당(`allocate`)을 분리한다**
 
-vLLM scheduler는 외부 cache prefix를 믿고 그만큼 계산을 건너뛸 후보를 만든다. 동시에 local paged-KV blocks를 확보해야 한다. 이 단계의 reserve는 logical token/page range를 다른 request와 충돌하지 않게 잡는 scheduling state다. LMCache storage 또는 connector가 staging/GPU destination memory object를 allocate하는 물리 state와 구분한다.
+vLLM 스케줄러는 외부 캐시 프리픽스 예상치를 바탕으로 그만큼 연산을 건너뛸 잠정 계획을 세우는 동시에 데이터가 들어갈 로컬 페이지형 KV 블록들을 미리 잡아 두어야 한다. 이때 스케줄러의 예약(`reserve`)은 논리적 토큰·페이지 구간을 다른 요청과 겹치지 않게 찜해 두는 배정 상태이며, LMCache 저장소나 커넥터가 징검다리 버퍼나 목적지 메모리 객체를 실제로 빚어내는 물리적 할당(`allocate`) 상태와는 구별해야 한다.
 
-원장에는 `reserved_tokens`, `local_block_ids`, `destination_generation`, `staging_object_ids`를 별도 칸으로 둔다. 1,024 tokens가 external hit여도 local allocator가 1,024 tokens에 대응하는 pages를 확보하지 못하면 request는 아직 consumer-ready가 아니다. 반대로 pages가 확보돼도 payload가 load되지 않았다면 빈 destination이다.
+따라서 원장에는 `예약 토큰 수(reserved_tokens)`, `로컬 블록 ID(local_block_ids)`, `목적지 할당 세대(destination_generation)`, `징검다리 객체 ID(staging_object_ids)`를 별도 칸으로 나누어 둔다. 외부 캐시에서 1,024토큰이 적중했더라도 로컬 할당기가 그에 대응하는 GPU 페이지를 마련하지 못하면 요청은 소비 가능 상태에 갈 수 없고, 거꾸로 빈 GPU 페이지는 확보됐어도 본문 데이터가 적재되지 않았다면 텅 빈 그릇일 뿐이다. 두 상태를 어설프게 `allocated=true` 하나로 합쳐 놓으면 취소 시 스케줄러가 반납할 블록과 적재 실패 시 커넥터가 회수할 징검다리 객체·고정 대여권의 뒷정리 주인이 엉켜 버린다.
 
-Logical reserve와 physical allocation을 하나의 `allocated=true`로 합치면 cleanup owner가 모호해진다. Scheduler cancellation은 reserved blocks를 반납하고, connector load failure는 staging objects, pin leases와 부분 copy state를 회수해야 한다. 둘의 terminal이 서로를 자동으로 보장하지 않는다.
+특히 목적지 GPU 페이지에도 반드시 세대 번호를 매겨 기록한다. 블록 번호 `27`번은 앞선 요청이 쓰고 반납한 뒤 곧바로 재사용될 수 있으므로 단순 정수 번호 `27`만으로는 고유 신원이 되지 못한다. 커넥터가 적재를 출발시킬 때 기대한 목적지 세대 번호와 복사가 끝났을 때의 현재 세대 번호를 대조해 뒤늦은 복사가 재활용된 남의 페이지에 덮어쓰지 못하게 막는다.
 
-Destination page generation을 기록한다. Block ID 27이 이전 request에서 재사용될 수 있으므로 integer block number만으로 identity를 만들지 않는다. Connector가 load를 시작할 때 expected destination generation과 completion 때 current generation을 비교한다. Late copy가 recycled page에 쓰지 않게 한다.
+**3. 저장소 실물 읽기(`storage get`)는 기대치와 실물을 다시 대조해 접는다**
 
-**storage get은 expected와 actual을 재검증한다**
+- [`StorageManager.async_lookup_and_prefetch`](https://github.com/LMCache/LMCache/blob/3e11b8ed191631e6f098b8038235823f1a410b24/lmcache/v1/storage_backend/storage_manager.py#L655-L788)는 남은 순서 있는 프리픽스를 계층별로 배분해 비동기 읽기 작업들을 띄운다.
+- [`prefetch_all_done_callback`](https://github.com/LMCache/LMCache/blob/3e11b8ed191631e6f098b8038235823f1a410b24/lmcache/v1/storage_backend/storage_manager.py#L566-L653)은 각 계층에서 실제로 돌아온 객체 수가 처음 기대한 수에 못 미치면 첫 번째 빈 구멍에서 즉시 프리픽스를 잘라 줄이고, 구멍 뒤쪽 계층에서 돌아온 꼬리 객체들의 참조를 정리해 반납한다.
 
-- [`StorageManager.async_lookup_and_prefetch`](https://github.com/LMCache/LMCache/blob/3e11b8ed191631e6f098b8038235823f1a410b24/lmcache/v1/storage_backend/storage_manager.py#L655-L788)는 remaining ordered prefix를 tier별로 나누고 get tasks를 만든다.
-- [`prefetch_all_done_callback`](https://github.com/LMCache/LMCache/blob/3e11b8ed191631e6f098b8038235823f1a410b24/lmcache/v1/storage_backend/storage_manager.py#L566-L653)은 각 tier의 actual result count가 expected count에 미치지 못하면 첫 gap에서 prefix를 줄이고 suffix objects의 references를 정리한다.
+즉 상태는 `조회 계획됨(4조각) → 읽기 제출됨(2+1+1) → 실물 회수 확정(n조각)`으로 흐른다. 디스크 `c2`가 축출되어 디스크 결과가 0이면 원격 `c3`이 성공했더라도 실물 회수는 `2조각`(512토큰)으로 줄어들며, 1,024는 '계획 적중', 512는 '실행 적중'으로 나란히 기록된다. 층별 모드에서는 돌아온 원시 객체 수를 층 수(32)로 내림 나눗셈한 완전 조각만 인정해 자투리 31개 꼬리는 소비자에게 넘기지 않고 참조·고정을 정리하며, 여러 계층 비동기 `future`들이 완료된 벽시계 도착 순서대로 이어 붙이지 않고 원래의 논리적 조각 순서를 끝까지 보존하는지 소스 계약으로 확인한다.
 
-따라서 상태는 `LOOKUP_PLANNED(4 chunks)→GET_SUBMITTED(2+1+1)→GET_ACTUAL(n)`이다. c2가 eviction돼 disk result가 0이면 c3 remote get이 성공해도 `GET_ACTUAL=2 chunks`다. Token commit 후보는 512로 줄어야 한다. 1,024 lookup metric은 계획 hit이고 512 retrieve metric은 실행 hit다.
+**4. 상위 계층 승격(`promotion`)은 별도의 쓰기 트랜잭션으로 다룬다**
 
-Layerwise mode에서는 result key count를 layers per chunk로 나눈 완전 chunk만 인정한다. 32 layers에서 63 objects는 1 chunk다. 31-object tail은 consumer에게 전달하지 않고 ref/pin cleanup한다. Raw object count를 tokens로 직접 곱하지 않는다.
+원격·디스크 객체가 호스트 징검다리 버퍼에 올라온 것은 현재 요청의 적재 진행 상태이고, 다음 요청을 위해 로컬 CPU 서가에 새 항목을 꽂는 승격은 별도의 저장(`put`) 트랜잭션이다. [`StorageManager.get/batched_get`](https://github.com/LMCache/LMCache/blob/3e11b8ed191631e6f098b8038235823f1a410b24/lmcache/v1/storage_backend/storage_manager.py#L431-L537)의 로컬 승격 제출 경로를 읽을 때는 원본 객체, 목적지 객체, 저장 `future`, 열쇠 세대 번호를 모두 나누어 적고 `예약됨 → 복사/저장 제출됨 → 확정됨 → 실패 / 구세대 폐기`로 추적한다. 현재 요청의 GPU 적재와 백그라운드 승격이 같은 원본 객체를 공유한다면 두 소비자의 참조 소유권을 독립적으로 관리해 한쪽이 먼저 끝났다고 다른 쪽이 읽고 있는 원본을 성급히 해제하지 않게 지킨다.
 
-Get result object마다 allocation/MemoryObj generation, ref count, pin count, backend location과 expected key를 연결한다. List order만 믿지 않고 key/order contract를 source에서 확인한다. 다른 tier futures가 완료된 wall-clock 순서로 result를 이어 붙이면 logical prefix 순서가 깨질 수 있다.
+**5. GPU 적재(`load`)와 vLLM 스케줄러 최종 확정(`commit`)은 연속 마스크로 합의한다**
 
-**promotion은 별도 write transaction이다**
+- LMCache 커넥터가 실물 객체들을 GPU 페이지형 KV로 복사할 때 목적지 토큰·페이지 적재 마스크를 만든다.
+- [`VLLMPagedMemLayerwiseGPUConnector.batched_to_gpu`](https://github.com/LMCache/LMCache/blob/3e11b8ed191631e6f098b8038235823f1a410b24/lmcache/v1/gpu_connector/gpu_connectors.py#L1247-L1304)는 적재 스트림과 연산 스트림 사이의 대기 의존성을 확인하는 고정 기준점이다.
+- [`retrieve_layer`](https://github.com/LMCache/LMCache/blob/3e11b8ed191631e6f098b8038235823f1a410b24/lmcache/v1/cache_engine.py#L974-L1114) 제너레이터의 마지막 전진은 최종 스트림 순서 설치와 고정·참조 반납을 매듭짓는다.
+- 맞은편 vLLM 커넥터 소비자는 스케줄러의 예상 토큰 수와 일꾼의 실제 적재 마스크를 엄격히 구분하며, 고정 판본 소스의 [`lmcache_connector.py` 153–350행](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/distributed/kv_transfer/kv_connector/v1/lmcache_connector.py#L153-L350)과 [`vllm_v1_adapter.py` 810–981행](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/distributed/kv_transfer/kv_connector/v1/lmcache_integration/vllm_v1_adapter.py#L810-L981)에서 요청 메타데이터, 적재 진입, 실제 마스크 결과, 완료 알림 소비자를 한 줄로 이어 확인한다.
 
-Remote/disk object가 CPU staging에 도착한 것은 현재 request load state다. LocalCPU cache에 다음 request용 entry를 만드는 promotion은 별도 put transaction이다. [`StorageManager.get/batched_get`](https://github.com/LMCache/LMCache/blob/3e11b8ed191631e6f098b8038235823f1a410b24/lmcache/v1/storage_backend/storage_manager.py#L431-L537)의 local promotion submit을 읽을 때 source object, destination object, put future와 key generation을 나눈다.
-
-Promotion ledger는 `PROMOTION_RESERVED`, `COPY/PUT_SUBMITTED`, `COMMITTED`, `FAILED`, `OBSOLETE`를 가진다. Submit success를 local resident hit로 세지 않는다. Next lookup이 CPU index에서 same key/payload generation을 찾을 수 있는 상태가 commit이다. Promotion 중 key가 invalidated되거나 newer generation이 생기면 old completion을 publish하지 않는다.
-
-현재 request는 promotion completion을 반드시 기다릴 필요가 없을 수 있다. Staging object로 GPU load가 가능하다면 promotion은 background optimization이다. 하지만 두 consumers가 같은 source object를 공유하므로 ref ownership을 나눈다. GPU copy가 끝났다고 promotion reference를 내리거나 promotion이 끝났다고 GPU source lease를 해제하지 않는다.
-
-**GPU load와 vLLM commit은 mask로 합의한다**
-
-- LMCache connector가 actual objects를 GPU paged KV에 복사할 때 destination token/page mask를 만든다.
-- [`VLLMPagedMemLayerwiseGPUConnector.batched_to_gpu`](https://github.com/LMCache/LMCache/blob/3e11b8ed191631e6f098b8038235823f1a410b24/lmcache/v1/gpu_connector/gpu_connectors.py#L1247-L1304)는 load stream과 compute stream dependency를 읽는 고정점이다.
-- [`retrieve_layer`](https://github.com/LMCache/LMCache/blob/3e11b8ed191631e6f098b8038235823f1a410b24/lmcache/v1/cache_engine.py#L974-L1114)의 generator terminal은 마지막 ordering과 pin/ref cleanup에 관여한다.
-
-- vLLM connector consumer는 scheduler의 expected hit tokens와 worker가 실제로 loaded한 token mask를 구분해야 한다.
-- 고정 vLLM source의 [`lmcache_connector.py` 136–334행](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/distributed/kv_transfer/kv_connector/v1/lmcache_connector.py#L136-L334)과 [`vllm_v1_adapter.py` 798–970행](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/distributed/kv_transfer/kv_connector/v1/lmcache_integration/vllm_v1_adapter.py#L798-L970)에서 request metadata, load entry, actual mask/result와 completion notification consumer를 연결한다.
-- 이후 정확한 function/line source note와 함께 읽는다.
-
-Commit invariant는 다음과 같다.
+최종 확정 불변 조건은 다음 한 줄의 집합 교집합으로 요약된다.
 
 ```text
 committed_external_tokens
@@ -1111,12 +811,10 @@ committed_external_tokens
                ∩ stream_ordered_layers)
 ```
 
-Lookup expected 1,024, actual get 512, GPU loaded mask 512라면 scheduler commit은 512다. Lookup 1,024와 get 1,024라도 layer 17 copy가 실패하면 complete layerwise prefix가 줄거나 request가 fail해야 한다. Mask shape가 맞다는 이유로 copy contents와 stream readiness를 승인하지 않는다.
+예상 조회 1,024, 실물 회수 512, 적재 마스크 512라면 스케줄러 확정은 반드시 `512`다. 설령 조회와 실물 회수가 모두 1,024였더라도 17번 층 하나에서 GPU 복사가 실패했다면 완전한 층별 프리픽스가 줄어들거나 요청이 명시적으로 실패해야지, 마스크 배열 모양만 맞다고 해서 알맹이와 스트림 준비를 어물쩍 통과시켜서는 안 된다.
 
-**pin과 eviction terminal을 consumer 뒤에 둔다**
+**6. 고정 해제(`unpin`)와 축출(`evict`) 종결은 반드시 소비자 준비 완료 뒤에 둔다**
 
-Pin lease는 lookup→get 경쟁을 막고, ref는 actual holder를 보호하며, CUDA stream dependency/source lease는 비동기 copy를 보호한다. 세 lifetime은 겹치지만 같은 counter가 아니다. Consumer-ready terminal 뒤 engine/adapter가 lookup ID를 unpin하고 object holders가 ref를 낮춘다.
+조회 고정 대여권은 `조회 → 실물 읽기` 사이의 경합을 막고, 참조 수는 실제 보유자를 보호하며, CUDA 스트림 대기 의존성과 원본 대여권은 비동기 복사를 보호한다. 세 보호막은 시간상으로 일부 겹치지만 결코 같은 숫자 하나가 아니다. 소비 가능 종결이 확인된 뒤에야 엔진과 어댑터가 조회 ID의 고정을 풀고 보유자들이 참조 수를 내린다.
 
-Eviction은 `can_evict` 판정, backend mapping removal, allocator reclaim을 분리한다. Pin/ref가 0이어도 backend policy가 victim으로 고르기 전까지 resident일 수 있다. 반대로 index에서 key를 제거했어도 in-flight holder가 object를 읽는 동안 storage bytes를 재사용하면 안 된다.
-
-Timeout cleanup은 leaked pin을 회수하는 최후 방어선이지 정상 lifecycle이 아니다. 정상 request가 매번 timeout unpin에 의존하면 eviction latency와 pool pressure가 누적된다. Lookup ID별 expected/actual unpin, ref terminal과 destination page release를 request completion/abort에서 명시한다.
+축출 역시 `축출 가능 판정(can_evict) → 백엔드 색인 제거 → 메모리 할당기 회수` 세 단계를 분리해 추적한다. 고정과 참조가 `0, 0`이 됐더라도 용량이 넉넉해 희생양으로 뽑히기 전까지는 서가에 그대로 상주할 수 있고, 거꾸로 색인에서 열쇠가 이미 빠졌더라도 진행 중인 보유자가 아직 읽고 있는 동안에는 물리 바이트를 재활용하면 안 된다. 시간 초과 감시자(`PinMonitor`)는 주인 잃은 누수를 막는 최후의 비상 방화벽일 뿐 정상 경로의 반납 수단이 아니므로, 모든 요청의 정상 완료와 취소 경로에서 조회 ID별 기대 대 실제 고정 해제, 참조 0 수렴, 목적지 페이지 반납을 명시적으로 증명해 닫는다.

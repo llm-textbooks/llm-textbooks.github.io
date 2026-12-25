@@ -1,5 +1,10 @@
 # Playbook 06. rank hang
 
+> **이 장의 킥** — 분산 학습이 멈췄을 때 가장 늦게 타임아웃 에러를 토해낸 GPU는 대개 범인이 아니라 약속 장소에서 끝까지 동료를 기다리던 피해자다. 프로세스를 성급히 죽여 현장을 지우지 말고, 모든 rank의 집합 통신(collective) 호출 지문을 한 줄로 맞대어 **누가 아예 다른 연산을 불렀는지(제어 흐름 분기), 누가 앞단 작업에 묶여 모임 장소에 도착조차 못 했는지(낙오자), 아니면 다 모였는데 선로가 막혔는지(네트워크 장애)**를 가려내야 타임아웃 숫자만 늘리는 헛수고를 끝낼 수 있다.
+>
+> - **왜 읽는가:** MoE에서 토큰을 0개 배정받은 GPU나 유효 정답이 0개인 GPU가 혼자 통신 호출을 건너뛰어 생기는 교착 상태(deadlock), 비동기 스트림 의존성이 꼬여 생기는 멈춤, 그리고 노드 하나만 빼고 재시작해 우연히 지나간 레이스 버그를 하드웨어 고장으로 착각하는 오진을 막아 준다.
+> - **읽기 가이드:** **꼭 읽을 때** — 다중 GPU·멀티노드 잡이 스텝 중간에서 멈추거나 `ProcessGroupNCCL` 감시 타이머(watchdog) 타임아웃이 반복될 때 · **건너뛰어도 될 때** — 완전히 멈추지는 않고 MoE 특정 GPU만 유독 느려져 전체 스텝 꼬리가 길어지는 현상이라면 [Playbook 07 expert imbalance](07-expert-imbalance.md)로 바로 넘어가도 좋다.
+
 ## 실행 순서
 
 ### collective 호출 순서
@@ -30,7 +35,7 @@
 
 ### collective 시퀀스를 지문으로 만든다
 
-각 process group에서 collective를 `(group, sequence, op, count, dtype, root/peer)`로 표현한다. 전 rank의 지문을 모아 처음 다른 sequence를 찾는다. 한 rank는 all-reduce, 다른 rank는 all-gather를 호출했다면 topology와 timeout을 바꿔도 해결되지 않는다. op는 같지만 count가 다르면 dynamic shape, empty batch, expert token count, conditional parameter usage를 본다.
+각 프로세스 그룹에서 호출된 집합 통신을 `(group, sequence, op, count, dtype, root/peer)` 여섯 칸짜리 지문으로 적어 본다. 전 rank의 지문을 모아 처음으로 어긋난 순번(sequence)을 찾는다. 같은 순번에서 한 rank는 `all-reduce`를 부르고 다른 rank는 `all-gather`를 불렀다면 네트워크 토폴로지나 타임아웃 시간을 아무리 바꿔도 절대 풀리지 않는 코드 분기 버그다. 연산 종류(`op`)는 같은데 원소 개수(`count`)가 다르다면 가변 길이 텐서, 빈 배치, MoE 전문가별 토큰 수, 조건부 매개변수 사용 여부를 살펴본다.
 
 시퀀스가 전 rank에서 같은데 하나가 enqueue에 도달하지 못했다면 그 rank의 직전 CPU/GPU work를 본다. data decode, filesystem stall, page fault, kernel infinite loop, GPU reset, OOM 예외, Python GC가 후보다. 모두 enqueue했지만 completion이 없으면 link, NIC, switch, NVLink/NVSwitch, NCCL transport·channel state를 본다.
 

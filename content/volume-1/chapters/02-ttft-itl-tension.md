@@ -1,5 +1,10 @@
 # 2장. TTFT와 ITL은 왜 서로 싸우는가
 
+> **이 장의 킥** — 첫 글자가 뜨기까지의 대기 시간(TTFT)과 글자가 이어지는 간격(ITL)이 서로 충돌하는 이유는 버그가 아니라, 한 대의 공유 GPU 위에서 ‘긴 질문을 한꺼번에 읽으려는 프리필’과 ‘답변을 끊김 없이 한 조각씩 내보내려는 디코드’가 같은 시간 예산을 나눠 쓰기 때문이다.
+>
+> - **왜 읽는가:** 배치를 키워 평균 처리량과 GPU 사용률을 높였더니 정작 실시간 채팅 화면이 뚝뚝 끊기는 이유를 밝히고, 청크 프리필(chunked prefill)과 토큰 예산 설정이 누구의 시간을 누구에게 옮기는지 숫자로 예측하게 해 준다.
+> - **읽기 가이드:** **꼭 읽을 때** — 서비스 응답이 느리거나 끊긴다는 신고를 받아 스케줄러 배치·청크 옵션을 조정하고 SLO 기준을 세워야 할 때 · **건너뛰어도 될 때** — 이미 TTFT·ITL·청크 프리필의 시간표 교환 원리를 숙지했고 취소·재시도·마감 초과까지 반영한 유효 처리량 회계가 급하다면 3장으로 바로 가도 된다.
+
 두 사용자가 같은 서버에 접속했다고 생각해 보자. 민지는 긴 문서를 붙여 넣고 요약을
 요청했다. 준호는 이미 답변을 받고 있으며 화면에는 token이 한두 개씩 나타나고 있다. GPU는
 한 번에 큰 일을 받으면 효율적으로 계산할 수 있으므로 민지의 긴 prompt를 가능한 크게 묶어
@@ -25,9 +30,9 @@ token `i`와 `i+1`을 받은 시각을 각각 `t_i`, `t_{i+1}`라고 하자. 가
 \mathrm{ITL}_i=t_{i+1}-t_i
 \]
 
-TTFT(time to first token)는 질문을 보내 첫 token을 보기까지 기다린 시간이다. ITL(inter-token
-latency)은 답변이 시작된 뒤 인접한 token 사이의 시간이다. 여러 ITL을 평균낸 값은 TPOT라고
-부르기도 하지만, 평균 하나만 보면 가끔 발생하는 긴 멈춤이 사라지므로 분포와 tail을 함께
+**TTFT(time to first token)**는 질문을 보내고 첫 번째 토큰이 화면에 보이기까지 기다린 시간이다. 반면 **ITL(inter-token
+latency)**은 답변이 시작된 뒤 앞 글자와 다음 글자 사이에 걸리는 시간이다. 한 요청 안에서 여러 ITL을 평균 낸 값을 **TPOT(time per output token)**라고
+부르기도 하지만, 평균값 하나만 믿으면 위험하다. 예를 들어 자동차의 평균 속도가 시속 60km라도 1분마다 급정거해 10초씩 멈춘다면 승객은 심한 멀미를 느낀다. 대화 화면도 마찬가지로 대부분 20ms마다 글자가 나오다가 가끔 500ms씩 뚝 멈추면 사용자는 “답변이 끊긴다”고 느끼므로, 평균뿐 아니라 전체 분포와 가장 느린 꼬리 구간(**tail**, 예: 100번 중 가장 느린 5번·1번 수준을 뜻하는 `p95`·`p99`)을 반드시 함께
 봐야 한다.
 
 여기서 조심할 점이 있다. client가 잰 `t_0`과 `t_1`에는 network, gateway, server queue,
@@ -111,11 +116,11 @@ ITL이 그대로인 상황은 충분히 가능하다.
 자기보다 앞선 step의 실행 시간을 모두 경험한다. 처리량의 최적점과 tail latency의 최적점이
 다른 이유다.
 
-실제 serving에서 batch size라는 말도 충분히 정확하지 않다. decode request 32개가 token
-하나씩 내는 batch와 prompt token 4천 개를 처리하는 batch는 request 수가 같지 않거나 같아도
-비용이 전혀 다르다. 그래서 scheduler는 흔히 sequence 수와 함께 step token budget을 둔다.
-관측할 때도 request count만 보지 말고 scheduled query token, KV length 분포와 prefill/decode
-구성을 기록해야 한다.
+실제 서빙 환경에서는 단순히 “배치 크기(batch size)가 몇 개다”라는 말도 충분히 정확하지 않다. 엘리베이터에 사람 수를 제한하는 것과 별개로 총 몸무게 한도를 두는 것처럼, 디코드 요청 32개가 토큰을
+1개씩만 계산하는 묶음과 긴 질문 하나가 토큰 4,000개를 한꺼번에 처리하는 묶음은 요청 개수만 같거나 더 적어도 GPU가 감당하는
+무게가 전혀 다르다. 그래서 현대 스케줄러는 동시 요청(sequence) 수 제한과 더불어 한 스텝에 처리할 총 토큰 예산(**step token budget**)을 함께 둔다.
+관측 기록을 남길 때도 요청 개수만 적지 말고, 이번 스텝에 배정된 질문 토큰(scheduled query token) 수, 누적된 KV 길이 분포, 그리고 프리필과 디코드의 섞인
+비율을 함께 남겨야 한다.
 
 ## 2.4 chunked prefill은 두 시계 사이의 타협이다
 
@@ -165,14 +170,14 @@ client가 병목이 된다. engine token commit은 빨라졌지만 visible ITL�
 
 ## 2.6 어느 시계를 보호할지 먼저 결정한다
 
-모든 workload에 같은 scheduler 설정을 추천할 수는 없다. 긴 문서를 batch로 처리하는 offline
-서비스는 TTFT보다 총 처리량을 중시할 수 있다. 대화형 서비스는 첫 반응과 매끄러운 token
-진행을 보호해야 한다. 여러 tenant가 섞이면 평균보다 tail과 fairness가 중요해질 수 있다.
+모든 서비스에 똑같은 스케줄러 설정을 정답처럼 추천할 수는 없다. 밤사이 긴 문서를 한꺼번에 요약해 두는 오프라인
+작업은 첫 반응 속도(TTFT)보다 시간당 총 처리량을 중시할 수 있다. 반면 실시간 채팅 서비스는 빠르고 경쾌한 첫 반응과 끊김 없이 이어지는 토큰
+흐름을 최우선으로 보호해야 한다. 여러 고객사(tenant)가 한 서버를 함께 쓴다면 전체 평균보다 꼬리 지연과 공정성(fairness)이 훨씬 중요해진다.
 
-최적화 전에 workload와 SLO를 문장으로 적는다.
+그래서 설정을 만지기 전에 먼저 우리가 다루는 작업 특성(workload)과 사용자에게 약속할 응답 시간 목표인 **SLO(Service Level Objective, 서비스 수준 목표)**를 구체적인 문장으로 적는다.
 
-> prompt 길이 분포가 이렇고, 동시성은 이 범위이며, 첫 token의 p95와 decode ITL의 p99를
-> 이 한계 안에 두면서 시간당 완료 token을 최대화한다.
+> 프롬프트 길이 분포가 이러하고 동시 접속이 이 범위일 때, 비슷한 길이 집단(**cohort**)별로 첫 토큰 지연의 상위 95%(`p95`)와 디코드 토큰 간 지연의 상위 99%(`p99`)를
+> 이 한계선 안에 묶어 두면서 시간당 완료 토큰 수를 최대화한다.
 
 이 문장이 있어야 batch token budget, chunk 크기와 admission policy의 변화가 성공인지
 판정할 수 있다. 처리량이 10% 늘었지만 ITL p99가 SLO를 넘었다면 대화형 서비스에서는
@@ -197,14 +202,14 @@ token, speculative decoding에서 버린 token, 취소 뒤 계산한 token까지
 ### 2.7.2 구현별 source producer를 찾는다
 
 - vLLM의 request latency와 token timing은 고정 revision의
-  [`vllm/v1/metrics/loggers.py:796-856`](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/v1/metrics/loggers.py#L796-L856)와
+  [`vllm/v1/metrics/loggers.py:944-1022`](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/v1/metrics/loggers.py#L944-L1022)와
   scheduler output commit 경계를 함께 읽는다.
 - vLLM의 step별 token admission은
-  [`Scheduler.schedule`](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/v1/core/sched/scheduler.py#L439)에서 확인한다.
+  [`Scheduler.schedule`](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/v1/core/sched/scheduler.py#L802)에서 확인한다.
 - SGLang의 scheduling loop는
-  [`Scheduler.event_loop_normal`](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/managers/scheduler.py#L1719),
+  [`Scheduler.event_loop_normal`](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/managers/scheduler.py#L2453),
   새 prefill batch 계획은
-  [`get_new_batch_prefill`](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/managers/scheduler.py#L3157)에서 시작한다.
+  [`get_new_batch_prefill`](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/managers/scheduler.py#L5214)에서 시작한다.
 - Transformers continuous batching의 scheduler contract는
   [`Scheduler.schedule_batch`](https://github.com/huggingface/transformers/blob/550d7b3834670483a4df436541272c055dc364bf/src/transformers/generation/continuous_batching/scheduler.py#L67)에서
   token budget과 cache budget을 분리한다.
@@ -217,7 +222,7 @@ metric 이름은 release 사이에 바뀔 수 있다. 좌표를 읽는 목적은
 
 여기까지 읽고 곧바로 chunk 크기나 batch token 한도를 바꾸고 싶을 수 있다. 그러나 설정을
 먼저 바꾸면 결과 숫자는 얻어도 원리는 배우기 어렵다. 우선 가상의 한 step을 손으로 배치해
-보자. 이미 decode 중인 요청 세 개 `D1`~`D3`가 있고, 6,000-token prompt인 `P1`이 막
+보자. 이미 decode 중인 요청 세 개 `D1`–`D3`가 있고, 6,000-token prompt인 `P1`이 막
 도착했다. GPU에서 decode step은 18ms, `P1` 전체 prefill은 240ms가 걸린다고 가정한다.
 수치는 실제 장비의 보편값이 아니라 두 정책의 차이를 드러내기 위한 예다.
 
@@ -228,7 +233,7 @@ metric 이름은 release 사이에 바뀔 수 있다. 좌표를 읽는 목적은
 | P1 prefill | D step | D step | ...
 ```
 
-`P1`은 240ms 만에 prefill을 마친다. 반면 직전에 token을 내보낸 `D1`~`D3`는 다음 token을
+`P1`은 240ms 만에 prefill을 마친다. 반면 직전에 token을 내보낸 `D1`–`D3`는 다음 token을
 최소 240ms 기다린다. 이 한 번의 정지는 평균 ITL보다 p99 ITL에 훨씬 선명하게 나타난다.
 정책 B가 prompt를 1,500-token chunk 네 개로 나누고 chunk 사이에 decode를 넣는다고 하자.
 작아진 prefill의 효율과 추가 launch 때문에 각 chunk가 68ms 걸린다면 다음과 같다.
@@ -248,9 +253,9 @@ chunk마다 같은 시간이 걸리지 않는다. attention의 KV 길이가 늘�
 
 | step | prefill query token | decode query token | GPU 구간 | 기다린 요청 |
 |---:|---:|---:|---:|---|
-| 1041 | 1,500 | 3 | 71ms | `D1`~`D3`, `P2` |
+| 1041 | 1,500 | 3 | 71ms | `D1`–`D3`, `P2` |
 | 1042 | 0 | 3 | 17ms | `P1`, `P2` |
-| 1043 | 1,500 | 4 | 73ms | `D1`~`D4` |
+| 1043 | 1,500 | 4 | 73ms | `D1`–`D4` |
 
 이 표에서 첫 질문은 “71ms가 느린가?”가 아니다. `P1`의 TTFT를 위해 누구의 ITL을 얼마나
 미뤘고, 그 지연이 설정한 SLO 안에 있는가가 질문이다. 다음으로 동일 shape의 kernel 시간이
@@ -330,8 +335,8 @@ scheduler라면 그제야 token budget과 chunk 정책을 읽는다. CUDA kernel
 서비스의 목표를 다음처럼 정했다고 하자.
 
 ```text
-prompt 0~2K cohort: TTFT p95 ≤ 800ms
-prompt 2K~8K cohort: TTFT p95 ≤ 2.5s
+prompt 0–2K cohort: TTFT p95 ≤ 800ms
+prompt 2K–8K cohort: TTFT p95 ≤ 2.5s
 active decode: ITL p99 ≤ 120ms
 모든 조건을 만족한 완료 요청의 비율 ≥ 99%
 ```
@@ -470,26 +475,26 @@ event store에서 찾는다. 관측성 설계 역시 GPU memory와 마찬가지�
 실제 장애에서는 완벽한 trace가 갖춰질 때까지 기다릴 수 없다. 다음 순서는 제한된 증거로도
 잘못된 층을 최적화하는 일을 줄인다. 시간은 엄격한 제한이 아니라 조사 우선순위를 나타낸다.
 
-### 0~5분: 증상과 clock을 고정한다
+### 0–5분: 증상과 clock을 고정한다
 
 “느리다”를 TTFT, ITL, total latency 가운데 하나로 바꾸고 p50인지 tail인지 적는다. client
 측정인지 engine 측정인지, 시작·끝 사건이 무엇인지 확인한다. 영향받은 model, route, prompt
 길이, 동시성과 시작 시각을 좁힌다. 이 단계에서 원인을 선언하지 않는다.
 
-### 5~10분: queue와 실행을 나눈다
+### 5–10분: queue와 실행을 나눈다
 
 API receive→admission→first schedule→GPU end→token commit→client receive 가운데 확보 가능한
 timestamp를 놓는다. first schedule 전이 길면 admission과 scheduler를 우선하고, GPU 구간이
 길면 batch shape와 backend를 본다. commit 뒤가 길면 output 경로를 본다. timestamp가 없다면
 가장 중요한 경계 한두 개만 임시 계측한다.
 
-### 10~20분: 느린 step의 구성을 복원한다
+### 10–20분: 느린 step의 구성을 복원한다
 
 spike 시점의 running/waiting 수, scheduled prefill/decode token, free KV block, preemption,
 execution mode를 정상 step과 비교한다. 정상 비교군은 같은 model과 비슷한 query/KV shape여야
 한다. 트래픽이 달라졌는지와 같은 workload에서 시스템이 느려졌는지를 구분한다.
 
-### 20~30분: 하나의 가설을 반증한다
+### 20–30분: 하나의 가설을 반증한다
 
 긴 prefill 간섭이 가설이면 작은 canary에서 chunk 한도 하나만 바꾸고 TTFT·ITL 두 분포를
 동시에 본다. kernel 회귀가 가설이면 같은 shape와 backend의 duration을 정상 revision과
@@ -666,11 +671,10 @@ request와 step을 잇는 상관 키, workload cohort, 변경 전의 반증 가�
 
 ## 2.14 평균 arrival rate가 같아도 tail은 달라진다
 
-지금까지의 시간표에 arrival distribution을 넣어야 실제 chunk 크기를 결정할 수 있다. 평균
-10 requests/s인 두 workload를 비교하자. A는 100 ms마다 한 건이 거의 일정하게 도착한다. B는
-9초 동안 조용하다가 1초에 100건이 몰린다. 10초 평균은 같지만 B의 burst 직후 waiting queue는
-최대 100건 가까이 쌓인다. Scheduler가 평균만 보고 token budget을 정하면 A에서는 안정적이던
-chunk가 B에서 decode를 여러 step 기다리게 한다.
+지금까지의 시간표에 요청이 도착하는 리듬(arrival distribution)을 넣어야 현실에 맞는 chunk 크기를 결정할 수 있다. 지하철역 개찰구에 10초 동안 승객 100명이 들어오더라도, 0.1초마다 한 명씩 줄지어 들어오는 경우와 9초 동안 텅 비어 있다가 마지막 1초에 100명이 한꺼번에 우르르 몰려오는(**burst**) 경우는 대기 줄의 길이가 전혀 다르다. 평균 초당 10건(10 requests/s)인 두 트래픽을 비교해 보자. A는 100 ms마다 한 건씩 고르게 도착한다. 반면 B는
+9초 동안 조용하다가 마지막 1초에 100건이 한꺼번에 몰린다. 10초 평균 도착률은 똑같지만 B에서는 폭주 직후 대기열(waiting queue)이
+순식간에 100건 가까이 쌓인다. 스케줄러가 평균 도착률만 믿고 토큰 예산을 크게 잡으면, A에서는 매끄럽게 돌던
+chunk 크기가 B에서는 기존 디코드 요청들을 여러 스텝 연속으로 멈춰 세운다.
 
 첫 계산의 산출물은 평균 prompt 길이가 아니라 도착 시각과 prompt token을 함께 가진 trace다.
 각 request를 `(arrival, prompt_tokens, expected_output, priority, deadline)`로 적고, scheduler step
@@ -727,23 +731,23 @@ graph bucket과 step duration을 trace에서 다시 채운다. 특히 percentile
 후보 256을 적용하기 전에 burst trace를 replay하고, TTFT p50·p95·p99와 ITL p95·p99, prompt completion을
 같은 cohort에서 비교한다.
 
-선택 뒤에는 counterfactual도 남긴다. 동일 arrival timestamp와 token 길이를 512·256·128 정책에
-각각 재생하고, first service가 앞당겨진 요청과 completion이 늦어진 요청을 같은 request ID로 잇는다.
-256이 이긴 이유를 “작아서”라고 쓰지 않는다. Burst의 여덟 요청 사이에 prefill frontier를 나누어
-TTFT tail을 줄였고, 증가한 step 비용이 ITL 12 ms 안에 남았기 때문이라고 쓴다. Arrival 분포나 kernel
-시간이 바뀌면 이 인과를 다시 계산해야 한다.
+선택 뒤에는 “만약 같은 순간에 다른 정책을 썼다면 어땠을까”를 따져 보는 대조 재현(**counterfactual**) 기록도 남긴다. 똑같은 도착 시각과 토큰 길이 기록을 512·256·128 세 정책에
+각각 다시 흘려보내서, 첫 서비스 시점이 앞당겨진 요청과 전체 프롬프트 완료가 늦어진 요청을 같은 request ID로 짝지어 비교하는 것이다.
+그래야 256이 이긴 이유를 막연히 “조각이 적당히 작아서”라고 쓰지 않게 된다. 대신 “폭주 구간의 여덟 요청 사이에 프리필 진행선(frontier)을 고르게 나누어
+TTFT 꼬리 지연을 줄였고, 그 대가로 늘어난 스텝 실행 시간이 ITL 한계선인 12 ms 안에 머물렀기 때문”이라고 인과를 정확히 적을 수 있다. 나중에 요청 도착 패턴이나 커널 실행
+시간이 바뀌면 이 계산식에 새 숫자를 넣어 다시 판단하면 된다.
 
 승인 기록에는 평균 도착률만 쓰지 않고 burst 폭, burst 간격, 표본 수와 percentile 계산법을 함께
 남긴다. 그래야 다음 release에서 같은 비교를 재현할 수 있다.
 
 소스 walk는 옵션 이름이 아니라 budget 소비 지점에서 시작한다. vLLM commit
-`6e448d0ea9bf3d88d898b65449ca6dc2aec170ac`의
-[`Scheduler.schedule`](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/v1/core/sched/scheduler.py#L439)에서
+`770a0d5eab903ce8c34f7fd24334cb190dabae94`의
+[`Scheduler.schedule`](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/v1/core/sched/scheduler.py#L802)에서
 running과 waiting이 budget을 소비하는 순서와 scheduled token 절단을 읽는다. SGLang commit
 
-`71de97b264b04dcd514cf904003028aefe9775c8`의
-[`event_loop_normal`](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/managers/scheduler.py#L1719)과
-[`get_new_batch_prefill`](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/managers/scheduler.py#L3157)에서는
+`48602b700b00aab999a28a1925c8012bec4c604a`의
+[`event_loop_normal`](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/managers/scheduler.py#L2453)과
+[`get_new_batch_prefill`](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/managers/scheduler.py#L5214)에서는
 iteration entry와 새 prefill batch 선택을 잇는다.
 
 두 구현의 이름을 같다고 하지 않고 step마다
@@ -850,7 +854,7 @@ p99도 표본 수 없이 읽지 않는다. 5분 창에 request가 80개라면 ne
 수 있다.
 
 Histogram 경계가 0.25, 0.5, 1, 2초일 때 501 ms와 999 ms는 모두 같은 bucket이다. 10,000건 중
-9,850건이 0.5초 이하, 120건이 0.5~1초, 30건이 1~2초라면 p99는 0.5~1초 bucket 안에 있다.
+9,850건이 0.5초 이하, 120건이 0.5–1초, 30건이 1–2초라면 p99는 0.5–1초 bucket 안에 있다.
 Prometheus식 bucket interpolation이 약 0.625초를 내더라도 실제 100번째 tail이 0.51초인지
 0.94초인지 알 수 없다. SLO가 600 ms라면 이 histogram만으로 pass/fail을 승인하지 않는다.
 SLO 주변에 더 촘촘한 bucket을 두거나 bounded sampled trace로 정확한 값을 보강한다.

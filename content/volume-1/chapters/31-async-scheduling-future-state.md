@@ -1,18 +1,23 @@
 # 31장. 확정되지 않은 다음 step을 어떻게 소유하는가: async scheduling과 미래 상태
 
-step 7의 GPU 계산이 token `x`를 만들었다. device-to-host 복사는 아직 끝나지 않았고 CPU는 `x`가 stop token인지, speculative 후보 중 몇 개가 accepted됐는지 모른다. 그런데 scheduler는 GPU가 쉬지 않도록 step 8을 이미 계획한다. 요청 R의 `num_computed_tokens`는 step 8 입력을 만들 수 있게 앞서 증가했고 KV block도 다음 write를 받을 준비를 한다. 바로 이때 client가 연결을 끊는다. R은 논리적으로 aborted지만 step 7 output과 step 8 plan, 두 세대의 KV write, 닫히는 output stream이 동시에 존재한다.
+> **이 장의 킥** — 비동기 스케줄링의 본질은 스레드를 늘리는 데 있지 않고, 앞 단계 결과가 아직 도착하기 전에 '다음에도 살아 있을 것'이라 낙관적으로 가정해 미래 상태를 미리 짜 두었다가 결과가 돌아오면 장부를 확정하거나 틀린 예측을 안전하게 무효화하는 데 있다.
+>
+> - **왜 읽는가:** 비동기 모드를 켰을 때만 간헐적으로 터지는 조용한 오답, 취소 직후 같은 요청 ID 재사용 시 데이터 오염, 블록 조기 반납으로 인한 메모리 덮어쓰기(use-after-free)를 세대(generation)와 완료 울타리(fence)로 해결한다.
+> - **읽기 가이드:** **꼭 읽을 때** — `--async-scheduling`이나 overlap 루프가 숨기는 CPU 빈틈과 그 대가로 생기는 미래 상태 장부·취소 정리 그래프를 정확히 이해하고 싶을 때 · **건너뛰어도 될 때** — 네 추론 엔진의 스케줄러 전체 동작을 한 시나리오 위에서 나란히 대조하는 종합 결론부터 보려면 32장을 먼저 펼쳐도 좋다.
 
-비동기 스케줄링의 어려움은 thread를 여러 개 쓰는 데 있지 않다. 아직 결과가 확정되지 않은 실행을 미래 상태에 반영하고, 결과가 돌아오면 그 추측을 commit하거나 고치는 데 있다. 동기 경로는 대체로 `schedule(t) → execute(t) → process(t) → schedule(t+1)` 순서를 따른다. 비동기 경로는 `execute(t)`와 `schedule(t+1)`을 겹친다. GPU idle gap을 줄이는 대신, request에는 확정 상태, in-flight 상태, 미래 계획이 함께 생긴다.
+주방장(GPU)이 7번째 요리(step 7)를 막 완성해 토큰 `x`를 접시에 담았다고 해 보자. 아직 그 접시가 홀 직원(CPU)에게 전달되는 복사 과정(device-to-host copy)이 끝나지 않아서, CPU는 `x`가 식사 종료 신호(stop token)인지, 혹은 추측 디코딩(speculative decoding) 후보 가운데 몇 개나 합격했는지조차 모른다. 그런데 주방장이 다음 주문서를 기다리며 팔짱을 끼고 쉬지 않도록, 스케줄러는 이미 8번째 요리(step 8)의 준비표를 미리 짜서 내려보낸다. 요청 `R`의 진행 칸수(`num_computed_tokens`)는 step 8 입력을 만들 수 있도록 한 발 앞서 올라갔고, KV 캐시 블록도 다음 기록을 받을 채비를 마쳤다. 바로 그 찰나에 손님(client)이 연결을 끊고 나간다! 이제 `R`은 논리적으로는 취소(aborted)되었지만, 시스템 안에는 아직 돌아오지 않은 step 7의 결과물, 미리 짜 둔 step 8의 미래 계획, 두 세대에 걸친 KV 메모리 쓰기 작업, 그리고 막 닫히고 있는 출력 통로가 한꺼번에 떠다니게 된다.
 
-이 장은 대표 요청 R을 `S0 schedule → E0 launch → S1 future plan → E0 completion → H0 host commit` 순서로 따라간다. 그 사이 abort, error, shutdown을 끼워 넣어 어느 상태를 버리고 어느 resource를 fence 뒤에 반환해야 하는지 본다. vLLM 기준은 commit `6e448d0ea9bf3d88d898b65449ca6dc2aec170ac`, SGLang은 `71de97b264b04dcd514cf904003028aefe9775c8`, Transformers는 `550d7b3834670483a4df436541272c055dc364bf`다. 세 구현은 overlap을 만드는 단위와 future의 표현이 다르므로 같은 기능으로 등치하지 않는다.
+비동기 스케줄링(async scheduling)이 까다로운 진짜 이유는 스레드를 여러 개 띄우기 때문이 아니다. **아직 결과가 확정되지 않은 현재 실행을 낙관적으로 가정해 미래 상태에 미리 반영해 두었다가, 실제 결과가 도착했을 때 그 예측을 장부에 확정(commit)하거나 틀린 부분을 되감아 고쳐야 하기 때문**이다. 일반적인 동기 경로는 `schedule(t) → execute(t) → process(t) → schedule(t+1)`처럼 앞 단계 영수증을 다 정리한 뒤에야 다음 주문을 넣는다. 반면 비동기 경로는 GPU가 `execute(t)`를 달리는 동안 CPU가 `schedule(t+1)`을 겹쳐서 미리 준비한다. GPU가 멈칫거리는 빈틈(idle gap)을 지우는 대가로, 하나의 요청 안에 마치 은행 계좌의 **확정 잔액**, **승인 대기 중인 카드 전표(in-flight 상태)**, **다음 자동이체 예약(future 계획)**처럼 세 가지 시간대가 동시에 공존하게 되는 것이다.
+
+이 장은 대표 요청 `R` 하나를 잡고 `S0 스케줄 → E0 GPU 제출 → S1 미래 계획 수립 → E0 장치 완료 → H0 호스트 확정` 순서로 한 걸음씩 따라간다. 그리고 그 틈새마다 요청 취소(abort), 런타임 오류, 서버 종료(shutdown)를 끼워 넣어 어느 미래 계획은 즉시 버리고 어느 물리 자원은 안전 울타리(fence) 뒤에서 반납해야 하는지 살핀다. 기준 코드는 vLLM 커밋 `770a0d5eab903ce8c34f7fd24334cb190dabae94`, SGLang `48602b700b00aab999a28a1925c8012bec4c604a`, Transformers `550d7b3834670483a4df436541272c055dc364bf`다. 세 구현은 시간을 겹치는 단위도 미래 상태를 담는 그릇도 서로 다르므로, 이름만 보고 같은 기능으로 뭉뚱그리지 않는다.
 
 ## 31.1 동기 순서에서 무엇을 떼어 겹치는가
 
 ### 31.1.1 idle gap은 계산 사이의 host 구간에서 생긴다
 
-GPU가 step `t`의 forward와 sampling을 끝내면 host는 output을 받아 request별 token을 붙이고 stop 조건을 검사한다. finished request를 제거하고 KV를 회수하며 다음 token budget과 batch membership을 계산한다. 입력 tensor와 metadata를 준비한 뒤에야 step `t+1`을 제출한다. 이 host 구간이 GPU work보다 짧아도 매 token 반복되면 device timeline에 작은 빈틈이 누적된다.
+동기 방식에서 GPU가 왜 잠깐씩 쉬게 되는지부터 살펴보자. GPU가 step `t`의 연산(forward)과 샘플링을 끝내면, CPU(host)가 그 결과를 넘겨받아 요청별 토큰을 이어 붙이고 종료 조건을 검사한다. 끝난 요청을 명단에서 빼고 KV 메모리를 회수한 뒤, 다음 단계의 토큰 예산과 배치 명단을 다시 짠다. 그러고 나서 입력 텐서와 메타데이터까지 다 차려 놓아야 비로소 step `t+1`을 GPU에 제출할 수 있다. 이 CPU 정리 구간 하나하나는 GPU 계산보다 짧아 보여도, 글자 한 토큰을 낼 때마다 매번 반복되면 GPU 타임라인 사이사이에 무시 못 할 빈틈(idle gap)으로 쌓인다.
 
-async scheduling은 이 구간 전체를 없애지 않는다. step `t` 결과가 없어도 결정 가능한 일부를 앞당긴다. R이 이번 step에 한 token을 계산했다고 낙관적으로 세고, 다음 step에도 살아 있을 것이라는 future membership을 만든다. host가 step `t` output을 처리하는 동안 device는 다음 work를 시작할 수 있다. 이득은 새 kernel이 빨라진 것이 아니라 host schedule·serialization과 device compute가 겹친 시간이다.
+비동기 스케줄링은 이 CPU 일을 마법처럼 없애는 것이 아니라, **step `t`의 정확한 토큰 값을 몰라도 미리 결정할 수 있는 준비 작업을 앞당겨 GPU 계산 시간 뒤꽁무니에 포개 놓는 기법**이다. 요청 `R`이 이번 단계에서 토큰 한 개를 무사히 계산했을 것이라 낙관적으로 셈하고, 다음 단계에도 여전히 살아남아 있을 것이라는 미래 배치 명단(future membership)을 미리 짠다. 그러면 CPU가 step `t`의 뒤처리를 하는 동안 GPU는 기다리지 않고 곧장 다음 계산을 시작할 수 있다. 즉 커널 자체가 빨라진 것이 아니라, CPU의 스케줄링·직렬화 시간과 GPU의 연산 시간을 겹쳐 놓아 대기 시간을 숨긴 것이다.
 
 이 설명에는 즉시 한계가 따른다. step `t` token이 EOS라면 step `t+1`의 R row는 필요 없었다. speculative decode가 계획한 여러 token 가운데 일부를 reject하면 낙관적으로 증가한 computed count를 고쳐야 한다. abort가 오면 future plan을 무효화해야 한다. 따라서 overlap 폭이 클수록 미래 plan을 취소하고 reconcile하는 상태가 많아진다.
 
@@ -24,7 +29,7 @@ R의 확정 상태에는 host가 이미 처리해 외부 contract와 scheduler d
 
 vLLM `Request`는 이를 단일 enum으로 감추지 않는다. `_output_token_ids`는 확정 output 목록이고 `num_in_flight_tokens`는 output이 아직 처리되지 않은 step의 token 수다. `num_computed_tokens`는 async와 pipeline parallel 경로에서 이를 낙관적으로 포함할 수 있다.
 
-`last_sched_seq`는 가장 최근 schedule 세대를 기억해 deferred block free의 fence가 된다. preemption 뒤 돌아올 output은 `num_stale_output_tokens`로 분리하고 특정 same-step reset에서는 `drop_stale_output`으로 폐기한다. [필드의 고정 좌표](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/v1/request.py#L150-L177)는 상태를 왜 여러 값으로 나누는지 보여 준다.
+`last_sched_seq`는 가장 최근 schedule 세대를 기억해 deferred block free의 fence가 된다. preemption 뒤 돌아올 output은 `num_stale_output_tokens`로 분리하고 특정 same-step reset에서는 `drop_stale_output`으로 폐기한다. [필드의 고정 좌표](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/v1/request.py#L173-L202)는 상태를 왜 여러 값으로 나누는지 보여 준다.
 
 `num_computed_tokens`라는 이름만 보고 확정 계산량으로 읽으면 오류가 생긴다. async schedule은 step 7을 제출한 뒤 결과 처리 전에 scheduled token 수만큼 이를 증가시킨다. 그래야 S1이 같은 request의 다음 position을 계획할 수 있다. 나중에 speculative rejection이나 invalid external KV load가 드러나면 host output 처리에서 조정한다. 즉 이 값은 다음 입력을 만들기 위한 낙관적 frontier이고, 외부에 확정된 output 길이와 같지 않다.
 
@@ -32,9 +37,11 @@ vLLM `Request`는 이를 단일 enum으로 감추지 않는다. `_output_token_i
 
 ### 31.1.3 incident F31: future가 새 KV 세대를 덮는다
 
-F31은 async mode에서만 나타나는 조용한 오답이다. 요청 R은 step 52에서 batch generation 52와 KV generation 18을 사용해 token 위치 106을 계산한다. GPU가 끝나기 전 scheduler는 위치 107을 위한 future generation 53을 만든다. 그때 client disconnect가 들어와 R을 abort하고 block 31을 반환 대상으로 넘긴다. 300µs 뒤 같은 외부 request id를 재사용한 새 attempt가 block 31을 KV generation 19로 얻는다. 이후 generation 53의 준비 callback이 완료되며 current request table에 page row를 기록한다.
+호텔 31호실(`block 31`) 손님이 프런트에 전화해 체크아웃(abort)하겠다고 말했다고 하자. 아직 31호실 안에서는 이전 주문 룸서비스 카트(GPU의 KV 쓰기 작업)가 정리 중이고, 내일 아침 조식 예약표(future plan)도 그대로 걸려 있다. 그런데 프런트가 전화만 받고 31호실 열쇠를 곧바로 새 손님에게 내주었는데, 마침 손님 이름표(`request id`)까지 우연히 똑같다면 무슨 일이 벌어질까? 이전 손님 앞으로 예약됐던 조식 배달부가 아무 의심 없이 문을 열고 들어가 새 손님의 식탁을 덮어써 버린다.
 
-겉으로는 모든 값이 유효하다. Page index 31은 범위 안이고 tensor shape도 맞다. CUDA error와 NaN도 없다. 그러나 generation 53이 예상한 owner는 R의 old attempt와 KV generation 18이고, callback이 mutate한 owner는 새 attempt와 generation 19다. 첫 오답 token은 여러 layer 뒤에 나타나지만 first divergence는 callback stash가 request 문자열만 key로 사용한 순간이다.
+사건 `F31`이 바로 비동기 모드에서만 나타나는 이런 '조용한 오답' 사고다. 요청 `R`은 step 52에서 배치 세대 52와 KV 세대 18을 사용해 토큰 위치 106을 계산하고 있었다. GPU 계산이 끝나기 전에 스케줄러는 위치 107을 위한 미래 세대 53을 미리 만든다. 바로 그때 클라이언트 연결이 끊기며 `R`이 취소되고 블록 31이 반납 대상으로 넘어간다. 불과 300µs 뒤, 똑같은 외부 `request id`를 재사용한 재시도 요청이 들어와 블록 31을 새 KV 세대 19로 배정받는다. 그 직후 뒤늦게 세대 53의 준비 콜백이 끝나면서 현재 요청 테이블에 페이지 행을 덮어써 버린다.
+
+겉으로 보기에는 모든 숫자가 멀쩡하다. 페이지 번호 31도 유효 범위 안이고 텐서 모양도 딱 맞아떨어진다. CUDA 오류도 NaN도 전혀 뜨지 않는다. 그러나 세대 53 콜백이 원래 가리키던 주인은 `R`의 이전 시도(KV 세대 18)였고, 실제로 덮어쓴 대상은 새로 들어온 재시도(KV 세대 19)였다. 첫 번째 오답 토큰은 여러 레이어를 지난 뒤에야 겉으로 드러나지만, 최초로 상태가 어긋난 지점(first divergence)은 콜백 보관함이 세대 번호 없이 오직 요청 문자열(`request id`) 하나만 열쇠(key)로 쓴 그 순간이다.
 
 이 사건을 status snapshot으로 보면 ABORTED와 RUNNING이 번갈아 보여 race처럼만 보인다. Future ledger는 다르게 쓴다.
 
@@ -59,9 +66,9 @@ Rollback은 hot flag 변경이 아니다. 새 future 생성을 막고, launch �
 
 ### 31.2.1 vLLM의 요청값과 effective 값은 다르다
 
-vLLM `SchedulerConfig.async_scheduling`은 `bool | None`이다. `False`는 명시적 비활성화이고 `True`는 명시적 활성화, `None`은 compatibility를 검사한 자동 선택이다. config field만 출력해 사용자가 무엇을 요청했는지 알 수는 있지만 실제 scheduler class와 downstream side effect를 증명하지는 못한다. [`SchedulerConfig.get_scheduler_cls()`](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/config/scheduler.py#L174-L205)는 effective 값이 참이면 `AsyncScheduler`, 아니면 기본 `Scheduler`를 고른다.
+vLLM `SchedulerConfig.async_scheduling`은 `bool | None`이다. `False`는 명시적 비활성화이고 `True`는 명시적 활성화, `None`은 compatibility를 검사한 자동 선택이다. config field만 출력해 사용자가 무엇을 요청했는지 알 수는 있지만 실제 scheduler class와 downstream side effect를 증명하지는 못한다. [`SchedulerConfig.get_scheduler_cls()`](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/config/scheduler.py#L333-L359)는 effective 값이 참이면 `AsyncScheduler`, 아니면 기본 `Scheduler`를 고른다.
 
-명시적 `True`는 호환되지 않는 조합을 조용히 끄지 않고 validation error로 막는다. executor가 async scheduling을 지원하는지, speculative method가 허용 범위인지, padded drafter batch 비활성화와 충돌하는지 검사한다. `None` 자동 모드는 pooling runner, 일부 speculative 방식, 지원하지 않는 executor, 특정 ROCm DeepEP DBO 조합에서 false로 정규화한다. 그 밖에는 true가 된다. 근거는 [`VllmConfig`의 effective 선택](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/config/vllm.py#L1057-L1147)에 있다.
+명시적 `True`는 호환되지 않는 조합을 조용히 끄지 않고 validation error로 막는다. executor가 async scheduling을 지원하는지, speculative method가 허용 범위인지, padded drafter batch 비활성화와 충돌하는지 검사한다. `None` 자동 모드는 pooling runner, 일부 speculative 방식, 지원하지 않는 executor, 특정 ROCm DeepEP DBO 조합에서 false로 정규화한다. 그 밖에는 true가 된다. 근거는 [`VllmConfig`의 effective 선택](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/config/vllm.py#L1969-L2019)에 있다.
 
 옵션 감사 사슬은 `CLI/생성자 입력 → bool|None config → compatibility validation → effective bool → scheduler class → request in-flight 필드와 executor output handling`이다. 로그에 `--async-scheduling` 문자열이 있었다는 사실로 활성화를 단정하지 않는다. 자동 모드가 disable warning을 냈는지, executor class의 support predicate가 무엇이었는지, 최종 `get_scheduler_cls()`가 어떤 class를 반환했는지 확인한다.
 
@@ -103,7 +110,7 @@ Transformers continuous batching의 `InputOutputPair`는 previous와 current hos
 
 step 7 시작 전 R의 확정 output은 다섯 token이고 computed frontier는 prompt를 포함해 105라고 하자. S0는 R에 decode 한 token과 block generation 14를 배정한다. scheduler output에는 request id, scheduled token 수, block ids와 runner metadata가 들어간다. 아직 token `x`는 없다.
 
-`_update_after_schedule()`은 output을 반환하기 전에 scheduled 수를 `num_computed_tokens`와 `num_in_flight_tokens`에 더한다. [`_update_after_schedule()`](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/v1/core/sched/scheduler.py#L1319-L1364)의 주석은 현재 scheduler output이 원래 frontier를 사용한 뒤, 다음 schedule을 위해 frontier를 앞당긴다고 설명한다.
+`_update_after_schedule()`은 output을 반환하기 전에 scheduled 수를 `num_computed_tokens`와 `num_in_flight_tokens`에 더한다. [`_update_after_schedule()`](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/v1/core/sched/scheduler.py#L2096-L2133)의 주석은 현재 scheduler output이 원래 frontier를 사용한 뒤, 다음 schedule을 위해 frontier를 앞당긴다고 설명한다.
 
 이 mutation ordering이 바뀌면 현재 step input이 한 position 앞서거나 다음 schedule이 같은 position을 반복한다. scheduler output을 구성하기 전에 frontier를 증가시키면 step 7 input id와 position 계산이 미래 값을 볼 수 있다. 증가를 너무 늦춰 S1 뒤에 하면 step 8은 step 7과 같은 position을 다시 계획한다. 그러므로 “after schedule”은 임의의 함수 이름이 아니라 두 submission 사이 commit 경계다.
 
@@ -121,7 +128,7 @@ S1은 “R이 step 7 뒤에도 살아 있다”는 조건부 계획이다. input
 
 device event가 E0 completion을 증명하면 block generation 14에 대한 step 7 write가 끝났다고 말할 수 있다. 그러나 host가 result queue에서 output을 꺼내 request token 목록, stop reason, logprob, usage에 반영하기 전에는 H0가 아니다. allocator fence는 device completion과 연결되고 protocol commit은 host processing과 연결된다. 두 경계를 같은 callback 하나로 가정하면 remote executor나 D2H 지연에서 틀린다.
 
-vLLM `update_from_output()`은 scheduler output과 model runner output을 한 쌍으로 받아 token과 request state를 reconcile한다. deferred free 경로에서는 non-empty step output을 처리할 때 `processed_step_seq`를 증가시키고 `_drain_deferred_frees()`를 호출한다. [output 처리 시작과 fence 진행](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/v1/core/sched/scheduler.py#L1680-L1718)은 “모든 earlier GPU write가 끝났다”는 전제 아래 pool 반환을 허용한다.
+vLLM `update_from_output()`은 scheduler output과 model runner output을 한 쌍으로 받아 token과 request state를 reconcile한다. deferred free 경로에서는 non-empty step output을 처리할 때 `processed_step_seq`를 증가시키고 `_drain_deferred_frees()`를 호출한다. [output 처리 시작과 fence 진행](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/v1/core/sched/scheduler.py#L2648-L2683)은 “모든 earlier GPU write가 끝났다”는 전제 아래 pool 반환을 허용한다.
 
 H0는 token `x`를 확정 목록에 넣고 in-flight share를 줄이며 필요하면 낙관적 frontier를 교정한다. speculative acceptance가 계획보다 작으면 미래 state의 token count와 position도 그 차이를 반영해야 한다. step 8이 이미 제출됐다면 단순히 Python counter만 줄이는 것으로 부족할 수 있다. 구현이 placeholder나 future relay를 통해 어떤 값을 worker에 전달했는지까지 확인한다.
 
@@ -145,7 +152,7 @@ Overlap 성능 종료도 drain을 포함한다. 측정 창 마지막 submit 시�
 
 ### 31.4.1 request ownership과 write hazard는 따로 끝난다
 
-S1을 만드는 도중 R이 preempt되거나 abort됐다고 하자. scheduler container에서 R을 제거하는 일은 앞으로 새 step에 넣지 않겠다는 논리 결정이다. KV manager에서 block table reference를 떼는 일은 request ownership 종료다. 그러나 E0 또는 이미 제출된 E1이 그 block을 참조한다면 allocator가 같은 block id를 새 요청 S에게 주어서는 안 된다. 과거 writer가 S의 KV를 덮는 use-after-free가 된다.
+앞서 본 호텔 방 비유를 코드의 소유권으로 옮겨 보자. 미래 계획 `S1`을 짜는 도중 요청 `R`이 선점되거나 취소되었다고 하자. 스케줄러 명단에서 `R`을 빼는 일은 "앞으로 새 단계에는 `R`을 태우지 않겠다"는 CPU의 논리적 결정이다. KV 매니저에서 블록 테이블 연결을 끊는 일 역시 요청의 논리적 소유권 종료다. 그러나 이미 GPU로 출발한 `E0`나 `E1` 커널이 아직 그 블록 주소에 값을 쓰고 있는 중이라면, 할당자가 그 블록 번호를 곧장 새 요청 `S`에게 내주어서는 절대 안 된다. 아직 끝나지 않은 이전 기록자(writer)가 새 요청 `S`의 KV 메모리를 뒤집어쓰는 메모리 해제 후 재사용 오류(use-after-free)가 터지기 때문이다.
 
 동기 scheduler는 output을 처리한 뒤 다음 schedule을 시작하므로 request cleanup 시점에 이전 device work completion을 암묵적으로 기대하기 쉽다. async scheduler에는 그 암묵적 순서가 없다. CPU가 미래 plan을 앞서 만들고 status를 바꿀 수 있으므로 block return에 별도 fence가 필요하다. vLLM의 `sched_step_seq`, `processed_step_seq`, request의 `last_sched_seq`는 이 간격을 sequence로 표현한다.
 
@@ -274,7 +281,7 @@ normal loop와 overlap loop를 비교할 때 함수 수나 thread 수를 세지 
 
 SGLang의 실제 `run_batch()` 순서를 더 세밀하게 읽으면 이 추상화가 구체화된다. overlap generation 경로는 먼저 `future_map.resolve_seq_lens_cpu(batch)`로 이전 future가 약속한 sequence length를 CPU 관점에서 resolve한다. 그 뒤 forward stream이 schedule stream을 기다리고 `resolve_forward_inputs(batch, future_map)`이 staging input을 실제 forward input으로 바꾼다.
 
-이 resolve는 isolation snapshot 밖에서 수행된다. snapshot 복원 때 이미 소비한 staging을 되살리면 같은 input을 두 번 쓰기 때문이다. [overlap forward 경계](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/managers/scheduler.py#L3624-L3688)는 mutation ordering이 성능용 장식이 아님을 보여 준다.
+이 resolve는 isolation snapshot 밖에서 수행된다. snapshot 복원 때 이미 소비한 staging을 되살리면 같은 input을 두 번 쓰기 때문이다. [overlap forward 경계](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/managers/scheduler.py#L6199-L6279)는 mutation ordering이 성능용 장식이 아님을 보여 준다.
 
 그 다음 `_forward_isolation()`은 batch field를 snapshot하고 sampling information을 forward 전용 copy로 바꾼다. speculative V2 worker가 forward 중 `forward_mode`, `input_ids`, `seq_lens`, `spec_info`를 rebind할 수 있기 때문이다. penalty buffer를 같은 scheduler object에서 두 번 누적하지 않도록 orchestrator를 떼어 낸 copy가 쓰인다. finally에서 scheduler가 다음 계획에 사용할 state를 복원한다. overlap은 단지 두 stream이 동시에 달리는 것이 아니라, forward가 mutable schedule object를 잠시 변형하는 transaction이다.
 
@@ -340,7 +347,7 @@ llama.cpp 경로의 종료 조건은 old batch element가 terminal이고, slot g
 
 ### 31.7.1 enqueue 순서와 host 관측 순서는 다르다
 
-CUDA stream에 kernel A, copy B, event record C를 차례로 enqueue하면 같은 stream에서 A→B→C 실행 순서를 얻는다. CPU가 C를 enqueue한 직후에는 셋이 완료됐다는 뜻이 아니다. 다른 stream D가 B 결과를 읽으려면 C를 기다리거나 producer와 consumer 사이의 다른 dependency가 있어야 한다. host future가 resolve됐다는 표식도 어떤 event까지 기다렸는지에 따라 의미가 달라진다.
+공장에 평행하게 돌아가는 컨베이어 벨트(CUDA stream)가 여러 줄 있다고 생각해 보자. 한 줄의 벨트 위에 작업 `A`, 복사 `B`, 완료 도장(`event record`) `C`를 차례대로 올려놓으면, 그 벨트 안에서는 반드시 `A → B → C` 순서대로 처리된다. 하지만 관리자(CPU)가 벨트 입구에 세 작업을 올려놓고 돌아선 직후에는 아직 세 작업이 끝났다는 뜻이 전혀 아니다. 게다가 옆 줄 벨트 `D`가 `B`의 결과물을 집어 가려면, 벨트 `A`에서 찍힌 완료 도장 `C`가 켜질 때까지 기다리는 신호등(`stream wait event`)이나 명시적 의존성이 반드시 걸려 있어야 한다. 마찬가지로 파이썬의 `Future`가 완료(resolve)되었다는 표시도 내부적으로 어느 시점의 이벤트까지 기다렸느냐에 따라 보장하는 범위가 완전히 달라진다.
 
 async scheduler source에서 `await`, callback, future라는 단어를 찾았다고 device ordering이 증명되지는 않는다. Python future는 worker response가 준비되는 비동기 제어 흐름을 나타낼 수 있고 CUDA event는 특정 stream의 device work completion을 나타낸다. IPC future가 resolve되었어도 worker가 nonblocking D2H를 끝내기 전일 수 있는지, 반대로 device event가 완료됐어도 host output processor가 아직 token을 commit하지 않았는지 경계를 확인한다.
 

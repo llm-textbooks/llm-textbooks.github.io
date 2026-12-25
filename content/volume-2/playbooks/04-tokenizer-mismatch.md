@@ -1,5 +1,10 @@
 # Playbook 04. tokenizer·template mismatch
 
+> **이 장의 킥** — 토큰을 다시 글자로 풀었을 때(`decode`) 화면에 똑같은 문장이 보인다고 해서 모델이 같은 입력을 받은 것은 아니다. 개행 문자 하나, 유니코드 정규화(NFC/NFD), 특수 토큰 추가 순서, 좌우 패딩 방향이 한 끗만 어긋나도 모델은 완전히 엉뚱한 임베딩 행을 읽고 어시스턴트 손실 마스크가 한 칸씩 밀려 훈련과 서빙이 조용히 남남이 된다.
+>
+> - **왜 읽는가:** 파인튜닝 때는 멀쩡하던 모델이 서빙 API에 올리자마자 말을 더듬거나 멈추지 못하는 사고, 새 토큰을 추가한 뒤 임베딩 크기만 늘리고 토크나이저 버전을 고정하지 않아 ID가 뒤섞이는 문제, 조합형 한글·이모지 바이트 폴백에서 마스크 위치가 깨지는 버그를 다섯 경계 해시 대조로 단번에 찾아 준다.
+> - **읽기 가이드:** **꼭 읽을 때** — 오프라인 평가와 서빙 API의 응답 품질이 다르거나, 채팅 템플릿·특수 토큰을 수정한 뒤 손실과 생성 경계가 이상할 때 · **건너뛰어도 될 때** — 렌더링된 바이트와 토큰 ID, 첫 스텝 로짓까지 완전히 일치하는데 멀티노드 실행이나 메모리에서만 문제가 난다면 [Playbook 05](05-oom.md)나 [Playbook 06](06-rank-hang.md)으로 넘어가도 좋다.
+
 ## 실행 순서
 
 ### 최초 divergence
@@ -24,7 +29,7 @@
 
 token 수가 항상 하나 많으면 BOS/EOS 중복 삽입, generation prompt, 끝 newline을 먼저 본다. 특정 Unicode에서만 다르면 NFC/NFKC, byte fallback, invalid UTF-8 replacement, 제로 폭·조합 문자를 본다. tool call에서만 다르면 template branch, JSON serialization, escaping·key order, assistant prefix를 본다. batch size에 따라 다르면 padding side, pad ID, truncation side, max length와 position 재계산을 본다.
 
-ID는 같은데 logits이 다르다면 tokenizer 사고로 단정하지 않는다. embedding·LM head row checksum, weight tying, added-token resize 순서, adapter base revision, attention mask, position ID, cache 여부, dtype·backend를 차례로 확인한다. ID mapping은 다른데 decoded text가 같은 경우가 오히려 더 위험하다. 서로 다른 embedding row를 읽고도 표면 문자열이 같아서 parity test를 통과한 것처럼 보일 수 있기 때문이다.
+토큰 ID까지는 똑같은데 첫 로짓(logits)이 다르다면 성급히 토크나이저 사고로 단정하지 않는다. 임베딩과 출력 분류기(LM head) 행의 체크섬, 입출력 가중치 공유(weight tying) 유지 여부, 추가 토큰 크기 조정(resize) 순서, 어댑터의 부모 모델 버전, 어텐션 마스크, 위치 ID, 캐시 사용 여부, 자료형·백엔드를 차례로 확인한다. 오히려 더 위험한 함정은 **토큰 ID 번호는 달라졌는데 글자로 다시 풀었을 때(`decode`) 표면 문자열이 똑같아 보이는 경우**다. 모델은 속으로 전혀 다른 임베딩 서랍을 열어 읽었는데도 눈으로 보는 문자열 테스트만 통과한 것처럼 감쪽같이 속이기 때문이다.
 
 ### vocabulary 변경의 영향 반경을 찾는다
 

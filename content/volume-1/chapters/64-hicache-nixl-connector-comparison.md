@@ -1,36 +1,23 @@
-# 64장. connector를 같은 protocol 좌표에서 비교하는 법
+# 64장. 연결기를 같은 프로토콜 좌표에서 비교하는 법
 
-팀 A는 NIXL connector가 빠르다고 말한다. 팀 B는 HiCache가 hit를 더 많이 만든다고 말하고, 팀 C는
-MultiConnector로 둘을 묶으면 장점을 모두 얻는다고 말한다. 세 문장은 비교 축이 다르다. NIXL은 memory와
-transfer handle을 다루는 층이고, HiCache는 cache tier와 restore lifecycle을 가진다. MultiConnector는 여러
-child connector의 hit·load·finish를 합성한다. 서로 다른 질문의 답을 throughput 숫자 하나로 겨루면 어떤
-비용과 failure surface가 바뀌었는지 알 수 없다.
+> **이 장의 킥** — NIXL, HiCache, LMCache, Mooncake, `MultiConnector`는 서로 바꿔 끼우면 그만인 동급의 ‘고속 KV 플러그인’이 아니다. 고속 전용 케이블(전송 손잡이)과 다단 수납장(저장 계층·밀어내기 정책), 멀티탭 허브(하위 결과 합성)처럼 각자 책임지는 층위가 다르므로, 전송 완료(`DONE`)와 서빙 반영 확정(commit)을 한 줄의 프로토콜 좌표계 위에 올려놓아야만 진짜 병목과 숨은 실패 비용이 보인다.
+>
+> - **왜 읽는가:** 미세 벤치마크의 화려한 전송 대역폭이나 캐시 적중률 숫자만 믿고 연결기를 골랐다가, 목적지 준비 지연과 세대 불일치 재시도, 패자 잔여물 누수로 실제 서비스의 첫 토큰 지연(TTFT)과 유효 처리량이 오히려 무너지는 현장의 착시를 막아 준다.
+> - **읽기 가이드:** **꼭 읽을 때** — 여러 KV 전송·캐시 후보 중 우리 부하에 맞는 조합을 고르거나 “전송은 끝났는데 디코드가 멈추는” 장애의 책임 경계를 가려내야 할 때 정독한다 · **건너뛰어도 될 때** — 이미 열 가지 프로토콜 책임 좌표와 종료·확정 분리를 익혔고 당장 쿠버네티스 실전 배포와 무중단 복구 절차가 급하다면 64.6절 표만 훑고 65장으로 넘어가도 좋다.
 
-이 장은 앞 세 장의 산출물을 한 표에 놓는다. 61장의 key·descriptor·registration·submit·completion·commit
-protocol, 62장의 LMCache tier 수명, 63장의 Mooncake Transfer Engine/Store 두 장부를 기준선으로 삼는다.
-여기에 vLLM v0.27.1의 MultiConnector/NixlConnector, SGLang v0.5.18의 HiCache/HiCacheNixl, NIXL commit
-`8770b655...`의 API를 매핑한다. 제품 내부 설명을 반복하지 않고, 같은 조건에서 비교 가능한 것과 애초에
-다른 층이라 비교할 수 없는 것을 구분한다.
+A팀은 NIXL 연결기(connector)가 가장 빠르다고 말한다. B팀은 HiCache가 캐시 적중(hit)을 훨씬 많이 만들어 낸다고 말하고, C팀은 `MultiConnector`로 둘을 묶으면 두 가지 장점을 모두 챙길 수 있다고 말한다. 얼핏 보면 세 팀이 같은 달리기 시합의 성적을 놓고 다투는 것 같지만, 사실 세 문장은 비교하는 기준축 자체가 다르다. 일상적인 장비에 빗대어 보자. NIXL은 기기 사이에 전류와 신호를 빠르게 흘려보내는 **고속 전용 케이블과 범용 전원 어댑터**에 가깝고, HiCache는 자주 쓰는 물건을 서랍 층별로 정리해 두었다가 필요할 때 책상 위로 꺼내 복원해 주는 **다단 수납장 겸 맞춤 도킹 스테이션**에 가깝다. 그리고 `MultiConnector`는 여러 어댑터와 수납장을 한곳에 꽂아 순서를 조율하는 **멀티탭 허브**에 해당한다. 케이블의 전송 속도, 수납장의 물건 찾기 비율, 멀티탭의 분배 규칙이라는 서로 다른 질문의 답을 초당 처리량 숫자 하나로 줄 세우면, 실제로 어떤 비용이 줄어들고 어떤 고장 위험 범위가 새로 생겼는지 도무지 알 수 없다.
 
-처음 읽는 독자는 제품 이름을 외울 필요가 없다. 64.1~64.2에서 비교의 시작·끝과 열 개 protocol 행을
-이해한 뒤, 64.6의 같은 1GiB fixture와 64.8의 여섯 반례를 읽으면 이 장의 tutorial은 완결된다.
-64.3~64.5는 각 구현이 어느 행을 소유하는지 확인할 때, 64.9~64.10은 실제 후보 선택과 관측을 설계할
-때 돌아오는 응용편이다. 64.13은 revision을 갱신할 때 쓰는 reference/source note이므로 첫 독서에서는
-건너뛰어도 된다. 이 독서 경로를 나누는 이유는 구현 식별자가 “왜 DONE과 commit을 나눠야 하는가”라는
-mental model보다 먼저 기억되는 일을 막기 위해서다.
+이 장은 앞선 세 장에서 확인한 결과물을 하나의 비교 좌표계 위에 올려놓는다. 61장에서 다룬 식별 키(key)·메모리 기술서(descriptor)·메모리 등록(registration)·전송 제출(submit)·전송 완료(completion)·서빙 반영 확정(commit)이라는 여섯 단계 프로토콜, 62장에서 살핀 LMCache의 저장 계층(tier)별 수명 주기, 63장에서 확인한 Mooncake 전송 엔진(Transfer Engine)과 저장소(Store)의 이중 장부 구조를 공통 기준선으로 삼는다. 여기에 vLLM v0.36.0의 `MultiConnector` 및 `NixlConnector`, SGLang v1.0.1의 `HiCache` 및 `HiCacheNixl`, 그리고 NIXL 고정 커밋(`8770b655...`)의 프로그래밍 인터페이스(API)를 대응시킨다. 각 제품의 내부 동작 설명을 되풀이하지 않고, 같은 조건 위에서 나란히 견줄 수 있는 항목과 애초에 담당하는 층위가 달라 직접 맞비교할 수 없는 항목을 명확히 가려낸다.
 
-## 64.1 더 빠른 connector라는 질문이 불완전한 이유
+처음 읽는 독자는 복잡한 제품 이름이나 함수 이름을 외울 필요가 없다. 64.1–64.2절에서 비교 측정의 출발점과 도착점, 그리고 열 가지 프로토콜 질문 행을 먼저 익힌 뒤, 64.6절의 동일한 1 GiB 기준 시나리오 계산과 64.8절의 여섯 가지 반례 사건을 읽으면 이 장의 핵심 원리는 완전히 파악된다. 64.3–64.5절은 각 구현체가 열 가지 행 가운데 어느 영역의 결정 권한(owner)을 직접 쥐고 있는지 코드로 확인할 때 펼쳐 보고, 64.9–64.10절은 실제 운영 환경에서 후보를 고르고 관측 체계를 설계할 때 다시 돌아와 참고하는 응용편이다. 마지막 64.13절은 소프트웨어 버전이 바뀔 때 근거 코드를 다시 대조하는 출처 기록이므로 첫 독서에서는 가볍게 건너뛰어도 좋다. 독서 경로를 이렇게 나누는 까닭은 세부 코드 이름이 “왜 전송 완료(`DONE`)와 서빙 반영 확정(commit)을 반드시 구분해야 하는가”라는 핵심 사고방식보다 먼저 머릿속을 차지하는 일을 막기 위해서다.
 
-같은 1 GiB KV를 옮겼다고 해도 측정 시작점이 다를 수 있다. 한 실험은 key lookup과 destination allocation을
-포함하고, 다른 실험은 preregistered descriptor를 받아 `transfer()` 호출부터 잰다. 한쪽은 application commit
-뒤 종료하고, 다른 쪽은 transport `DONE`에서 멈춘다. 전자는 cache/serving latency이고 후자는 data movement
-latency다.
+## 64.1 더 빠른 연결기라는 질문이 불완전한 이유
+
+똑같이 1 GiB 크기의 KV 캐시 데이터를 옮겼다고 말하더라도 초시계를 누르는 출발점과 멈추는 도착점이 서로 다를 수 있다. 어떤 실험은 어디에 데이터가 있는지 열쇠로 찾아보는 조회(key lookup) 과정과 목적지 메모리를 새로 자리 잡는 할당(destination allocation) 과정을 모두 포함해 시간을 잰다. 반면 다른 실험은 이미 사전 등록(preregistration)을 마친 메모리 기술서(descriptor, 메모리 주소·길이·장치 정보를 적은 명세표)를 건네받은 상태에서 순수하게 `transfer()` 함수를 호출한 순간부터만 시간을 잰다. 끝나는 지점도 다르다. 한쪽은 엔진이 데이터를 검수해 실제 추론에 쓸 수 있도록 서빙 반영 확정(application commit)을 마친 뒤에야 초시계를 멈추지만, 다른 쪽은 전송 라이브러리가 하역 완료 신호인 `DONE`을 띄우자마자 측정을 끝낸다. 앞의 숫자는 캐시와 서빙까지 아우른 체감 지연 시간이고, 뒤의 숫자는 순수 데이터 이동 시간이다. 택배 트럭이 물류창고 문을 나서서 아파트 경비실 앞에 상자를 내려놓기까지 걸린 시간과, 주방 찬장을 열어 필요한 그릇이 있는지 확인한 뒤 경비실에서 상자를 가져와 포장을 뜯고 식탁 위에 세팅하기까지 걸린 시간을 같은 표에서 단순 비교할 수 없는 것과 마찬가지다.
 
 ### 비교 대상의 시작과 끝을 먼저 고정한다
 
-Canonical request C64는 8,192-token, logical KV 1 GiB, 16-token page 512개를 가진다. 동일 model/layout/dtype,
-동일 source/destination GPU와 topology, 같은 warm registration 조건을 쓴다. 다음 timestamp 중 어느 구간을
-비교하는지 명시한다.
+이 장의 표준 비교 요청인 `C64`는 길이 8,192토큰, 논리적 KV 캐시 크기 1 GiB, 16토큰 단위 페이지 512개로 이루어진 고정 실험 조건(fixture)이다. 모델 구조와 메모리 배치 모양(layout), 데이터 정밀도(dtype), 출발지와 목적지 GPU 기종 및 연결 망 구조(topology), 그리고 메모리가 미리 예열·등록되어 있는 조건을 모두 똑같이 맞춘다. 그런 다음 아래 다섯 구간 가운데 정확히 어느 구간을 비교하고 있는지부터 밝혀 적는다.
 
 ```text
 T_lookup: key query start → usable descriptor/placement selected
@@ -40,401 +27,233 @@ T_commit: terminal → validated and serving-visible
 T_total:  request handoff start → decode may consume
 ```
 
-`T_move`가 짧아도 `T_lookup+T_ready`가 크거나 commit failure가 많으면 TTFT와 goodput는 좋아지지 않는다.
-반대로 tier hit로 transfer bytes가 줄었다면 connector가 같은 byte를 더 빨리 옮긴 것이 아니라 workload가
-달라진 것이다. logical requested bytes, avoided compute tokens, physical/retry bytes를 모두 보고한다.
+데이터가 선로를 달리는 시간인 `T_move`가 아무리 짧더라도, 위치를 찾고 목적지 메모리를 준비하는 `T_lookup + T_ready` 시간이 길거나 마지막 검수 단계에서 반영 확정 실패가 자주 터지면 사용자가 첫 글자를 받기까지 걸리는 시간(TTFT)과 유효 처리량(goodput)은 조금도 나아지지 않는다. 반대로 상위 캐시 계층에서 적중이 일어나 실제 전송할 바이트 양 자체가 줄어들었다면, 그것은 연결기가 같은 양의 짐을 더 빨리 나른 것이 아니라 날라야 할 짐의 양(작업 부하) 자체가 바뀐 것이다. 따라서 논리적으로 요청된 바이트 수, 재계산을 피한 토큰 수, 실제로 선로를 오간 물리적 전송 바이트와 재시도 바이트를 빠짐없이 함께 적어야 한다.
 
-같은 C64에서 세 측정이 있다고 하자. NIXL microbenchmark는 preregistered descriptor를 받아 submit→DONE
-12ms만 잰다. vLLM serving trace는 scheduler match 2ms, ready 3ms, move 12ms, reconcile/commit 4ms로 21ms다.
-HiCache trace는 exists/query 7ms, host-pool ready 5ms, move 20ms, postprocess/restore 10ms로 42ms다. “12 대
-42”는 connector speed 비교가 아니라 서로 다른 start/end와 memory path 비교다.
+같은 `C64` 요청을 두고 세 가지 측정값이 올라왔다고 해 보자. 첫째, NIXL 미세 벤치마크는 미리 등록된 기술서를 받아 전송 제출부터 `DONE`까지 12ms만 잰다. 둘째, vLLM 서빙 추적 기록은 스케줄러 매칭 2ms, 목적지 준비 3ms, 데이터 이동 12ms, 정합성 대조 및 반영 확정 4ms를 합쳐 총 21ms를 기록한다. 셋째, HiCache 추적 기록은 존재 여부 조회 7ms, 호스트 메모리 풀 준비 5ms, 데이터 이동 20ms, 후처리 및 복원 10ms를 합쳐 총 42ms를 기록한다. 여기서 “12ms 대 42ms”를 놓고 연결기 속도 차이라고 부르면 곤란하다. 초시계를 누른 시작·종료 경계와 데이터가 거쳐 간 메모리 경로가 애초에 다른 비교이기 때문이다.
 
-구간을 맞추면 질문이 달라진다. `T_move`만 비교할 때는 memory kind, bytes와 concurrency를 같게 한다.
-`T_total`은 lookup과 cache hit가 workload를 바꾸는 효과를 포함한다. 둘 다 유용하지만 같은 열에 넣지 않는다.
-Microbenchmark가 commit을 측정하지 않은 것을 결함이라 부르지 않고 serving total 근거로 확대하지도 않는다.
+구간을 나란히 맞추면 던져야 할 질문도 또렷해진다. 순수 이동 구간인 `T_move`만 겨룰 때는 출발·도착 메모리 종류와 바이트 크기, 동시 전송 개수를 똑같이 고정한다. 반면 전체 인수인계 시간인 `T_total`을 비교할 때는 조회 비용과 캐시 적중이 작업 부하 자체를 줄여 주는 효과까지 함께 들어간다. 두 측정 모두 쓸모가 크지만 같은 비교 열에 섞어 넣지는 않는다. 미세 벤치마크가 서빙 반영 확정을 재지 않았다고 해서 결함이라 탓할 일도 아니고, 반대로 미세 벤치마크 숫자를 전체 서빙 성능의 근거로 부풀려 쓰지도 않는다.
 
-Client deadline slack이 50ms라면 42ms 평균 path도 cold setup 15ms가 붙는 request는 실패한다. Component p50을
-합한 값은 request p99가 아니다. End-to-end percentile은 request trace로 구하고 component distribution은
-first divergence를 찾는 데 쓴다.
+평균값만 보는 함정도 경계해야 한다. 고객 요청의 마감 여유 시간(deadline slack)이 50ms라면 평균 42ms가 걸리는 경로라도 초기 등록이 안 된 콜드 스타트(cold setup) 비용 15ms가 덧붙는 순간 그 요청은 시간 초과로 실패한다. 각 부품의 중앙값(p50)을 단순 합산한 숫자는 전체 요청의 상위 99백분위수 꼬리 지연(p99)과 전혀 다르다. 전체 종단 간 백분위수 지연은 개별 요청의 전체 추적 기록에서 직접 구하고, 부품별 지연 분포는 어느 단계에서 처음으로 기대 경로와 어긋났는지(최초 분기 지점)를 찾아내는 돋보기로 쓴다.
 
-### capability와 policy를 나눈다
+### 기술 역량과 운영 정책을 나눈다
 
-NIXL backend가 어떤 memory type과 transport를 지원하는지는 capability다. 어느 prefix를 hit로 인정하고 어떤
-tier/replica를 고르며 deadline이 짧을 때 recompute할지는 cache·scheduler policy다. MultiConnector의 child
-순서와 hit aggregation은 composition policy다. 이 셋을 한 `backend=nixl` label로 합치면 원인을 찾을 수 없다.
+NIXL 백엔드가 어떤 종류의 메모리와 전송 선로를 다룰 수 있는지는 그 도구가 타고난 **기술 역량(capability)**이다. 반면 어떤 앞부분(prefix)을 캐시 적중으로 인정할지, 어느 저장 계층이나 복제본을 고를지, 마감 시간이 촉박할 때 차라리 처음부터 다시 계산(recompute)할지를 결정하는 일은 캐시와 스케줄러의 **운영 정책(policy)**이다. 나아가 `MultiConnector`에서 하위 연결기들을 어떤 순서로 배치하고 적중 결과를 어떻게 합칠지는 **조합 정책(composition policy)**에 속한다. 이 세 층위를 `backend=nixl`이라는 이름표 하나로 뭉뚱그리면 문제가 생겼을 때 진짜 원인을 찾아낼 수 없다.
 
-Capability가 GPU registration을 지원해도 현재 pool이 등록됐다는 뜻은 아니다. Policy가 remote tier를 골라도
-registration generation이 stale하면 submit할 수 없다. Composition이 NIXL child를 선택해도 다른 child가
-required metadata를 소유하면 commit은 기다린다. `supported`, `selected`, `ready`, `terminal`, `committed`를
-다른 상태로 둔다.
+기술 역량상 GPU 메모리 직접 등록을 지원하더라도 지금 당장 해당 메모리 풀이 등록을 마쳤다는 뜻은 아니다. 운영 정책이 원격 저장 계층을 골랐더라도 등록 세대 번호(generation)가 이미 낡았다면(stale) 전송 작업을 제출할 수 없다. 조합 정책이 NIXL 하위 연결기를 선택했더라도 다른 하위 연결기가 필수 부가 정보(메타데이터)의 결정 권한을 쥐고 있다면 최종 반영 확정은 그 정보가 올 때까지 기다려야 한다. 따라서 `기능 지원됨(supported)`, `경로 선택됨(selected)`, `준비 완료(ready)`, `전송 종료(terminal)`, `서빙 반영 확정(committed)` 상태를 서로 구별되는 독립 상태로 다루어야 한다.
 
-Capability lookup 100%, policy remote selection 60%, readiness 58%, transport DONE 57%, serving commit 55%라면
-단계별 감소를 본다. 이를 “NIXL success 55%”로 쓰면 선택에서 제외된 40%와 실제 failure를 섞는다. Remote
-selection이 낮다는 사실은 transport가 느리다는 가설을 지지하지 않는다.
+단계별 통과 비율을 예로 들어 보자. 기술 역량 확인 100%, 운영 정책의 원격 경로 선택 60%, 목적지 준비 완료 58%, 전송 `DONE` 도달 57%, 최종 서빙 반영 확정 55%로 숫자가 줄어든다면 어느 계단에서 몇 퍼센트가 빠졌는지를 그대로 들여다보아야 한다. 이를 “NIXL 성공률 55%”라는 한 줄로 줄여 적으면, 애초에 정책상 원격 전송 대신 다른 길을 택한 40%와 실제 전송·검수 도중 실패한 5%가 뒤섞여 버린다. 원격 경로 선택 비율이 낮다는 사실은 전송 선로가 느리다는 주장을 뒷받침하는 증거가 될 수 없다.
 
-## 64.2 lookup→readiness→move→commit→recovery를 한 번만 비교한다
+## 64.2 조회→준비→이동→반영 확정→복구를 한 번에 비교한다
 
-제품을 열로 놓기 전에 모든 구현에 물을 열 개의 행을 고정한다.
+여러 제품을 표의 세로 열에 나란히 세우기 전에, 어떤 구현체에든 똑같이 던질 열 개의 가로 질문 행부터 먼저 못 박아 둔다.
 
-| protocol 행 | 확인할 질문 | 필요한 증거 |
+| 프로토콜 행 | 확인할 질문 | 필요한 증거 |
 |---|---|---|
-| identity | token/model/layout/revision 중 무엇이 key인가 | key constructor와 digest |
-| discovery | endpoint/object 존재를 누가 찾는가 | lookup/metadata source |
-| descriptor | address·length·device·generation의 owner는 누구인가 | descriptor type/serializer |
-| registration | 어느 range를 언제 등록·해제하는가 | register/deregister lifetime |
-| placement | tier/source/destination/replica를 누가 고르는가 | selection function·input |
-| submit | work가 어느 queue/handle에 들어가는가 | submit return semantics |
-| completion | DONE·visibility·commit 순서는 무엇인가 | polling/callback/caller |
-| retry | partial·duplicate·stale를 어떻게 접는가 | identity와 cleanup branch |
-| composition | 여러 child 결과를 어떻게 합치는가 | aggregation rule |
-| observability | owner가 드러나는 bounded 지표는 무엇인가 | metrics/trace schema |
+| 식별성(identity) | 토큰·모델·메모리 배치·버전 중 무엇이 고유 열쇠(key)가 되는가 | 키 생성 함수와 요약 해시값(digest) |
+| 탐색(discovery) | 접속 지점이나 캐시 객체의 존재를 누가 찾아내는가 | 조회 함수와 메타데이터 출처 |
+| 기술서(descriptor) | 메모리 주소·길이·장치·세대 번호의 관리 주체는 누구인가 | 기술서 자료형과 직렬화 코드 |
+| 메모리 등록(registration) | 어느 주소 범위를 언제 등록하고 언제 해제하는가 | 등록·해제 수명 주기 코드 |
+| 배치 선택(placement) | 저장 계층·출발지·목적지·복제본을 누가 고르는가 | 선택 함수와 입력 조건 |
+| 작업 제출(submit) | 전송 작업이 어느 대기열과 작업 손잡이(handle)로 들어가는가 | 제출 함수의 반환 의미 |
+| 완료와 확정(completion) | `DONE` 신호, 메모리 가시성, 서빙 반영 확정의 순서는 어떠한가 | 상태 확인(폴링)·콜백·상위 호출부 |
+| 재시도(retry) | 일부만 온 데이터·중복 전송·낡은 세대 결과를 어떻게 걸러 내는가 | 식별 기준과 뒷정리 분기 코드 |
+| 조합(composition) | 여러 하위 연결기의 결과를 어떤 규칙으로 합치는가 | 결과 집계 및 합성 규칙 |
+| 관측 가능성(observability) | 책임 주체가 드러나는 제한된 지표는 무엇인가 | 지표 및 추적 스키마 |
 
-기능이 없으면 빈 칸이 아니라 `not owned here` 또는 `unsupported`라고 쓴다. Evidence를 찾지 못했다면
-`unverified`다. 세 표현은 다르다. NIXL이 prefix key를 정의하지 않는 것은 결함이 아니라 상위 connector의
-책임이고, 특정 connector가 stale generation을 검사하는지 확인하지 못한 것은 검증 공백이다.
+해당 계층에 없는 기능이라면 표를 빈칸으로 비워 두지 않고 `이 층의 책임 아님(not owned here)` 또는 `미지원(unsupported)`이라고 명확히 적는다. 반대로 기능이 있을 법한데 코드나 실험에서 아직 증거를 확인하지 못했다면 `미검증(unverified)`이라고 적는다. 세 표현의 뜻은 완전히 다르다. 예컨대 NIXL 전송 라이브러리가 프롬프트 앞부분(prefix)의 캐시 키를 정의하지 않는 것은 결함이 아니라 상위 연결기가 맡아야 할 몫이므로 `이 층의 책임 아님`이다. 반면 특정 연결기가 낡은 세대 번호를 걸러 내는지 아직 확인하지 못했다면 그것은 배포 전에 메워야 할 `미검증` 공백이다.
 
-표의 cell에는 `owner, input identity, output state, source anchor, runtime observation, falsifier`가 들어간다.
-NIXL completion cell의 input은 prepared dlist/handle, output은 backend state다. Application commit cell은
-`not owned here`이며 vLLM/SGLang caller evidence가 필요하다.
+비교표의 각 칸에는 `책임 주체(owner), 입력 식별자, 출력 상태, 고정 소스 코드 위치, 실행 시점 관측값, 반증 조건(falsifier)` 여섯 가지를 채워 넣는다. 예를 들어 NIXL의 전송 완료 칸을 채운다면 입력은 미리 준비된 기술서 목록과 작업 손잡이(handle)이고, 출력은 전송 백엔드의 종료 상태다. 반면 서빙 반영 확정 칸은 NIXL 입장에서는 `이 층의 책임 아님`이 되며, 이를 호출하는 vLLM이나 SGLang 엔진 쪽의 코드 증거를 가져와야 비로소 채울 수 있다.
 
-Identity 행부터 쓰는 이유는 뒤 행의 성공을 해석하기 위해서다. 같은 1GiB라도 model/layout generation이
-다르면 bandwidth 측정은 가능하지만 serving correctness 후보가 아니다. Registration 행이 비면 stale
-descriptor cleanup owner를 찾을 수 없다.
+가장 윗줄인 식별성(identity) 행부터 채우기 시작하는 까닭은 아랫줄의 성공 숫자를 올바르게 해석하기 위해서다. 똑같은 1 GiB 데이터를 번개처럼 옮겼더라도 양쪽의 모델 버전이나 메모리 배치 세대가 어긋나 있다면 선로 대역폭 실험으로는 쓸 수 있을지언정 실제 서빙 후보로는 실격이다. 마찬가지로 메모리 등록 행이 비어 있으면, 나중에 낡은 기술서를 누가 청소해야 하는지 책임 주체를 찾을 길이 막힌다.
 
-함수가 child 순서를 보존한다는 것은 source fact, 그 순서가 workload 최적이라는 것은 runtime hypothesis다.
-DONE이 operation terminal이라는 source fact와 GPU consumer safety 주장도 다르다. 후자에 visibility/commit
-evidence가 없으면 unverified다.
+코드에 적힌 정적 사실과 실제 실행 환경의 가설도 엄격히 가려야 한다. 어떤 함수가 하위 연결기 목록의 순서를 그대로 유지한다는 점은 코드에서 확인되는 사실(source fact)이지만, 그 순서가 우리 서비스 부하에 가장 유리하다는 주장은 실행 환경에서 검증해야 할 가설(runtime hypothesis)이다. NIXL의 `DONE`이 전송 작업의 끝을 뜻한다는 코드 사실과 “이제 GPU 디코드 커널이 그 메모리를 즉시 읽어도 안전하다”는 주장 역시 별개다. 메모리 가시성과 서빙 반영 확정 증거가 빠진 상태라면 후자는 여전히 `미검증`이다.
 
 ### 비교 불가능 조건을 먼저 기각한다
 
-GPU 수·SKU·topology, prompt histogram, source/destination memory kind, registration reuse, transfer direction,
-page/chunk 크기, concurrency, timeout/retry, cache warmness와 correctness 검증이 다르면 성능 숫자를 직접
-합치지 않는다. 특히 pull과 push, GPU↔GPU와 CPU staging, preregistered steady state와 first request를 별 cell로
-둔다.
+GPU 개수와 세부 기종(SKU), 연결 망 구조, 입력 프롬프트 길이 분포, 출발지와 목적지의 메모리 종류(VRAM인지 호스트 RAM인지), 메모리 등록 재사용 여부, 전송 방향, 페이지 및 청크(chunk) 조각 크기, 동시 요청 수, 시간 초과 및 재시도 규칙, 캐시 예열 상태, 그리고 정답 일치 검증 여부가 서로 다르다면 두 실험의 성능 숫자를 한데 합치거나 직접 우열을 가리지 않는다. 특히 수신 측이 당겨 오는 방식(pull)과 송신 측이 밀어 넣는 방식(push), GPU에서 GPU로 곧장 쏘는 경로와 CPU 메모리를 징검다리로 거치는 경로(staging), 이미 등록이 끝난 안정 상태(steady state)와 맨 처음 길을 뚫는 첫 요청은 반드시 별도의 칸으로 나누어 기록한다.
 
-기각표에는 영향 경로를 쓴다. Topology는 bandwidth/registration path를, chunk size는 setup 횟수와 retry
-단위를, cache warmness는 transferred bytes와 avoided compute를 바꾼다. Timeout은 survivor와 retry bytes,
-validation 정책은 commit latency와 good-request denominator를 바꾼다.
+비교를 기각할 때는 왜 직접 비교할 수 없는지 물리적 영향 경로를 함께 적는다. 망 구조는 대역폭과 메모리 등록 경로를 바꾸고, 조각 크기는 전송 준비 횟수와 재시도 단위를 바꾼다. 캐시 예열 정도는 실제로 이동하는 바이트 양과 재계산을 건너뛴 토큰 수를 바꾸며, 시간 초과 설정은 살아남는 요청 비율과 재시도 트래픽 양을 바꾼다. 마지막으로 검수 정책은 반영 확정 지연 시간과 유효 완료 요청의 분모 자체를 바꾸어 놓는다.
 
-Page size 16/32 tokens이면 C64는 512/256 pages다. Logical 1GiB는 같아도 metadata entries와 coverage cost가
-다르다. Page size를 맞추거나 overhead를 별 항으로 모델링한다. Preregister 100ms를 10,000 transfers에
-나누면 0.01ms지만 pool이 100 requests마다 churn하면 1ms다. Pool lifetime과 cold p99 없이 steady result를
-배포 TTFT로 옮기지 않는다.
+단위 조각 크기가 미치는 영향을 숫자로 확인해 보자. 페이지 크기가 16토큰이면 `C64` 요청(8,192토큰)은 512개 페이지로 쪼개지고, 32토큰이면 256개 페이지로 쪼개진다. 논리적인 데이터 총량은 똑같이 1 GiB이지만 관리해야 할 메타데이터 항목 수와 연속 구간 확인 비용이 두 배 차이 난다. 따라서 페이지 크기를 통일하거나 조각 관리 부가 비용을 별도 항으로 분리해 계산해야 한다. 사전 등록 비용도 마찬가지다. 메모리 풀 사전 등록에 걸리는 100ms를 10,000번의 전송에 골고루 나누어 상각(amortization)하면 한 번당 0.01ms에 불과하지만, 메모리 풀이 요청 100번마다 새로 만들어지며 출렁인다면(churn) 요청당 평균 부담이 1ms로 백 배 뛰고 재등록 직후 요청은 100ms 지연을 고스란히 맞는다. 메모리 풀의 유지 수명과 콜드 스타트 꼬리 지연(p99)을 확인하지 않은 채 안정 상태 평균값만 믿고 실제 서비스의 첫 토큰 지연 시간(TTFT)을 낙관해서는 안 된다.
 
 ```mermaid
 flowchart TD
-    A[두 결과를 비교하려 한다] --> B{model/workload/topology 동일?}
-    B -- 아니오 --> X[비교 기각: fixture 불일치]
-    B -- 예 --> C{start/end commit 경계 동일?}
-    C -- 아니오 --> Y[구간별 latency로 재분해]
-    C -- 예 --> D{logical/physical/retry bytes 모두 존재?}
-    D -- 아니오 --> Z[회계 보강]
-    D -- 예 --> E[goodput·tail·correctness 함께 판정]
+    A["두 결과를 비교하려 한다"] --> B{"모델·부하·망 구조가 동일한가?"}
+    B -- 아니오 --> X["비교 기각: 실험 기준 불일치"]
+    B -- 예 --> C{"시작·종료 및 반영 확정 경계가 동일한가?"}
+    C -- 아니오 --> Y["구간별 지연 시간으로 재분해"]
+    C -- 예 --> D{"논리·물리·재시도 바이트가 모두 기록됐는가?"}
+    D -- 아니오 --> Z["바이트 장부 보강"]
+    D -- 예 --> E["유효 처리량·꼬리 지연·정확성 함께 판정"]
 ```
 
-**같은 lookup·readiness·move·commit·recovery 좌표에 네 후보를 놓는다.**
+**같은 조회·준비·이동·반영 확정·복구 좌표 위에 네 후보를 올려놓는다.**
 
-61장의 protocol을 반복하지 않고 비교 좌표만 가져온다. 열은 identity, transport readiness, application commit, retry/recovery,
-observability 다섯 개다. 행은 LMCache integration, Mooncake store/transfer boundary, SGLang HiCache+NIXL path, vLLM NIXL 또는
-MultiConnector 조합이다. 한 cell이 제품 전체를 대표하지 않고 pinned source에서 확인한 exact owner와 deployment gap을 쓴다.
+61장의 프로토콜 원리를 되풀이하는 대신 비교 좌표계만 가져와 네 가지 대표 구성을 나란히 비추어 보자. 세로 열은 식별성(identity), 전송 준비(transport readiness), 서빙 반영 확정(application commit), 재시도 및 복구(retry/recovery), 관측 가능성(observability) 다섯 개다. 가로 행에는 LMCache 연동 경로, Mooncake 저장소 및 전송 엔진 경계, SGLang의 `HiCache` + NIXL 결합 경로, 그리고 vLLM의 `NixlConnector` 또는 `MultiConnector` 조합을 놓는다. 표의 한 칸이 제품 전체의 우열을 대변하는 것이 아니라, 고정된 소스 코드에서 확인한 정확한 책임 주체와 실제 배포 시 메워야 할 빈틈을 드러낸다.
 
-Identity 열은 key 문자열 존재가 아니라 model/layout/token/object generation을 누가 만든고 검증하는지 본다. LMCache는 engine과
-cache connector 사이 request/chunk identity를, Mooncake는 store object와 transfer metadata를, HiCache는 tier lookup key와 restore
-request를, NIXL은 caller가 제공한 descriptor/operation identity를 소비한다. NIXL library 자체가 prefix semantic identity를
-소유한다고 쓰지 않는다.
+첫째, 식별성 열은 단순히 문자열 열쇠가 있느냐가 아니라 모델·메모리 배치·토큰 열·객체 세대 번호를 누가 만들고 누가 대조해 검증하는지를 따진다. LMCache는 추론 엔진과 캐시 연결기 사이의 요청·청크 식별자를 다루고, Mooncake는 저장소 객체 이름과 전송 메타데이터를 다루며, HiCache는 계층별 조회 키와 복원 요청을 관리한다. 반면 NIXL은 상위 호출자가 건네준 메모리 기술서와 전송 작업 식별자를 받아 소비할 뿐이다. 따라서 NIXL 라이브러리 자체가 프롬프트 앞부분의 의미론적 일치 여부를 책임진다고 적어서는 안 된다.
 
-Transport 열은 move primitive 이름이 아니라 source/destination memory kind, registration/descriptor readiness, submit와 terminal
-owner를 적는다. Mooncake가 transfer engine을 포함해도 store commit과 같은 행으로 합치지 않는다. HiCache가 NIXL backend를
-사용해도 tier exists와 VRAM consumer readiness를 같은 success로 쓰지 않는다. MultiConnector가 child를 호출해도 child terminal
-algebra와 final engine commit은 별 cell이다.
+둘째, 전송 준비 열에는 데이터 이동 함수의 이름만 적는 것이 아니라 출발지·목적지 메모리 종류, 메모리 등록 및 기술서 준비 상태, 작업 제출 주체와 전송 종료 판정 주체를 함께 적는다. Mooncake 안에 전송 엔진이 들어 있다고 해서 저장소 반영 확정과 한 행으로 뭉개지 않는다. HiCache가 내부적으로 NIXL 백엔드를 쓰더라도 “하위 계층에 데이터가 존재함(`exists`)”과 “GPU VRAM 위에서 디코드 커널이 즉시 읽을 준비가 끝남”을 똑같은 성공으로 기록하지 않는다. `MultiConnector`가 여러 하위 연결기를 부르더라도 각 하위 작업의 종료 판정 규칙과 추론 엔진의 최종 반영 확정은 엄연히 별개의 칸이다.
 
-Commit 열은 decode가 어떤 generation을 소비할 수 있게 되는지를 본다. LMCache lookup result, Mooncake get success, HiCache
-postprocess, NIXL DONE 모두 이름만으로 application commit이 아니다. Caller가 accepted pages를 block mapping과 scheduler runnable로
-연결하고 first consume하는 source/trace가 필요하다. Source가 transport terminal까지만 보이면 commit cell은 `owned by caller`다.
+셋째, 서빙 반영 확정 열은 디코드 단계가 정확히 어느 세대의 데이터를 안전하게 읽어들일 수 있게 되는지를 본다. LMCache의 조회 결과, Mooncake의 가져오기(`get`) 성공, HiCache의 후처리 완료, NIXL의 `DONE` 상태는 그 이름만으로는 아직 서빙 반영 확정이 아니다. 상위 호출자가 검수를 통과한 페이지들을 엔진의 블록 매핑 표(block table)에 연결하고 스케줄러 실행 가능 목록에 올린 뒤 첫 소비가 일어나는 코드와 추적 기록이 확인되어야 한다. 라이브러리 소스가 전송 종료까지만 보여 준다면 반영 확정 칸에는 `상위 호출자 책임(owned by caller)`이라고 적는다.
 
-Retry 열은 같은 intent를 접는 key, partial retention, late completion fence, abort와 resource reclaim을 본다. Cache lookup retry,
-store retry, transfer handle retry는 다른 effect를 가진다. 다른 object를 같은 request name으로 overwrite하거나 failed child의 late
-success가 new generation을 complete하게 만들면 불합격이다. Exactly-once marketing 문구보다 generation conflict fixture를 쓴다.
+넷째, 재시도 및 복구 열은 같은 의도의 재요청을 하나로 묶어 주는 멱등성 열쇠, 일부만 도착한 데이터 처리 방침, 뒤늦게 도착한 이전 작업 완료 신호를 막는 세대 차단막(fence), 강제 중단 및 자원 회수 절차를 살핀다. 캐시 조회 재시도, 저장소 재시도, 전송 손잡이 재시도는 시스템에 남기는 파장이 각기 다르다. 서로 다른 객체를 같은 요청 이름으로 덮어쓰거나, 이미 실패 처리된 하위 연결기의 뒤늦은 완료 신호가 새 세대 작업을 완료된 것처럼 둔갑시킨다면 즉시 불합격이다. 홍보 문구의 “정확히 한 번 처리(exactly-once)”라는 말 대신, 세대 번호가 충돌하는 실험 시나리오를 직접 넣어 검증한다.
 
-Observability 열은 lookup, ready, move, commit, consume와 cleanup을 join할 수 있는지 본다. Product metrics가 풍부해도 common
-object generation이 없으면 first divergence를 찾기 어렵다. 반대로 내부 metric이 적어도 connector boundary에서 canonical trace를
-추가할 수 있다. `unobserved`를 zero나 success로 채우지 않는다.
+다섯째, 관측 가능성 열은 조회, 준비, 이동, 반영 확정, 실제 소비, 그리고 뒷정리 기록을 하나의 공통 고리로 묶어 조회(join)할 수 있는지를 본다. 제품마다 자체 지표가 아무리 화려해도 공통 객체 세대 번호가 빠져 있으면 어느 단계에서 처음 어긋났는지 찾아내기 어렵다. 반대로 내부 지표가 소박하더라도 연결기 경계에서 표준 추적 기록을 덧붙이면 흐름을 선명하게 이을 수 있다. 관측되지 않은 빈 구간(`unobserved`)을 임의로 0이나 성공으로 채워 넣지 않는다.
 
-작은 workload W1은1 GiB object100건, prefix reuse80%, decode deadline100ms다. 후보 A의 lookup2ms, ready8ms, move12ms,
-commit4ms라면 hit total26ms다. Miss recompute80ms를 포함한 기대 시간은 `.8×26+.2×80=36.8ms`다. 이 계산은 fixture이며
-실측 기본값이 아니다. Failure와 queue를 넣기 전 평균이다.
+구체적인 숫자로 세 가지 작업 부하 시나리오(`W1`, `W2`, `W3`)를 계산해 보자. 첫 번째 시나리오 `W1`은 1 GiB 크기 객체 100건을 다루며, 앞부분 캐시 재사용률이 80%이고 디코드 마감 시간이 100ms인 환경이다. 후보 A의 조회 시간이 2ms, 준비 8ms, 이동 12ms, 반영 확정 4ms라면 캐시 적중 시 전체 소요 시간은 26ms다. 캐시 미적중(20%)일 때 처음부터 다시 계산하는 비용이 80ms라고 하면, 한 요청의 기대 소요 시간은 $0.8 \times 26 + 0.2 \times 80 = 36.8\text{ ms}$가 된다. 물론 이 숫자는 비교 원리를 보여 주기 위한 모의 계산값(fixture)이지 특정 제품의 기본 실측치가 아니며, 실패 비용과 대기열 지연을 더하기 전의 단순 평균이다.
 
-후보 B는 lookup1ms, ready25ms, move10ms, commit4ms로 hit40ms다. Hit95%여도 miss80ms면 기대42ms다. 높은 hit가 ready
-비용을 자동 이기지 않는다. 후보 C direct move8ms지만 discovery/ready unknown이면 성능 점수를 계산하지 않는다. Required
-identity/commit cell이 unverified인 후보는 먼저 기각한다.
+같은 `W1` 조건에서 후보 B는 조회 1ms, 목적지 준비 25ms, 이동 10ms, 반영 확정 4ms가 걸려 적중 시 합계가 40ms라고 하자. 후보 B가 더 넓은 저장 계층 덕분에 적중률을 95%까지 끌어올렸더라도 미적중 재계산이 80ms라면 기대 소요 시간은 $0.95 \times 40 + 0.05 \times 80 = 42\text{ ms}$가 된다. 적중률이 80%에서 95%로 높아졌는데도 목적지 준비 비용(25ms)이 워낙 커서 전체 기대 시간에서는 오히려 후보 A(36.8ms)에 뒤지는 것이다. 한편 후보 C는 직접 이동 시간이 8ms로 가장 빠르지만 탐색과 목적지 준비 방식이 베일에 가려져 있다면 아예 성능 점수를 매기지 않는다. 필수인 식별성이나 반영 확정 칸이 `미검증`인 후보는 점수 계산 전에 먼저 탈락시킨다.
 
-W2는 reuse10%, object64 MiB, deadline40ms다. Remote cache lookup/restore overhead가 recompute15ms보다 크면 cache candidate가
-불리할 수 있다. NIXL direct move가 빠르더라도 connection/registration cold path가 deadline을 넘을 수 있다. Workload bucket은
-object size, reuse probability, cold/warm state, concurrency, deadline과 failure cost를 가진다.
+두 번째 시나리오 `W2`는 재사용률이 10%로 낮고 객체 크기도 64 MiB로 작으며 마감 시간이 40ms로 빡빡한 경우다. 원격 캐시를 뒤져 복원해 오는 부가 비용이 로컬에서 곧장 재계산하는 시간(15ms)보다 크다면 굳이 원격 캐시 후보를 쓸 이유가 없다. 마찬가지로 NIXL 직접 전송 속도가 아무리 빨라도 초기 연결이나 메모리 등록을 새로 뚫는 콜드 경로가 40ms 마감 시간을 넘겨 버릴 수 있다. 이처럼 작업 부하 구간(bucket)을 나눌 때는 객체 크기, 재사용 확률, 예열 여부, 동시성, 마감 시간, 실패 비용을 함께 묶어 정의해야 한다.
 
-W3는1 GiB, reuse90%지만 destination GPU pool pressure가 높다. HiCache host tier hit가 많아도 restore-ready queue30ms와 H2D
-copy가 붙으면 end-to-end가 느리다. Mooncake remote object hit와 direct transfer candidate도 destination credit가0이면 commit하지
-못한다. Lookup hit와 runnable success를 분리한다.
+세 번째 시나리오 `W3`은 객체 크기 1 GiB에 재사용률이 90%로 매우 높지만 목적지 GPU 메모리 풀이 꽉 차 압박을 받는 상황이다. HiCache 호스트 메모리 계층에서 적중이 아무리 많이 나와도, 복원 대기열에서 30ms를 기다리고 호스트에서 GPU로 복사(H2D copy)하는 시간까지 겹치면 전체 체감 시간은 급격히 느려진다. Mooncake 원격 객체 적중이나 직접 전송 후보 역시 목적지 GPU의 수신 여유분(credit)이 0이라면 단 한 페이지도 반영 확정할 수 없다. 따라서 “캐시에서 찾았다(lookup hit)”는 사실과 “디코드 엔진이 당장 실행할 수 있다(runnable success)”는 사실을 엄격히 분리해야 한다.
 
-소스 anchor는 제품별 책임을 제한한다. vLLM MultiConnector의 child aggregation과 NIXL worker의 finished boundary, SGLang
-HiCache storage/restore와 NIXL postprocess, LMCache lookup/promotion lifecycle, Mooncake registered/store/transfer boundary를 caller와
-consumer까지 잇는다. 62·63장의 내부 알고리즘을 여기서 반복하지 않고 비교 표의 owner와 state 이름만 참조한다.
+고정 소스 코드는 각 제품이 책임지는 경계를 정확히 그어 준다. vLLM `MultiConnector`의 하위 결과 집계와 NIXL 워커의 종료 경계, SGLang `HiCache`의 저장소·복원 계층과 NIXL 후처리 경계, LMCache의 조회·승격(promotion) 수명 주기, Mooncake의 등록·저장소·전송 경계를 상위 호출자와 최종 소비자까지 한 줄기로 이어 본다. 62장과 63장에서 다룬 내부 세부 알고리즘은 여기서 반복하지 않고 비교표의 책임 주체와 상태 이름만 불러와 대조한다.
 
-Canonical row 예시는 `identity=engine K7/layout9`, `transport=NIXL handle A3`, `commit=connector accepted→engine block generation12`,
-`recovery=late A3 fenced/new A4`, `observe=lookup/ready/move/commit/consume joined`다. 한 row에 LMCache object key와 Mooncake
-descriptor를 동시에 넣으려면 explicit composition mapping이 필요하다. 이름 유사성으로 join하지 않는다.
+표준 비교 행의 기록 예시는 다음과 같다. `식별성 = 엔진 K7 / 배치 세대 9`, `전송 = NIXL 손잡이 A3`, `반영 확정 = 연결기 수락 → 엔진 블록 세대 12`, `복구 = 뒤늦은 A3 차단 / 새 시도 A4`, `관측 = 조회·준비·이동·확정·소비 단일 추적 결합`처럼 적는다. 만약 한 행 안에 LMCache의 객체 키와 Mooncake의 전송 기술서를 함께 묶어 쓰려면 두 식별자를 이어 주는 명시적인 조합 매핑 규칙이 있어야 한다. 변수 이름이 비슷해 보인다는 이유만으로 어림짐작해 이어 붙이지 않는다.
 
-Composition은 AND/OR algebra를 명시한다. AND child set이면 모두 current generation terminal/accepted여야 commit한다. OR race면
-winner 한 명만 effect를 commit하고 loser는 drain/reclaim한다. Fallback은 original failure를 지우지 않고 별 attempt/lane을 만든다.
-Multi가 지원된다는 사실은 이 algebra가 안전하다는 자동 증명이 아니다.
+여러 경로를 묶는 조합(composition)에서는 논리곱(AND)과 논리합(OR) 규칙을 분명히 밝힌다. 모든 하위 조각이 다 모여야 하는 논리곱(AND) 묶음이라면 참여 하위 연결기 전부가 현재 세대 기준으로 종료 및 수락되어야만 최종 반영 확정을 내린다. 반대로 똑같은 데이터를 여러 경로로 동시에 경주시키는 논리합(OR) 방식이라면 가장 먼저 검증을 통과한 승자(winner) 한 명만 결과를 반영 확정하고, 뒤처진 패자(loser) 작업은 잔여 전송을 비우고(drain) 점유 자원을 회수(reclaim)해야 한다. 예비 경로 전환(fallback) 역시 원래 경로의 실패 기록을 덮어 지우지 않고 별도의 시도 번호와 경로로 기록을 남긴다. “다중 연결기(`MultiConnector`) 기능이 켜져 있다”는 사실만으로 이러한 합성 규칙의 안전성이 저절로 증명되지는 않는다.
 
-## 64.3 MultiConnector는 child의 장점을 자동 합산하지 않는다
+## 64.3 `MultiConnector`는 하위 연결기의 장점을 자동 합산하지 않는다
 
-vLLM의 MultiConnector는 여러 child를 같은 engine lifecycle에 연결한다. 중요한 질문은 “여러 connector를
-지원하는가”가 아니라 hit, metadata, load, finish와 cleanup을 어떤 규칙으로 합치는가다.
+vLLM의 `MultiConnector`는 여러 하위 연결기(child connector)를 하나의 추론 엔진 수명 주기에 나란히 꽂아 넣는 멀티탭 허브 역할을 한다. 여기서 던져야 할 핵심 질문은 “여러 연결기를 동시에 꽂을 수 있는가”가 아니라, 각 하위 연결기가 보고하는 캐시 적중, 메타데이터, 데이터 적재(load), 완료 신호, 그리고 뒷정리(cleanup)를 대체 어떤 규칙으로 합치느냐다.
 
-### child 구성과 순서는 policy가 된다
+### 하위 연결기 구성과 순서는 곧 운영 정책이 된다
 
-고정 소스의 [`MultiConnector.__init__`와 child config 구성](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/distributed/kv_transfer/kv_connector/v1/multi_connector.py#L128-L241)은
-child class와 config를 만들고 공통 interface 뒤에 둔다. 이것은 workload에 따라 최적 child를 학습하는
-auto-tuner라는 증거가 아니다. 순서, 지원 capability와 각 child의 role이 실제 policy input이다.
+vLLM 고정 소스의 [`MultiConnector.__init__`와 하위 연결기 설정 구성](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/distributed/kv_transfer/kv_connector/v1/multi_connector.py#L181-L305) 코드를 보면 설정 목록에 적힌 하위 연결기 클래스들을 차례대로 생성해 공통 인터페이스 뒤에 세운다. 주목할 점은 이 구조가 작업 부하에 맞춰 가장 빠른 하위 연결기를 스스로 학습해 골라 주는 인공지능 자동 조율기(auto-tuner)가 아니라는 사실이다. 설정 파일에 적어 넣은 배치 순서, 각 연결기가 지원하는 기능, 그리고 역할 분담 자체가 결과를 좌우하는 실제 운영 정책 입력이 된다.
 
-두 child가 같은 token range를 hit로 보고해도 payload identity와 completion을 임의로 섞을 수 없다. Child A의
-앞 256 pages와 child B의 뒤 256 pages를 합칠 수 있는지는 layout, generation, contiguous-prefix 규칙과
-allocation owner가 결정한다. “총 hit가 512 pages”라는 덧셈만으로 consumer-safe bundle이 되지 않는다.
+두 하위 연결기가 똑같은 토큰 구간을 캐시에서 찾았다고 보고하더라도 데이터 본문과 완료 신호를 아무렇게나 반씩 섞을 수는 없다. 하위 연결기 A에서 앞쪽 256페이지를 가져오고 하위 연결기 B에서 뒤쪽 256페이지를 가져와 하나로 이어 붙일 수 있는지 여부는 메모리 배치 모양, 세대 번호, 연속된 앞부분만 허용하는 엔진 제약(contiguous-prefix 규칙), 그리고 메모리 할당 주체가 누구인지에 따라 결정된다. “A와 B의 적중 페이지 수를 더하면 512페이지”라는 단순 덧셈만으로는 디코드 엔진이 안전하게 읽을 수 있는 묶음이 되지 않는다.
 
-[`get_num_new_matched_tokens`와 allocation state](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/distributed/kv_transfer/kv_connector/v1/multi_connector.py#L385-L434)는
-child 결과가 scheduler-visible match/allocation과 만나는 anchor다. Child별 proposed tokens, final accepted
-tokens, allocation owner와 metadata digest를 기록한다. 감소 이유가 overlap, contiguous-prefix constraint,
-unsupported composition 중 무엇인지 남긴다.
+[`get_num_new_matched_tokens`와 할당 상태](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/distributed/kv_transfer/kv_connector/v1/multi_connector.py#L941-L978) 코드는 각 하위 연결기의 조회 결과가 스케줄러가 인식하는 매칭 토큰 수 및 메모리 할당과 만나는 핵심 연결점이다. 여기서는 하위 연결기 각각이 제안한 토큰 수, 최종적으로 엔진이 수락한 토큰 수, 할당 책임 주체, 메타데이터 요약 해시값을 모두 기록해야 한다. 제안된 숫자보다 최종 수락된 숫자가 줄어들었다면 그 이유가 구간 겹침(overlap) 때문인지, 빈틈없는 연속 앞부분 제약 때문인지, 아니면 지원되지 않는 조합 때문인지 원인을 남겨야 한다.
 
-A가 pages 0..383, B가 256..511을 제안하면 단순 합은 640 pages지만 unique union은 512, overlap은 128이다.
-둘 다 load하면 useful 1GiB 외 최소 256MiB overlap traffic이 생길 수 있다. Scheduler가 한 child를 선택했는지,
-ranges를 partition했는지 source와 trace로 확인한다.
+구체적인 페이지 계산을 해 보자. 하위 연결기 A가 0번부터 383번까지 384페이지를 제안하고, B가 256번부터 511번까지 256페이지를 제안했다고 하자. 단순 합계는 640페이지이지만 겹치지 않는 실제 합집합은 512페이지이고, 가운데 256번–383번 구간 128페이지는 중복이다. 만약 조율 없이 두 연결기가 제안한 구간을 전부 실어 나르면 실제 쓸모 있는 1 GiB 외에 최소 256 MiB의 중복 전송 트래픽이 낭비된다. 스케줄러가 한쪽 연결기만 대표로 골랐는지, 아니면 겹치지 않게 구간을 쪼개어 나누어 맡겼는지를 소스 코드와 실행 추적 기록으로 함께 확인해야 한다.
 
-순서를 바꾼 canary에서 selected child와 bytes가 예상대로 바뀌면 order-policy 가설이 강해진다. 순서가 바뀌어도
-선택이 같으면 capability filter나 caller aggregation이 owner일 수 있다. Constructor order가 곧 winner라고
-단정하지 않는다.
+배치 순서를 앞뒤로 뒤집은 카나리아(canary, 소규모 사전 검증) 실험에서 선택되는 하위 연결기와 전송 바이트 수가 순서대로 따라 바뀐다면 “설정 순서가 곧 선택 정책”이라는 가설이 힘을 얻는다. 반대로 순서를 바꾸어도 선택 결과가 똑같다면 기능 필터나 상위 호출자의 집계 규칙이 실제 결정권을 쥐고 있을 가능성이 크다. 생성자에 적힌 순서가 무조건 최종 승자라고 지레짐작하지 않는다.
 
-### load fan-out과 finish aggregation을 분리한다
+### 적재 작업 분기와 완료 집계를 분리한다
 
-[`start_load_kv`부터 `get_finished`](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/distributed/kv_transfer/kv_connector/v1/multi_connector.py#L293-L341)는
-child load를 시작하고 finished 결과를 모으는 구간이다. 한 child가 빨리 성공했을 때 다른 child의 pending
-work를 취소하는지, 두 child가 같은 destination block을 쓸 가능성이 없는지, error가 전체 request에 어떻게
-전파되는지를 caller까지 따라간다.
+[`start_load_kv`부터 `get_finished`](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/distributed/kv_transfer/kv_connector/v1/multi_connector.py#L473-L521) 구간은 하위 연결기들에 KV 적재 작업을 일제히 내보내고(fan-out) 완료된 결과를 거두어들이는(aggregation) 대목이다. 여기서 한 하위 연결기가 먼저 성공했을 때 아직 진행 중인 다른 하위 연결기의 작업을 취소하는지, 두 연결기가 실수로 같은 목적지 메모리 블록에 동시에 덮어쓸 위험은 없는지, 한쪽에서 난 오류가 요청 전체로 어떻게 번지는지를 상위 호출부까지 끝까지 따라가며 확인해야 한다.
 
-[`request_finished` aggregation](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/distributed/kv_transfer/kv_connector/v1/multi_connector.py#L483-L542)은
-성공 경로보다 cleanup 비교에서 더 중요하다. Child 하나가 remote object lease를 놓고 다른 child가 host
-staging reference를 놓는다면 request finish 한 번이 두 owner에게 정확히 전달돼야 한다. Aggregated boolean
-하나만 metric으로 남기지 않고 child별 pending, success, error, cleanup latency와 최종 serving commit을 잇는다.
+[`request_finished` 집계](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/distributed/kv_transfer/kv_connector/v1/multi_connector.py#L1038-L1111) 구간은 정상 성공 경로보다 오히려 뒷정리(cleanup) 비교에서 훨씬 더 중요하다. 예컨대 하위 연결기 하나는 원격 저장소 객체의 대여권(lease)을 쥐고 있고, 다른 하위 연결기는 호스트 임시 버퍼의 참조(reference)를 붙잡고 있다고 하자. 요청이 끝났다는 알림 한 번이 두 책임 주체 모두에게 빠짐없이 전달되어야만 자원이 새지 않는다. 따라서 전체 성공 여부를 참·거짓 한 칸으로만 남기지 말고, 하위 연결기별 대기·성공·오류·뒷정리 지연 시간과 최종 서빙 반영 확정을 한 줄기로 이어 기록한다.
 
-Fan-out 시각이 같아도 child queues가 다르다. A submit 0ms/DONE 12ms, B submit 3ms/PROC 20ms/timeout 50ms라
-하자. A만으로 consumer-safe면 commit 15ms 뒤 B를 drain할 수 있다. B가 required component면 50ms까지 성공할
-수 없다. Composition rule이 TTFT와 cleanup cost를 결정한다.
+동시에 출발 신호를 보내더라도 하위 연결기마다 대기열 사정은 제각각이다. 하위 연결기 A는 0ms에 제출되어 12ms에 `DONE`에 도달했지만, B는 3ms에 제출된 뒤 20ms 동안 진행 중(`PROC`)에 머물다가 50ms에 시간 초과가 났다고 해 보자. 만약 A의 데이터만으로도 디코드 엔진이 안전하게 달릴 수 있는 논리합(OR) 구조라면 15ms 시점에 먼저 반영 확정을 내리고 B는 뒤에서 조용히 비워 내면 된다. 하지만 B도 반드시 있어야 하는 필수 조각(논리곱 AND)이라면 50ms가 지나도 요청은 성공할 수 없다. 결국 조합 규칙이 첫 토큰 지연 시간(TTFT)과 뒷정리 비용을 통째로 좌우한다.
 
-Required-child ledger가 모두 terminal이고 refs도 0인데 commit이 없으면 aggregation/caller를 본다. 한 required
-child가 PROC면 wait는 정상이다. Request response 뒤 child cleanup이 200ms 늦으면 client success와 별도로
-registered/pinned residue가 capacity를 차지한다.
+필수 하위 연결기 장부가 모두 종료 상태이고 남은 참조 개수도 0인데 여전히 반영 확정이 나지 않는다면 집계 계층이나 상위 호출부를 의심한다. 반대로 필수 하위 연결기 가운데 하나가 아직 `PROC` 상태라면 기다리는 것이 정상이다. 고객에게 응답이 나간 뒤에도 하위 연결기의 뒷정리가 200ms씩 늦어진다면, 겉보기 요청 성공률은 멀쩡해도 등록·고정된 잔여 메모리(residue)가 서버 용량을 야금야금 갉아먹게 된다.
 
-## 64.4 NixlConnector에서 transport API와 serving commit을 나눈다
+## 64.4 `NixlConnector`에서 전송 인터페이스와 서빙 반영 확정을 나눈다
 
-vLLM의 NixlConnector는 scheduler와 worker 경계를 가진다. Scheduler는 어느 token/block이 remote에서 올 수
-있는지 판단하고 metadata를 만든다. Worker는 KV cache tensor를 등록하고 transfer를 시작하며 completion을
-보고한다. NIXL library는 memory descriptor와 operation handle을 제공한다. 세 층을 하나의 connector 함수로
-축약하지 않는다.
+vLLM의 `NixlConnector`는 내부적으로 스케줄러와 워커(worker)라는 두 경계를 거친다. 스케줄러는 어느 토큰과 블록을 원격에서 가져올 수 있는지 계산해 전송 안내서(메타데이터)를 짠다. 워커는 실제 GPU의 KV 캐시 텐서 메모리를 등록하고 전송을 출발시키며 완료 여부를 위로 보고한다. 그리고 가장 아래의 NIXL 라이브러리는 메모리 기술서와 전송 작업 손잡이(operation handle)를 제공한다. 이 세 층위를 “연결기 함수 하나”로 뭉뚱그려 생각하면 안 된다.
 
-### layout 요구가 transfer 이전에 shape를 제한한다
+### 메모리 배치 요구 조건이 전송 이전에 모양을 제한한다
 
-[`NixlBaseConnector`의 layout과 scheduler delegation](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/distributed/kv_transfer/kv_connector/v1/nixl/connector.py#L79-L225)은
-required KV layout, matched-token 계산과 connector metadata 구성을 worker copy보다 앞에 둔다. 이는 layout이
-성능 tuning 문자열이 아니라 source/destination이 같은 byte 좌표를 해석하기 위한 protocol 조건임을 보여 준다.
+[`NixlBaseConnector`의 레이아웃과 스케줄러 위임](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/distributed/kv_transfer/kv_connector/v1/nixl/connector.py#L181-L288) 코드를 보면 필요한 KV 메모리 배치(layout) 지정, 매칭된 토큰 수 계산, 연결기 메타데이터 조립이 워커의 실제 데이터 복사보다 앞선 단계에 놓여 있다. 이는 메모리 배치가 단순한 속도 조절용 옵션 문자열이 아니라, 보내는 쪽과 받는 쪽이 똑같은 바이트 주소 좌표를 오해 없이 읽고 쓰기 위한 필수 프로토콜 전제 조건임을 보여 준다.
 
-TP/PP mapping이나 layer group이 다르면 NIXL operation이 byte를 정확히 옮겨도 serving 결과는 틀릴 수 있다.
-따라서 비교 표의 compatibility 행에는 model digest뿐 아니라 KV layout name, layer→buffer mapping, block/page
-size와 rank mapping을 넣는다. “양쪽 모두 1 GiB”는 semantic compatibility가 아니다.
+텐서 병렬화(TP)나 파이프라인 병렬화(PP) 분할 방식, 혹은 레이어 묶음 구조가 서로 다르면 NIXL 전송 작업이 1바이트의 오차도 없이 데이터를 그대로 옮겨다 놓더라도 추론 엔진이 읽은 결과는 엉터리 문장이 될 수 있다. 마치 한국어 자판 배열로 친 글자 위치 번호를 그대로 다른 자판 배열에 대입해 찍는 격이다. 따라서 비교표의 호환성 행에는 모델 요약 해시값뿐만 아니라 KV 배치 이름, 레이어와 버퍼의 대응 규칙, 블록·페이지 크기, 병렬 랭크(rank) 매핑까지 빠짐없이 적어야 한다. “보내는 쪽도 1 GiB이고 받는 쪽도 1 GiB”라는 크기 일치는 의미론적 호환성 증거가 아니다.
 
-Producer TP4가 layers의 KV를 네 rank에 나누고 consumer TP2가 두 rank에 재배치한다면 descriptor count와
-range mapping이 달라진다. Rank별 expected bytes 합이 1GiB여도 slice-to-destination mapping이 틀릴 수 있다.
-Submit 전 mapping validation과 rank max completion, commit coverage를 별로 본다.
+예를 들어 프리필 생산자는 TP4(4개 랭크)로 레이어별 KV를 네 조각으로 나누어 들고 있는데, 디코드 소비자는 TP2(2개 랭크)로 두 조각에 다시 모아 담아야 한다고 하자. 이 경우 기술서 개수와 주소 범위 대응표가 완전히 달라진다. 랭크별 예상 바이트 합계가 똑같이 1 GiB로 맞아떨어지더라도 어느 조각이 어느 목적지 칸으로 들어가야 하는지 매핑이 어긋날 수 있다. 따라서 전송 제출 전의 매핑 검증, 가장 늦게 끝난 랭크 기준 완료 시간(rank max completion), 그리고 최종 반영 확정 범위를 각각 따로 확인해야 한다.
 
-Layout mismatch 가설은 exact model/layout/rank digest가 같고 모든 expected slices가 same-generation block에
-accepted됐을 때 약해진다. Byte count와 DONE만으로 반증하지 않는다. Mismatch fixture가 transfer 전 bounded
-reason으로 fail-closed하는지도 확인한다.
+배치 불일치 가설은 모델·배치·랭크 요약 해시값이 정확히 일치하고 기대했던 모든 데이터 조각이 동일한 세대 번호의 블록에 빠짐없이 수락되었음이 확인될 때 비로소 기각된다. 전송된 바이트 숫자나 NIXL `DONE` 횟수만으로는 이 가설을 반증할 수 없다. 또한 일부러 배치가 어긋난 조건을 넣었을 때 데이터를 전송하기도 전에 명확한 사유 코드와 함께 안전하게 거절(fail-closed)하는지도 반드시 점검한다.
 
-### registration과 load completion의 owner를 잇는다
+### 메모리 등록과 적재 완료의 책임 주체를 잇는다
 
-[`register_kv_caches`, finished와 error 조회](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/distributed/kv_transfer/kv_connector/v1/nixl/connector.py#L226-L307)는
-runner의 KV tensor가 connector worker에 등록되고, load/save 완료와 block error가 위로 전달되는 facade다.
-이 facade에서 반환되는 finished request set을 NIXL `DONE`과 동일시하지 않고 worker의 polling·notification,
-block validation과 scheduler reconciliation을 따라간다.
+[`register_kv_caches`, 완료 및 오류 조회](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/distributed/kv_transfer/kv_connector/v1/nixl/connector.py#L289-L373) 코드는 모델 실행기(runner)의 KV 텐서가 연결기 워커에 등록되고, 적재·저장 완료 목록과 블록 오류 정보가 상위 계층으로 전달되는 창구(facade)다. 이 창구가 돌려주는 완료 요청 집합(`finished` set)을 아래층 NIXL 라이브러리의 `DONE` 상태와 똑같은 것으로 여겨서는 안 된다. 워커의 상태 폴링과 알림 전달, 블록 무결성 검증, 그리고 스케줄러의 상태 대조(reconciliation)까지 전 과정을 끝까지 따라가야 한다.
 
-Pull variant의 [`start_load_kv`](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/distributed/kv_transfer/kv_connector/v1/nixl/connector.py#L322-L349)는
-decode worker가 remote KV를 당기는 방향이다. Push는 sender가 destination 쪽 준비 정보와 notification을 받아
-보내므로 readiness, retry와 ACK owner가 다르다. 같은 fixture에서 direction을 바꾸면 “connector만 바꾼”
-실험이 아니다. Control message 수, destination credit, failure residue가 달라지는 별 configuration이다.
+수신 측이 당겨 오는 방식(pull)의 [`start_load_kv`](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/distributed/kv_transfer/kv_connector/v1/nixl/connector.py#L445-L472)는 디코드 워커가 원격지에 놓인 KV 데이터를 직접 읽어 오는 방향이다. 반대로 송신 측이 밀어 넣는 방식(push)은 보내는 쪽이 목적지의 빈자리 준비 정보와 알림을 받아 데이터를 쏘아 주므로, 준비 확인·재시도·수신 확인(ACK)의 책임 주체가 정반대로 바뀐다. 같은 실험에서 전송 방향을 당기기(pull)에서 밀어 넣기(push)로 바꾸었다면 그것은 “연결기 부품만 교체한 실험”이 아니다. 주고받는 제어 메시지 개수, 목적지 여유분 관리, 실패 시 남는 찌꺼기 자원의 위치가 통째로 달라지는 별개의 시스템 구성이다.
 
-Pull에서는 decode가 source descriptor를 받아 read를 시작하는 시각, push에서는 destination readiness와 sender
-write submit 시각을 기록한다. Pull 12ms와 push 10ms를 비교할 때 handshake/readiness control cost를 포함한
-`T_total`도 함께 낸다. Direction별 timeout residue와 loser handle owner가 다를 수 있다.
+당기기(pull) 방식에서는 디코드 워커가 출발지 기술서를 받아 읽기를 시작하는 시각을 기록하고, 밀어 넣기(push) 방식에서는 목적지 준비 완료 신호와 송신자의 쓰기 제출 시각을 기록한다. 당기기 12ms와 밀어 넣기 10ms를 맞비교할 때는 사전 악수(handshake)와 준비 제어 비용까지 모두 더한 전체 시간(`T_total`)을 반드시 나란히 내놓아야 한다. 방향에 따라 시간 초과 후 남는 잔여물과 패자 작업 손잡이의 정리 주체도 달라질 수 있다.
 
-Facade finished가 request 100개, underlying DONE 102 handles라면 multi-handle/duplicate mapping을 설명한다.
-반대로 handles terminal 100인데 finished 98이면 validation/reconciliation pending 두 건을 찾는다. Count equality는
-identity equality가 아니므로 request-generation join을 사용한다.
+창구에서 완료로 보고된 요청은 100건인데 아래층 NIXL에서 `DONE`이 뜬 손잡이는 102개라면, 요청 하나가 여러 손잡이로 쪼개졌거나 중복 매핑이 있었음을 설명할 수 있어야 한다. 반대로 종료된 손잡이는 100개인데 완료 요청이 98건뿐이라면 아직 블록 검증이나 스케줄러 대조 단계에 걸려 있는 2건을 찾아내야 한다. 개수가 같다고 해서 내용물까지 같은 것은 아니므로 반드시 요청 식별자와 세대 번호를 묶어 대조한다.
 
-### NIXL API의 DONE 뒤에도 serving 검증이 남는다
+### NIXL 인터페이스의 `DONE` 뒤에도 서빙 검증이 남는다
 
-역할별 고정 좌표와 판정 범위는 다음과 같다.
+NIXL 라이브러리의 고정 코드 좌표와 책임 범위는 다음과 같다.
 
-- NIXL 고정 소스의 [`register_memory`와 `deregister_memory`](https://github.com/ai-dynamo/nixl/blob/8770b655a6b17b5cdf7d2b56b6e0be5392496df5/src/api/python/_api.py#L407-L447)는 memory registration descriptor의 lifecycle을 보여 준다.
-- [`prep_xfer_dlist`](https://github.com/ai-dynamo/nixl/blob/8770b655a6b17b5cdf7d2b56b6e0be5392496df5/src/api/python/_api.py#L488-L532)는 local/remote descriptor list를 준비하고, [`transfer`와 `check_xfer_state`](https://github.com/ai-dynamo/nixl/blob/8770b655a6b17b5cdf7d2b56b6e0be5392496df5/src/api/python/_api.py#L638-L676)는 operation handle의 진행 상태를 다룬다.
+- NIXL 고정 소스의 [`register_memory`와 `deregister_memory`](https://github.com/ai-dynamo/nixl/blob/8770b655a6b17b5cdf7d2b56b6e0be5392496df5/src/api/python/_api.py#L407-L447)는 메모리 등록 기술서의 생성부터 해제까지 수명 주기를 보여 준다.
+- [`prep_xfer_dlist`](https://github.com/ai-dynamo/nixl/blob/8770b655a6b17b5cdf7d2b56b6e0be5392496df5/src/api/python/_api.py#L488-L532)는 로컬과 원격의 기술서 목록을 전송 가능한 형태로 다듬고, [`transfer`와 `check_xfer_state`](https://github.com/ai-dynamo/nixl/blob/8770b655a6b17b5cdf7d2b56b6e0be5392496df5/src/api/python/_api.py#L638-L676)는 전송 작업 손잡이의 실제 진행 상태를 추적한다.
 
-이 API가 token key, contiguous prefix, block-table install과 decode admission을 정의하지 않는 것은 정상이다.
-NIXL state가 `DONE`이면 transport 행을 채울 수 있지만 application commit 행은 connector/engine evidence가
-필요하다. 비교 실험이 NIXL microbenchmark라면 `T_move`만 주장하고, serving benchmark라면 `T_total`과
-correctness·failure denominator까지 측정한다.
+이 전송 전용 API가 프롬프트 토큰 열쇠나 빈틈없는 연속 앞부분 규칙, 엔진 블록 테이블 설치, 디코드 진입 허가를 전혀 알지 못하는 것은 지극히 자연스러운 설계다. NIXL 상태가 `DONE`에 도달하면 비교표의 전송(transport) 행은 성공으로 채울 수 있지만, 서빙 반영 확정(application commit) 행을 채우려면 상위 연결기와 추론 엔진의 증거가 추가로 있어야 한다. 따라서 NIXL 미세 벤치마크를 돌렸다면 순수 이동 시간(`T_move`)만 주장하고, 실제 서빙 벤치마크를 돌렸다면 전체 인수인계 시간(`T_total`)과 정답 일치 여부, 실패 요청이 포함된 전체 분모까지 함께 측정해야 한다.
 
-API 단계별 failure도 구분한다. `register_memory` 실패는 pool/readiness, `prep_xfer_dlist` 실패는 descriptor
-geometry, `transfer` submit error는 operation creation, `PROC` 고착은 progress, `DONE` 뒤 reject는 application
-validation owner다. 하나의 `nixl_error`로 합치지 않는다.
+API 호출 단계별로 터지는 실패도 책임 주체를 세분화한다. `register_memory` 실패는 메모리 풀과 준비 단계의 문제이고, `prep_xfer_dlist` 실패는 기술서 주소 범위나 규격 불일치이며, `transfer` 제출 오류는 전송 작업 생성 실패다. 또한 `PROC` 상태에서 멈춰 버리는 현상은 전송 진행 정체이고, `DONE`이 뜬 뒤에 거절당하는 현상은 상위 애플리케이션 검증 단계의 몫이다. 이 다섯 가지를 `nixl_error`라는 이름표 하나로 뭉뚱그리지 않는다.
 
-Handle DONE이 12ms, serving commit 17ms면 5ms gap을 block validation, callback delivery와 scheduler iteration으로
-나눈다. NIXL backend를 더 빠르게 해도 이 5ms는 그대로다. DONE→commit gap이 0처럼 보이면 실제 event가
-같은 timestamp source를 쓰는지, DONE을 commit으로 잘못 alias했는지 감사한다.
+손잡이가 `DONE`이 되기까지 12ms가 걸렸는데 최종 서빙 반영 확정이 17ms에 찍혔다면, 그사이의 5ms 간격을 블록 검증 시간, 콜백 알림 전달 시간, 스케줄러 루프 대기 시간으로 쪼개어 살펴야 한다. 아래층 NIXL 전송 선로를 아무리 더 빠른 장비로 바꾸어도 이 5ms는 줄어들지 않는다. 반대로 `DONE` 시각과 반영 확정 시각의 차이가 항상 정확히 0ms로 찍힌다면, 두 사건이 실제로 같은 시계를 공유하는지 아니면 누군가 지표 코드에서 `DONE`을 곧바로 반영 확정으로 잘못 이름만 바꿔 붙여 놓았는지(alias) 감사해야 한다.
 
-## 64.5 HiCache는 tier lookup과 restore를 serving lifecycle에 붙인다
+## 64.5 HiCache는 계층 조회와 복원을 서빙 수명 주기에 붙인다
 
-SGLang HiCache를 단순한 NIXL wrapper라고 부르면 cache policy와 decode restore ordering을 잃는다. Storage
-interface는 object 존재, get/set과 pool transfer를 정의하고, HiCacheNixl은 그 storage operation에 NIXL
-descriptor와 transfer를 연결한다. Decode mixin은 실제 request가 어느 prefix를 local restore하고 언제
-commit하는지 결정한다.
+SGLang의 HiCache를 단순히 “NIXL을 감싸 놓은 껍데기(wrapper)”라고 부르면, 그 핵심인 다단 캐시 운영 정책과 디코드 복원 순서 제어의 가치를 놓치게 된다. 저장소 인터페이스(`HiCacheStorage`)는 캐시 객체의 존재 확인, 가져오기·저장하기(`get/set`), 메모리 풀 간 이동 규칙을 정의하고, `HiCacheNixl`은 그 저장소 동작 밑에 NIXL 기술서와 고속 전송을 연결한다. 그리고 가장 위의 디코드 믹스인(decode mixin) 계층이 실제 사용자 요청마다 어느 앞부분까지 로컬로 복원하고 어느 시점에 서빙 반영 확정을 내릴지를 최종 결정한다.
 
-### storage interface가 결과 단위를 정한다
+### 저장소 인터페이스가 결과 단위를 정한다
 
-[`HiCacheStorage` protocol](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/mem_cache/hicache_storage.py#L95-L325)은
-pool transfer result, `exists/get/set`과 v1/v2 batch method를 정의한다. 여기서 hit 결과의 단위, host pool
-index와 extra pool 결과가 serving layer에 어떤 모양으로 돌아가는지 본다. Backend가 NIXL인지 file인지보다
-상위 interface가 어떤 partial result와 failure를 표현할 수 있는지가 먼저다.
+[`HiCacheStorage` 프로토콜](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/mem_cache/hicache_storage.py#L516-L674)은 메모리 풀 전송 결과 형식과 `exists/get/set` 단건 호출, 그리고 v1·v2 묶음(batch) 처리 메서드를 정의한다. 여기서 눈여겨볼 대목은 적중 결과의 기본 단위와 호스트 메모리 풀 색인(index), 추가 풀 결과가 상위 서빙 계층에 어떤 그릇에 담겨 돌아가는가 하는 점이다. 밑단 전송 부품이 NIXL인지 파일 시스템인지 따지기 전에, 상위 인터페이스가 “절반만 성공한 부분 결과”와 “부분 실패”를 얼마나 정교하게 표현할 수 있는지가 먼저다.
 
-Exists가 참이라는 사실은 destination host page에 payload가 있다는 뜻이 아닐 수 있다. Metadata cache가
-존재를 기억하고 실제 get에서 object가 사라질 수 있으며, batch 일부만 돌아올 수 있다. 62장에서 본
-`contains→actual object→consumer safe` 분리를 HiCache에도 적용한다.
+`exists`(존재 확인) 조회에서 참(`true`)이 나왔다고 해서 이미 목적지 호스트 메모리 페이지에 실제 데이터 본문이 도착해 있다는 뜻은 아니다. 목록 장부(메타데이터 캐시)에는 있다고 적혀 있었지만 막상 `get`으로 꺼내려 할 때 객체가 밀려나 사라졌을(eviction) 수도 있고, 묶음 요청 가운데 일부 조각만 돌아올 수도 있다. 62장에서 살폈던 `목록에 있음(contains) → 실제 객체 확보 → 소비자 사용 안전`의 3단 분리를 HiCache에도 똑같이 적용해야 한다.
 
-Exists 512 pages, get returned 480, postprocess accepted 448, decode committed 448이라고 하자. 감소는 한 번에
-64 pages가 아니다. Query stale/missing 32, shape/generation reject 32처럼 단계별 이유가 필요하다. Engine이
-contiguous prefix만 받을 수 있어 page 100에 hole이 나면 뒤 348 pages를 버릴 수도 있다. 단순 accepted sum은
-prefix usability를 설명하지 못한다.
+단계별로 숫자가 줄어드는 과정을 따라가 보자. `exists` 조회에서는 512페이지가 있다고 나왔는데, 실제 `get`에서는 480페이지만 돌아왔고, 후처리 검증에서는 448페이지만 통과해 최종 디코드 반영 확정도 448페이지로 끝났다고 하자. 줄어든 64페이지를 한 덩어리의 손실로 뭉개면 안 된다. 조회 시점 이후 데이터가 사라진 32페이지와 모양·세대 번호 불일치로 후처리에서 걸러진 32페이지처럼 단계별 감소 사유가 따로 남아야 한다. 게다가 추론 엔진이 빈틈없는 연속 앞부분만 받아들일 수 있는 구조라면, 딱 100번째 페이지 하나만 구멍(hole)이 나도 그 뒤에 멀쩡히 가져온 348페이지를 통째로 버려야 할 수도 있다. 단순히 “수락된 총 페이지 수 합계”만 적으면 앞부분을 실제로 얼마나 살려 썼는지 설명하지 못한다.
 
-Storage v1/v2 batch method를 같은 latency population에 섞지 않는다. Batch 크기, result unit과 error 표현이
-다르면 setup amortization과 partial failure가 달라진다. Configuration digest에 interface path와 batch size를
-넣고 source caller가 어느 method를 선택했는지 trace한다.
+또한 저장소 인터페이스의 v1 묶음 방식과 v2 묶음 방식을 한 지연 시간 통계 집단에 섞어 넣지 않는다. 한 번에 묶는 크기와 반환 단위, 오류 표현 방식이 달라지면 초기 준비 비용이 나뉘어 상각되는 정도와 부분 실패 양상이 완전히 달라진다. 설정 요약 해시값에 어떤 버전의 인터페이스 경로와 묶음 크기를 썼는지 명시하고, 상위 호출부가 실제로 어느 메서드를 골라 호출했는지 추적한다.
 
-Exists-stale 가설은 query epoch와 object generation이 get/postprocess 시점까지 같고 all expected pages가
-returned됐으면 약해진다. 그때 accepted 감소는 prefix/layout policy를 본다. Exists hit rate 하나로 discovery
-정확성을 반증하지 않는다.
+“목록 장부가 낡아서 `exists`가 헛다리짚었다”는 가설은 조회 시점의 세대 번호와 실제 가져온 객체의 세대 번호가 후처리 순간까지 똑같고 기대했던 모든 페이지가 빠짐없이 반환되었다면 힘을 잃는다. 그 경우에도 최종 채택 페이지가 줄어들었다면 원인은 연속 앞부분 제약이나 배치 정책 쪽에서 찾아야 한다. 단순히 `exists` 적중률 숫자 하나만 보고 탐색의 정확성을 단정하거나 부정하지 않는다.
 
-### HiCacheNixl은 key metadata와 registered pool을 연결한다
+### `HiCacheNixl`은 키 메타데이터와 등록된 메모리 풀을 연결한다
 
-[`_xfer_and_wait`와 pre-registered 경로](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/mem_cache/storage/nixl/hicache_nixl.py#L221-L300)는
-key query 결과를 source/destination descriptor와 transfer에 연결한다. Wait가 반환한 성공이 어느 NIXL state와
-range를 뜻하는지, timeout 뒤 handle과 bounce slot이 어떻게 정리되는지까지 읽어야 한다.
+[`_xfer_and_wait`와 사전 등록 경로](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/mem_cache/storage/nixl/hicache_nixl.py#L258-L337) 코드는 캐시 키 조회 결과를 출발지·목적지 기술서 및 NIXL 전송 작업과 이어 주는 다리다. 여기서 대기(wait) 함수가 돌려준 성공 신호가 정확히 어떤 NIXL 상태와 주소 범위를 뜻하는지, 그리고 시간 초과가 났을 때 진행 중이던 작업 손잡이와 임시 징검다리 슬롯(bounce slot)이 어떻게 뒷정리되는지까지 꼼꼼히 읽어야 한다.
 
-Wait 35ms를 owner별로 나누면 queue 5ms, descriptor prep 2ms, transfer progress 25ms, poll interval/notification
-3ms일 수 있다. Busy polling이면 CPU cost와 poll cadence가 observed completion latency를 바꾼다. 동일 backend
-비교에서 polling 설정이 다르면 `T_move`도 직접 비교하지 않는다.
+대기 시간 35ms를 책임 주체별로 쪼개어 보면 내부 대기열 5ms, 기술서 준비 2ms, 실제 전송 진행 25ms, 상태 확인 폴링 간격 및 알림 지연 3ms로 나뉠 수 있다. 만약 쉼 없이 상태를 물어보는 바쁜 폴링(busy polling) 방식을 쓴다면 CPU 코어 점유 비용과 확인 주기에 따라 관측되는 완료 시각 자체가 달라진다. 똑같은 전송 백엔드를 두고 겨루더라도 폴링 주기 설정이 서로 다르면 순수 이동 시간(`T_move`)조차 일대일로 맞비교할 수 없다.
 
-Timeout 40ms 뒤 operation이 43ms에 DONE이 될 수 있다. Fallback restore/recompute가 이미 같은 destination을
-사용한다면 late handle을 fence해야 한다. `_xfer_and_wait` return failure를 backend quiescence로 읽지 않고
-active handle, slot generation과 cleanup timestamp를 잇는다.
+시간 초과 뒤의 뒤늦은 완료도 위험한 함정이다. 40ms 시간 초과 제한에 걸려 실패로 판정한 전송 작업이 실제로는 선로 위를 계속 달려 43ms에 `DONE`을 찍을 수 있다. 그사이 예비 복원 경로(fallback)나 로컬 재계산이 이미 똑같은 목적지 메모리 칸을 넘겨받아 새 데이터를 쓰고 있었다면, 43ms에 도착한 옛 작업이 그 위를 덮어쓰지 못하도록 반드시 차단막(fence)을 쳐야 한다. `_xfer_and_wait` 함수가 실패를 반환했다고 해서 아래층 전송 하드웨어까지 즉시 조용히 멈추었다(quiescence)고 믿지 말고, 살아 있는 작업 손잡이와 슬롯 세대 번호, 최종 정리 완료 시각을 끝까지 이어 확인한다.
 
-[`register_mem_pool_host`](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/mem_cache/storage/nixl/hicache_nixl.py#L335-L452)는
-host pool 전체 또는 component를 등록하는 lifecycle의 anchor다. Pool 재생성·resize 뒤 같은 address가 다시
-나올 수 있으므로 pool name, process incarnation과 registration generation을 descriptor cache와 함께 추적한다.
+[`register_mem_pool_host`](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/mem_cache/storage/nixl/hicache_nixl.py#L426-L551) 코드는 호스트 메모리 풀 전체나 하위 구성 요소를 NIXL에 등록하는 수명 주기의 출발점이다. 메모리 풀을 허물고 다시 만들거나 크기를 조절(resize)한 뒤에도 운영체제가 우연히 이전과 똑같은 가상 메모리 주소를 다시 배정할 수 있으므로, 메모리 풀 이름과 프로세스 실행 세대(incarnation), 등록 세대 번호를 기술서 캐시와 한 묶음으로 추적해야 한다.
 
-Host pool 64GiB 등록이 120ms이고 lifetime 동안 60,000 transfers를 처리하면 평균 registration cost는 0.002ms다.
-하지만 resize가 매 600 transfers마다 일어나면 0.2ms이고, resize 직후 request tail은 120ms까지 볼 수 있다.
-`registration_amortized`와 `cold_ready_p99`를 함께 보고 pool churn rate를 보존한다.
+비용 상각 계산을 다시 해 보자. 64 GiB 크기 호스트 메모리 풀을 한 번 등록하는 데 120ms가 걸리고 그 풀이 수명 동안 60,000번의 전송을 처리한다면, 전송 한 번당 평균 등록 비용은 0.002ms로 무시할 만큼 작다. 하지만 메모리 풀 크기 조정이 전송 600번마다 한 번씩 일어난다면 평균 비용은 0.2ms로 백 배 커지고, 크기 조정 직후에 들어온 요청은 꼬리 지연으로 120ms를 고스란히 뒤집어쓴다. 따라서 상각된 평균 등록 비용(`registration_amortized`)과 콜드 준비 꼬리 지연(`cold_ready_p99`), 그리고 메모리 풀 교체 빈도를 항상 나란히 보고해야 한다.
 
-등록된 pool 전체 range가 capability라고 해서 object 하나가 전체 64GiB를 쓸 권한을 가져서는 안 된다.
-Key/object metadata가 허용하는 host indices와 byte length를 검증한다. Pool generation mismatch는 transfer submit
-전에 거절하는 것이 cleanup과 보안 면에서 싸다.
+보안과 안전 경계도 놓치지 말아야 한다. 64 GiB 메모리 풀 전체가 전송 가능 영역으로 등록되어 있다고 해서, 작은 캐시 객체 하나가 64 GiB 아무 곳이나 휘젓고 쓸 권한을 가져서는 안 된다. 캐시 키와 객체 메타데이터가 허용한 정확한 호스트 슬롯 색인과 바이트 길이를 대조해 검증한다. 풀 세대 번호가 어긋난 요청은 아예 전송을 제출하기 전에 문 앞에서 거절하는 편이 뒷정리 비용과 보안 양면에서 훨씬 저렴하다.
 
-Batch path의 [`preprocess→xfer→postprocess`](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/mem_cache/storage/nixl/hicache_nixl.py#L698-L817)는
-key metadata, host indices, buffer/page 결과와 transfer stats가 만나는 지점이다. Preprocess success count,
-operation terminal과 postprocess가 채택한 pages를 별 지표로 둔다. 물리 전송 성공 pages가 prefix 정책에서
-버려질 수 있기 때문이다.
+묶음 경로의 [전처리→전송→후처리(`preprocess→xfer→postprocess`)](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/mem_cache/storage/nixl/hicache_nixl.py#L848-L987) 구간은 캐시 키 메타데이터, 호스트 슬롯 색인, 버퍼·페이지 결과, 그리고 전송 통계가 한자리에 모이는 교차로다. 전처리를 통과한 개수, 전송이 종료된 개수, 후처리가 최종 채택한 페이지 수를 각각 별도 지표로 기록해야 한다. 물리적으로는 무사히 도착한 페이지라도 엔진의 연속 앞부분 정책에 걸려 후처리 단계에서 버려질 수 있기 때문이다.
 
-Batch 32 objects 가운데 preprocess 30, xfer DONE 29, postprocess accepted 28이면 stage ratios의 denominator를
-각각 표시한다. 30/32, 29/30, 28/29다. 최종 87.5%만 보면 key parse, transport와 postprocess 실패가 섞인다.
-Object sizes가 다르면 count와 bytes 양쪽을 낸다.
+예컨대 객체 32개를 한 묶음으로 요청했는데 전처리 통과가 30개, 전송 `DONE`이 29개, 후처리 최종 채택이 28개라면 각 단계의 통과 비율을 `30/32`, `29/30`, `28/29`처럼 분모를 밝혀 적는다. 최종 비율 `87.5%(28/32)` 하나만 적어 두면 키 해석 오류와 전송 선로 실패, 후처리 거절이 한데 뒤섞여 원인을 가려낼 수 없다. 객체마다 크기가 다르다면 개수와 바이트 양 두 가지를 모두 집계한다.
 
-Preprocess failure인데 physical bytes가 증가하면 work submission ordering을 다시 본다. Postprocess reject가
-있는데 accepted pages metric이 transfer pages와 같다면 metric alias 가능성이 있다. Source state와 runtime
-counter가 같은 의미인지 canary로 검증한다.
+만약 전처리에서 실패했는데도 물리적 전송 바이트 숫자가 올라간다면 작업 제출 순서가 거꾸로 꼬이지 않았는지 코드를 다시 점검해야 한다. 반대로 후처리에서 거절된 페이지가 분명히 있는데 최종 채택 페이지 지표가 물리적 전송 페이지 수와 똑같이 찍힌다면, 두 지표가 실수로 같은 변수를 가리키고 있을(metric alias) 가능성을 의심하고 소규모 검증 실험으로 대조한다.
 
-### decode restore commit이 최종 소비 경계다
+### 디코드 복원 반영 확정이 최종 소비 경계다
 
-[`DecodePrefixMatch`와 prefetch 시작](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/disaggregation/decode_hicache_mixin.py#L24-L140)은
-L1 prefix와 decode 쪽 restore 필요량을 계산한다. [`local restore 처리와 request commit`](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/disaggregation/decode_hicache_mixin.py#L242-L304)은
-restore 결과를 request state에 반영하는 상위 경계다.
+[`DecodePrefixMatch`와 사전 인출 시작](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/disaggregation/decode_hicache_mixin.py#L28-L175) 코드는 가장 빠른 1차 캐시(L1, GPU 로컬 메모리)에 이미 들어 있는 앞부분과 원격·호스트 계층에서 디코드 쪽으로 끌어와 복원해야 할 분량을 계산한다. 이어서 [로컬 복원 처리와 요청 반영 확정](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/disaggregation/decode_hicache_mixin.py#L302-L366) 코드는 복원된 결과를 실제 요청 상태에 등록해 디코드가 소비할 수 있게 여는 최상위 경계다.
 
-따라서 HiCache 비교에는 `exists hits`, `xfer pages`, `restore accepted pages`, `decode committed tokens` 네
-숫자가 필요하다. 이들이 다르면 바로 버그라고 단정하지 않는다. Incomplete component, prefix gap, L1 overlap,
-deadline fallback이 정당하게 숫자를 줄일 수 있다. 다만 감소 이유와 discarded object cleanup이 원장에 있어야
-한다.
+이 구조 때문에 HiCache를 공정하게 비교하려면 `존재 확인 적중 수(exists hits)`, `실제 전송 페이지 수(xfer pages)`, `복원 수락 페이지 수(restore accepted pages)`, `디코드 반영 확정 토큰 수(decode committed tokens)`라는 네 가지 숫자가 모두 필요하다. 네 숫자가 서로 다르다고 해서 곧바로 버그라고 단정할 필요는 없다. 일부 조각 누락, 앞부분 중간의 빈칸, L1 로컬 캐시와의 중복 구간, 마감 시간에 쫓긴 재계산 전환 등이 정당한 규칙에 따라 숫자를 줄일 수 있기 때문이다. 다만 왜 줄어들었는지 사유와 버려진 객체의 메모리 뒷정리 결과가 장부에 남김없이 기록되어야 한다.
 
-Decode에는 L1에 이미 128 pages가 있고 remote가 512 pages를 제안할 수 있다. Remote pages 0..511을 그대로
-덮는지, missing suffix 128..511만 restore하는지에 따라 useful bytes가 1GiB 또는 768MiB다. L1 overlap을
-physical duplicate로 분리하고 final contiguous committed prefix를 센다.
+L1 중복 구간을 예로 들어 보자. 디코드 워커의 L1 메모리에 이미 앞쪽 128페이지가 들어 있는데 원격 계층이 0번부터 511번까지 512페이지 전체를 제안할 수 있다. 이때 0번–511번을 통째로 덮어쓰느냐, 아니면 비어 있는 뒷부분 128번–511번만 골라 복원하느냐에 따라 실제 유효 전송량은 1 GiB가 되기도 하고 768 MiB로 줄어들기도 한다. L1과 겹쳐서 다시 실어 나른 바이트는 물리적 중복 전송으로 따로 떼어 기록하고, 최종적으로 빈틈없이 이어진 반영 확정 앞부분 길이를 센다.
 
-Prefetch가 42ms 걸렸지만 decode scheduler가 20ms 동안 다른 request를 실행해 15ms만 critical path에 남을 수
-있다. 반대로 restore complete 뒤 scheduler iteration 12ms가 추가될 수 있다. `prefetch wall`, `non-overlap`,
-`restore→commit`을 나눠 connector와 scheduler 효과를 혼동하지 않는다.
+시간 계산에서도 중첩(overlap) 효과를 발라내야 한다. 사전 인출(prefetch) 전송에 총 42ms가 걸렸더라도, 그중 27ms 동안 디코드 스케줄러가 다른 요청을 처리하며 시간을 겹쳐 숨겼다면 실제 사용자 대기 경로(critical path)에 노출된 시간은 15ms뿐일 수 있다. 반대로 복원이 다 끝난 뒤에 스케줄러 다음 회전 주기를 기다리느라 12ms가 더 붙을 수도 있다. 따라서 `사전 인출 전체 소요 시간`, `숨겨지지 않은 노출 시간`, `복원 완료 후 반영 확정 대기 시간`을 나누어 기록해야 연결기 성능과 스케줄러 효과를 헷갈리지 않는다.
 
-Restore-commit 가설은 accepted pages와 request block table generation, committed tokens와 first consume가
-일치할 때 지지된다. Output이 나왔다는 사실만으로 remote pages를 소비했다고 하지 않는다. Deadline fallback
-recompute가 output을 만들었을 수 있다.
+“원격에서 복원한 데이터가 실제로 쓰였다”는 가설은 수락된 페이지 목록과 요청 블록 테이블의 세대 번호, 반영 확정 토큰 수, 그리고 디코드 커널의 첫 소비 기록이 하나로 맞물릴 때 비로소 입증된다. 단순히 화면에 답변 글자가 무사히 출력되었다는 사실만으로는 원격 복원 페이지를 썼다고 말할 수 없다. 마감 시간에 쫓겨 뒤에서 몰래 돌아간 로컬 재계산이 그 답변을 만들어 냈을 수도 있기 때문이다.
 
-## 64.6 같은 fixture에서 byte·시간·정확성을 함께 계산한다
+## 64.6 같은 기준 조건에서 바이트·시간·정확성을 함께 계산한다
 
-C64에서 connector A는 1 GiB를 preregistered GPU↔GPU로 옮기고, connector B는 cache hit 50%를 찾아 나머지
-512 MiB만 CPU staging을 거쳐 옮겼다고 하자. B의 physical bytes가 작다고 data path가 빠르다고 결론낼 수
-없고, A의 bandwidth가 높다고 TTFT가 짧다고 결론낼 수도 없다.
+표준 요청 `C64`(1 GiB)를 두고 두 후보를 나란히 실험했다고 해 보자. 연결기 후보 A는 사전 등록된 GPU와 GPU 사이 직통 선로로 1 GiB를 한 번에 옮겼고, 연결기 후보 B는 캐시에서 50% 적중을 찾아내 나머지 512 MiB만 CPU 메모리를 징검다리로 거쳐 옮겼다. 이때 후보 B가 물리적으로 나른 바이트 수가 절반이라고 해서 데이터 이동 경로가 더 빠르다고 결론내릴 수 없고, 반대로 후보 A의 초당 전송 대역폭이 훨씬 높다고 해서 첫 토큰 지연 시간(TTFT)이 무조건 짧다고 단정할 수도 없다.
 
-### 구간별 ledger를 채운다
+### 구간별 장부를 채운다
 
-| 항목 | A | B | 해석 |
+| 항목 | 후보 A | 후보 B | 해석 |
 |---|---:|---:|---|
-| logical requested KV | 1,024 MiB | 1,024 MiB | 같은 workload |
-| cache-avoided transfer | 0 | 512 MiB | B의 policy 효과 |
-| physical first-attempt | 1,024 MiB | 512 MiB | data path 입력 다름 |
-| retry bytes | 0 | 64 MiB | 실패 비용 |
-| lookup+ready | 2 ms | 18 ms | B의 metadata/staging 비용 |
-| move | 12 ms | 20 ms | 서로 다른 memory path |
-| validate+commit | 3 ms | 4 ms | serving 경계 |
-| total handoff | 17 ms | 42 ms | request-visible 구간 |
+| 논리적 요청 KV 크기 | 1,024 MiB | 1,024 MiB | 동일한 입력 작업 부하 |
+| 캐시 적중으로 피한 전송량 | 0 | 512 MiB | 후보 B의 캐시 정책 효과 |
+| 물리적 1차 시도 전송량 | 1,024 MiB | 512 MiB | 데이터 경로에 들어간 실제 입력량이 다름 |
+| 재시도 전송량 | 0 | 64 MiB | 부분 실패로 추가된 비용 |
+| 조회 + 목적지 준비 | 2 ms | 18 ms | 후보 B의 메타데이터 조회 및 CPU 징검다리 준비 비용 |
+| 실제 이동 | 12 ms | 20 ms | 서로 다른 메모리 경로의 이동 시간 |
+| 검증 + 서빙 반영 확정 | 3 ms | 4 ms | 서빙 엔진 편입 경계 |
+| 전체 인수인계 합계 | 17 ms | 42 ms | 요청이 실제로 체감하는 지연 시간 |
 
-B는 transfer bytes를 절반 줄였지만 이 fixture에서는 lookup과 CPU path 때문에 느리다. 다른 request가 같은
-promoted prefix를 재사용하면 후속 total은 달라질 수 있다. 그러므로 첫 hit와 amortized N번째 hit를 분리한다.
-Promotion 비용을 첫 요청에서 숨기거나 다음 요청의 절약을 첫 요청 성능으로 가져오지 않는다.
+표를 보면 후보 B는 전송해야 할 데이터 양을 절반으로 덜어냈지만, 이번 단일 요청 실험에서는 목록 조회와 CPU 징검다리 경로 때문에 오히려 전체 시간이 42ms로 후보 A(17ms)보다 느리다. 물론 뒤이어 들어오는 다른 요청들이 상위 계층으로 승격(promotion)된 같은 앞부분을 반복해서 재사용한다면 후속 요청들의 체감 시간은 훨씬 짧아질 수 있다. 그렇기 때문에 첫 적중 요청과 비용이 여러 번에 나뉘어 상각된 $N$번째 적중 요청을 반드시 분리해서 계산해야 한다. 첫 요청에서 치른 승격 비용을 슬그머니 숨기거나, 미래에 들어올 다음 요청의 절약분을 끌어와 첫 요청이 빨라진 것처럼 장부를 꾸며서는 안 된다.
 
-Promotion 80ms 뒤 후속 hit가 매번 20ms를 절약한다면 단순 break-even reuse는 4회다. Lookup/eviction과 failure
-확률을 넣으면 더 커진다. 실제 reuse가 2회면 promotion은 손해다. C64 한 요청 결과와 prefix cohort lifetime
-결과를 별로 보고한다.
+손익분기점을 직접 계산해 보자. 데이터를 상위 계층으로 올려 두는 승격 작업에 80ms를 투자한 뒤 그 덕분에 뒤따르는 적중 요청마다 20ms씩 아낄 수 있다면, 본전을 뽑는 최소 재사용 횟수는 4회다. 여기에 조회 비용이나 공간 부족으로 밀려날(eviction) 확률, 전송 실패 확률까지 반영하면 손익분기 횟수는 4회보다 더 올라간다. 만약 실제 서비스에서 해당 앞부분이 평균 2번만 재사용되고 버려진다면 승격 정책은 오히려 손해다. 따라서 `C64` 단건 실험 결과와 앞부분 집단(prefix cohort)의 전체 수명 주기 통계를 각각 따로 보고해야 한다.
 
-A path가 1GiB/12ms면 약 83.3GiB/s, B가 512MiB/20ms면 25GiB/s다. 그러나 B는 512MiB transfer를 피했다.
-Application total은 A 17ms, B 42ms다. Bandwidth, avoided bytes와 total latency는 서로 다른 질문에 답하므로
-한 ranking으로 합치지 않는다.
+전송 속도 숫자도 따로 떼어 읽어야 한다. 후보 A는 1 GiB를 12ms에 옮겼으니 선로 대역폭이 약 83.3 GiB/s이고, 후보 B는 512 MiB를 20ms에 옮겼으니 약 25 GiB/s다. 대역폭만 보면 3배 넘게 차이 나지만 후보 B는 애초에 나머지 512 MiB를 옮기지 않아도 되게 만들었다. 그리고 서빙 엔진이 체감한 전체 시간은 A가 17ms, B가 42ms다. 선로 대역폭, 캐시로 절약한 바이트, 최종 체감 지연 시간은 저마다 다른 질문에 대한 답이므로 하나의 종합 순위 점수로 억지로 합치지 않는다.
 
-Retry 64MiB가 partial object 하나인지 protocol duplicate인지 분류한다. Useful accepted bytes가 512MiB이고
-physical 576MiB면 amplification은 1.125×다. A amplification은 1.0×다. Failure 없는 p50만 비교하면 이 비용이
-사라진다.
+후보 B에서 발생한 재시도 64 MiB도 원인을 분류해야 한다. 일부 조각 하나가 깨져 다시 받은 것인지, 프로토콜 중복 요청 때문인지 가려낸다. 실제로 쓸모 있게 수락된 데이터가 512 MiB인데 선로를 오간 물리적 데이터가 576 MiB(512 + 64)라면 전송 증폭 배율(amplification)은 $1.125\times$다(후보 A는 $1.0\times$). 실패가 전혀 없는 평온한 구간의 중앙값(p50)만 비교하면 이러한 재시도 증폭 비용이 감쪽같이 시야에서 사라진다.
 
-### goodput 판정에는 failure denominator가 남아야 한다
+### 유효 처리량 판정에는 실패 분모가 그대로 남아야 한다
 
-Connector 비교의 최종 값은 successful transfer bandwidth가 아니다. 같은 offered request에서 deadline과
-correctness guardrail을 만족한 request rate다. Lookup timeout 뒤 recompute fallback이 성공했다면 request는
-살았지만 connector attempt failure, 추가 compute와 latency는 그대로 센다. Partial transfer 후 잘못된 KV를
-commit한 run은 아무리 빠르더라도 good request가 아니다.
+연결기 비교의 최종 성적표는 성공한 전송만의 평균 대역폭이 아니다. 똑같이 밀려 들어온 전체 요청(offered requests) 가운데 시간 마감 기준(SLO)과 정답 무결성 안전장치(correctness guardrail)를 모두 통과해 끝난 초당 유효 요청 처리율(goodput)이다. 만약 원격 캐시 조회가 시간 초과를 일으킨 뒤 로컬 재계산 예비 경로로 넘어가 겨우 답변을 내놓았다면, 고객 입장에서는 응답이 살아남았더라도 연결기 시도 실패 1건과 추가 GPU 연산 비용, 늘어난 지연 시간은 장부에 고스란히 남아야 한다. 반대로 일부만 전송된 엉터리 KV 캐시를 그대로 반영 확정해 오답을 내보낸 실험은 속도가 아무리 번개 같아도 유효 처리량 분자에 단 한 건도 넣어서는 안 된다.
 
 ```text
 connector-adjusted goodput =
@@ -442,938 +261,543 @@ connector-adjusted goodput =
   / measurement window
 ```
 
-분모에는 rejected, timed-out, fallback, cancelled와 telemetry-lost request가 남는다. 제품별 metric 이름은
-canonical trace field로 변환하되 원본 counter도 보존한다. 변환 과정에서 `DONE`을 `COMMITTED`로 승격하지
-않는다.
+유효 처리량의 분모에는 거절된 요청, 시간 초과 요청, 예비 경로로 우회한 요청, 도중 취소된 요청, 그리고 관측 기록이 유실된(telemetry-lost) 요청이 빠짐없이 남는다. 제품마다 제각각인 지표 이름은 표준 추적 항목으로 번역해 맞추되 원본 계수기 값도 함께 보관한다. 이 번역 과정에서 전송 라이브러리의 `DONE`을 서빙 엔진의 `COMMITTED`(반영 확정)로 멋대로 격상시키지 않는다.
 
-30분에 10,800 requests를 제출하고 direct path가 10,400 commit, 그중 SLO+correctness 10,200이라고 하자.
-Goodput는 5.67 req/s다. HiCache path가 10,500 client success지만 fallback 600건 중 400이 deadline을 넘고
-wrong-generation reject 20건이 있다면 good requests를 unique request union으로 센다. Client success 10,500이
-곧 goodput가 아니다.
+30분(1,800초) 동안 총 10,800건의 요청을 흘려보낸 실험을 계산해 보자. 직접 전송 경로가 10,400건을 반영 확정했고, 그중 지연 시간 기준과 정확성을 모두 만족한 요청이 10,200건이라면 유효 처리량은 $10,200 / 1,800 = 5.67\text{ req/s}$다. 반면 HiCache 경로는 겉보기 고객 응답 성공이 10,500건으로 더 많아 보이지만, 예비 재계산으로 넘어간 600건 가운데 400건이 마감 시간을 넘겼고 잘못된 세대 번호로 거절된 요청이 20건 있었다면, 중복을 제거한 고유 요청 기준으로 기준 통과 건수만 엄격히 추려 세어야 한다. 겉보기 응답 성공 10,500건을 곧바로 유효 처리량이라 부르면 안 된다.
 
-Fallback의 final success와 original connector attempt failure를 둘 다 보존한다. Request outcome dimension은
-`final_success`, attempt dimension은 `remote_timeout→local_recompute`다. 두 테이블을 request incarnation으로
-join한다. Attempt success rate와 final user goodput가 다른 이유를 설명할 수 있다.
+예비 경로(fallback)로 살아남은 최종 성공과 원래 연결기 시도의 실패는 두 개의 장부에 모두 남긴다. 요청 최종 결과 차원에는 `최종 성공(final_success)`이라 적고, 연결기 시도 차원에는 `원격 시간 초과 → 로컬 재계산`이라 적은 뒤 요청 실행 번호(incarnation)로 두 표를 연결한다. 그래야 연결기 자체의 시도 성공률과 최종 사용자 체감 유효 처리량이 왜 벌어졌는지 명확히 설명할 수 있다.
 
-Correctness guardrail은 평균 latency와 독립이다. Wrong KV commit 1건이 있다면 해당 candidate를 performance
-frontier에서 제외하고 generation/validation incident로 다룬다. Reject가 fail-closed되어 fallback한 경우는
-safe failure이며 latency/goodput 비용으로 남긴다.
+정확성 안전장치는 평균 속도와 타협할 수 없는 절대 기준이다. 잘못된 KV 캐시를 반영 확정한 사고가 단 1건이라도 나왔다면 그 후보는 속도 순위표에서 즉시 제외하고 세대 검증 결함 사건으로 다루어야 한다. 반대로 불일치를 미리 감지해 안전하게 거절(fail-closed)한 뒤 재계산으로 돌린 경우는 안전한 실패이므로 지연 시간과 유효 처리량 비용으로만 반영한다.
 
-Telemetry loss 1%가 overload window에 몰리면 나머지 p99가 낙관적이다. Unknown requests를 성공도 실패도 아닌
-별 outcome으로 내고 acceptance threshold를 넘으면 run을 판정하지 않는다. Product별 telemetry coverage 차이를
-성능 차이로 오인하지 않는다.
+관측 기록 유실도 주의해야 한다. 트래픽이 몰리는 과부하 구간에 집중적으로 추적 기록 1%가 유실되면, 살아남은 99% 기록만으로 계산한 꼬리 지연(p99)은 실제보다 훨씬 장밋빛으로 왜곡된다. 상태가 확인되지 않은 요청은 성공도 실패도 아닌 별도의 `미확인(unknown)` 결과로 분류하고, 이 비율이 허용 한계를 넘으면 해당 실험 회차는 판정을 보류한다. 제품마다 관측 기록이 빠지는 정도가 다른 것을 성능 차이로 착각해서는 안 된다.
 
-비용 정규화도 유지한다. Host pool 64GiB, GPU destination headroom, extra Multi child와 CPU polling core를
-resource sheet에 넣는다. 같은 goodput여도 reserved memory/CPU/network가 다르면 deployment choice가 달라진다.
-단, resource 추가를 connector 고유 비용과 policy choice로 분리한다.
+투입된 자원 비용도 공정하게 맞춰 보아야 한다. 호스트 메모리 풀 64 GiB 예약분, 목적지 GPU의 여유 메모리 공간, `MultiConnector`의 추가 하위 연결기, 바쁜 폴링에 묶인 전용 CPU 코어 수를 자원 명세표에 빠짐없이 적는다. 똑같은 유효 처리량을 내더라도 상시 붙잡아 두어야 하는 메모리·CPU·네트워크 자원이 다르면 실제 배포 선택은 달라진다. 다만 자원이 더 들어간 원인이 연결기 자체의 필수 요구 사항인지, 운영자가 설정한 여유 정책 때문인지는 구분해 적는다.
 
 ## 64.7 조합의 성공과 실패는 행별로 합성한다
 
-Connector chain을 쓰면 하나의 성공 boolean이 아니라 여러 owner의 전이가 한 request에 겹친다. C64-M은 vLLM MultiConnector child A가 matched tokens를 제안하고 child B가 load metadata를 가진 경우다. C64-H는 SGLang HiCache가 object existence를 찾고 HiCacheNixl이 registered host pool로 옮긴 뒤 decode restore가 pages를 채택하는 경우다. 둘은 같은 composition이 아니다. 하지만 identity, discovery, descriptor, registration, placement, submit, completion, retry, composition과 observability라는 같은 행으로 물을 수 있다.
+연결기를 여러 개 사슬처럼 이어 쓰면 참·거짓 한 칸짜리 성공 여부가 아니라, 한 요청 안에서 여러 책임 주체의 상태 전이가 겹쳐 일어난다. 예컨대 `C64-M`은 vLLM `MultiConnector`에서 하위 연결기 A가 매칭된 토큰 구간을 제안하고 하위 연결기 B가 적재 메타데이터를 쥐고 있는 경우다. 반면 `C64-H`는 SGLang `HiCache`가 객체 존재 여부를 찾고 `HiCacheNixl`이 등록된 호스트 메모리 풀로 데이터를 옮긴 뒤, 디코드 복원 계층이 최종 페이지를 채택하는 경우다. 두 구조는 결합 방식이 사뭇 다르지만, 앞서 세운 열 가지 프로토콜 질문 행을 들이대면 똑같은 잣대로 해부할 수 있다.
 
-### composition table에서 owner와 AND/OR 규칙을 쓴다
+### 조합 표에서 책임 주체와 논리곱·논리합 규칙을 명시한다
 
-| protocol 행 | vLLM Multi+Nixl | SGLang HiCache+Nixl | NIXL API | 성공 합성 질문 |
+| 프로토콜 행 | vLLM Multi + Nixl | SGLang HiCache + Nixl | NIXL API | 성공 합성 질문 |
 |---|---|---|---|---|
-| identity | scheduler/child matched-token metadata | storage key+decode prefix match | 소유하지 않음 | 같은 model/layout/generation인가 |
-| discovery | child별 remote match | storage exists/query | agent/backend metadata만 | stale positive를 누가 재검증하는가 |
-| descriptor | NIXL connector worker metadata | HiCacheNixl key/host index | local/remote dlist | range와 generation owner는 누구인가 |
-| registration | worker KV cache registration | host pool registration | register/deregister primitive | pool incarnation과 lifetime이 닫히는가 |
-| placement | child order/scheduler decision | tier/storage/decode policy | backend/path capability | policy와 capability가 섞이지 않는가 |
-| submit | child load fan-out | batch xfer | transfer handle | submit 반환을 DONE으로 세지 않는가 |
-| completion | child finished→engine reconciliation | xfer→postprocess→restore commit | handle state | consumer-visible commit은 어디인가 |
-| retry | child별 error/finish cleanup | timeout/fallback와 pool cleanup | 새/기존 handle | stale/duplicate range를 fence하는가 |
-| composition | child result aggregation | exists+xfer+restore chain | 소유하지 않음 | AND, OR, 우선순위가 명시됐는가 |
+| 식별성 | 스케줄러·하위 연결기 매칭 토큰 메타데이터 | 저장소 키 + 디코드 앞부분 매칭 | 소유하지 않음 | 동일한 모델·배치·세대 번호인가 |
+| 탐색 | 하위 연결기별 원격 매칭 | 저장소 `exists`/조회 | 에이전트·백엔드 메타데이터만 | 낡은 거짓 양성(stale positive)을 누가 재검증하는가 |
+| 기술서 | NIXL 연결기 워커 메타데이터 | `HiCacheNixl` 키·호스트 색인 | 로컬·원격 기술서 목록(`dlist`) | 주소 범위와 세대 번호의 책임 주체는 누구인가 |
+| 메모리 등록 | 워커 KV 캐시 등록 | 호스트 메모리 풀 등록 | 등록·해제 기본 함수 | 메모리 풀 실행 세대와 수명 주기가 안전하게 닫히는가 |
+| 배치 선택 | 하위 연결기 순서·스케줄러 결정 | 계층·저장소·디코드 정책 | 백엔드·경로 기술 역량 | 운영 정책과 기술 역량이 뒤섞이지 않는가 |
+| 작업 제출 | 하위 연결기 적재 동시 분기 | 묶음 전송(`batch xfer`) | 전송 작업 손잡이 | 제출 함수 반환을 전송 완료(`DONE`)로 세지 않는가 |
+| 완료와 확정 | 하위 완료 → 엔진 상태 대조 | 전송 → 후처리 → 복원 반영 확정 | 손잡이 진행 상태 | 소비자가 실제로 읽을 수 있는 반영 확정은 어디인가 |
+| 재시도 | 하위 연결기별 오류·종료 뒷정리 | 시간 초과·예비 전환·풀 정리 | 신규·기존 손잡이 | 낡거나 중복된 주소 범위를 차단(fence)하는가 |
+| 조합 | 하위 연결기 결과 집계 | 존재 확인 + 전송 + 복원 연쇄 | 소유하지 않음 | 논리곱(AND)·논리합(OR)·우선순위가 명시됐는가 |
 
-Multi child가 독립 ranges를 제공하고 모두 필요한 bundle이면 성공은 AND다. 같은 range의 대체 source들이라면 first valid commit을 택하는 OR일 수 있지만 loser handle을 drain해야 한다. HiCache에서는 exists, xfer terminal, postprocess accepted pages와 restore commit이 순차 AND다. NIXL DONE은 그중 transport cell만 채운다.
+`MultiConnector`의 하위 연결기들이 서로 겹치지 않는 독립 구간을 나누어 맡고 두 조각이 모두 모여야만 하는 묶음이라면 전체 성공 조건은 **논리곱(AND)**이다. 반대로 똑같은 구간을 서로 다른 저장소에서 가져오는 대체 후보 관계라면 가장 먼저 검증을 통과한 쪽을 택하는 **논리합(OR)**이 될 수 있지만, 이때도 경주에서 진 패자 손잡이를 끝까지 비워 내야(drain) 한다. HiCache 경로에서는 존재 확인, 전송 종료, 후처리 페이지 채택, 그리고 디코드 복원 반영 확정이 차례대로 이어지는 **순차 논리곱(AND)**이다. NIXL의 `DONE`은 이 긴 사슬 가운데 오직 전송 칸 하나만 채워 줄 뿐이다.
 
 ```mermaid
 sequenceDiagram
-    participant S as scheduler/cache policy
-    participant C as connector composition
-    participant N as NIXL transport
-    participant E as serving engine
-    S->>C: identity + placement + expected pages
-    C->>N: descriptor + submit handles
-    N-->>C: DONE/ERR per operation
-    C->>C: generation + coverage validation
-    C-->>E: accepted pages / finished candidate
-    E->>E: block-table restore + commit
-    Note over C,E: loser/partial handles는 commit 뒤에도 drain 필요
+    participant S as "스케줄러 / 캐시 정책"
+    participant C as "연결기 조합 계층"
+    participant N as "NIXL 전송 계층"
+    participant E as "서빙 엔진"
+    S->>C: "식별자 + 배치 위치 + 예상 페이지 수 전달"
+    C->>N: "기술서 준비 + 전송 손잡이 제출"
+    N-->>C: "작업별 DONE / ERR 상태 반환"
+    C->>C: "세대 번호 및 페이지 범위 완전성 검증"
+    C-->>E: "수락된 페이지 목록 / 완료 후보 보고"
+    E->>E: "블록 테이블 복원 + 최종 반영 확정"
+    Note over C,E: "패자 및 부분 완료 손잡이는 반영 확정 뒤에도 잔여 비우기(drain) 필요"
 ```
 
-AND/OR는 request 전체에 하나만 적용되지 않을 수 있다. Identity/layout은 모든 participating child가 AND로
-일치해야 한다. Alternative source selection은 OR이고, selected payload의 chunks는 AND coverage다. Cleanup은
-시작한 모든 child에 AND로 적용한다. “load는 OR, cleanup은 ALL”처럼 row별 algebra를 쓴다.
+한 요청 안에서도 행마다 적용되는 논리 규칙이 다를 수 있다. 식별성과 메모리 배치는 참여하는 모든 하위 연결기가 **논리곱(AND)**으로 완벽히 일치해야 한다. 대체 출발지 선택은 **논리합(OR)**이고, 선택된 데이터 안의 하위 청크 조각들은 빠짐없이 모여야 하는 **논리곱(AND)**이다. 그리고 뒷정리는 작업을 시작한 모든 하위 연결기에 예외 없이 **전수 논리곱(ALL)**으로 적용된다. 따라서 “데이터 적재는 OR, 자원 뒷정리는 ALL”처럼 행마다 합성 공식을 분명하게 적어 두어야 한다.
 
-Child A success probability 0.98, B 0.97이라도 독립 required AND라면 둘의 성공은 약 0.9506이다. Alternative
-OR이고 둘이 독립이라면 둘 다 실패할 확률 0.0006, 성공 0.9994다. 실제 failure는 shared path 때문에 독립이
-아니므로 observed joint distribution을 쓴다. Algebra는 어떤 correlation을 측정할지 보여 준다.
+확률 계산으로도 이 차이가 선명히 드러난다. 하위 연결기 A의 성공 확률이 0.98이고 B가 0.97일 때, 둘 다 반드시 성공해야 하는 독립 논리곱(AND) 구조라면 전체 성공 확률은 $0.98 \times 0.97 = 0.9506$으로 떨어진다. 반대로 둘 중 하나만 성공하면 되는 독립 논리합(OR) 구조라면 둘 다 실패할 확률이 $0.02 \times 0.03 = 0.0006$이므로 성공 확률은 0.9994로 치솟는다. 물론 실제 서버 환경에서는 네트워크 스위치나 메모리 풀 같은 공통 부품을 공유하므로 두 실패가 수학적으로 완전 독립이 아니다. 따라서 실제 운영에서는 동시에 실패하는 결합 확률 분포를 직접 관측해야 하며, 논리 공식은 어느 공통 고리의 상관관계를 측정해야 할지 알려 주는 나침반 역할을 한다.
 
-OR race는 tail을 줄일 수 있지만 physical cost를 늘린다. A/B가 각각 1GiB를 시작해 A가 먼저 commit하면 최대
-2GiB progress가 생긴다. Stagger 5ms를 두면 A가 빨리 끝나는 경우 B submit을 피할 수 있지만 A tail에서는
-5ms가 추가된다. Stagger sensitivity와 loser bytes를 함께 본다.
+논리합(OR) 동시 경주는 꼬리 지연을 깎아 주는 대신 물리적 전송 비용을 부풀린다. A와 B가 동시에 1 GiB씩 전송을 시작해 A가 간발의 차로 먼저 반영 확정을 받으면 선로 위에는 최대 2 GiB의 데이터 이동이 일어난다. 출발 시점에 5ms 시차(stagger)를 두어 A가 5ms 안에 순조롭게 끝날 때는 아예 B를 출발시키지 않는 절충안도 있지만, A가 느려지는 꼬리 구간에서는 B의 출발이 5ms 늦어지는 대가를 치른다. 따라서 시차 설정에 따른 지연 민감도와 패자 작업이 낭비한 바이트 양을 함께 저울질해야 한다.
 
-### failure matrix는 first divergence를 보존한다
+### 실패 행렬은 최초로 어긋난 지점을 보존한다
 
-| 최초 어긋난 행 | 보이는 증상 | 최소 관측 | 반증 |
+| 최초로 어긋난 행 | 보이는 증상 | 최소 관측 항목 | 반증 조건 |
 |---|---|---|---|
-| identity | hit인데 출력 오염/commit reject | token/layout/generation digest | digests와 accepted pages가 동일 |
-| discovery | exists 뒤 miss | query epoch, object version | object가 같은 generation으로 반환 |
-| registration | protection error/stale write | pool incarnation, registration gen | submit이 current gen만 사용 |
-| submit/progress | queue age와 PROC 고착 | handle state, bytes delta | handles terminal이고 progress 안정 |
-| completion | DONE인데 decode wait | accepted/committed pages | same generation first consume 존재 |
-| composition | 한 child 끝나도 request 미완료 | child pending/error/cleanup | required children 모두 terminal |
+| 식별성 | 적중했는데 출력 문장 오염 또는 반영 확정 거절 | 토큰·배치·세대 요약 해시값 | 모든 요약 해시값과 수락 페이지가 완벽히 일치 |
+| 탐색 | `exists` 참 뒤 실제 가져오기 미적중 | 조회 시점 세대, 객체 버전 | 동일한 세대 번호의 객체가 정상 반환됨 |
+| 메모리 등록 | 메모리 보호 오류 또는 낡은 주소 덮어쓰기 | 메모리 풀 실행 세대, 등록 세대 번호 | 제출 작업이 현재 활성 세대만 사용함 |
+| 제출·진행 | 대기열 체류 시간 증가 및 `PROC` 상태 고착 | 손잡이 상태, 전송 바이트 증분 | 모든 손잡이가 종료 상태이고 진행 속도 안정 |
+| 완료와 확정 | `DONE`인데 디코드 실행 대기 지속 | 수락 페이지 수, 반영 확정 페이지 수 | 동일 세대의 첫 디코드 소비 기록 존재 |
+| 조합 | 하위 연결기 하나가 끝나도 요청 미완료 | 하위 연결기별 대기·오류·뒷정리 상태 | 필수 하위 연결기 집합이 모두 종료 상태 도달 |
 
-표는 error name을 owner로 삼지 않는다. `timeout`은 discovery, ready, submit, progress, restore 어느 행에서도 날 수 있다. 마지막 합의 행 다음의 first divergence를 찾는다.
+이 실패 행렬에서는 겉으로 찍힌 오류 이름을 곧바로 원인 주체로 삼지 않는다. 예컨대 `시간 초과(timeout)` 경보는 탐색, 목적지 준비, 작업 제출, 전송 진행, 엔진 복원 가운데 어느 행에서든 똑같은 이름으로 울릴 수 있다. 중요한 것은 양쪽이 정상으로 합의한 마지막 행 바로 다음 칸, 즉 **최초로 어긋난 분기 지점(first divergence)**을 찾아내는 일이다.
 
-C64 trace에서 discovery와 descriptor는 5ms에 끝나고 registration ready가 40ms까지 없으면 first divergence는
-ready다. `transfer timeout` alert가 50ms에 울려도 network operation은 아직 제출되지 않았을 수 있다. Handle
-ID 존재 여부와 physical bytes 0이 falsifier다.
+`C64` 요청의 추적 기록을 예로 들어 보자. 탐색과 기술서 준비는 5ms 만에 끝났는데 목적지 메모리 등록 준비 완료 신호가 40ms까지 안 떨어졌다면 최초로 어긋난 행은 **메모리 등록·준비** 단계다. 비록 50ms 시점에 `전송 시간 초과(transfer timeout)` 경보가 요란하게 울렸더라도 실제 네트워크 전송 작업은 선로에 제출조차 되지 않았을 수 있다. 작업 손잡이 ID가 아예 생성되지 않았고 물리적 전송 바이트가 0이라는 사실이 바로 “네트워크가 느려졌다”는 섣부른 가설을 깨뜨리는 반증 증거다.
 
-DONE 12ms 뒤 accepted pages가 0이면 transport owner가 아니라 validation row다. Accepted 512인데 commit이
-없으면 engine restore/reconciliation이다. Commit이 있는데 client TTFT가 늦으면 decode queue다. 같은 “remote
-load slow” symptom을 행별로 좁힌다.
+마찬가지로 전송 `DONE`이 12ms 만에 떴는데 수락된 페이지가 0개라면 전송 선로 책임이 아니라 **검증 행**의 문제다. 수락된 페이지가 512개로 만점인데 반영 확정이 안 난다면 **엔진 복원·상태 대조** 단계가 막힌 것이고, 반영 확정까지 끝났는데 고객의 첫 토큰 지연(TTFT)이 길다면 **디코드 실행 대기열**이 밀린 것이다. 겉으로는 똑같이 “원격 KV 불러오기가 느리다”고 보이는 증상을 프로토콜 행을 따라 한 칸씩 좁혀 들어간다.
 
-Matrix의 cleanup 열도 필요하다. Identity reject는 handle 0, registration reject는 allocated/registered residue,
-progress failure는 active handle/partial bytes, commit failure는 valid pages와 consumer refs를 남길 수 있다.
-Failure stage별 inventory가 0으로 돌아오는 종료 조건을 쓴다.
+실패 행렬 옆에는 뒷정리(cleanup) 확인 열도 반드시 붙어야 한다. 식별성 거절은 생성된 손잡이가 0개여야 하고, 등록 거절은 할당·등록하려던 임시 자원을, 전송 진행 실패는 살아 있는 손잡이와 일부 전송된 바이트를, 반영 확정 실패는 이미 검증된 페이지와 소비자 참조 횟수를 남길 수 있다. 실패가 터진 단계마다 남아 있는 자원 재고가 모두 0(또는 정상 기준선)으로 돌아오는 종료 조건을 명시한다.
 
-Matrix를 채우는 실제 순서는 왼쪽에서 오른쪽이 아니다. Request symptom에서 last observed commit/consume를 먼저
-확인하고, 없다면 accepted pages, handles terminal, submit, readiness, descriptor와 discovery로 거슬러 올라간다.
-첫 missing/mismatch row에서 멈춰 owner evidence를 수집한다. 모든 earlier row를 매번 상세 profiling하지 않는다.
+실제 장애 현장에서 이 표를 채워 나가는 순서는 위에서 아래가 아니라 **아래에서 위로 거슬러 올라가는 역추적**이다. 먼저 문제가 된 요청에서 최종 반영 확정과 디코드 첫 소비 기록이 있는지 확인하고, 없다면 수락 페이지 수 → 작업 손잡이 종료 여부 → 전송 제출 → 목적지 준비 → 기술서 → 탐색 순으로 한 계단씩 거슬러 올라간다. 그러다 처음으로 기록이 비어 있거나 세대 번호가 어긋난 행에서 딱 멈추어 그 행의 책임 주체 증거를 모은다. 매번 맨 윗줄부터 모든 단계를 정밀 계측하느라 시간을 허비할 필요가 없다.
 
-예를 들어 C64-T1은 lookup 4ms, ready 6ms, four handles DONE 14ms, accepted pages 512, commit event 없음이다.
-처음 갈라지는 지점은 completion→commit이다. C64-T2는 lookup 4ms, ready event 없음, handles 0이다. 첫 divergence는
-readiness다. 두 요청 모두 client에는 remote-load timeout이지만 network tuning의 우선순위가 다르다.
+두 가지 대조 사례를 보자. `C64-T1` 요청은 조회 4ms, 준비 6ms, 손잡이 네 개 모두 `DONE` 14ms, 수락 페이지 512개까지 완벽한데 반영 확정 사건만 없다. 최초로 갈라진 지점은 **완료 → 반영 확정** 경계다. 반면 `C64-T2` 요청은 조회 4ms 뒤에 준비 완료 사건이 없고 생성된 손잡이도 0개다. 최초 분기 지점은 **준비** 단계다. 고객 화면에는 두 요청 모두 똑같이 `원격 적재 시간 초과`로 찍히지만, 네트워크 장비를 손보는 일은 두 경우 모두 최우선 순위가 아니다.
 
-Falsifier column은 investigation을 종료하거나 다음 row로 이동하게 한다. “Network가 느리다”는 가설은 handle이
-없으면 반증된다. “HiCache object가 없다”는 가설은 same-generation object와 all pages return이면 반증된다.
-“Multi child가 pending”은 required set 모두 terminal이면 반증된다. Falsifier 없는 matrix는 원인 이름 목록일
-뿐이다.
+반증 조건(falsifier) 열은 헛된 추적을 즉시 멈추고 다음 행으로 넘어가게 해 주는 브레이크다. “네트워크 대역폭이 부족하다”는 가설은 제출된 손잡이가 0개면 즉시 기각된다. “HiCache 저장소에 객체가 없다”는 가설은 동일 세대 객체의 전체 페이지가 무사히 반환되었다면 즉시 기각된다. “`MultiConnector` 하위 연결기가 멈췄다”는 가설은 필수 하위 집합이 모두 종료 상태라면 기각된다. 반증 조건이 빠진 장애 분석표는 그저 그럴듯한 의심 목록에 지나지 않는다.
 
-Owner column은 library 이름보다 state mutation 권한이다. NIXL API가 handle을 terminal로 만들고 connector가
-accepted pages를 쓰며 engine이 block table/commit을 연다. Team boundary가 다르더라도 이 owner sequence를
-유지하면 “각자 정상”이라는 교착을 풀 수 있다.
+책임 주체(owner) 열에는 라이브러리 제품 이름 대신 **누가 그 상태를 바꿀 권한을 가졌는가**를 적는다. NIXL API가 작업 손잡이를 종료 상태로 바꾸고, 연결기가 수락 페이지 목록을 기록하며, 추론 엔진이 블록 테이블을 갱신해 반영 확정을 연다. 담당 개발 팀이 제각각이더라도 이 상태 변경 권한의 바통 터치 순서를 지켜 적으면 “우리 팀 로그에서는 정상인데요”라며 서로 미루는 교착 상태를 단번에 풀 수 있다.
 
-Cleanup matrix에는 `allocated bytes`, `registered bytes`, `active/prepared handles`, `partial pages`, `child refs`,
-`consumer refs`, `idempotency/tombstone`을 둔다. Success와 failure 모두 expected terminal inventory를 가진다.
-Client response가 끝났다는 이유로 cleanup column을 생략하지 않는다.
+뒷정리 점검표에는 `할당된 바이트`, `등록된 바이트`, `활성·준비 손잡이 수`, `부분 도착 페이지`, `하위 연결기 참조 수`, `소비자 참조 수`, `멱등성 기록 및 폐기 표식(tombstone)`을 나란히 둔다. 정상 성공이든 중도 실패든 끝난 뒤 도달해야 할 기대 자원 재고가 정해져 있어야 한다. 고객에게 응답을 내보냈다는 이유만으로 뒷정리 점검 열을 생략하지 않는다.
 
-### loser와 partial result도 cleanup 대상이다
+### 경주에서 진 패자와 부분 결과도 뒷정리 대상이다
 
-두 child가 같은 1GiB range를 race해 A가 12ms에 valid complete, B가 20ms에 600MiB progress라면 A를 commit해도 B가 사라지지 않는다. B handle을 fence/drain하고 destination range와 충돌하지 않는지 증명해야 한다. OR composition이 latency를 줄이는 대신 duplicate physical bytes와 loser cleanup residence를 만든다.
+두 하위 연결기가 똑같은 1 GiB 구간을 놓고 동시 경주(OR race)를 벌여 A가 12ms 만에 검증을 통과해 승리하고, B는 20ms 시점에 600 MiB까지 데이터를 나르던 중이었다고 하자. 엔진이 A의 결과를 반영 확정했다고 해서 선로 위를 달리던 B의 전송 작업이 공기 중으로 증발하지는 않는다. B의 작업 손잡이에 차단막을 치고 잔여 작업을 비워 내며(fence and drain), B가 쓰려던 목적지 주소가 이미 확정된 A의 메모리 공간과 절대 부딪치지 않음을 증명해야 한다. 논리합 경주는 꼬리 지연을 줄여 주는 대가로 중복 전송 바이트와 패자 뒷정리 체류 비용을 남긴다.
 
-Partial ranges를 합칠 때 page union이 512여도 generations가 다르면 commit하지 않는다. Child A 256 pages K64-a와 B 256 pages K64-b를 덧셈하지 않는다. Same layout, request incarnation, payload policy와 destination generation을 검증한다.
+조각난 부분 구간들을 하나로 합칠 때도 페이지 합집합이 512개라고 무조건 반영 확정해서는 안 된다. 하위 연결기 A가 건넨 앞쪽 256페이지(`K64-a`)와 B가 건넨 뒤쪽 256페이지(`K64-b`)의 세대 번호가 서로 다르다면 절대 이어 붙이지 않는다. 메모리 배치, 요청 실행 번호, 데이터 정책, 목적지 세대 번호가 모두 일치하는지 대조해야 한다.
 
-Loser cleanup이 늦으면 다음 composition의 credit을 잠식한다. 초당 2 races, loser 600MiB, drain 500ms면 평균
-약 600MiB가 zombie in-flight로 남는다. Drain이 5초로 늘면 약 6GiB다. `loser_bytes`, `oldest_loser_age`, handle
-terminal과 registration refs를 관측한다.
+패자 작업의 뒷정리가 굼뜨면 곧이어 들어오는 다음 요청들의 전송 여유분(credit)을 갉아먹는다. 초당 2번씩 동시 경주가 벌어지고 패자 하나당 600 MiB를 잡은 채 비워 내는 데 500ms가 걸린다면, 시스템에는 평균 600 MiB의 유령 전송량(zombie in-flight)이 상시 떠돌게 된다. 만약 비워 내는 시간이 5초로 늘어지면 유령 전송량은 약 6 GiB로 불어난다. 따라서 `패자 점유 바이트(loser_bytes)`, `가장 오래된 패자 체류 시간(oldest_loser_age)`, 손잡이 종료 여부, 메모리 등록 참조 수를 상시 관측해야 한다.
 
-Cancellation API 반환을 handle quiescence로 간주하지 않는다. Late completion이 selected commit range를
-덮을 수 있으면 separate destination generation/range를 사용하거나 transport fence가 필요하다. Same-range
-race가 안전하다는 source evidence가 없으면 composition 후보에서 기각한다.
+취소 함수(`cancel` API)가 호출 즉시 반환되었다고 해서 하드웨어 전송까지 그 자리에서 멈추었다고 믿어서는 안 된다. 뒤늦게 도착한 패자의 쓰기 완료가 승자의 확정 메모리 구간을 덮어쓸 위험이 조금이라도 있다면, 아예 경주 주자마다 별도의 목적지 버퍼 세대·구간을 내주거나 하드웨어 수준의 전송 차단막을 갖추어야 한다. 같은 목적지 구간에 동시에 쏘아도 안전하다는 확실한 코드 증거가 없는 한, 그러한 동시 경주 구성은 후보에서 기각한다.
 
 ## 64.8 여섯 사건으로 비교표를 반증한다
 
-### 사건 1: 한 child hit 뒤 다른 child가 finish를 막는다
+### 사건 1: 한 하위 연결기가 적중한 뒤 다른 하위 연결기가 완료를 막는다
 
-증상은 matched tokens 8,192와 child A load success가 있지만 request가 finished set에 들어오지 않는 것이다. Child별 `start_load`, pending, error, `get_finished`, `request_finished`와 cleanup time을 같은 request generation으로 잇는다. A가 필수 bundle 전체를 제공했는지, B가 보조 save/cleanup 역할인지가 첫 분기다.
+겉으로 드러나는 증상은 매칭된 토큰 8,192개와 하위 연결기 A의 적재 성공 기록이 분명히 찍혔는데도 해당 요청이 엔진의 완료 집합(`finished` set)에 영영 들어오지 못하는 현상이다. 이때는 하위 연결기 각각의 적재 시작(`start_load`), 대기 상태, 오류, 완료 조회(`get_finished`), 요청 종료(`request_finished`), 그리고 뒷정리 시각을 동일한 요청 세대 번호로 한 줄에 꿰어 보아야 한다. 첫 번째 갈림길은 A 혼자서 필수 데이터 묶음 전체를 다 채웠는지, 아니면 B가 보조 저장이나 뒷정리 같은 선택적 역할만 맡고 있었는지 확인하는 것이다.
 
-A만으로 consumer-safe라면 B loser work를 drain한 뒤 commit할 수 있다. 두 child가 서로 다른 required components를 소유하면 B 없이 성공할 수 없다. “child 하나 성공이면 전체 성공”과 “모두 성공해야 한다”를 configuration마다 명시한다. 반증은 required-child set이 모두 terminal이고 engine commit도 있는데 request가 기다릴 때 scheduler admission으로 이동하는 것이다.
+만약 A의 데이터만으로도 디코드 엔진이 안전하게 달릴 수 있다면 뒤처진 B의 작업을 비워 낸 뒤 곧장 반영 확정을 내릴 수 있다. 반대로 두 하위 연결기가 서로 다른 필수 구성 조각을 나누어 쥐고 있다면 B가 끝날 때까지 요청은 절대 성공할 수 없다. “하위 연결기 하나만 성공하면 전체 성공”인지 “모두 성공해야 전체 성공”인지를 구성 설정마다 명문화해야 한다. 만약 필수 하위 연결기들이 모두 종료 상태에 도달했고 엔진 반영 확정까지 끝났는데도 요청이 여전히 대기 중이라면, 연결기 조합 가설은 기각되고 조사 대상은 스케줄러 진입 단계로 넘어간다.
 
-계산 fixture에서 A는 full 512 pages를 14ms에, B는 auxiliary metadata를 8ms에 제공한다. 둘 다 required라면
-completion max는 14ms이고 commit 3ms를 더해 17ms다. B를 optional로 잘못 표시하면 aux가 없는 wrong-answer
-가능성이 있다. A가 full data를 제공한다는 이유로 semantic component를 생략하지 않는다.
+모의 계산으로 확인해 보자. 하위 연결기 A는 전체 512페이지를 14ms에 가져오고, B는 보조 메타데이터를 8ms에 가져온다. 두 조각이 모두 필수(AND)라면 전송 완료 시간은 둘 중 늦은 값인 $\max(14, 8) = 14\text{ ms}$가 되고, 여기에 반영 확정 3ms를 더해 총 17ms가 걸린다. 이때 속도를 높이겠다며 필수 조각인 B를 임의로 선택 사항(optional)으로 바꾸어 버리면 보조 메타데이터가 빠진 채 추론이 돌아가 오답을 낼 위험이 생긴다. A가 데이터 본문 전체를 쥐고 있다는 이유만으로 의미를 결정하는 보조 조각을 생략해서는 안 된다.
 
-최소 관측은 child role/required bit, proposed/accepted pages, child terminal, aggregate finished와 engine commit이다.
-Child-stall 가설은 required set이 비어 있거나 모두 terminal이고 aggregate result가 이미 전달됐으면 약해진다.
-그때 caller/scheduler queue를 본다. Cleanup은 stalled child의 handles와 refs가 terminal인 뒤 끝난다.
+이 사건의 최소 관측 항목은 하위 연결기별 역할과 필수 여부 표시, 제안 및 수락 페이지 수, 하위 종료 시각, 집계 완료 시각, 그리고 엔진 반영 확정 시각이다. 필수 집합이 비어 있거나 이미 모두 종료되어 상위 계층으로 결과가 넘어갔다면 “하위 연결기가 발목을 잡았다”는 가설은 힘을 잃으며, 상위 호출자나 스케줄러 대기열을 들여다보아야 한다. 뒷정리는 멈춰 있던 하위 연결기의 작업 손잡이와 메모리 참조가 모두 회수된 뒤에야 비로소 끝난다.
 
-### 사건 2: NIXL DONE인데 block generation 검증이 실패한다
+### 사건 2: NIXL `DONE`이 떴는데 블록 세대 검증이 실패한다
 
-1GiB handle은 12ms에 DONE이지만 descriptor는 destination generation D63, 현재 block table은 D64다. Physical transfer bandwidth는 성공했어도 serving commit은 reject한다. 최소 관측은 handle/dlist digest, source/destination registration generation, expected block IDs와 validation reason이다.
+1 GiB 전송 손잡이는 12ms 만에 정상적으로 `DONE`을 찍었지만, 기술서가 가리킨 목적지 세대는 옛 세대인 `D63`이고 현재 엔진 블록 테이블은 새 세대인 `D64`로 넘어간 상황이다. 물리적인 선로 대역폭 전송은 완벽히 성공했더라도 서빙 반영 확정 단계에서는 이를 단호히 거절해야 한다. 최소 관측 항목은 손잡이와 기술서 목록 요약 해시값, 출발지·목적지 등록 세대 번호, 예상 블록 ID 목록, 그리고 검증 거절 사유 코드다.
 
-복구는 DONE을 재사용하지 않고 D63 handle을 drain/revoke한 뒤 D64 readiness로 새 attempt를 만든다. 같은 address라는 이유로 승격하지 않는다. 반증은 handle과 validation이 모두 D64이고 same-generation first consume가 존재하는 경우다.
+올바른 복구 절차는 이미 도착한 `DONE` 데이터를 억지로 재활용하는 것이 아니라, `D63` 손잡이를 비워 폐기(drain and revoke)한 뒤 현재 `D64` 준비 상태에 맞춰 새 전송 시도를 만드는 것이다. 메모리 주소 숫자가 우연히 같다는 이유로 옛 세대 전송을 슬쩍 통과시켜서는 안 된다. 반증 조건은 작업 손잡이와 검증 단계가 모두 `D64`로 일치하고 동일 세대의 디코드 첫 소비가 확인되는 경우다.
 
-D63 transfer 1GiB가 이미 physical path를 소비했으므로 retry D64까지 총 2GiB, amplification 2×다. Goodput에는 첫
-attempt failure와 retry latency를 남긴다. `DONE success rate`만 보면 두 attempts 모두 성공처럼 보일 수 있다.
+이미 `D63`으로 1 GiB가 실제 네트워크 선로를 타고 이동했으므로 `D64` 재시도 1 GiB까지 합치면 총 2 GiB가 소모되어 전송 증폭 배율은 $2\times$가 된다. 유효 처리량 장부에는 1차 시도 실패와 재시도 지연 시간을 숨김없이 남긴다. 만약 대시보드에서 NIXL의 `DONE 성공률`만 쳐다본다면 두 번의 전송 모두 하드웨어 레벨에서는 성공했으므로 아무 문제 없는 것처럼 착각하기 쉽다.
 
-최초 불일치는 current destination generation과 prepared dlist generation comparison이다. NIXL handle이
-ERR가 아니므로 backend replacement은 우선순위가 아니다. Descriptor cache invalidation과 pool/engine epoch를
-고친 canary에서 D63이 pre-submit reject되고 D64 only commit되는지 본다.
+이 사고에서 최초로 어긋난 지점은 현재 목적지 세대(`D64`)와 미리 준비된 기술서 목록 세대(`D63`)를 대조하는 단계다. NIXL 손잡이가 오류(`ERR`)를 낸 것이 아니므로 전송 백엔드를 교체하는 일은 해결책이 아니다. 기술서 캐시 무효화와 메모리 풀·엔진 세대 동기화를 고친 뒤, 카나리아 실험에서 `D63` 기술서가 전송 제출 전에 즉시 거절되고 오직 `D64`만 반영 확정되는지 확인한다.
 
-### 사건 3: HiCache exists가 참이지만 restore가 recompute보다 늦다
+### 사건 3: HiCache `exists`가 참이지만 복원이 재계산보다 늦다
 
-Exists 1ms, descriptor/ready 8ms, transfer 35ms, postprocess/restore 18ms면 total 62ms다. 같은 missing prefix recompute가 queue 포함 45ms라면 hit가 latency loss다. Exists hit rate만 보면 이 패배를 찾지 못한다. Lookup 당시 deadline slack, predicted restore total과 recompute estimate가 placement policy 입력이어야 한다.
+존재 확인(`exists`)에 1ms, 기술서 및 준비에 8ms, 데이터 전송에 35ms, 후처리와 복원에 18ms가 걸려 합계 62ms가 소요되었다고 하자. 그런데 똑같은 누락 앞부분을 로컬 GPU에서 처음부터 다시 계산하는 데 대기열 시간을 포함해 45ms밖에 걸리지 않는다면, 캐시 적중이 오히려 17ms의 지연 손해를 부른 셈이다. 단순히 `exists 적중률` 숫자만 높이는 데 매달리면 이 역전 현상을 영영 찾아내지 못한다. 조회 시점의 남은 마감 여유 시간, 예상 복원 총시간, 예상 재계산 시간이 모두 배치 선택 정책의 입력으로 들어가야 한다.
 
-Restore가 늦다는 가설은 accepted pages가 즉시 commit되고 total이 recompute estimate보다 작을 때 반증된다. Cache object existence 자체를 실패로 지우지 않고 `hit_but_bypassed` 또는 `fallback_after_hit`로 기록한다.
+“복원 경로가 너무 느리다”는 가설은 수락된 페이지가 지체 없이 반영 확정되고 전체 소요 시간이 재계산 추정치보다 짧게 나올 때 반증된다. 이때 캐시에 객체가 존재했다는 사실 자체를 오류로 지워 버리지 않고, `적중했으나 우회함(hit_but_bypassed)` 또는 `적중 후 예비 전환(fallback_after_hit)` 상태로 정직하게 분류해 기록한다.
 
-Prediction 오차도 잰다. Restore estimate 30ms였으나 actual 62ms, recompute estimate 45ms/actual 48ms라면
-selector가 잘못 골랐다. Lookup, queue, move와 postprocess 중 32ms error가 어디서 났는지 owner별 calibration을
-한다. Object hit는 정확했으므로 storage correctness incident가 아니다.
+선택기의 예측 오차도 따로 재야 한다. 선택기가 복원에 30ms가 걸릴 것으로 예측해 캐시 경로를 골랐는데 실제로는 62ms가 걸렸고, 재계산은 예측 45ms에 실제 48ms였다면 선택기의 시간 예측 모델이 빗나간 것이다. 조회, 대기열, 이동, 후처리 가운데 32ms의 예측 오차가 어디서 터졌는지 책임 주체별로 눈금을 다시 보정(calibration)해야 한다. 캐시 객체 자체는 온전히 들어 있었으므로 저장소 무결성 장애로 분류할 일은 아니다.
 
-Deadline slack 50ms에서 restore를 20ms 진행한 뒤 fallback하면 total이 20+48=68ms가 되어 처음부터 recompute보다
-나쁘다. Hedging을 쓴다면 duplicate compute/bytes와 cancellation safety를 포함한다. Cleanup은 abandoned transfer
-handle과 host indices를 반환해야 끝난다.
+마감 여유 시간이 50ms인 요청에서 복원을 20ms 동안 붙잡고 있다가 포기하고 48ms짜리 재계산으로 갈아타면 총 $20 + 48 = 68\text{ ms}$가 걸려, 애초에 처음부터 재계산을 택한 것보다 훨씬 나쁜 결과를 낳는다. 만약 두 경로를 동시에 띄우는 양다리 전략(hedging)을 쓴다면 중복 연산·전송 비용과 취소 안전성을 함께 따져야 한다. 뒷정리는 도중에 포기한 전송 손잡이와 호스트 메모리 슬롯을 모두 반납해야 끝난다.
 
-### 사건 4: host pool 재생성 뒤 stale descriptor가 남는다
+### 사건 4: 호스트 메모리 풀 재생성 뒤 낡은 기술서가 남는다
 
-Process epoch P7의 host pool D7을 해제하고 P8이 같은 virtual address에 D8을 등록했다. Metadata cache의 old descriptor가 address/length만 비교해 통과하면 late write가 새 pool을 오염시킨다. Pool name, process incarnation, registration generation과 descriptor expiry를 함께 본다.
+이전 프로세스 실행 세대(`P7`)가 쓰던 호스트 메모리 풀(`D7`)을 해제하고, 새로 뜬 프로세스 세대(`P8`)가 우연히 똑같은 가상 메모리 주소에 새 메모리 풀(`D8`)을 등록했다고 하자. 만약 메타데이터 캐시에 남아 있던 옛 기술서가 시작 주소와 바이트 길이만 대조하고 통과해 버리면, 뒤늦게 도착한 옛 전송 작업이 새 메모리 풀 `D8`의 엉뚱한 데이터를 덮어써 오염시킨다. 이를 막으려면 메모리 풀 이름, 프로세스 실행 세대, 등록 세대 번호, 그리고 기술서 만료 시각을 한 묶음으로 검사해야 한다.
 
-Old handles terminal, D7 deregister, cache invalidation 뒤 D8을 publish한다. 종료 증거는 forced same-address fixture에서도 D7이 submit 전에 reject되고 D8만 postprocess/restore commit되는 것이다. 주소가 우연히 달랐던 성공은 stale branch를 반증하지 않는다.
+안전한 교체 순서는 이전 작업 손잡이 전체 종료 확인 → `D7` 등록 해제 → 기술서 캐시 무효화를 모두 끝낸 뒤에 비로소 `D8`을 외부에 게시하는 것이다. 복구 완료의 증거는 일부러 똑같은 가상 메모리 주소를 강제로 배정한 실험에서도 옛 `D7` 기술서가 전송 제출 전에 차단되고 오직 `D8`만 후처리와 복원 반영 확정에 성공하는 것이다. 새 메모리 풀이 우연히 다른 주소를 배정받아 오류가 안 난 것을 두고 버그가 고쳐졌다고 믿어서는 안 된다.
 
-Pool inventory를 숫자로 맞춘다. P7/D7은 64GiB registered, active handles 2, descriptor-cache entries 120이다.
-Resize 요청이 오면 새 allocation을 먼저 만들 수는 있지만 D7을 즉시 free list에 넣지 않는다. 두 handles terminal,
-cache entries invalidated/expired, consumer refs zero와 deregistration success 뒤에 registered bytes가 0이 된다.
-P8/D8 80GiB publish는 이 fence 이후 새 generation으로 보인다.
+메모리 풀 재고 장부를 숫자로 맞춰 보자. `P7/D7` 세대에 등록된 메모리가 64 GiB, 활성 손잡이가 2개, 기술서 캐시 항목이 120개 남아 있다. 이때 풀 크기 변경 요청이 들어오면 새 메모리 공간을 미리 잡아 둘 수는 있어도 기존 `D7`을 곧바로 빈 공간 목록에 되돌려주어서는 안 된다. 손잡이 2개가 종료되고 캐시 항목 120개가 모두 무효화·만료되었으며 소비자 참조 수가 0이 된 뒤 등록 해제까지 성공해야 비로소 `D7`의 등록 바이트가 0으로 떨어진다. 80 GiB로 커진 새 세대 `P8/D8`의 게시는 이 차단막 너머에서만 새 세대 번호로 보여야 한다.
 
-Address가 같고 digest가 다른 경우만 보는 것도 부족하다. Descriptor digest가 serialization bug로 같게 계산될 수
-있으므로 process incarnation, pool UUID/generation과 allowed range를 구조 필드로 비교한다. Digest는 log join을
-돕는 요약이지 identity의 유일한 원천이 아니다.
+주소가 같고 요약 해시값만 다른 경우만 검사하는 것도 완벽하지 않다. 직렬화 버그로 요약 해시값이 우연히 같게 계산될 가능성에 대비해 프로세스 실행 세대, 메모리 풀 고유 식별자(UUID) 및 세대 번호, 허용된 주소 범위를 구조체 필드로 직접 대조한다. 요약 해시값은 로그 연결을 돕는 편리한 꼬리표일 뿐 신원 확인의 유일한 근거가 아니다.
 
-처음 어긋나는 지점은 source metadata `pool_generation=D7`과 destination registry current `D8`의 비교다. Protection
-error는 나중 symptom이다. Submit 전 reject counter가 오르고 physical bytes는 0이어야 바람직하다. Physical
-progress가 있으면 validation ordering이 늦다. 복구 뒤 stale metadata replay 100회가 모두 pre-submit reject되고
-D8 정상 request의 latency/goodput가 회복되는지 본다.
+최초로 어긋나는 지점은 출발지 메타데이터에 적힌 `pool_generation=D7`과 목적지 등록소의 현재 세대 `D8`을 대조하는 관문이다. 메모리 보호 오류(protection error)는 한참 뒤에 터지는 증상일 뿐이다. 전송 제출 전에 거절 계수기가 올라가고 물리적 이동 바이트는 정확히 0으로 남아야 올바른 방어다. 만약 물리적 바이트가 조금이라도 움직인 뒤에 거절되었다면 검증 순서가 너무 뒤에 놓인 것이다. 복구 후에는 낡은 메타데이터 재생 공격을 100회 주입해 100회 모두 제출 전에 거절되고 `D8` 정상 요청의 지연 시간과 유효 처리량이 회복되는지 확인한다.
 
-Cleanup leak 가설은 D7 registered bytes 또는 descriptor cache가 bounded expiry 뒤 남을 때 강하다. Virtual
-address가 새 값이라는 사실로 반증하지 않는다. 다음 resize에서도 generation inventory 합과 actual registered
-pool 합이 일치해야 한다.
+일정 만료 시간이 지났는데도 `D7`의 등록 바이트나 기술서 캐시가 남아 있다면 뒷정리 누수 가설이 유력해진다. 새로 배정된 가상 주소가 이전과 달라졌다는 사실로 누수를 부정하지 않으며, 다음번 크기 조정 때도 세대별 재고 합계와 실제 등록된 메모리 풀 총량이 정확히 맞아떨어져야 한다.
 
-### 사건 5: 방향 또는 TP layout이 달라 일부 rank만 끝난다
+### 사건 5: 전송 방향 또는 텐서 병렬 배치가 달라 일부 랭크만 끝난다
 
-Push/Pull readiness owner를 혼동하거나 producer TP4와 consumer TP2 mapping이 잘못되면 ranks 일부의 handles만 DONE일 수 있다. Rank max completion, expected layer/block slices와 per-rank descriptor geometry를 본다. 평균 completion rate가 75%라는 값보다 어느 slice가 비었는지가 중요하다.
+당기기(pull)와 밀어 넣기(push)의 준비 책임 주체를 헷갈리거나, 생산자 TP4와 소비자 TP2 사이의 조각 대응표가 어긋나면 일부 병렬 랭크(rank)의 전송 손잡이만 `DONE`이 되고 나머지는 멈춰 버릴 수 있다. 이때는 가장 늦은 랭크 완료 시간, 기대했던 레이어·블록 조각 목록, 랭크별 기술서 규격을 대조해야 한다. “전체 평균 완료율 75%”라는 뭉뚱그린 숫자보다 정확히 어느 레이어 조각이 비어 있는지가 훨씬 중요하다.
 
-모든 rank transport DONE이어도 layout mapping이 다르면 validation에서 막아야 한다. 반대로 mapping과 coverage가 맞고 한 rank만 PROC라면 path/progress owner다. 종료 조건은 exact TP mapping fixture가 all-rank coverage와 single engine commit을 만들고 mismatch fixture가 submit 전 fail-closed하는 것이다.
+설령 모든 랭크의 전송이 `DONE`에 도달했더라도 배치 대응 규칙이 틀렸다면 검증 관문에서 막아 세워야 한다. 반대로 대응 규칙과 조각 범위는 완벽한데 딱 한 랭크만 `PROC` 상태에서 멈춰 있다면 네트워크 경로 또는 전송 진행 주체의 문제다. 종료 조건은 정확한 TP 매핑 시나리오가 모든 랭크의 조각을 빠짐없이 채워 단 한 번의 엔진 반영 확정을 만들어 내고, 어긋난 매핑 시나리오는 전송 제출 전에 안전하게 거절되는 것이다.
 
-C64 1GiB를 producer TP4가 rank당 256MiB, consumer TP2가 rank당 512MiB로 가져간다고 하자. Mapping plan은 각
-consumer가 producer 두 ranks의 정확한 layer/head slices를 받아야 한다. Handles 네 개 DONE의 byte sum 1GiB만
-확인하면 consumer0에 768MiB, consumer1에 256MiB가 잘못 배치돼도 놓칠 수 있다. Destination slice union을
-rank·layer·head 좌표로 검증한다.
+숫자로 예를 들어 보자. `C64`의 1 GiB 데이터를 생산자 TP4가 랭크당 256 MiB씩 네 조각으로 들고 있고, 소비자 TP2가 랭크당 512 MiB씩 두 조각으로 넘겨받는다고 하자. 올바른 매핑 계획이라면 각 소비자 랭크는 생산자 두 랭크로부터 정확한 레이어·어텐션 헤드 조각을 넘겨받아야 한다. 만약 손잡이 네 개가 `DONE`이 되고 전체 바이트 합계가 1 GiB라는 점만 대충 확인하면, 소비자 0번에 768 MiB가 몰리고 소비자 1번에 256 MiB만 잘못 들어간 오배치를 놓칠 수 있다. 목적지 조각들의 합집합을 반드시 `랭크 · 레이어 · 헤드` 좌표 위에서 검증해야 한다.
 
-관측표에는 producer rank, consumer rank, source/destination descriptor generation, logical slice, submitted/
-terminal bytes와 validation result를 둔다. Rank0/1 DONE, rank2 PROC, rank3 ERR라면 평균 50% success가 아니라
-missing slices가 어느 consumer commit을 막는지 그린다. One consumer가 complete해도 request-wide model state가
-둘 다 필요하면 partial decode를 시작하지 않는다.
+관측표에는 생산자 랭크, 소비자 랭크, 출발지·목적지 기술서 세대, 논리적 조각 번호, 제출 및 종료 바이트 수, 검증 결과를 한 줄씩 적는다. 랭크 0과 1은 `DONE`, 랭크 2는 `PROC`, 랭크 3은 `ERR`라면 “평균 성공률 50%”라고 적는 대신 빠진 조각이 어느 소비자의 반영 확정을 가로막고 있는지 지도를 그린다. 소비자 한쪽이 먼저 조각을 다 채웠더라도 모델 추론 전체에 두 소비자 랭크가 모두 필요하다면 반쪽짜리 디코드를 먼저 출발시키지 않는다.
 
-Direction mismatch는 control plane에서 드러날 수 있다. Pull receiver가 source-ready notification을 기다리는데
-push sender도 destination-ready를 기다리면 handles가 0이고 bytes도 0이다. 이를 low bandwidth로 오인하지
-않는다. Session role, expected initiator와 last control message가 first divergence다.
+전송 방향 불일치는 제어 평면에서 교착 상태로 드러난다. 당기기(pull) 수신자는 출발지가 준비됐다는 알림을 하염없이 기다리고, 밀어 넣기(push) 송신자도 목적지가 준비됐다는 알림만 기다리고 있다면 생성된 손잡이도 0개이고 이동한 바이트도 0이다. 이를 네트워크 대역폭 저하로 오해해서는 안 된다. 세션 역할과 먼저 말을 걸어야 할 주체(initiator), 그리고 마지막 제어 메시지가 바로 최초 분기 지점이다.
 
-Falsifier는 exact TP/layout digest와 mapping table이 일치하고 all expected destination slices가 validated됐는데
-commit이 없을 때다. 그때 composition/engine을 본다. Cleanup은 successful ranks의 partial destination refs와
-failed/PROC handles를 모두 drain한 뒤 generation을 폐기한다.
+TP 배치 요약 해시값과 매핑 표가 완벽히 일치하고 모든 목적지 조각이 검증까지 통과했는데도 반영 확정이 안 난다면 배치 불일치 가설은 기각되고 조합 계층이나 엔진 쪽으로 조사가 넘어간다. 뒷정리는 먼저 성공했던 랭크들의 부분 목적지 참조와 실패·진행 중 손잡이를 남김없이 비워 낸 뒤 해당 세대를 폐기해야 끝난다.
 
-### 사건 6: fallback 성공이 goodput를 낮춘다
+### 사건 6: 예비 경로 성공이 유효 처리량을 낮춘다
 
-Remote load timeout 뒤 recompute하면 client success율은 오를 수 있다. 하지만 1GiB partial transfer와 full prefill compute가 중복되고 fallback queue age가 늘어난다. Original attempt, duplicate physical bytes, wasted compute tokens, fallback TTFT와 final SLO outcome을 같은 submitted request에 남긴다.
+원격 KV 불러오기가 시간 초과를 일으킨 뒤 로컬 재계산 예비 경로로 우회하면 고객에게 오류를 안 보여 주니 겉보기 요청 성공률은 높게 유지될 수 있다. 하지만 뒤에서는 1 GiB 중 일부를 나르다 만 네트워크 전송과 8,192토큰 전체를 다시 돌리는 프리필 연산이 이중으로 소모되고, 예비 경로 대기열의 체류 시간까지 눈덩이처럼 불어난다. 따라서 원래 연결기 시도, 중복 소모된 물리적 바이트, 낭비된 재계산 토큰 수, 예비 경로를 거친 첫 토큰 지연(TTFT), 그리고 최종 시간 기준(SLO) 통과 여부를 동일한 접수 요청 아래 함께 묶어 기록해야 한다.
 
-1,000 requests 중 50건 fallback, 각 512MiB partial과 8,192-token recompute라면 25GiB network와 409,600K prompt-token compute가 실패 비용이다. Fallback 승리 가설은 submitted SLO-goodput가 baseline보다 낮거나 queue가 발산하면 반증된다. Success count만으로 선택하지 않는다.
+요청 1,000건 가운데 50건이 예비 경로로 넘어갔고, 각 요청이 512 MiB씩 부분 전송을 하다 포기한 채 8,192토큰을 재계산했다고 해 보자. 실패가 남긴 대가는 네트워크 트래픽 $50 \times 512\text{ MiB} = 25\text{ GiB}$와 프롬프트 재연산 $50 \times 8,192 = 409,600$토큰(약 0.41M 토큰; 흔히 `409,600K`처럼 단위를 겹쳐 적는 실수를 피하고 정확한 토큰 수로 적는다)이다. 예비 경로 덕분에 잘 버텼다는 가설은 접수 요청 대비 기준 시간 내 유효 처리량(SLO-goodput)이 평소보다 떨어지거나 대기열이 발산하는 순간 즉시 반증된다. 단순 응답 성공 건수만 보고 구성을 골라서는 안 된다.
 
-`409,600K` 표기는 409,600 prompt tokens, 즉 약 0.41M tokens임을 명확히 한다. 50×8,192=409,600이다. Partial
-network는 50×512MiB=25GiB다. Fallback request가 평균 70ms의 failed wait 뒤 recompute 180ms를 썼다면 추가
-latency는 단순 경로보다 적어도 70ms다. Queue interference까지 request trace로 잰다.
+지연 시간 손해도 분명하다. 예비 경로로 넘어간 요청이 원격 응답을 평균 70ms 동안 허망하게 기다리다 포기한 뒤 180ms짜리 로컬 재계산을 돌렸다면, 애초에 바로 계산했을 때보다 최소 70ms의 지연이 더 붙은 셈이다. 여기에 재계산 물량이 몰리며 다른 정상 요청들까지 밀리는 대기열 간섭 효과를 요청 추적 기록으로 함께 재야 한다.
 
-이 fallback policy에는 시작 조건과 취소 조건이 있다. Remote progress가 전혀 없을 때 20ms에 recompute, progress가
-있으면 50ms까지 기다리는 식이다. 너무 빠르면 duplicate compute, 너무 늦으면 deadline을 잃는다. Threshold
-sweep에서 SLO-goodput, wasted compute, partial bytes와 remote handle residue를 함께 본다.
+예비 경로 전환 정책에는 정교한 출발 조건과 포기 조건이 필요하다. 예컨대 원격 전송 진행률이 전혀 오르지 않으면 20ms 만에 재계산으로 돌리고, 바이트가 꾸준히 들어오고 있다면 50ms까지 기다려 주는 식이다. 너무 성급히 포기하면 중복 연산이 폭증하고, 너무 미련하게 기다리면 마감 시간을 놓친다. 기준 시간을 조금씩 바꾸어 보는 실험(threshold sweep)에서 유효 처리량, 낭비 연산량, 부분 전송 바이트, 원격 손잡이 잔여물을 한눈에 비교한다.
 
-Original handle이 fallback 성공 뒤 늦게 DONE이면 destination generation을 덮지 않게 fence한다. Recompute가
-local block table을 commit한 뒤 remote restore callback이 old plan을 적용해서는 안 된다. `winner=local`, loser
-generation, drain terminal과 discarded pages를 기록한다.
+예비 재계산이 이미 성공해 로컬 블록 테이블에 반영 확정을 마친 뒤, 아까 포기했던 원격 전송 손잡이가 뒤늦게 `DONE`이 되어 도착하더라도 현재 목적지 세대를 절대 덮어쓰지 못하도록 차단막을 쳐야 한다. 원격 복원 콜백 함수가 옛 계획을 뒤늦게 밀어 넣어서는 안 된다. `승자 = 로컬 재계산`, 패자 세대 번호, 잔여 비우기 종료 여부, 버려진 페이지 수를 모두 장부에 남긴다.
 
-최초 불일치는 remote failure 자체가 아니라 fallback cost를 성공 통계에서 누락한 aggregation일 수 있다.
-Submitted denominator와 original/final lane이 보존되면 false win을 반증한다. Cleanup 종료는 loser active bytes 0,
-host/GPU refs 반환, request에는 한 commit generation만 남는 것이다.
+이 사건의 최초 분기 지점은 원격 전송 실패 그 자체라기보다, 예비 경로가 치른 막대한 비용을 성공 통계 뒤로 감추어 버린 집계 규칙일 때가 많다. 전체 접수 분모와 원래 경로·최종 경로를 나란히 보존하면 이러한 착시 승리(false win)를 단번에 가려낼 수 있다. 뒷정리 종료 조건은 패자의 활성 전송 바이트 0, 호스트·GPU 메모리 참조 반납 완료, 그리고 한 요청에 단 하나의 확정 세대만 남는 것이다.
 
-여섯 사건을 한 request state로 합치면 조사 순서가 보인다. Child-stall은 composition required set, DONE/reject는
-transport→validation, slow hit는 discovery→restore economics, stale pool은 registration generation, partial rank는
-layout/coverage, fallback false win은 attempt→final aggregation에서 처음 달라진다. 모두 “connector timeout”으로
-보일 수 있지만 last common row가 다르다.
+여섯 가지 반례 사건을 하나의 요청 상태 흐름 위에 포개어 놓으면 조사 순서가 한눈에 잡힌다. 사건 1(하위 연결기 정체)은 **조합 필수 집합**에서, 사건 2(`DONE` 후 거절)는 **전송 완료 → 검증** 경계에서, 사건 3(느린 적중)은 **탐색 → 복원 경제성**에서, 사건 4(낡은 메모리 풀)는 **등록 세대 관리**에서, 사건 5(일부 랭크 멈춤)는 **배치 매핑과 조각 완전성**에서, 사건 6(예비 경로 착시 승리)은 **시도 → 최종 결과 집계**에서 처음으로 정상 궤도와 갈라진다. 겉으로는 여섯 사건 모두 똑같이 `연결기 시간 초과`로 보일 수 있지만, 양쪽이 합의한 마지막 정상 행이 제각기 다르다.
 
-사건별 최소 artifact도 다르다. 사건 1은 child role/pending ledger, 2는 handle과 block generation, 3은
-exists/xfer/restore/recompute timeline, 4는 pool inventory, 5는 rank slice map, 6은 original/fallback attempt와
-submitted outcome이다. Generic request log 하나로 여섯 가지를 모두 증명하려 하지 않는다.
+사건마다 챙겨야 할 최소 핵심 증거물도 다르다. 사건 1은 하위 연결기 역할·대기 장부, 사건 2는 손잡이와 블록 세대 번호, 사건 3은 존재 확인·전송·복원·재계산 시간표, 사건 4는 메모리 풀 재고 장부, 사건 5는 랭크별 조각 지도, 사건 6은 원래 시도·예비 시도 기록과 접수 대비 최종 결과표다. 평범한 일반 요청 로그 한 줄로 이 여섯 가지를 한꺼번에 증명하려 애쓰지 않는다.
 
-복구 우선순위는 correctness fence, residue drain, capacity 회복, traffic resume다. Latency를 먼저 정상화하려고
-stale descriptor를 허용하거나 loser cleanup을 생략하지 않는다. Canary는 오류 branch가 fail-closed하는지와
-정상 C64가 single-generation commit되는지를 함께 본다.
+장애 복구의 우선순위는 언제나 **정확성 차단막 설치 → 잔여 작업 비우기 → 용량 회복 → 트래픽 재개** 순이다. 당장 평균 지연 시간을 낮추겠다고 낡은 기술서를 눈감아 주거나 패자 뒷정리를 건너뛰어서는 안 된다. 카나리아 검증은 오류 경로가 안전하게 닫히는지(fail-closed)와 정상 `C64` 요청이 단일 세대로 깔끔하게 반영 확정되는지를 동시에 확인한다.
 
-## 64.9 connector 선택은 workload에서 protocol 행으로 내려간다
+## 64.9 연결기 선택은 작업 부하에서 프로토콜 행으로 내려간다
 
-### 먼저 기각하고 그다음 점수를 매긴다
+### 먼저 부적격 후보를 기각하고 그다음에 점수를 매긴다
 
-Correctness, model/layout compatibility, memory type, topology와 registration lifetime을 만족하지 못한 후보는 latency 점수를 매기지 않는다. 다음으로 canonical A~D workload의 logical/physical bytes, cache hit와 reuse distance, deadline, concurrency와 failure budget을 넣는다.
+정답 무결성, 모델·메모리 배치 호환성, 메모리 종류, 연결 망 구조, 그리고 메모리 등록 수명 주기를 충족하지 못한 후보는 아예 지연 시간 점수판에 올리지 않는다. 이 기본 안전장치를 통과한 후보들에만 대표 작업 부하(`A`–`D` 등급)의 논리·물리 바이트 크기, 캐시 적중률과 재사용 간격, 마감 시간, 동시성, 실패 허용 예산을 대입해 점수를 계산한다.
 
-Guardrail sheet의 첫 열은 후보, 다음 열은 identity/layout, supported memory/direction, registration generation,
-consumer commit evidence, cleanup fence와 security deployment다. `unverified` 하나라도 correctness-critical이면
-reject다. Performance-critical unverified는 canary requirement로 남길 수 있지만 production default로 승격하지
-않는다.
+안전장치 점검표의 첫째 열에는 후보 이름을 적고, 뒤이어 식별성·배치, 지원 메모리 및 전송 방향, 등록 세대 검증, 소비자 반영 확정 증거, 뒷정리 차단막, 보안 배포 구성을 차례로 채운다. 정답 무결성과 직결된 칸에 `미검증(unverified)` 표시가 단 하나라도 있으면 그 후보는 즉시 탈락이다. 성능 관련 칸의 `미검증`은 카나리아 실험 과제로 남겨 둘 수 있지만, 검증이 끝나기 전에는 운영 기본값으로 승격하지 않는다.
 
-예를 들어 후보 V-NIXL-pull은 GPU↔GPU, TP mapping, current registration과 commit evidence가 모두 있고 통과한다.
-H-HiCache-host는 host pool generation은 있으나 tenant namespace authorization evidence가 없으면 보안 guardrail에서
-멈춘다. Multi-race는 same-range loser fence가 증명되지 않으면 평균 10ms 이득을 계산하기 전에 기각한다.
+예를 들어 `V-NIXL-pull` 후보는 GPU 간 직접 전송, TP 매핑, 현재 등록 세대 검증, 반영 확정 증거가 모두 갖춰져 관문을 통과한다. 반면 `H-HiCache-host` 후보는 호스트 메모리 풀 세대 관리는 되어 있으나 다중 사용자(tenant) 이름공간 권한 검증 증거가 비어 있다면 보안 안전장치에서 멈춰 선다. `Multi-race` 후보 역시 같은 목적지 구간을 두고 패자 쓰기를 막는 차단막이 증명되지 않았다면 “평균 10ms 단축”을 계산해 보기도 전에 기각한다.
 
-비교 기각 이유를 `제품 미지원`으로 합치지 않는다. `unsupported_memory`, `layout_incompatible`,
-`registration_lifetime_unverified`, `commit_mapping_unverified`, `cleanup_unsafe`, `security_gap`으로 bounded하게
-남긴다. Evidence가 보강되면 같은 candidate key로 재평가한다.
+기각 사유를 `제품 미지원`이라는 두루뭉술한 말로 뭉뚱그리지 않는다. `미지원 메모리 종류(unsupported_memory)`, `배치 비호환(layout_incompatible)`, `등록 수명 미검증(registration_lifetime_unverified)`, `반영 확정 매핑 미검증(commit_mapping_unverified)`, `뒷정리 불안전(cleanup_unsafe)`, `보안 공백(security_gap)`처럼 정해진 사유 코드로 남긴다. 나중에 코드나 설정 증거가 보강되면 같은 후보 키로 다시 심사를 연다.
 
 ```mermaid
 flowchart TD
-    W[workload·model·topology] --> G{protocol guardrails 통과?}
-    G -- 아니오 --> R[후보 기각]
-    G -- 예 --> O[lookup+ready+move+commit 계산]
-    O --> F[failure·retry·fallback 기대 비용]
-    F --> Q{SLO-goodput와 tail guardrail 통과?}
+    W["작업 부하 · 모델 · 망 구조"] --> G{"프로토콜 안전장치 통과?"}
+    G -- 아니오 --> R["후보 기각"]
+    G -- 예 --> O["조회 + 준비 + 이동 + 반영 확정 계산"]
+    O --> F["실패 · 재시도 · 예비 경로 기대 비용 합산"]
+    F --> Q{"유효 처리량과 꼬리 지연 기준 통과?"}
     Q -- 아니오 --> R
-    Q -- 예 --> C[canary 후보와 observability plan]
+    Q -- 예 --> C["카나리아 후보 선정 및 관측 계획 수립"]
 ```
 
-### amortization과 tail을 같이 계산한다
+### 상각된 평균 비용과 콜드 꼬리 지연을 함께 계산한다
 
-Registration/setup 100ms를 pool lifetime 10,000 transfers에 나누면 평균 0.01ms지만 pool churn 직후 첫 request는 100ms를 부담할 수 있다. Average와 cold p99를 함께 본다. HiCache promotion 비용도 expected future reuse 수로 나누되 실제 reuse가 없으면 첫 요청에 전액 남긴다.
+메모리 등록과 초기 설정에 걸리는 100ms를 메모리 풀 수명 동안 일어나는 10,000번의 전송에 나누어 상각하면 평균 0.01ms에 그치지만, 메모리 풀이 새로 만들어진 직후 첫 요청은 100ms를 통째로 떠안는다. 따라서 상각된 평균값과 콜드 상태의 상위 99백분위수 꼬리 지연(cold p99)을 반드시 나란히 보아야 한다. HiCache의 상위 계층 승격 비용 역시 앞으로 일어날 예상 재사용 횟수로 나누어 계산하되, 실제로 재사용이 일어나지 않으면 첫 요청이 비용 전액을 떠안도록 장부에 적는다.
 
-선택식은 `expected total = lookup + ready_amortized + move + validate/commit + failure_expected`다. Failure expected에는 retry bytes, recompute, zombie credit와 deadline miss를 포함한다. 평균이 작은 후보가 p99와 correctness guardrail을 넘으면 선택하지 않는다.
+후보 비교 계산식은 `기대 총시간 = 조회 + 상각된 준비 비용 + 이동 + 검증 및 반영 확정 + 실패 기대 비용`으로 세운다. 실패 기대 비용에는 재시도 전송 바이트, 로컬 재계산, 유령 점유 여유분, 마감 시간 초과 손실을 모두 넣는다. 평균 기대 시간이 아무리 짧은 후보라도 꼬리 지연(p99)과 정확성 안전장치를 넘지 못하면 고르지 않는다.
 
-세 후보의 sheet를 채워 보자.
+세 가지 대표 후보의 성적표를 나란히 채워 보자.
 
-| 후보 | lookup | ready 평균/cold p99 | move | commit | failure expected | 정상 total | 주요 tail |
+| 후보 | 조회(lookup) | 준비 평균 / 콜드 p99 | 이동(move) | 반영 확정(commit) | 실패 기대 비용 | 정상 평균 합계 | 주요 꼬리 지연 원인 |
 |---|---:|---:|---:|---:|---:|---:|---|
-| direct NIXL | 2ms | 0.01/100ms | 12ms | 4ms | 1ms | 19.01ms | pool churn |
-| HiCache host | 7ms | 0.2/120ms | 20ms | 10ms | 3ms | 40.2ms | stale hit/restore |
-| Multi hedge | 3ms | 0.02/100ms | 10ms | 5ms | 8ms | 26.02ms | loser drain/bytes |
+| 직접 NIXL 전송 | 2 ms | 0.01 / 100 ms | 12 ms | 4 ms | 1 ms | 19.01 ms | 메모리 풀 재생성 출렁임 |
+| HiCache 호스트 복원 | 7 ms | 0.2 / 120 ms | 20 ms | 10 ms | 3 ms | 40.2 ms | 낡은 적중 / 복원 지연 |
+| Multi 동시 경주(hedge) | 3 ms | 0.02 / 100 ms | 10 ms | 5 ms | 8 ms | 26.02 ms | 패자 비우기 / 중복 전송 |
 
-정상 평균은 direct가 이기지만 50ms deadline의 cold request에는 세 후보 모두 다른 판단이 필요하다. Existing
-warm generation인지 admission 시점에 확인하거나 cold lane을 recompute/local로 보낸다. Multi의 move가
-10ms여도 failure expected 8ms와 duplicate bytes가 총비용을 올린다.
+예열이 끝난 정상 평균에서는 직접 NIXL 전송이 19.01ms로 단연 앞서지만, 마감 시간이 50ms인 요청이 콜드 상태에 걸리면 세 후보 모두 100ms–120ms의 초기 준비 벽에 부딪히므로 전혀 다른 판단이 필요하다. 요청 진입 시점에 이미 예열된 활성 세대가 있는지 먼저 확인하거나, 콜드 상태 요청은 아예 로컬 재계산 경로로 곧장 돌려야 한다. 또한 `Multi` 동시 경주는 순수 이동 시간이 10ms로 가장 짧아 보이지만, 실패 및 패자 정리 기대 비용 8ms와 중복 바이트 소모가 전체 비용을 끌어올린다.
 
-Failure expected를 latency만으로 환산하지 않는다. 1% stale descriptor가 request를 correctness failure로 만들면
-평균 0.01×retry time으로 희석할 수 없다. Correctness guardrail에서 reject한다. Transient miss/fallback처럼
-안전한 failure만 기대 비용으로 계산한다.
+실패 기대 비용을 무조건 지연 시간 평균으로만 환산해서도 안 된다. 예컨대 1% 확률로 섞여 들어오는 낡은 기술서가 오답(정확성 실패)을 만들어 낸다면 이를 $0.01 \times \text{재시도 시간}$으로 물타기해서는 절대 안 되며, 정확성 안전장치 단계에서 즉시 탈락시켜야 한다. 일시적인 캐시 미적중이나 안전한 재계산 우회처럼 정답을 해치지 않는 안전한 실패만 시간 기대 비용으로 환산한다.
 
-Reuse distance distribution도 평균을 피한다. Promotion break-even 4회인데 prefixes의 70%가 1회, 20%가 3회,
-10%가 20회 재사용된다면 인기 10%에만 promotion을 적용할 수 있다. Predictor 오차와 eviction pressure를
-sensitivity에 넣는다.
+재사용 간격 분포 역시 전체 평균의 함정을 피해야 한다. 승격 손익분기점이 4회 재사용인데 전체 앞부분의 70%는 딱 1번만 쓰이고, 20%는 3번, 상위 10% 인기 앞부분만 20번씩 반복 사용된다고 하자. 전체에 무조건 승격을 걸면 90%에서 손해를 보지만, 상위 10% 인기 집단에만 선별 승격을 걸면 큰 이득을 얻는다. 이때 인기 예측기의 오차와 공간 부족으로 밀려날 압력을 민감도 분석에 함께 넣는다.
 
-### 결과는 전역 backend 이름이 아니라 조건부 정책이다
+### 최종 결과는 전역 백엔드 이름이 아니라 조건부 선택 정책이다
 
-GPU-local preregistered, long prompt, stable peer에서는 direct NIXL path가 적합할 수 있다. Reused prefix와 충분한 deadline, registered host pool에서는 HiCache restore가 이길 수 있다. Multi composition은 child 역할과 cleanup을 증명할 때만 선택한다. 결과는 `(workload cell, hit/reuse, memory path, topology health, queue age)→candidate/fallback` 표다.
+사전 등록이 끝난 GPU 직통 환경에서 긴 프롬프트를 안정된 짝(peer) 워커와 주고받을 때는 직접 NIXL 경로가 가장 알맞다. 반면 반복 재사용되는 앞부분이 많고 마감 여유 시간이 넉넉하며 등록된 호스트 메모리 풀이 예열되어 있을 때는 HiCache 복원 경로가 이길 수 있다. `MultiConnector` 조합은 각 하위 연결기의 역할 분담과 패자 뒷정리가 완벽히 증명된 경우에만 제한적으로 투입한다. 따라서 비교의 최종 산출물은 “무조건 어느 제품 승리”가 아니라 `(작업 부하 구간, 적중·재사용 횟수, 메모리 경로, 망 건강도, 대기열 체류 시간) → 선택 후보 / 예비 경로`로 이어지는 **조건부 라우팅 정책표**다.
 
-정책 예시는 `C/D, GPU peer healthy, current gen, predicted direct total<deadline slack`이면 direct NIXL,
-`reuse≥4, host pool warm, restore estimate<recompute`이면 HiCache, 서로 독립 source와 safe loser ranges가 있고 tail
-guard가 필요할 때만 Multi hedge다. 어느 조건도 신뢰할 수 없으면 local recompute 또는 reject를 명시한다.
+조건부 정책은 다음과 같이 구체적으로 적는다. `긴 프롬프트(C/D 등급)이고 상대 GPU가 건강하며 세대 번호가 최신이고 예상 직접 전송 총시간 < 마감 여유 시간`이면 **직접 NIXL 경로**를 택한다. `재사용 횟수 ≥ 4회이고 호스트 풀이 예열되어 있으며 예상 복원 시간 < 재계산 시간`이면 **HiCache 복원**을 택한다. 서로 독립된 출발지와 안전한 패자 격리 구간이 보장되고 꼬리 지연 방어가 꼭 필요한 경우에만 **Multi 동시 경주**를 켠다. 어느 조건도 믿을 수 없을 때는 로컬 재계산이나 명시적 거절로 빠지도록 못 박는다.
 
-Policy decision trace에는 입력 estimate와 선택/기각 이유가 있어야 한다. Candidate가 실패한 뒤 fallback했을 때
-원래 선택이 당시 정보로 합리적이었는지 calibration할 수 있다. 결과만 보면 모든 실패 선택을 나쁜 policy로
-오인한다.
+정책 선택기가 결정을 내릴 때마다 당시 참조한 예측 입력값과 선택·기각 사유를 추적 기록에 남겨야 한다. 그래야 나중에 선택된 후보가 실패해 예비 경로로 넘어갔을 때, 당시 주어진 정보로는 합리적인 선택이었는지 아니면 예측 공식 자체가 틀렸는지를 복기해 눈금을 교정할 수 있다. 최종 성패 결과만 보면 실패한 모든 시도를 무조건 나쁜 정책 탓으로 오해하게 된다.
 
-Canary manifest는 workload/config hash, source pins, connector chain/order, memory path, pool/registration generation,
-TP layout, warm/cold state, timeout/retry/fallback와 validation policy를 가진다. Candidate별 동일 arrival trace와
-submitted denominator를 사용한다. Runtime fault injection은 이 장에서 실행하지 않으며 state/unit fixture와
-passive trace 요구만 정의한다.
+카나리아 검증 명세서(manifest)에는 작업 부하·설정 해시값, 고정 소스 커밋, 연결기 사슬 구성과 순서, 메모리 경로, 메모리 풀·등록 세대 번호, TP 배치, 콜드·웜 예열 상태, 시간 초과·재시도·예비 전환 규칙, 그리고 검증 정책을 빠짐없이 담는다. 모든 후보에 똑같은 요청 도착 시간표와 동일한 접수 분모를 적용한다. 이 장에서는 실제 운영 서버에 인위적 장애 주입을 실행하는 대신 상태·단위 검증 시나리오와 수동 추적 요건만 정의한다.
 
-선택 결과의 expiry도 둔다. Model/layout revision, pool recreation, backend/plugin, topology, workload histogram 또는
-SLO가 바뀌면 verdict를 재검토한다. 과거 direct 19ms를 새 GPU/path의 약속으로 사용하지 않는다.
+한 번 내린 선택 판정에는 반드시 **유효기간(expiry)**을 붙여 둔다. 모델이나 메모리 배치 버전이 바뀌거나, 메모리 풀이 재생성되거나, 백엔드 플러그인·망 구조·작업 부하 분포·목표 지연 기준(SLO) 중 하나라도 바뀌면 이전 판정을 재검토한다. 옛날 환경에서 측정한 “직접 전송 19ms”라는 숫자를 새 GPU나 새 네트워크 경로의 영구 보증수표로 쓰지 않는다.
 
-Selection workbook은 각 request class가 아니라 stable policy bucket을 만든다. A-short, C-long, warm/cold pool,
-high/low reuse, healthy/degraded path와 queue-age bucket을 조합하되 관측 가능한 feature만 사용한다. 미래 실제
-output이나 hit를 oracle처럼 쓰지 않는다. Prediction과 actual을 둘 다 저장해 calibration한다.
+선택 워크북은 개별 요청마다 즉흥적인 기준을 세우는 대신 안정적인 정책 구간(bucket)을 나눈다. 짧은 요청(A 등급)과 긴 요청(C 등급), 예열된 풀과 차가운 풀, 높은 재사용과 낮은 재사용, 건강한 경로와 저하된 경로, 대기열 체류 시간 구간을 조합하되 **진입 시점에 실제로 관측 가능한 특징값**만 입력으로 쓴다. 아직 생성되지도 않은 미래의 출력 길이나 실제 적중 결과를 전지적 예언자(oracle)처럼 미리 아는 듯이 계산식에 넣어서는 안 된다. 예측값과 실제 측정값을 나란히 저장해 예측기를 꾸준히 보정한다.
 
-Canary 결과 예시는 다음과 같다. Direct는 C warm에서 total p99 28ms/goodput 5.8, cold p99 130ms/goodput 5.1이다.
-HiCache는 reuse≥4에서 35ms/5.7, reuse=1에서 70ms/5.0이다. Multi hedge는 tail 24ms지만 duplicate amplification
-1.7×와 cleanup p99 400ms다. 전역 winner는 없고 policy bucket별 guardrail이 생긴다.
+카나리아 실험 결과 요약을 예로 들어 보자. 직접 전송은 C 등급 예열 상태에서 총 꼬리 지연(p99) 28ms에 유효 처리량 5.8 req/s를 내지만, 콜드 상태에서는 p99 130ms에 유효 처리량 5.1 req/s로 주저앉는다. HiCache는 재사용 4회 이상 구간에서 p99 35ms / 5.7 req/s로 선전하지만, 1회성 요청에서는 70ms / 5.0 req/s로 밀린다. `Multi` 동시 경주는 꼬리 지연을 24ms까지 눌러 주지만 중복 전송 증폭이 $1.7\times$에 달하고 뒷정리 p99가 400ms까지 늘어진다. 결국 모든 상황을 평정하는 절대 승자는 없으며, 정책 구간별 안전 울타리가 세워질 뿐이다.
 
-Queue interaction도 selection input이다. Direct path가 빠르지만 in-flight bytes credit 90%와 oldest age 45ms라면
-새 C64를 HiCache warm host 또는 recompute lane으로 돌릴 수 있다. HiCache pool registered headroom이 낮거나
-restore queue가 deadline을 넘으면 hit가 있어도 기각한다. Static priority보다 predicted total과 safety
-inventory를 본다.
+실시간 대기열과의 상호작용도 중요한 선택 입력이다. 평소에는 직접 전송 경로가 가장 빠르더라도 현재 선로 위 전송 중 바이트 여유분이 90%까지 차오르고 가장 오래 기다린 작업 나이가 45ms에 이르렀다면, 새로 들어온 `C64` 요청은 예열된 HiCache 호스트 경로 또는 로컬 재계산 차선으로 우회시키는 편이 낫다. 반대로 HiCache 호스트 풀의 등록 여유 공간이 바닥났거나 복원 대기열이 이미 마감 시간을 넘겼다면 캐시 적중이 있더라도 과감히 기각한다. 고정된 우선순위표보다 실시간 예상 총시간과 안전 자원 재고를 먼저 본다.
 
-Hysteresis 없이 threshold 50ms 근처에서 direct/HiCache가 매 request 바뀌면 cache locality와 queue가 흔들린다.
-Enter/exit threshold, minimum hold와 health hard-fail을 구분한다. Policy oscillation 횟수, wrong-lane regret와
-handoff cost를 관측한다.
+기준선 근처에서 경로가 매 요청마다 냉탕·온탕 오가듯 출렁이는 현상도 막아야 한다. 이력 현상 완충 구간(hysteresis, 진입 기준과 이탈 기준에 차이를 두어 잦은 흔들림을 막는 장치) 없이 50ms 경계선 하나만 그어 두면 직접 전송과 HiCache가 번갈아 뒤집히며 캐시 지역성과 대기열이 함께 요동친다. 따라서 진입 문턱값, 이탈 문턱값, 최소 유지 시간, 그리고 건강 이상 시 즉시 차단 규칙을 구분해 설계하고, 정책 진동 횟수와 잘못된 차선 선택 후회 비용(regret), 경로 전환 비용을 함께 관측한다.
 
-Fallback은 selected candidate의 숨은 child가 아니라 명시적 lane이다. Original candidate, failure stage, fallback
-start, duplicate work와 final outcome을 기록한다. Fallback 성공률이 candidate failure율을 숨기지 않는다.
+예비 경로(fallback)는 주 후보 뒤에 몰래 숨은 하위 부품이 아니라 이름표가 붙은 당당한 독립 차선(lane)이다. 원래 골랐던 후보, 실패가 터진 단계, 예비 경로 출발 시각, 중복 수행된 작업량, 최종 결과를 모두 남긴다. 예비 경로가 잘 받아 준 덕분에 주 후보의 높은 실패율이 가려져서는 안 된다.
 
-Production promotion 조건은 canary SLO/correctness, residue inventory, telemetry coverage와 rollback plan이다.
-Rollback도 새 pool/descriptor generation을 old connector가 어떻게 폐기하는지 검증한다. Image를 되돌렸다고
-in-flight new-generation handles가 사라지는 것은 아니다.
+운영 환경 승격 조건은 카나리아 시간 기준·정확성 통과, 잔여 자원 재고 0 수렴, 관측 커버리지 확보, 그리고 되돌리기(rollback) 계획이다. 롤백 계획 역시 새 메모리 풀과 기술서 세대를 이전 버전 연결기가 어떻게 안전하게 폐기하는지까지 검증해야 한다. 컨테이너 이미지만 옛 버전으로 되돌렸다고 해서 이미 선로 위를 달리고 있는 새 세대 작업 손잡이들이 저절로 사라지지는 않는다.
 
-## 64.10 관측은 owner별 원장을 다시 조립한다
+## 64.10 관측은 책임 주체별 원장을 다시 조립한다
 
-### bounded metrics와 sampled trace를 나눈다
+### 가짓수가 제한된 지표와 표본 추적을 나눈다
 
-Fleet metric은 lookup result/reason, ready latency, registered bytes/generation churn, submit/progress/DONE, accepted/committed pages, child pending/error, retry/fallback bytes, cleanup age와 SLO outcome을 bounded labels로 가진다. Raw key, address, rkey, request/tenant ID는 label에 넣지 않는다.
+전체 서버 군(fleet) 지표는 조회 결과와 사유, 목적지 준비 지연, 등록 바이트와 세대 교체 빈도, 전송 제출·진행·`DONE` 건수, 수락 및 반영 확정 페이지 수, 하위 연결기별 대기·오류, 재시도 및 예비 전환 바이트, 뒷정리 체류 시간, 그리고 목표 기준(SLO) 달성 여부를 **가짓수가 엄격히 제한된 라벨(bounded labels)**로만 기록한다. 원본 캐시 키, 메모리 주소, 원격 접근 열쇠(`rkey`), 개별 요청 ID나 고객사(tenant) ID는 절대 지표 라벨에 넣지 않는다.
 
-권장 metric group은 `lookup_total{result,backend}`, `ready_seconds{memory_kind,cold}`, `registered_bytes{pool_class}`,
-`transfer_bytes_total{attempt_kind}`, `handles{state}`, `pages_total{stage}`, `commit_seconds{result}`,
-`child_requests{child,state}`, `fallback_total{reason}`와 `cleanup_age_seconds{resource}`다. 실제 제품 metric 이름을
-무시하지 않고 canonical group과 원본 name/version mapping을 보존한다.
+권장하는 표준 지표 묶음은 `lookup_total{result,backend}`, `ready_seconds{memory_kind,cold}`, `registered_bytes{pool_class}`, `transfer_bytes_total{attempt_kind}`, `handles{state}`, `pages_total{stage}`, `commit_seconds{result}`, `child_requests{child,state}`, `fallback_total{reason}`, 그리고 `cleanup_age_seconds{resource}`다. 각 제품이 원래 내보내는 고유 지표 이름을 버리지 말고, 표준 묶음 이름과 원본 지표·버전 사이의 번역 대응표를 함께 보관한다.
 
-Metric cardinality budget을 사전에 계산한다. Backend 3×result 6×memory 3×size bucket 6 정도는 bounded지만 child
-instance/request ID를 넣으면 폭발한다. Replica/peer 상세는 sampled trace나 inventory에 두고 fleet metric은
-role/topology class로 제한한다. Generation conflict count는 상세 digest 없이도 alert할 수 있다.
+지표 라벨 조합 가짓수(카디널리티) 예산은 배포 전에 곱셈으로 미리 계산한다. 백엔드 3종 × 결과 6종 × 메모리 종류 3종 × 크기 구간 6종 정도는 $3 \times 6 \times 3 \times 6 = 324$가지로 안전하게 통제되지만, 여기에 하위 인스턴스 고유 번호나 요청 ID를 끼워 넣는 순간 시계열 개수가 폭발한다. 개별 복제본이나 상대 워커 상세 정보는 표본 추적(sampled trace)이나 재고 목록에 담아 두고, 상시 집계 지표는 역할과 망 등급 수준으로 제한한다. 세대 충돌 횟수 역시 긴 해시 문자열을 라벨에 안 붙이고도 충분히 경보를 울릴 수 있다.
 
-Counter reset은 process epoch로 나눈다. Pool recreation 뒤 registered bytes가 0→80GiB가 된 것을 80GiB leak로
-읽지 않는다. Epoch 간 inventory snapshot과 active handle/request를 연결해 old generation residue만 센다.
+누적 계수기 초기화(counter reset)는 프로세스 실행 에포크(epoch) 단위로 나누어 읽는다. 메모리 풀을 새로 만든 뒤 등록 바이트 지표가 0에서 80 GiB로 올라간 현상을 두고 “80 GiB 메모리 누수가 터졌다”고 잘못 읽어서는 안 된다. 이전 에포크와 새 에포크 사이의 재고 스냅샷을 활성 손잡이·요청과 대조해, 해제되지 않고 남은 옛 세대 잔여물만 정확히 골라 센다.
 
-Sampled trace는 pseudonymous request incarnation, connector chain/order, key/layout digest, descriptor generation, handle IDs digest, page coverage와 first consume를 잇는다. Metric anomaly에서 exemplar로 trace를 찾되 credential/capability는 redaction한다.
+반면 표본 추적(sampled trace) 기록에는 가명 처리된 요청 실행 번호, 연결기 사슬 구성과 순서, 키·배치 요약 해시값, 기술서 세대 번호, 작업 손잡이 ID 요약값, 페이지 채움 범위, 디코드 첫 소비 시각을 한 줄로 촘촘히 꿴다. 지표 그래프가 튀었을 때 대표 표본 꼬리표(exemplar)를 눌러 해당 추적 기록으로 건너가되, 인증 비밀값이나 메모리 접근 권한 원문은 반드시 가림 처리(redaction)한다.
 
-Trace span은 `lookup`, `ready.allocate/register`, `child.start`, `nixl.prep/submit/progress/terminal`,
-`postprocess.validate`, `engine.commit/first_consume`, `loser.cleanup`으로 구성한다. Span 종료가 semantic state와
-같은지 명시한다. `nixl.terminal` span success를 `engine.commit`으로 alias하지 않는다.
+추적 구간(span)은 `lookup`, `ready.allocate/register`, `child.start`, `nixl.prep/submit/progress/terminal`, `postprocess.validate`, `engine.commit/first_consume`, `loser.cleanup`으로 쪼개어 구성한다. 각 구간의 종료 시각이 실제 프로토콜 의미 상태와 일치하는지 명시해야 하며, `nixl.terminal` 구간의 성공을 `engine.commit` 성공과 같은 것으로 취급하지 않는다.
 
-Clock이 다른 hosts에서는 local monotonic duration과 causal message/nonce를 사용한다. P submit과 D first consume
-차이에 synchronization uncertainty를 붙인다. ±5ms uncertainty에서 2ms 순서 역전을 protocol bug로 확정하지
-않고 same-process event와 generation edge를 찾는다.
+서로 다른 물리 서버 사이에서는 시계가 미세하게 어긋날 수 있으므로 각 서버 내부의 단조 증가 시계(local monotonic clock)로 구간 소요 시간을 재고, 서버 간 선후 관계는 인과 메시지 번호(nonce)로 잇는다. 프리필 제출 시각과 디코드 첫 소비 시각의 차이에는 시계 동기화 오차 범위를 함께 표기한다. 시계 오차가 $\pm 5\text{ ms}$인 환경에서 타임스탬프가 2ms 역전되었다고 곧바로 프로토콜 버그로 단정하지 말고, 동일 프로세스 내부 사건 순서와 세대 연결 고리를 먼저 확인한다.
 
-Trace sampling이 success 0.1%, failure 100%라면 aggregate latency에서 가중치를 사용하지 않고 용도를 분리한다.
-Failure trace는 diagnosis, metric histogram은 fleet distribution이다. Telemetry-lost requests는 goodput
-denominator에서 사라지지 않고 unknown outcome으로 남는다.
+만약 추적 표본 추출 비율을 정상 성공 요청은 0.1%, 실패 요청은 100%로 차등 설정했다면, 가중치 보정 없이 추적 기록들을 그냥 평균 내어 전체 지연 시간이라 불러서는 안 된다. 실패 전수 추적은 원인 정밀 진단용으로만 쓰고, 전체 서버 군의 지연 분포는 전수 집계되는 지표 히스토그램으로 읽는다. 관측 기록이 유실된 요청은 유효 처리량 분모에서 슬쩍 빼지 않고 `미확인(unknown)` 결과로 남겨 둔다.
 
-### dashboard는 네 latency와 세 byte를 동시에 보인다
+### 대시보드는 네 가지 지연 시간과 세 가지 바이트를 한 화면에 보여 준다
 
-`lookup`, `ready`, `move`, `commit` latency, logical requested, physical first-attempt, retry/duplicate bytes를 한 화면에 둔다. Exists hit가 올랐는데 total이 늘면 restore/ready를 보고, move가 줄었는데 goodput가 줄면 failure/fallback과 commit queue를 본다.
+`조회(lookup)`, `준비(ready)`, `이동(move)`, `반영 확정(commit)`이라는 네 구간 지연 시간과 `논리적 요청 바이트`, `물리적 1차 전송 바이트`, `재시도·중복 바이트`라는 세 가지 바이트 장부를 한 화면에 나란히 배치한다. 존재 확인 적중률(`exists hit`)이 올랐는데도 전체 지연 시간이 늘어났다면 복원 및 준비 구간을 살피고, 이동 시간은 줄었는데 유효 처리량이 떨어졌다면 실패·예비 전환 비율과 반영 확정 대기열을 들여다본다.
 
-Dashboard 첫 행은 submitted/SLO-goodput와 correctness failures, 둘째는 네 latency와 queue oldest age, 셋째는
-세 byte와 accepted/committed pages, 넷째는 pool/handle/child cleanup inventory다. Top row 개선이 bottom residue
-증가와 함께 나타나면 false win을 의심한다.
+대시보드 첫째 줄에는 접수 요청 대비 목표 기준 달성 유효 처리량(SLO-goodput)과 정확성 위반 건수를 두고, 둘째 줄에는 네 구간 지연 시간과 대기열 최장 체류 나이를, 셋째 줄에는 세 가지 바이트와 수락·반영 확정 페이지 수를, 넷째 줄에는 메모리 풀·손잡이·하위 연결기 뒷정리 재고를 둔다. 맨 윗줄 처리량 지표가 좋아지는 것처럼 보이는데 맨 아랫줄 잔여물 재고가 슬금슬금 차오른다면 조만간 한계점에서 무너질 착시 개선(false win)을 의심해야 한다.
 
-`exists hits=900`, `xfer objects=850`, `accepted=820`, `committed=800`이라면 각 delta를 reason과 owner로 drill-down
-한다. `DONE handles=900`과 committed 800 차이를 transport failure로 세지 않는다. Duplicate handles와 objects,
-partial validation과 fallback을 request-generation으로 reconcile한다.
+화면의 숫자가 `존재 적중 = 900`, `전송 객체 = 850`, `검증 수락 = 820`, `최종 반영 확정 = 800`으로 계단처럼 줄어든다면 각 단계의 감소분(50, 30, 20)을 사유 코드와 책임 주체별로 파고들 수 있어야 한다. 또한 `DONE 손잡이 = 900`과 `반영 확정 요청 = 800`의 차이를 곧바로 전송 실패 100건으로 세지 않는다. 중복 손잡이와 객체 단위 차이, 부분 검증 탈락, 예비 경로 전환을 요청 세대 번호 기준으로 대조해 아귀를 맞춘다.
 
-Topology/path health와 deployment/source revision annotation을 함께 둔다. 14:00 pool recreation 뒤 cold ready p99,
-14:05 plugin rollout 뒤 PROC age가 올랐다면 change point를 source/config와 연결한다. 상관을 root cause로 확정하지
-않고 canonical incident fixture로 반증한다.
+망 경로 건강도와 배포·소스 코드 버전 변경 주석(annotation)도 그래프 위에 함께 찍는다. 14시 00분 메모리 풀 재생성 직후 콜드 준비 꼬리 지연이 튀고, 14시 05분 플러그인 배포 직후 `PROC` 체류 시간이 늘어났다면 변경 시점과 설정 해시값을 곧장 연결해 볼 수 있다. 다만 시간상 겹쳤다는 상관관계만으로 근본 원인을 확정하지 않고 표준 장애 재현 시나리오로 반증 검사를 거친다.
 
-Child aggregate success 아래 child별 pending과 cleanup을, NIXL DONE 아래 accepted/committed pages를 둔다. Layer가 다르므로 그래프도 겹쳐 보여야 한다. Owner epoch와 source/config digest 변화에 annotation을 넣는다.
+그래프 배치도 계층 구조를 따라간다. 하위 연결기 종합 성공 그래프 바로 아래에 개별 하위 연결기의 대기와 뒷정리 그래프를 포개어 두고, NIXL `DONE` 그래프 바로 아래에 수락 및 반영 확정 페이지 그래프를 포개어 둔다. 담당하는 층위가 다르므로 시각적으로도 겹쳐 비교할 수 있어야 하며, 책임 주체 에포크와 소스·설정 해시값이 바뀔 때마다 세로 표시선을 남긴다.
 
-### alert는 first divergence와 종료 조건을 가진다
+### 경보는 최초 분기 지점과 명확한 종료 조건을 가진다
 
-Generation conflict, unauthorized descriptor와 wrong-layout는 빈도가 낮아도 correctness alert다. Queue/latency는 workload SLO와 normal band로 threshold를 정한다. Alert runbook은 last common row, first divergent owner, falsifier, cleanup residue와 canary 종료 조건을 요구한다.
+세대 번호 충돌, 권한 없는 기술서 접근, 잘못된 메모리 배치는 발생 빈도가 아무리 낮아도 즉시 울려야 하는 **정확성 중대 경보**다. 반면 대기열 길이와 지연 시간 경보는 작업 부하의 목표 기준(SLO)과 평소 정상 범위를 바탕으로 문턱값을 정한다. 모든 경보 대응 매뉴얼(runbook)에는 마지막 정상 합의 행, 최초로 어긋난 책임 주체, 반증 조건, 뒷정리 잔여물 확인 항목, 그리고 카나리아 종료 조건을 필수 기재한다.
 
-Alert 예시는 `DONE rate 정상, committed-page rate 하락`이다. Runbook은 transport 교체보다 validation reject reason,
-pool/layout generation과 engine reconciliation을 먼저 본다. `exists 상승, T_total 악화`는 stale hits, host pool
-ready, restore/recompute selector calibration을 본다. `client success 정상, loser bytes/cleanup age 상승`은 Multi
-race 또는 fallback false win이다.
+구체적인 경보 대응 예를 보자. `DONE 비율은 정상인데 반영 확정 페이지 비율이 급락`하는 경보가 울렸다면 전송 장비를 재시작할 것이 아니라 검증 거절 사유, 메모리 풀·배치 세대 번호, 엔진 상태 대조 지연을 먼저 살펴야 한다. `exists 적중률은 올랐는데 전체 소요 시간(T_total)이 악화`되었다면 낡은 헛적중, 호스트 풀 준비 병목, 복원 대 재계산 선택기의 예측 눈금 오차를 점검한다. `겉보기 고객 응답 성공률은 정상인데 패자 바이트와 뒷정리 나이가 치솟는` 경보는 `Multi` 동시 경주 과열이거나 예비 경로에 기댄 착시 승리 신호다.
 
-종료 조건은 graph가 정상으로 돌아온 것만이 아니다. Stale generation pre-submit reject, all expected pages
-single-generation commit, active loser handles 0, registered inventory 일치, submitted SLO-goodput 회복과 no new
-correctness failures를 요구한다. Cleanup window가 끝나기 전에 incident를 닫지 않는다.
+장애 종료 조건은 단순히 그래프 선이 평소 높이로 내려온 것이 아니다. 낡은 세대 요청의 제출 전 거절 작동 확인, 기대했던 모든 페이지의 단일 세대 반영 확정, 살아 있는 패자 손잡이 0개, 등록 메모리 재고 장부 일치, 접수 기준 유효 처리량 회복, 그리고 신규 정확성 위반 0건이 모두 확인되어야 한다. 뒷정리 대기 시간창이 완전히 닫히기 전에는 장애 상황을 성급히 종결하지 않는다.
 
-관측 workbook의 첫 sheet `requests`는 arrival, workload bucket, selected candidate/reason, lookup/ready/move/commit,
-logical/physical/retry bytes, proposed/accepted/committed pages, final lane/outcome을 가진다. `resources`는 pool
-generation, registered bytes, active handles, child/consumer refs와 cleanup age다. `changes`는 source/config/topology
-epoch, `incidents`는 first divergence/falsifier/owner/termination evidence를 가진다.
+관측 워크북은 네 장의 시트로 구성한다. 첫째 `요청(requests)` 시트는 도착 시각, 작업 부하 구간, 선택된 후보와 사유, 네 구간 지연 시간, 논리·물리·재시도 바이트, 제안·수락·확정 페이지 수, 최종 경로와 결과를 담는다. 둘째 `자원(resources)` 시트는 메모리 풀 세대, 등록 바이트, 활성 손잡이, 하위 연결기·소비자 참조 수, 뒷정리 나이를 담는다. 셋째 `변경(changes)` 시트는 소스·설정·망 구조 에포크를, 넷째 `사건(incidents)` 시트는 최초 분기 지점·반증 조건·책임 주체·종료 증거를 기록한다.
 
-Aggregate query도 version을 저장한다. `committed pages` 정의를 postprocess accepted로 바꾸면 과거 dashboard와
-이어 붙이지 않는다. Canonical field mapping에 original product metric, transformation과 semantic caveat를 남긴다.
-Metric rename이 protocol meaning change인지 단순 naming diff인지 source revision에서 확인한다.
+집계 쿼리 식 자체에도 버전 번호를 매겨 보관한다. 예컨대 `반영 확정 페이지`의 계산 정의를 어느 날 후처리 수락 페이지로 바꾸었다면 과거 대시보드 추세선과 그냥 이어 붙여 비교해서는 안 된다. 표준 항목 대응표에 원본 제품 지표 이름과 변환 공식, 의미상 주의점을 함께 남기고, 지표 이름이 바뀐 경우 실제 프로토콜 의미가 달라진 것인지 단순 명칭 변경인지 소스 코드 변경분에서 확인한다.
 
-세 가지 reconciliation invariant를 자동 검사한다. 첫째, committed pages는 accepted unique pages보다 클 수 없다.
-둘째, useful committed bytes+discarded/partial reason이 physical progress와 설명 가능한 관계를 가져야 한다. 셋째,
-terminal requests와 active/cleanup inventories는 bounded window 뒤 수렴해야 한다. Compression, overlap과 metadata가
-있으면 명시적 category로 차이를 설명한다.
+장부 대조에서는 세 가지 불변식을 자동으로 상시 검사한다. 첫째, 최종 반영 확정된 페이지 수는 검증을 통과한 고유 수락 페이지 수보다 절대 클 수 없다. 둘째, 쓸모 있게 확정된 바이트와 버려지거나 부분 실패한 사유별 바이트를 합치면 실제 선로를 오간 물리적 전송량과 아귀가 맞아 설명되어야 한다(압축이나 중복 구간, 메타데이터가 있다면 명시적 항목으로 차이를 설명한다). 셋째, 종료된 요청 수와 활성·뒷정리 자원 재고는 정해진 시간창이 지나면 반드시 정상 기준선으로 수렴해야 한다.
 
-Multi child에서는 child terminal 합이 request count와 같지 않을 수 있다. Child events를 request-generation과
-role로 group한 뒤 required set을 계산한다. HiCache에서는 exists objects와 restore pages의 단위가 다르므로
-object/page/token을 무리하게 더하지 않는다. NIXL handles와 connector requests도 cardinality가 다르다.
+단위가 다른 숫자를 무리하게 더하지 않도록 주의한다. `MultiConnector`에서는 하위 연결기 종료 사건의 합계가 요청 건수와 일치하지 않을 수 있으므로 요청 세대와 역할별로 묶은 뒤 필수 집합 달성 여부를 따진다. HiCache에서는 `exists` 객체 개수와 복원 페이지 수의 단위가 다르고, NIXL 작업 손잡이 개수와 연결기 요청 건수도 일대일이 아니다. 객체·페이지·토큰·손잡이라는 서로 다른 단위를 한 바구니에 넣고 더하지 않는다.
 
-Alert triage 예를 하나 더 보자. 14:10부터 `move p99`는 12ms로 정상인데 `T_total`이 80ms, accepted→committed
-gap이 50ms다. Network backend를 재시작하기 전에 engine commit queue, child finish aggregation과 restore
-scheduler를 본다. 반대로 commit gap 3ms인데 move PROC age가 증가하고 path bytes credit이 100%라면 transport/
-topology를 본다.
+현장 경보 분류 사례를 하나 더 보자. 14시 10분부터 순수 이동 꼬리 지연(`move p99`)은 12ms로 아주 멀쩡한데 전체 시간(`T_total`)이 80ms로 치솟고 수락에서 반영 확정까지의 간격이 50ms로 벌어졌다. 이때 네트워크 백엔드를 재시작하는 헛수고 대신 엔진 반영 확정 대기열과 하위 연결기 종료 집계, 복원 스케줄러를 곧장 들여다본다. 반대로 반영 확정 간격은 3ms로 짧은데 이동 `PROC` 체류 나이가 늘어나고 선로 바이트 여유분이 100% 꽉 찼다면 그때는 전송 계층과 망 구조를 점검한다.
 
-관측 자체의 비용도 기록한다. Full payload checksum, per-request spans와 busy poll은 latency/CPU를 바꿀 수 있다.
-상시 identity/generation/coverage validation, bounded metrics, sampled payload integrity와 incident-on-demand trace를
-구분한다. 서로 다른 observation policy run을 같은 성능 population에 합치지 않는다.
+관측 행위 자체가 잡아먹는 비용도 장부에 적는다. 데이터 본문 전체의 체크섬을 매번 계산하거나 모든 요청마다 세밀한 스팬을 찍고 바쁜 폴링을 돌리면 CPU 사용량과 지연 시간 자체가 달라진다. 따라서 상시 켜 두는 가벼운 식별성·세대·범위 검증과 제한된 지표, 표본 추출 무결성 검사, 그리고 장애 발생 시에만 일시적으로 켜는 정밀 추적을 명확히 구분한다. 관측 정책이 서로 다른 두 실험 결과를 같은 성능 모집단에 섞어 비교하지 않는다.
 
-Privacy와 security audit는 raw key/prompt, remote address/rkey와 tenant ID가 label/log에 없는지 검사한다.
-Incident store의 descriptor digest와 pseudonymous request에도 retention/access policy를 둔다. Debug 편의를 위해
-capability material을 노출하면 connector 비교가 security guardrail을 스스로 깨뜨린다.
+개인정보 보호와 보안 감사는 원본 캐시 키나 사용자 프롬프트, 원격 메모리 주소와 접근 열쇠(`rkey`), 고객사 식별자가 지표 라벨이나 일반 로그에 새어 나가지 않는지 점검한다. 장애 분석 저장소에 보관하는 기술서 요약 해시값과 가명 요청 기록에도 보관 기한과 열람 권한 제한을 건다. 디버깅이 편하다는 이유로 메모리 접근 권한 원문을 로그에 쏟아 내면 연결기 비교 실험이 스스로 보안 안전장치를 허무는 꼴이 된다.
 
-마지막으로 alert fatigue를 막기 위해 symptom과 invariant violation을 구분한다. Queue age는 warning/traffic
-policy 입력이고 generation conflict, wrong-layout commit, unauthorized descriptor는 correctness/security hard
-failure다. 둘을 같은 severity와 auto-retry로 처리하지 않는다. Hard failure는 affected generation을 격리하고
-cleanup/canary 증거 뒤 resume한다.
+마지막으로 경보 피로(alert fatigue)를 막기 위해 **성능 증상 경보**와 **불변식 위반 경보**를 엄격히 가른다. 대기열 체류 나이 증가는 트래픽 조절 정책의 경고 신호이지만, 세대 번호 충돌이나 잘못된 배치 반영 확정, 권한 없는 기술서 접근은 정확성과 보안을 깨뜨리는 중대 결함(hard failure)이다. 이 둘을 똑같은 심각도와 자동 재시도 규칙으로 다루어서는 안 된다. 중대 결함이 터지면 해당 세대를 즉시 격리하고 뒷정리와 카나리아 검증 증거가 확보된 뒤에야 트래픽을 다시 연다.
 
-## 64.11 incompatible readiness와 retry를 고른 incident를 재현한다
+## 64.11 호환되지 않는 준비 상태와 재시도를 고른 장애를 재현한다
 
-배포 controller가 throughput benchmark만 보고 candidate B를 선택했다. Benchmark는 warm transport move8ms와1 GiB/samples만
-측정했고 identity, cold ready, commit visibility와 abort cleanup은 제외했다. Production은 rolling restart 중 pool generation이
-바뀌고 retry가 흔했다. 첫 증상은 transfer DONE 증가, decode runnable 감소와 registered bytes 증가다.
+어느 배포 제어기가 순수 전송 처리량 벤치마크 성적표만 믿고 후보 B를 운영 환경에 선택했다고 해 보자. 그 벤치마크는 예열이 끝난 상태에서 1 GiB 표본을 8ms 만에 옮기는 순수 이동 속도만 쟀을 뿐, 식별성 대조나 콜드 준비, 반영 확정 가시성, 강제 중단 후 뒷정리는 아예 측정에서 빼놓았다. 막상 실제 운영 환경에서는 순차 재시작(rolling restart) 도중 메모리 풀 세대 번호가 수시로 바뀌고 재시도가 빈번하게 일어났다. 장애의 첫 증상은 전송 `DONE` 횟수는 계속 늘어나는데 디코드 실행 가능 요청 수는 줄어들고 등록된 메모리 바이트만 끝없이 불어나는 기묘한 현상이었다.
 
-Request R7/K7은 old pool generation20에서 descriptor D20을 lookup했다. New destination process는 pool generation21이며 같은
-slot index7과 length를 가진 D21을 준비했다. Selector는 `exists=true`와 move backend available만 보고 B를 선택했다. Identity
-cell에서 pool generation compatibility를 검사하지 않았다.
+사건을 요청 하나(`R7`, 객체 `K7`)로 좁혀 따라가 보자. `R7/K7` 요청은 먼저 옛 메모리 풀 세대 20에서 발급된 기술서 `D20`을 조회해 찾아냈다. 그런데 막 재시작을 마친 목적지 프로세스는 새 메모리 풀 세대 21로 올라간 상태였고, 우연히 똑같은 7번 슬롯 색인과 똑같은 바이트 길이를 가진 새 기술서 `D21`을 준비해 두고 있었다. 경로 선택기는 단순히 `exists=true`이고 전송 백엔드가 살아 있다는 두 가지만 보고 후보 B를 골랐을 뿐, 식별성 칸에서 메모리 풀 세대 번호가 서로 맞는지 검사하지 않았다.
 
-Move attempt A1은 old D20으로 terminal error가 났다. Fallback child A2는 host restore를 시작했고 new D21에 성공했다. 그런데
-Multi OR aggregation이 first terminal notification을 winner로 처리해 A1 failure 뒤 request를 retry하고, 늦은 A2 success는 new
-attempt R7/A3에 연결됐다. Retry key가 client request id뿐이라 different destination generation이 섞였다.
+첫 번째 이동 시도 `A1`은 이미 사라진 옛 세대 `D20`으로 전송을 시도하다 종료 오류를 냈다. 그러자 예비 하위 연결기 `A2`가 호스트 복원 경로를 띄워 새 세대 `D21`에 데이터를 무사히 옮기는 데 성공했다. 그런데 문제는 `MultiConnector`의 논리합(OR) 집계 규칙에서 터졌다. 집계기가 가장 먼저 도착한 종료 알림(`A1`의 실패)을 최종 결과로 성급히 처리해 요청 전체를 재시도(`A3`)로 넘겼고, 뒤늦게 도착한 `A2`의 성공 알림은 새로 열린 시도 `R7/A3`에 엉뚱하게 달라붙어 버렸다. 재시도 묶음 열쇠가 오직 고객 요청 ID 하나뿐이어서 서로 다른 목적지 세대와 시도 번호가 한데 뒤섞인 것이다.
 
-수치 timeline은 t0 lookup hit D20, t2 select fast path, t5 A1 submit, t13 DONE/error, t14 fallback A2, t30 controller retry A3,
-t35 A2 success D21, t36 old aggregation publishes A3 complete, t38 engine validation rejects generation, t100 deadline이다.
-Physical bytes는 fallback1 GiB가 이동했지만 committed bytes0, decode consume0이다.
+시간표로 정리하면 `t0` 조회 적중(`D20`) → `t2` 고속 경로 선택 → `t5` `A1` 제출 → `t13` `A1` 오류 종료 → `t14` 예비 경로 `A2` 출발 → `t30` 제어기 재시도 `A3` 출발 → `t35` `A2` 성공(`D21`) → `t36` 옛 집계기가 `A3` 완료로 잘못 게시 → `t38` 추론 엔진 검증기가 세대 불일치로 반영 확정 거절 → `t100` 고객 마감 시간 초과다. 선로 위에서는 예비 경로 `A2`가 1 GiB를 분명히 실어 날랐지만 최종 반영 확정 바이트는 0, 디코드 소비도 0으로 끝났다.
 
-관측은 throughput dashboard상 move bytes1 GiB와 terminal count2다. Service는 timeout이다. 첫 가설은 network bandwidth, 둘째는
-commit queue, 셋째는 incompatible readiness generation, 넷째는 retry/winner identity다. D20/D21, A1/A2/A3와 accepted/commit
-ledger를 한 줄에 놓으면 first divergence는 selector가 readiness를 boolean exists로 축약한 t2다.
+이 순간 처리량 대시보드에는 “이동 바이트 1 GiB, 전송 종료 건수 2건”이 멀쩡히 찍히는데 서비스 화면에는 시간 초과 오류가 쏟아진다. 당직자가 떠올릴 첫째 가설은 네트워크 대역폭 저하, 둘째는 반영 확정 대기열 정체, 셋째는 호환되지 않는 준비 세대 선택, 넷째는 재시도 및 승자 식별 혼선이다. `D20/D21`과 `A1/A2/A3`, 그리고 수락·확정 장부를 한 줄에 나란히 펼쳐 놓으면, 최초로 어긋난 순간은 경로 선택기가 복잡한 준비 상태를 참·거짓 한 칸짜리 `exists`로 납작하게 줄여 버린 `t2` 시점임이 드러난다.
 
-Network 반증은 A2 physical move가 정상 시간에 완료되고 destination digest가 D21과 맞는 사실이다. Commit-queue 단독 가설은
-engine validation reject reason `pool_generation_mismatch`와 A2 event가 A3 key로 join된 사실이 반증한다. Root cause는 selection
-contract와 retry aggregation 두 곳이다. 하나만 고치면 다른 race가 남는다.
+네트워크 선로 탓이라는 첫째 가설은 `A2`의 물리적 전송이 제시간에 끝났고 목적지 데이터 해시값이 `D21`과 정확히 일치한다는 사실로 즉시 기각된다. 반영 확정 대기열만 밀렸다는 둘째 가설 역시 엔진 검증기가 남긴 `pool_generation_mismatch`(메모리 풀 세대 불일치) 거절 사유와 `A2` 완료 사건이 `A3` 열쇠에 잘못 합쳐진 추적 기록으로 반증된다. 결국 진짜 근본 원인은 **후보 선택 자격 계약**과 **재시도 집계 식별자** 두 곳 모두에 있었다. 둘 중 한 곳만 고치면 나머지 경주 조건(race condition)이 그대로 남는다.
 
-수정은 candidate eligibility에 identity/layout/pool generation과 destination credit를 넣는다. Exists는 candidate discovery일 뿐
-readiness가 아니다. Selected descriptor가 current destination generation과 맞고 registration/lease가 active일 때만 submit한다.
-OR child 결과는 `(request incarnation,object,destination generation,attempt,role)`로 join한다.
+올바른 수정은 후보 선택 자격 관문에 식별성·배치·메모리 풀 세대 번호와 목적지 수신 여유분을 모두 필수 조건으로 넣는 것이다. `exists`가 참이라는 사실은 후보를 발견했다는 뜻일 뿐 당장 쏘아도 좋다는 준비 완료 증명이 아니다. 선택된 기술서가 현재 목적지 세대와 정확히 맞물리고 메모리 등록과 대여권이 살아 있을 때만 전송을 제출한다. 또한 논리합(OR) 하위 연결기 결과는 반드시 `(요청 실행 번호, 객체 키, 목적지 세대, 시도 번호, 하위 역할)` 다섯 가지를 묶은 복합 열쇠로 조인한다.
 
-Winner는 first notification이 아니라 first validated commit candidate다. A1 error는 loser/failure, A2 success는 R7/D21 object
-candidate이며 controller retry A3가 different intent라면 섞지 않는다. Same intent라면 idempotency ledger가 existing A2 status를
-query해 duplicate1 GiB를 막는다. Loser handles는 terminal drain 뒤 resource ref0가 된다.
+경주의 최종 승자는 “가장 먼저 도착한 알림”이 아니라 “가장 먼저 검증을 통과한 반영 확정 후보”여야 한다. `A1`의 오류는 패자 실패로 닫고, `A2`의 성공은 `R7/D21` 객체의 정당한 확정 후보가 되며, 만약 제어기의 재시도 `A3` 시도가 다른 의도로 열렸다면 절대 둘을 섞지 않는다. 같은 의도의 중복 재시도라면 멱등성 원장이 이미 진행 중인 `A2`의 상태를 먼저 조회해 불필요한 1 GiB 중복 전송을 막는다. 패자 손잡이들은 모두 잔여 비우기를 마친 뒤 자원 참조 수가 0으로 떨어진다.
 
-Rollback은 new selector admission을 막고 candidate B generation을 격리한다. Active A1/A2/A3 handles, old/new descriptors,
-accepted/committed pages, engine mappings과 consumer refs를 inventory한다. Ambiguous object는 commit하지 않고 validated recompute
-lane으로 보낸다. Old pool D20 metadata를 invalidate하고 D21 active leases만 유지한다.
+긴급 롤백 절차는 새 선택기의 진입을 즉시 닫고 문제의 후보 B 세대를 격리하는 데서 시작한다. 살아 있는 `A1/A2/A3` 손잡이, 옛 세대와 새 세대 기술서, 수락·확정 페이지, 엔진 블록 매핑, 소비자 참조 수를 전수 재고 조사한다. 소속 세대가 모호한 객체는 절대 반영 확정하지 않고 검증된 로컬 재계산 차선으로 돌린다. 옛 풀 `D20`의 메타데이터는 전면 무효화하고 `D21`의 유효 대여권만 남긴다.
 
-Known-good candidate A로 돌아갈 때 cache/store namespaces와 connector protocol generation을 함께 돌린다. Binary만 rollback하고
-new D21 events를 old aggregator가 읽지 못하게 fence한다. Fallback traffic budget과 destination capacity를 확인해 rollback storm을
-막는다. Retry records는 late-event window 동안 tombstone으로 남기되 payload refs는0이어야 한다.
+검증된 안전 후보 A로 되돌아갈 때는 캐시·저장소 이름공간과 연결기 프로토콜 세대 번호를 함께 돌린다. 실행 파일만 옛 버전으로 내린 채 새 `D21` 사건 기록을 옛 버전 집계기가 잘못 읽지 못하도록 차단막을 친다. 한꺼번에 예비 경로로 물량이 쏠려 롤백 폭풍(rollback storm)이 일지 않도록 예비 트래픽 예산과 목적지 수용 용량을 먼저 확인한다. 재시도 기록은 뒤늦은 알림이 도착할 수 있는 시간창 동안 폐기 표식(tombstone)으로 남겨 두되 실제 데이터 메모리 참조는 0이어야 한다.
 
-Terminal은 old-generation submits0, cross-attempt joins0, transport-success-but-uncommitted oldest0, ambiguous accepted pages0,
-active loser handles0, pool inventory 일치와 consumer first-generation match다. W1/W2/W3 canary에서 identity/ready/commit rows가
-모두 supported이고 service goodput와 cleanup guardrail이 복원돼야 한다.
+복구 종료 기준은 옛 세대 제출 0건, 시도 간 교차 혼입 0건, 전송은 끝났으나 미확정으로 방치된 오래된 작업 0건, 세대가 모호한 수락 페이지 0개, 활성 패자 손잡이 0개, 메모리 풀 재고 일치, 그리고 디코드 소비자의 첫 세대 일치다. 나아가 `W1/W2/W3` 카나리아 시나리오에서 식별성·준비·반영 확정 행이 모두 정상 지원으로 확인되고 서비스 유효 처리량과 뒷정리 안전장치가 온전히 복원되어야 한다.
 
-Negative fixture는 같은 slot/length 다른 generation, same request id different object, same object duplicate retry, fallback success
-after original timeout과 commit event loss를 포함한다. Expected physical/committed bytes와 winner role을 미리 쓴다. Error0만
-검사하면 stale candidate가 우연히 fallback돼 숨을 수 있다.
+재발 방지용 부정 실험 시나리오(negative fixture)에는 똑같은 슬롯·길이에 세대 번호만 다른 경우, 똑같은 요청 ID에 객체만 다른 경우, 똑같은 객체의 중복 재시도, 원래 시도가 시간 초과된 뒤 예비 경로가 성공하는 경우, 그리고 반영 확정 알림이 유실되는 경우를 모두 넣는다. 각 시나리오마다 기대되는 물리적·확정 바이트 수와 최종 승자 역할을 미리 적어 대조한다. 단순히 “오류 건수 0”만 검사하면 낡은 후보가 뒤에서 우연히 예비 경로로 넘어가 버그가 숨어 버릴 수 있다.
 
-## 64.12 조건부 verdict를 내리고 rollback 범위를 남긴다
+## 64.12 조건부 판정을 내리고 롤백 범위를 남긴다
 
-판정 table의 첫 gate는 correctness/security다. Identity/layout generation verified, descriptor scope authorized, destination
-readiness current, terminal→commit mapping known, retry/abort reclaim tested인 후보만 성능 비교로 간다. 하나라도 unverified면
-benchmark 우승과 무관하게 canary-only 또는 reject다.
+최종 판정표의 첫째 관문은 타협 없는 **정확성과 보안**이다. 식별성·배치 세대 검증 완료, 기술서 접근 범위 권한 확인, 목적지 준비 세대 최신성, 전송 종료에서 반영 확정으로 이어지는 매핑 확인, 재시도 및 강제 중단 시 자원 회수 시험을 모두 통과한 후보만 다음 단계인 성능 비교로 올라간다. 이 가운데 단 하나라도 `미검증`이면 벤치마크 속도 1등과 상관없이 카나리아 전용으로 묶어 두거나 기각한다.
 
-둘째 gate는 workload fit이다. High reuse/large object/warm pool은 remote cache+fast transport 후보에 유리할 수 있다. Low reuse/small
-object/tight deadline은 recompute 또는 local tier가 유리할 수 있다. Destination pressure가 높으면 hit가 있어도 restore credit가
-없다. Multi path는 failure resilience와 loser cost가 workload budget에 맞을 때만 선택한다.
+둘째 관문은 **작업 부하 적합성**이다. 재사용률이 높고 객체가 크며 메모리 풀이 예열된 환경에서는 원격 캐시와 고속 전송 결합 후보가 빛을 발한다. 반대로 재사용률이 낮고 객체가 작으며 마감 시간이 촉박한 환경에서는 차라리 로컬 재계산이나 가까운 로컬 계층이 유리하다. 목적지 GPU 메모리가 꽉 차 압박을 받고 있다면 캐시 적중이 아무리 많아도 복원해 올 빈자리 여유분이 없다. `MultiConnector` 다중 경로 역시 장애 회복 탄력성이 패자 중복 비용을 상쇄하고 작업 부하 예산 안에 들어올 때만 고른다.
 
-셋째는 total cost다. `T_total=lookup+ready+queue+move+validate+commit+consumer_wait`를 쓰고 failure probability와 fallback cost를
-더한다. Bytes는 logical, first attempt, retry, loser, staging copy를 분리한다. Throughput denominator는 submitted가 아니라 SLO
-내 correct consumer commits다. Unknown telemetry를 성공에서 빼지 않고 unknown outcome으로 남긴다.
+셋째 관문은 **총비용 계산**이다. `전체 시간(T_total) = 조회 + 준비 + 대기열 + 이동 + 검증 + 반영 확정 + 소비자 대기`를 모두 더하고, 여기에 실패 확률과 예비 경로 전환 비용을 얹는다. 바이트 장부는 논리적 요청량, 1차 시도량, 재시도량, 경주 패자 소모량, 징검다리 복사량을 각각 나누어 적는다. 처리량의 분모는 단순 제출 건수가 아니라 목표 지연 기준(SLO) 안에서 정확히 소비까지 끝난 유효 확정 건수다. 관측이 누락된 요청을 성공 분모에서 슬쩍 빼지 않고 `미확인` 결과로 그대로 남긴다.
 
-예를 들어 W1 후보 A expected36.8ms, failure1% full fallback80ms면 단순 기대 약37.6ms다. 후보 B expected42ms지만 failure0.1%
-라면 tail/SLO에서 더 나을 수 있다. 평균 하나로 고르지 않고 p95/p99, failure blast radius, cleanup residence와 capacity를 본다.
-Fixture 숫자를 제품 기본값으로 인용하지 않는다.
+`W1` 시나리오를 다시 예로 들어 보자. 후보 A는 정상 기대 시간이 36.8ms이고 1% 확률로 80ms짜리 전체 재계산 예비 경로를 탄다면 단순 기대 시간은 약 $36.8 + 0.01 \times 80 = 37.6\text{ ms}$다. 반면 후보 B는 정상 기대 시간이 42ms로 조금 느리지만 실패율이 0.1%로 훨씬 낮다면 상위 꼬리 지연(p95/p99)과 목표 기준 달성률에서는 오히려 후보 B가 더 나은 선택일 수 있다. 이처럼 평균값 숫자 하나로 줄 세우지 않고 p95·p99 꼬리 지연, 고장 피해 반경(blast radius, 부품 하나가 고장 났을 때 함께 멈추거나 오염되는 범위), 뒷정리 체류 시간, 필요 용량을 입체적으로 따진다. 물론 모의 계산용 숫자를 특정 제품의 고정 성능처럼 인용하지는 않는다.
 
-Conditional verdict는 `W1, warm generation stable, destination credit>20%, error budget healthy`일 때 A; `cold restart or generation
-transition`이면 validated fallback; `W2 low reuse`면 recompute; `identity/commit unverified`면 reject처럼 쓴다. Verdict에는 source/config
-digest, expiry와 재검토 trigger가 붙는다.
+조건부 판정문은 다음과 같이 구체적인 전제를 달아 적는다. “`W1` 부하에서 예열된 세대가 안정적이고 목적지 수신 여유분이 20%를 넘으며 오류 예산이 건강할 때는 **후보 A**를 사용한다. 콜드 재시작 중이거나 세대 전환 구간에서는 **검증된 예비 경로**로 돌린다. 재사용이 낮은 `W2` 부하에서는 **로컬 재계산**을 택한다. 식별성이나 반영 확정 행이 미검증인 후보는 **기각**한다.” 모든 판정문에는 근거 소스·설정 해시값과 유효기간, 그리고 재검토 방아쇠 조건이 함께 붙는다.
 
-Trigger는 pool recreation, model/layout revision, connector/library upgrade, topology/memory kind 변화, retry/late-event 증가, telemetry
-coverage 하락이다. Trigger 발생 뒤 과거 throughput verdict를 자동 적용하지 않는다. Small conformance canary로 다섯 좌표를 다시
-채운다. Owner/semantics source diff와 workload-only change를 구분한다.
+재검토 방아쇠는 메모리 풀 재생성, 모델·배치 버전 변경, 연결기·라이브러리 업그레이드, 망 구조나 메모리 종류 변경, 재시도 및 뒤늦은 알림 증가, 관측 커버리지 하락이다. 이 방아쇠 가운데 하나라도 당겨지면 과거의 처리량 판정을 관성적으로 이어 쓰지 않고, 소규모 적합성 카나리아 실험을 돌려 다섯 가지 핵심 좌표를 새로 채운다. 이때 코드 변경으로 책임 주체와 의미가 달라진 것인지, 코드는 그대로인데 들어오는 작업 부하만 바뀐 것인지를 구분해 기록한다.
 
-Observability minimum은 request/object/destination/attempt/commit generations, selected candidate/reason, lookup/ready/move/commit/consume
-timestamps, logical/physical/retry/loser bytes, child states와 cleanup refs다. Metrics에는 bounded candidate/workload/reason을, exact
-identity는 sampled trace에 둔다. Raw descriptor나 tenant prompt는 노출하지 않는다.
+관측 최소 요건은 요청·객체·목적지·시도·반영 확정 각각의 세대 번호, 선택된 후보와 선택 사유, 조회·준비·이동·확정·소비 다섯 단계의 시각, 논리·물리·재시도·패자 바이트, 하위 연결기 상태, 뒷정리 참조 수다. 상시 집계 지표에는 가짓수가 제한된 후보·부하 구간·사유 코드만 넣고, 개별 정밀 식별자는 표본 추적에 담는다. 기술서 원문이나 고객 프롬프트는 절대 노출하지 않는다.
 
-Dashboard는 candidate ranking보다 frontier를 보여 준다. Exists→ready, ready→terminal, terminal→accepted, accepted→committed,
-committed→consumed와 terminal→reclaimed gaps의 count/bytes/age다. Candidate별 동일 semantic metric이 없으면 adapter mapping을
-문서화한다. Product-specific Success를 억지로 commit row에 넣지 않는다.
+대시보드는 제품별 일렬 순위표 대신 단계 간 손실 경계선(frontier)을 비추어 준다. `존재 확인 → 준비 완료`, `준비 완료 → 전송 종료`, `전송 종료 → 검증 수락`, `검증 수락 → 반영 확정`, `반영 확정 → 실제 소비`, 그리고 `전송 종료 → 자원 회수` 사이사이의 간격마다 건수·바이트·체류 나이를 보여 준다. 제품마다 똑같은 의미의 기본 지표가 없다면 변환 어댑터 매핑 규칙을 문서로 남기며, 제품 고유의 모호한 `Success` 지표를 억지로 반영 확정 칸에 끼워 넣지 않는다.
 
-Alert runbook은 first divergence를 찾는다. Generation reject면 selector/readiness, move PROC age면 transport, terminal-success commit
-gap이면 validation/engine bridge, consume gap이면 scheduler, loser residue면 aggregation/cleanup을 본다. 모든 것을 backend restart로
-처리하지 않는다. Correctness hard failure는 affected generation admission을 즉시 fence한다.
+경보 대응 매뉴얼은 언제나 최초 분기 지점을 겨냥한다. 세대 불일치 거절이 늘면 선택기와 준비 단계를 보고, 이동 `PROC` 나이가 늘면 전송 선로를 보며, 전송 종료는 정상인데 반영 확정 간격이 벌어지면 검증·엔진 연결 다리를 본다. 확정 뒤 소비가 늦어지면 스케줄러를, 패자 잔여물이 쌓이면 집계와 뒷정리 로직을 점검한다. 무슨 일이 터지든 무조건 전송 백엔드 재시작으로 덮으려 하지 않으며, 정확성 중대 결함이 감지되면 오염된 세대의 신규 진입을 즉시 차단한다.
 
-Rollback drill은 selection policy만 되돌리지 않는다. Active generation, connector objects, pool/store descriptors, child attempts,
-commit mappings, cache references와 metrics namespace를 같이 inventory한다. New admission fence→attempt drain→ambiguous mapping invalidate
-→consumer release→resource reclaim→known-good canary 순이다. Restart로 지웠다면 graceful cleanup 검증과 분리한다.
+롤백 훈련에서도 선택 정책 설정만 달랑 되돌리지 않는다. 현재 활성 세대, 연결기 객체, 메모리 풀·저장소 기술서, 하위 연결기 시도 목록, 반영 확정 매핑, 캐시 참조, 지표 이름공간을 한꺼번에 재고 조사한다. 올바른 순서는 **신규 진입 차단 → 진행 중 시도 비우기 → 모호한 매핑 무효화 → 소비자 참조 해제 → 자원 회수 → 검증된 안전 카나리아 확인**이다. 프로세스를 강제 재시작해 메모리를 날려 버린 경우는 정상적인 우아한 뒷정리(graceful cleanup) 검증 통과와 엄격히 다른 등급으로 기록한다.
 
-Capacity terminal은 pool/registered bytes, outstanding handles, restore queue, committed-waiting-consumer bytes, loser/quarantine와 cache
-refs가 budget으로 수렴한 상태다. Correctness terminal은 wrong-generation accepted/commit0, cross-object retry0와 canary digest pass다.
-Service terminal은 SLO-goodput, tail와 fallback rate 복원이다. 세 terminal을 모두 만족해야 incident를 닫는다.
+사건 종결에는 세 가지 종료 기준을 모두 확인한다. 첫째 **용량 종료 기준**은 메모리 풀·등록 바이트, 미결 손잡이, 복원 대기열, 확정 후 소비 대기 바이트, 패자·격리 보관 물량, 캐시 참조 수가 정상 예산 안으로 수렴한 상태다. 둘째 **정확성 종료 기준**은 잘못된 세대 수락·확정 0건, 객체 간 교차 재시도 0건, 카나리아 해시 대조 통과다. 셋째 **서비스 종료 기준**은 목표 기준 내 유효 처리량과 꼬리 지연, 예비 전환 비율의 정상 복원이다. 세 기준을 모두 채워야만 사건 보고서를 닫는다.
 
-최종 비교 artifact는 제품 점수표가 아니다. 각 candidate가 다섯 좌표 중 무엇을 소유하고 무엇을 caller에 맡기는지, source
-evidence와 runtime observation이 무엇인지, workload 조건과 failure/rollback 비용이 무엇인지 보여 주는 계약이다. `not owned`,
-`unsupported`, `unverified`를 구분해 빈칸의 다음 행동을 정한다.
+따라서 이 장이 남기는 최종 비교 산출물은 제품별 별점 점수표가 아니다. 각 후보가 다섯 가지 프로토콜 좌표 가운데 무엇을 직접 책임지고 무엇을 상위 호출자에 맡기는지, 근거 소스 코드와 실행 관측값은 무엇인지, 어떤 부하 조건에서 유리하고 실패·롤백 비용은 얼마인지를 투명하게 밝힌 **운영 계약서**다. `책임 아님`, `미지원`, `미검증`을 똑똑히 구분해 두어야 빈칸을 메울 다음 행동이 명확해진다.
 
-마지막 승인 문장은 이렇게 쓴다. “W1에서 candidate A는 K7/layout9와 pool21 readiness를 검증하고 A2 terminal을 engine C9
-commit/first consume로 연결했다. Same-id K8 retry와 D20 stale descriptor를 거절했고 loser refs0, registered inventory baseline,
-SLO-goodput guardrail을 만족했다. Verdict는 warm pool·credit 조건에서만 유효하며 recreation/upgrade 때 만료된다.”
+최종 승인 문장은 다음처럼 손에 잡히게 적는다. “`W1` 작업 부하에서 후보 A는 `K7/배치9` 식별성과 `풀21` 준비 상태를 검증하고 `A2` 전송 종료를 엔진 `C9` 반영 확정 및 첫 소비로 빈틈없이 연결했다. 동일 요청 ID의 다른 객체(`K8`) 재시도와 낡은 `D20` 기술서를 제출 전에 정확히 거절했으며 패자 참조 0, 등록 메모리 재고 기준선 유지, 유효 처리량 안전장치를 모두 만족했다. 이 판정은 예열된 메모리 풀과 여유분 확보 조건에서만 유효하며 풀 재생성이나 버전 업그레이드 시 즉시 만료된다.”
 
-이 정도로 구체적이면 LMCache, Mooncake, HiCache와 NIXL이라는 이름을 하나의 빠르기 순위로 오해하지 않는다. Identity와 policy,
-move capability, commit owner와 recovery가 서로 다른 component에 놓인다는 사실을 보존한다. 선택은 모든 required state가 같은
-object generation으로 닫힌 경로 가운데 workload에 맞는 것을 고르는 일이다.
+문장이 이만큼 구체적이면 LMCache, Mooncake, HiCache, NIXL이라는 네 이름을 놓고 “누가 제일 빠른가”라는 일차원 달리기 순위로 오해할 일이 사라진다. 식별성과 운영 정책, 데이터 이동 역량, 반영 확정 책임 주체, 그리고 실패 복구가 서로 다른 부품 층위에 놓여 있다는 사실이 온전히 보존된다. 결국 최적의 연결기 선택이란 필요한 모든 상태 전이가 동일한 객체 세대 번호로 빈틈없이 닫힌 경로들 가운데 우리 서비스 부하에 가장 잘 맞는 구성을 고르는 일이다.
 
-비교를 실제 review sheet로 만들기 위해 후보별 질문을 더 촘촘히 적는다. LMCache 후보에는 lookup key를 누가 canonical하게 만들고,
-hit가 어느 layer/page coverage를 의미하며, engine이 promotion/load 결과를 언제 current block mapping으로 받는지 묻는다. Cache
-내부 eviction 정책은 62장에 남겨 두고 여기서는 identity input, ready output, commit consumer와 failure residue만 기록한다.
+실제 설계 심사표로 바로 쓸 수 있도록 후보별로 던질 질문을 한층 더 촘촘히 적어 보자. 먼저 **LMCache 후보**에는 조회 열쇠를 누가 표준 형식으로 조합하는지, 적중 신호가 어느 레이어와 페이지 범위까지 보장하는지, 추론 엔진이 승격·적재 결과를 어느 시점에 현재 블록 매핑으로 받아들이는지 묻는다. 캐시 내부의 밀어내기(eviction) 세부 알고리즘은 62장에 맡겨 두고, 여기서는 식별성 입력, 준비 완료 출력, 반영 확정 소비자와 실패 잔여물만 또렷이 기록한다.
 
-Mooncake 후보에는 store object identity와 transfer identity가 같은 generation으로 연결되는지, put/get success가 metadata publication,
-payload persistence와 consumer readiness 중 어디까지 뜻하는지 묻는다. 63장의 store 내부를 다시 풀지 않고 source caller/return과
-serving connector가 commit을 해석하는 boundary만 비교한다. Store hit와 decode runnable 사이 gap을 보존한다.
+**Mooncake 후보**에는 저장소 객체 식별자와 전송 작업 식별자가 동일한 세대 번호로 묶여 있는지, 저장·가져오기(`put/get`) 성공 반환이 메타데이터 등록, 실제 데이터 영속화, 소비자 즉시 사용 가능 상태 가운데 정확히 어디까지를 뜻하는지 묻는다. 63장의 저장소 내부 구조를 다시 풀어헤치는 대신 상위 호출부의 반환값과 서빙 연결기가 반영 확정을 해석하는 경계만 맞비교하여 저장소 적중과 디코드 실행 가능 상태 사이의 간격을 그대로 드러낸다.
 
-HiCache 후보에는 GPU/host/remote tier discovery 결과, selected restore source, host pool readiness와 final GPU consumer generation을
-묻는다. Tier hit가 여러 개면 selector가 어느 cost/freshness를 사용하고 loser work를 취소하는지 기록한다. Internal cache line과
-promotion 알고리즘은 반복하지 않고 end-to-end decision effect만 센다.
+**HiCache 후보**에는 GPU·호스트·원격 다단 계층 탐색 결과, 선택된 복원 출발지, 호스트 메모리 풀 준비 상태, 최종 GPU 소비자 세대 번호를 묻는다. 여러 계층에서 동시에 적중이 나왔을 때 선택기가 어떤 비용·최신성 기준으로 하나를 고르고 선택받지 못한 작업을 취소하는지 기록한다. 내부 캐시 라인 구조나 승격 알고리즘을 되풀이하는 대신 종단 간 의사결정 효과만 집계한다.
 
-NIXL 후보에는 caller-provided local/remote descriptors, memory kind, prepared handle, submit/state check와 release owner를 묻는다.
-Prefix key와 store placement가 없다는 점을 결함처럼 점수화하지 않고 `not owned`로 둔다. Composition에서 상위 identity/commit
-owner가 연결됐을 때만 complete candidate가 된다.
+**NIXL 후보**에는 상위 호출자가 건네준 로컬·원격 기술서, 메모리 종류, 준비된 전송 손잡이, 제출 및 상태 확인 함수, 그리고 해제 책임 주체를 묻는다. 프롬프트 앞부분 키나 저장소 배치 기능이 없다는 점을 감점 요인처럼 채점하지 않고 `이 층의 책임 아님`으로 정확히 표기한다. 조합 구성에서 상위의 식별성·반영 확정 책임 주체와 짝을 이루었을 때 비로소 하나의 완결된 후보가 된다.
 
-MultiConnector 후보에는 child roles와 required algebra를 묻는다. Child0 cache discovery, child1 transfer처럼 pipeline인지, 두
-storage를 race하는 OR인지, 두 component가 모두 필요한 AND인지 구분한다. Config list 순서만 보고 semantic role을 추정하지 않고
-load/finished/request-finish caller에서 실제 aggregation과 cleanup을 확인한다.
+**`MultiConnector` 후보**에는 각 하위 연결기의 역할과 필수 합성 공식을 묻는다. 0번 하위 연결기가 캐시 탐색을 맡고 1번이 전송을 맡는 순차 파이프라인인지, 두 저장소를 동시에 경주시키는 논리합(OR)인지, 두 조각이 모두 모여야 하는 논리곱(AND)인지를 가려낸다. 설정 파일 목록 순서만 보고 역할을 짐작하지 않고 적재·완료·요청 종료 호출부 코드에서 실제 집계와 뒷정리 동작을 직접 확인한다.
 
-Comparison table의 evidence strength도 나눈다. Pinned source에서 직접 보이는 state transition은 source fact, 여러 source를 이어
-만든 commit invariant는 derived claim, production latency/error는 runtime observation이다. Fixture의36.8ms를 observed p50처럼
-쓰지 않는다. 각 cell에 evidence type과 revision을 붙여 source upgrade와 workload change를 따로 만료시킨다.
+비교표에 적는 증거의 단단함(강도)도 등급을 나눈다. 고정 소스 코드에서 직접 눈으로 확인되는 상태 전이는 **코드 사실(source fact)**, 여러 소스 파일을 이어 추론한 반영 확정 불변식은 **파생 주장(derived claim)**, 실제 운영 서버에서 잰 지연과 오류율은 **실행 관측(runtime observation)**이다. 모의 계산값인 36.8ms를 마치 실제 서버 관측 중앙값(p50)인 것처럼 섞어 쓰지 않는다. 각 칸에 증거 등급과 기준 버전을 함께 적어 두어야 코드 업그레이드로 인한 만료와 작업 부하 변화로 인한 만료를 따로 관리할 수 있다.
 
-Candidate eligibility test는 deterministic values를 사용한다. Object K7은 pages0–15 marker70–85, layout9, destination pool21
-slot7이다. Old pool20 descriptor와 same slot/length를 주면 pre-submit reject, current pool21은 accepted여야 한다. Same K7 retry는
-commit one, different K8 same client id는 distinct destination/commit이어야 한다.
+후보 자격 심사 시험은 누가 돌려도 똑같은 결과가 나오는 결정론적 값을 사용한다. 예컨대 객체 `K7`은 페이지 0–15번에 표식 값 70–85번, 배치 세대 9, 목적지 메모리 풀 21의 7번 슬롯으로 고정한다. 여기에 옛 메모리 풀 20의 기술서와 똑같은 슬롯·길이를 넣으면 제출 전 거절이 나와야 하고, 현재 풀 21을 넣으면 수락되어야 한다. 같은 `K7`의 재시도는 단 한 번의 반영 확정으로 접혀야 하고, 고객 요청 ID만 같고 내용이 다른 `K8`은 별도의 목적지 슬롯과 별도의 반영 확정으로 분리되어야 한다.
 
-Transport terminal test는 physical completion과 accepted coverage를 분리한다. Four chunks 중 c2 duplicate/c3 missing이면 DONE4여도
-accepted12 pages다. Candidate가 DONE count만 제공하면 canonical adapter가 range evidence를 어디서 얻는지 찾는다. 얻을 수 없으면
-commit correctness cell은 unverified이고 production default로 승격하지 않는다.
+전송 종료 시험은 물리적 도착 완료와 유효 페이지 채움 범위를 분리해 검증한다. 네 개의 청크 조각 가운데 2번 조각이 중복 도착하고 3번 조각이 빠졌다면, 손잡이 종료 건수가 4건으로 찍히더라도 실제 수락된 유효 페이지는 12페이지뿐이어야 한다. 만약 후보가 단순 `DONE` 횟수만 알려 준다면 표준 어댑터가 실제 채워진 구간 증거를 어디서 가져오는지 찾아야 하며, 가져올 길이 없다면 반영 확정 정확성 칸은 `미검증`으로 남고 운영 기본값 승격은 보류된다.
 
-Commit test는 destination registry record, engine mapping, scheduler visibility와 first consume를 확인한다. Product Success가 registry
-record까지만 뜻하면 upper caller evidence를 붙인다. Notification loss 뒤 query/replay로 extra data0에서 consume되는지도 본다.
-Full retry만 지원한다면 correctness는 가능해도 retry bytes와 capacity cost를 verdict에 넣는다.
+반영 확정 시험은 목적지 등록소 기록, 엔진 블록 매핑, 스케줄러 가시성, 그리고 첫 소비까지 네 단계를 확인한다. 제품 고유의 `Success` 상태가 등록소 기록까지만을 뜻한다면 그 위쪽 상위 호출부의 증거를 덧붙인다. 완료 알림 메시지가 중간에 유실되었을 때 상태 재조회나 재생(replay)만으로 추가 데이터 재전송(0바이트) 없이 소비로 이어질 수 있는지도 본다. 만약 알림 유실 때마다 데이터 전체를 다시 보내야만 한다면 정확성은 지킬 수 있어도 재시도 바이트와 용량 비용을 판정표에 반드시 반영해야 한다.
 
-Recovery test는 timeout 직후 active handle과 destination ref를 센다. Cancellation API return이 quiescence인지, late success가 old
-generation으로 discard되는지, source/destination credits가 baseline으로 돌아오는지 본다. Process restart로 residue가 사라진 결과는
-graceful recovery support와 별 등급이다.
+복구 시험은 시간 초과 직후에 살아 있는 손잡이와 목적지 참조 개수를 센다. 취소 함수 반환이 실제 하드웨어 정지를 뜻하는지, 뒤늦게 도착한 성공 데이터가 옛 세대 번호에 걸려 안전하게 버려지는지, 출발지와 목적지의 전송 여유분이 원래 기준선으로 돌아오는지 확인한다. 프로세스를 통째로 껐다 켜서 잔여물이 사라진 결과는 무중단 우아한 복구(graceful recovery) 지원과는 엄연히 다른 낮은 등급으로 매긴다.
 
-Observability test는 하나의 trace에서 selection reason, object identity, descriptor/pool generation, child attempts, accepted pages,
-commit/consume와 cleanup을 join할 수 있는지 본다. Product dashboard가 여러 개 있어도 request join이 없으면 incident diagnostics는
-unverified다. Canonical adapter instrumentation을 추가할 비용도 selection cost다.
+관측 시험은 단 하나의 추적 기록 위에서 후보 선택 사유, 객체 식별자, 기술서·메모리 풀 세대, 하위 연결기 시도 내역, 수락 페이지, 반영 확정 및 소비, 그리고 뒷정리까지 한 줄로 묶어 조회할 수 있는지 본다. 제품마다 화려한 대시보드가 서너 개씩 따로 있어도 요청 단위로 이들을 꿰어 잇는 연결 고리가 없다면 장애 진단 능력은 `미검증`이다. 표준 연결 계측 코드를 추가로 덧대는 엔지니어링 품 역시 후보 선택 비용에 포함한다.
 
-W1 외에 burst workload를 둔다. 평상시100 objects/s, burst500/s 10초, destination credits128이고 mean residence200ms라면 평상시
-평균20 credits, burst100이다. p99 cleanup2s인 losers20개가 겹치면 headroom8만 남는다. Multi race가 latency를 줄여도 loser drain이
-credits를 잠식하면 burst 후 collapse할 수 있다.
+평온한 `W1` 시나리오 외에 갑작스러운 **돌발 폭주(burst) 작업 부하**도 시험한다. 평소에는 초당 100개 객체가 들어오다가 10초 동안 초당 500개로 치솟는 상황에서 목적지 수신 여유분(credit) 총량이 128개이고 한 작업의 평균 체류 시간이 200ms라고 해 보자. 평시에는 평균 $100 \times 0.2 = 20$개의 여유분만 쓰이고 폭주 구간에서도 정상 작업은 $500 \times 0.2 = 100$개를 쓴다. 그런데 뒷정리 꼬리 지연(p99)이 2초에 달하는 동시 경주 패자 작업 20개가 미처 빠지지 못하고 겹쳐 버리면 남은 여유분은 $128 - 100 - 20 = 8$개밖에 남지 않는다. `Multi` 동시 경주가 단건 지연 시간을 줄여 주더라도 패자 비우기가 여유분을 잠식하면 폭주 직후 서비스 전체가 숨이 막혀 주저앉을 수 있다.
 
-Small-object W2에서 metadata 고정비를 계산한다.64 KiB object, lookup2ms, ready5ms, move1ms, commit3ms면 total11ms다. Local
-recompute6ms라면 hit100%여도 remote candidate가 느리다. Batching으로 move efficiency를 높여도 deadline wait가 붙는다. Object size와
-reuse만으로 selector threshold를 설명하지 않고 queue/commit fixed cost를 포함한다.
+**초소형 객체 부하(`W2` 변형)**에서는 메타데이터 고정비를 따진다. 크기가 64 KiB밖에 안 되는 작은 객체를 옮기는 데 조회 2ms, 준비 5ms, 이동 1ms, 반영 확정 3ms가 걸려 합계 11ms가 나왔다고 하자. 로컬 GPU에서 곧장 재계산하는 데 6ms밖에 안 걸린다면 캐시 적중률이 100%라도 원격 캐시 후보가 무조건 느리다. 여러 요청을 모아서 보내는 묶음 처리(batching)로 이동 효율을 높여 보려 해도 묶음이 찰 때까지 기다리는 대기 시간이 새로 붙는다. 따라서 객체 크기와 재사용률만으로 선택 문턱값을 정하지 않고 대기열과 반영 확정의 고정 비용을 함께 넣는다.
 
-Large-object W4는4 GiB, deadline500ms다. Fast move8 GiB/s라면 ideal payload time500ms로 이미 deadline과 같다. Lookup/ready/commit,
-contention과 retry를 더하면 불가능하다. Compression, parallel rails 또는 pre-positioning이 없다면 candidate를 reject/fallback한다.
-Peak throughput benchmark가 deadline feasibility를 보장하지 않는다.
+**초대형 객체 부하(`W4`)**는 데이터 크기가 4 GiB이고 마감 시간이 500ms인 극한 조건이다. 초당 8 GiB/s의 빠른 선로로 옮기더라도 순수 데이터 이동 시간만 이미 $4 / 8 = 0.5\text{ s}(500\text{ ms})$로 마감 시간과 똑같다. 여기에 조회·준비·반영 확정 시간과 선로 경합, 재시도 여유까지 더하면 마감 시간 준수는 물리적으로 불가능하다. 데이터 압축이나 다중 선로 병렬 전송(parallel rails), 사전 배치(pre-positioning)가 없다면 선택기는 애초에 이 후보를 거절하거나 다른 길로 돌려야 한다. 최대 처리량 벤치마크 수치가 높다고 해서 마감 시간 달성 가능성까지 보장되지는 않는다.
 
-Skewed reuse W5는 tenants A/B가 각각95%/5% hit다. Aggregate50%로 하나 policy를 적용하면 A cache path와 B recompute 모두 손해볼
-수 있다. Tenant identity를 metric label로 폭발시키지 않고 bounded workload classes와 policy authorization을 사용한다. Cross-tenant
-object sharing은 mathematical equality와 security policy를 별 gate로 둔다.
+**재사용 편중 부하(`W5`)**는 고객사 A의 적중률이 95%인 반면 고객사 B는 5%에 그치는 경우다. 두 고객사를 뭉뚱그린 전체 평균 적중률 50%만 보고 단일 정책을 일괄 적용하면 A의 캐시 이득과 B의 빠른 재계산 이득을 양쪽 모두 놓칠 수 있다. 이때 개별 고객사 ID를 지표 라벨에 그대로 넣어 시계열 개수를 폭발시키는 대신, 가짓수가 제한된 작업 부하 등급과 정책 권한 검사를 활용한다. 서로 다른 고객사 사이에 동일한 프롬프트 캐시 객체를 공유할 수 있는지 여부는 수학적 해시 일치 여부와 별개로 보안 정책 관문에서 따로 심사한다.
 
-Cold-start W6는 pool/connection/cache가 비어 있다. Warm benchmark verdict를 적용하지 않고 initialization/readiness, preregistration,
-metadata sync와 first object cost를 측정한다. Readiness endpoint가 listen만 뜻하면 traffic을 너무 일찍 받는다. Minimum active
-capacity와 current generation canary를 deployment readiness에 넣는다.
+**콜드 스타트 부하(`W6`)**는 메모리 풀과 네트워크 연결, 캐시가 모두 텅 비어 있는 초기 구동 상태다. 예열이 끝난 벤치마크 판정을 그대로 갖다 쓰지 않고 초기화·준비 시간, 사전 등록, 메타데이터 동기화, 그리고 맨 첫 번째 객체의 처리 비용을 직접 잰다. 서버의 준비 확인 주소(`/ready`)가 단순히 네트워크 포트만 열렸다는 뜻으로 응답하면 준비도 안 된 상태에서 트래픽을 너무 일찍 맞아들인다. 최소 활성 수용 용량과 현재 세대 카나리아 통과를 배포 준비 완료의 필수 조건으로 묶는다.
 
-Degraded-path W7은 direct GPU move가 unavailable하고 host staging만 가능하다. Candidate가 correctness fallback을 제공하면 selected
-memory kind와 additional local copy bytes를 드러낸다. Host fallback success를 direct candidate success율에 넣지 않는다. Deadline과
-CPU/PCIe capacity가 맞지 않으면 explicit reject/recompute가 나을 수 있다.
+**성능 저하 경로 부하(`W7`)**는 GPU 간 직통 전송이 막혀 호스트 메모리를 징검다리로 거치는 우회만 가능한 상황이다. 후보가 정답 무결성을 지키는 우회 경로를 제공한다면 실제로 선택된 메모리 종류와 추가로 발생한 로컬 복사 바이트 수를 투명하게 드러내야 한다. 호스트 우회 성공 건수를 GPU 직통 후보의 원래 성공률에 슬쩍 합산하지 않는다. 마감 시간과 CPU·PCIe 버스 대역폭이 버텨 주지 못한다면 어설픈 우회보다 명시적 거절이나 로컬 재계산이 훨씬 나을 수 있다.
 
-Failure probability는 독립이라고 함부로 가정하지 않는다. Pool recreation은 readiness mismatch와 cache cold miss, registration
-storm과 fallback을 동시에 만든다. Expected cost 식의 단순 weighted average 옆에 correlated incident fixture를 둔다. One change가
-여러 cells를 흔들 때 rollback이 config/library/cache namespace를 함께 되돌려야 한다.
+또한 여러 실패 확률이 서로 독립이라고 함부로 가정하지 않는다. 메모리 풀이 재생성되는 순간 준비 세대 불일치, 캐시 콜드 미적중, 메모리 재등록 폭풍, 예비 경로 쏠림이 한꺼번에 연쇄 폭발한다. 단순 가중 평균 기대 비용 계산식 옆에 이처럼 여러 실패가 한데 묶여 터지는 상관 장애 시나리오(correlated incident fixture)를 반드시 나란히 둔다. 변경 하나가 여러 칸을 동시에 흔들 때는 롤백 역시 설정·라이브러리·캐시 이름공간을 한 묶음으로 되돌려야 한다.
 
-Selector 자체도 versioned artifact다. Inputs, normalization, required gates, score formula, tie-break, fallback와 expiry를 digest한다.
-두 replicas가 다른 selector generation을 쓰면 같은 object가 다른 candidate로 가고 cache locality/commit protocol이 갈릴 수 있다.
-Admission trace에 selector generation을 넣고 rolling rollout에서 mixed policy를 의도적으로 관리한다.
+경로를 고르는 **선택기(selector) 자체도 버전이 매겨진 관리 대상 산출물**이다. 입력 항목, 정규화 방식, 필수 통과 관문, 점수 공식, 동점 처리 규칙, 예비 경로, 유효기간을 모두 요약 해시값으로 남긴다. 만약 복제본 서버 두 대가 서로 다른 세대의 선택기 공식을 들고 있으면 똑같은 객체가 서버마다 다른 후보 경로로 흩어져 캐시 지역성과 반영 확정 규약이 엇갈릴 수 있다. 진입 추적 기록에 선택기 세대 번호를 함께 찍고, 순차 배포 중 두 정책이 섞이는 구간을 의도적으로 통제한다.
 
-Tie-break는 deterministic해야 한다. 두 candidates total estimate가 같으면 verified recovery, lower loser bytes 또는 warm readiness를
-우선할 수 있다. Random race를 쓰면 request-local winner/cleanup을 기록한다. Determinism을 위해 stale candidate를 선호하지 않게
-generation freshness를 hard gate로 유지한다.
+두 후보의 예상 총시간 점수가 똑같을 때 가르는 동점 처리(tie-break) 규칙은 누가 실행해도 결과가 같은 결정론적 방식이어야 한다. 점수가 같다면 복구 검증이 완료된 쪽, 패자 낭비 바이트가 적은 쪽, 혹은 이미 예열이 끝난 쪽에 우선권을 줄 수 있다. 무작위 경주를 택한다면 요청별 승자와 뒷정리 결과를 기록하되, 결정론을 유지하겠다며 낡은 세대 후보를 고르는 일이 없도록 세대 최신성은 타협 없는 강성 관문(hard gate)으로 못 박는다.
 
-Estimates에는 uncertainty가 있다. Lookup p95 표본이 적거나 commit telemetry coverage90%라면 confidence를 낮춘다. Unknown commit
-tail을 zero로 넣어 fast path를 선택하지 않는다. Conservative bound 또는 canary-only verdict를 사용한다. Telemetry coverage가
-threshold 아래면 past verdict를 만료시킨다.
+모든 시간 예측치에는 불확실성이 따른다. 조회 시간 상위 95백분위수(p95)의 표본 개수가 너무 적거나 반영 확정 관측 기록 커버리지가 90%밖에 안 된다면 예측 신뢰도를 낮추어 잡아야 한다. 관측되지 않은 나머지 10%의 꼬리 지연을 임의로 0ms로 간주해 고속 경로를 낙관적으로 골라서는 안 된다. 보수적인 상한선을 쓰거나 카나리아 전용 판정으로 제한하며, 관측 커버리지가 기준선 아래로 떨어지면 기존 판정을 즉시 만료시킨다.
 
-연쇄 fallback에는 최대 깊이와 deadline budget이 있다. HiCache remote→host→recompute처럼 세 lanes를 순차 시도하면 각 timeout이
-deadline을 소진할 수 있다. Per-stage budget, cancel/drain과 remaining deadline을 selector가 본다. Original failure reason과 fallback
-outcome을 보존해 fallback 성공이 root candidate quality를 덮지 않게 한다.
+줄줄이 이어지는 연쇄 예비 경로(chained fallback)에는 최대 단계 깊이와 남은 마감 시간 예산을 건다. 예컨대 HiCache 원격 조회 → 호스트 메모리 조회 → 로컬 재계산 순서로 세 차선을 차례대로 두드리면 앞 단계들의 시간 초과만으로도 이미 마감 시간을 다 까먹을 수 있다. 선택기는 단계별 허용 예산과 취소·비우기 비용, 현재 남은 마감 시간을 실시간으로 대조하며, 원래 실패 사유와 예비 경로 최종 결과를 따로 보존해 예비 경로의 성공이 주 후보의 품질 저하를 가리지 않게 한다.
 
-Parallel race는 deadline을 줄일 수 있지만 physical work를 늘린다. Remote transfer1 GiB와 recompute가 동시에 시작해 transfer가
-10ms 먼저 이겨도 recompute GPU work가 drain까지 계속될 수 있다. Winner commit one, loser outputs not visible, resources terminal과
-incremental cost를 측정한다. Goodput denominator에서 loser compute/bytes를 비용으로 포함한다.
+병렬 동시 경주 역시 마감 시간을 지키는 데는 유리하지만 물리적 작업량을 배로 늘린다. 원격 전송 1 GiB와 로컬 재계산이 동시에 출발해 원격 전송이 10ms 먼저 결승선을 통과하더라도, 이미 돌아가기 시작한 재계산 GPU 커널은 비워질 때까지 연산 자원을 계속 소모할 수 있다. 승자 반영 확정 단 1회, 패자 출력의 외부 비노출, 자원 회수 종료, 그리고 추가로 들어간 증분 비용을 정확히 측정하여 유효 처리량 비용 장부에 반영한다.
 
-AND composition은 partial success를 commit하지 않는다. KV child와 auxiliary-state child가 필요한데 KV만 Success면 fail/pending이다.
-Required child set과 generation을 manifest에 둔다. Optional observability child failure가 data commit을 막아야 하는지는 role policy로
-명시한다. Child count만으로 required semantics를 추정하지 않는다.
+논리곱(AND) 조합에서는 절반짜리 부분 성공을 절대 반영 확정하지 않는다. KV 데이터 하위 연결기와 보조 상태 하위 연결기가 둘 다 필수인데 KV 데이터만 도착했다면 결과는 실패 또는 대기다. 필수 하위 연결기 집합과 세대 번호를 명세서에 못 박고, 선택적인 관측용 하위 연결기가 실패했을 때 데이터 반영 확정까지 막을지 말지는 역할 정책으로 미리 정해 둔다. 단순히 연결된 하위 연결기 개수만 보고 필수 여부를 넘겨짚지 않는다.
 
-Pipeline composition은 backpressure를 stage별로 가진다. Cache lookup output이 transfer prepare input이고 transfer accepted가 engine
-commit input이면 각 queue credit와 generation handoff를 추적한다. Upstream hit rate를 높여 downstream transfer/commit capacity를
-넘기지 않는다. Oldest age와 bytes delta가 selector admission에 피드백된다.
+앞 단계 출력이 뒷단계 입력으로 이어지는 파이프라인 조합에서는 단계마다 배압(backpressure, 뒤쪽이 막히면 앞쪽 유입을 늦추는 흐름 제어)을 따로 건다. 캐시 조회 결과가 전송 준비 입력으로 들어가고 전송 수락 결과가 엔진 반영 확정 입력으로 들어간다면, 각 대기열의 여유분과 세대 인수인계를 단계별로 추적한다. 앞단 적중률을 무리하게 높여 뒷단 전송·확정 수용량을 넘치게 만들지 않으며, 가장 오래 기다린 작업 나이와 바이트 증분을 선택기 진입 제어로 되먹임(feedback)한다.
 
-Incident 대응 첫15분에는 후보를 강제 변경하기 전에 request 하나의 five-coordinate row를 수집한다. K7 identity, selected candidate
-and reason, readiness/pool generation, child attempts/terminal, accepted/commit/consume와 cleanup refs를 모은다. Aggregate throughput만
-보고 backend를 바꾸면 first divergence와 residue를 잃는다.
+실제 장애가 터진 **첫 15분 동안**에는 다짜고짜 백엔드 후보를 강제로 갈아 끼우기 전에 실패한 대표 요청 하나의 5좌표 행 기록부터 먼저 확보한다. `K7` 식별성, 선택된 후보와 사유, 준비·메모리 풀 세대, 하위 연결기 시도와 종료 상태, 수락·확정·소비 내역, 뒷정리 참조 수를 한자리에 모은다. 전체 평균 처리량 그래프만 쳐다보고 성급히 백엔드를 바꾸어 버리면 최초 분기 지점과 남아 있던 잔여물 증거를 영영 잃어버린다.
 
-반증 순서는 cheaper control evidence부터다. Current generation mismatch, required feature/layout, credit/readiness, terminal handle,
-accepted coverage, commit record와 consumer wait key를 확인한다. Current commit이 있는데 event만 없으면 replay, coverage가 missing이면
-selective retry, identity conflict면 new generation이다. Candidate 전체 재시작은 마지막 containment다.
+가설을 쳐내는 반증 순서는 확인 비용이 가장 적게 드는 제어 증거부터 훑는다. 현재 세대 번호 불일치 → 필수 기능·배치 일치 여부 → 수신 여유분과 준비 상태 → 종료 손잡이 → 수락 페이지 완전성 → 반영 확정 기록 → 소비자 대기 열쇠 순으로 점검한다. 반영 확정 기록은 이미 있는데 알림 사건만 빠졌다면 상태 재생으로 풀고, 일부 페이지가 비었다면 선별 재시도로 풀며, 식별성이 충돌했다면 새 세대로 넘긴다. 후보 프로세스 전체를 재시작하는 조치는 가장 마지막 격리 수단이다.
 
-Incident report에는 선택 실패도 root cause로 쓴다. Backend error가 직접 원인이어도 selector가 known incompatible pool generation을
-eligible로 둔 이유, fallback aggregation이 late event를 wrong attempt에 붙인 이유를 분리한다. Error handling만 고치고 eligibility를
-남기면 반복된다.
+사후 장애 보고서에는 전송 오류뿐 아니라 **선택기의 자격 심사 실패**도 당당한 근본 원인으로 함께 적는다. 백엔드 오류가 직접적인 방아쇠였더라도 애초에 호환되지 않는 메모리 풀 세대를 선택기가 왜 적격 후보로 통과시켰는지, 예비 경로 집계기가 뒤늦은 알림을 왜 엉뚱한 시도에 갖다 붙였는지를 분리해 파헤친다. 오류 예외 처리만 손보고 후보 자격 조건을 그대로 방치하면 똑같은 사고가 다른 모습으로 되풀이된다.
 
-Rollback 후 warmed state를 복구할 때 capacity를 제한한다. Cache/store metadata와 registrations를 한꺼번에 rebuild하면 cold storm이
-난다. Bounded warmup, usable capacity publication과 fallback budget을 둔다. Canaries가 identity/commit/recovery를 통과한 slots만
-eligible로 만든다.
+롤백 직후 차가워진 시스템을 다시 예열할 때도 수용 용량에 속도 제한을 건다. 캐시·저장소 메타데이터와 대용량 메모리 등록을 한꺼번에 재구축하려 들면 초기 부하가 몰리는 콜드 폭풍(cold storm)이 덮친다. 단계적 예열 한도와 실제 사용 가능 용량 게시 규칙, 예비 경로 예산을 함께 두고, 카나리아가 식별성·반영 확정·복구를 모두 통과한 슬롯만 적격 후보로 조금씩 편입한다.
 
-소스 review에서 LMCache connector의 lookup/result owner, Mooncake integration의 object/transfer/store boundary, SGLang HiCacheNixl의
-query/xfer/postprocess, vLLM Multi/Nixl finished aggregation을 같은 표에 anchor한다. Internal details는 62/63 링크로 넘기고 이 장은
-cross-boundary meaning만 인용한다.
+소스 코드 대조 심사에서는 LMCache 연결기의 조회·결과 책임 주체, Mooncake 연동의 객체·전송·저장소 경계, SGLang `HiCacheNixl`의 조회·전송·후처리, vLLM `MultiConnector`/`NixlConnector`의 완료 집계를 한 표 위에 고정한다. 각 도구의 내부 세부 구현은 62장과 63장 참조로 넘기고, 이 장에서는 경계를 넘나들며 상태 의미가 바뀌는 지점만 정확히 인용한다.
 
-NIXL API source는 register/descriptor/handle state를 제공하지만 candidate discovery나 application commit은 caller-owned다. 이
-negative scope가 비교에 중요하다. Transport library throughput을 end-to-end cache solution 점수로 직접 쓰지 않는다. 반대로 cache
-제품 hit율을 GPU-ready move/commit 점수로 쓰지 않는다.
+NIXL API 소스는 메모리 등록과 기술서, 손잡이 상태를 제공하지만 후보 탐색이나 서빙 반영 확정은 상위 호출자의 몫으로 남겨 둔다. 이 **책임지지 않는 범위(negative scope)**를 명확히 아는 것이 공정한 비교의 핵심이다. 전송 라이브러리의 순수 선로 대역폭을 종단 간 캐시 해법의 종합 점수로 둔갑시키지 않고, 거꾸로 캐시 제품의 높은 적중률을 GPU 즉시 소비 가능 전송·확정 점수로 부풀리지도 않는다.
 
-LMCache와 Mooncake를 경쟁 제품 한 축에 놓을 때 deployment composition을 먼저 확인한다. 서로 다른 layer에 함께 쓰일 수도 있고
-대체 후보일 수도 있다. Architecture가 다른데 feature names만으로 winner를 정하지 않는다. Request path에서 actual owner graph와
-mutually exclusive/required roles를 확인한다.
+LMCache와 Mooncake를 놓고 비교할 때도 실제 배포에서 둘이 어떤 관계로 놓이는지부터 먼저 확인한다. 서로 다른 층위에서 위아래로 힘을 합쳐 함께 쓰일 수도 있고, 같은 층위를 두고 경합하는 대체 후보일 수도 있다. 아키텍처 역할이 다른데 홍보 기능 이름만 나란히 놓고 승자를 가리려 하지 말고, 실제 요청 경로 위에서 책임 주체 그래프와 상호 배타적·필수적 역할을 먼저 그려 본다.
 
-HiCache 역시 tier policy와 NIXL move가 결합된 path다. `HiCache vs NIXL`처럼 policy layer와 transport capability를 단순 대결시키지
-않는다. Candidate는 `HiCache selection + particular backend/memory path + engine commit`의 versioned bundle이다. 구성 일부가 바뀌면
-verdict를 만료시킨다.
+HiCache 역시 다단 캐시 운영 정책과 NIXL 전송 역량이 하나로 결합된 경로다. 따라서 `HiCache 대 NIXL`처럼 정책 계층과 하위 전송 부품을 일대일 맞대결 구도로 세우지 않는다. 실제 비교 대상 후보는 언제나 `HiCache 선택 정책 + 특정 전송 백엔드·메모리 경로 + 엔진 반영 확정`이 하나로 묶인 버전 고정 꾸러미(bundle)이며, 꾸러미 안의 부품 하나가 바뀌면 기존 판정도 즉시 만료시킨다.
 
-Release diff checklist는 key schema, generation fields, child aggregation, status precedence, fallback defaults, pool creation, commit
-callback, metrics definitions과 cleanup owner다. Option 이름이 그대로여도 default backend나 terminal interpretation이 바뀔 수 있다.
-Pinned source와 small fixtures로 semantic diff를 확인한다.
+새 소프트웨어 릴리스가 나올 때 확인하는 변경 점검표에는 키 스키마, 세대 번호 필드, 하위 연결기 집계 규칙, 상태 우선순위, 예비 경로 기본값, 메모리 풀 생성 방식, 반영 확정 콜백, 지표 정의, 뒷정리 책임 주체를 넣는다. 설정 옵션 문자열 이름이 그대로라고 해서 내부 기본 백엔드나 종료 상태 해석까지 그대로라고 믿지 말고, 고정 소스 비교와 소규모 검증 시나리오로 의미 변화를 직접 확인한다.
 
-Metric 정의도 versioned mapping을 가진다. Product `hit`, `success`, `done`, `restored`를 canonical discovery/terminal/accepted/committed로
-어디에 놓는지 근거를 쓴다. Mapping 변경 전후 timeseries를 이어 비교하지 않는다. Unknown/partial/error가 denominator에서 빠지지
-않게 한다.
+지표 해석 규칙 역시 버전을 매겨 관리한다. 각 제품의 `hit`, `success`, `done`, `restored`라는 이름을 표준 좌표의 탐색·전송 종료·검증 수락·서빙 반영 확정 가운데 정확히 어느 칸에 대응시켰는지 코드 근거를 남겨 둔다. 대응 규칙이 바뀌기 전과 바뀐 후의 시계열 그래프를 한 선으로 이어 비교하지 않으며, 미확인·부분 완료·오류 건수가 전체 분모에서 누락되지 않게 지킨다.
 
-Fleet dashboard에서는 workload bucket과 candidate/selector generation별 SLO-goodput, total latency, physical/useful ratio, fallback,
-generation conflict와 residue를 본다. High-cardinality object IDs는 trace로 보낸다. Topology/source/config annotations로 change point를
-찾되 causal fixture로 반증한다.
+전체 서버 군 대시보드에서는 작업 부하 구간과 후보·선택기 세대별로 유효 처리량, 전체 지연 시간, 물리 대 유효 바이트 비율, 예비 전환율, 세대 충돌 건수, 잔여물 재고를 한눈에 본다. 가짓수가 무한히 늘어나는 개별 객체 ID는 추적 시스템으로 넘기고, 망 구조·소스·설정 변경 주석으로 변화 시점을 짚되 인과 검증 시나리오로 반증을 거친다.
 
-Hard guardrail은 wrong-layout commit, cross-object acceptance, unauthorized descriptor, old-generation submit와 ref underflow다. 한 건도
-affected generation을 fence하고 investigation한다. Soft guardrail은 queue age, fallback rate, loser ratio와 readiness cold tail이며
-traffic shaping/selector input이다. 둘을 같은 auto-retry로 처리하지 않는다.
+강성 안전장치(hard guardrail)는 잘못된 배치 반영 확정, 객체 간 교차 수락, 권한 없는 기술서, 옛 세대 제출, 참조 횟수 음수 역전(underflow)이다. 단 한 건이라도 터지면 해당 세대를 즉시 차단하고 원인 조사에 들어간다. 반면 연성 안전장치(soft guardrail)는 대기열 체류 나이, 예비 전환 비율, 패자 바이트 비율, 콜드 준비 꼬리 지연이며 이는 트래픽 조절과 선택기 점수 입력으로 쓰인다. 성격이 전혀 다른 두 안전장치를 똑같은 자동 재시도로 뭉뚱그려 처리하지 않는다.
 
-Correctness sampling은 payload 전체 dump 대신 page markers/digests와 first-consume generation을 사용한다. Production sensitive KV를
-보존하지 않고 synthetic canary로 negative cases를 지속 검증한다. Full trace는 access-controlled short retention을 둔다. Descriptor
-capability material을 dashboard/log에 노출하지 않는다.
+정확성 표본 감사는 수 기가바이트짜리 KV 본문 전체를 덤프하는 대신 페이지 표식 값과 요약 해시값, 첫 소비 세대 번호를 활용한다. 실제 고객의 민감한 KV 데이터를 오래 쌓아 두지 않고 합성 카나리아 요청으로 부정 시나리오를 상시 검증하며, 정밀 추적 기록은 접근 통제와 짧은 보관 주기를 적용한다. 기술서의 원격 접근 권한 정보는 대시보드나 일반 로그에 절대 드러내지 않는다.
 
-판정 artifact review자는 세 반례를 요구한다. Exists hit지만 stale generation, transport DONE지만 commit reject, fallback success지만
-loser resource leak다. Candidate 설명이 세 반례에서 올바른 owner와 terminal을 제시하지 못하면 incomplete다. Happy path chart만으로
-승인하지 않는다.
+판정 문서를 심사하는 검토자는 먼저 **세 가지 정합성 반례**를 들이댄다. 첫째, `exists` 적중이지만 세대가 낡은 경우. 둘째, 전송 `DONE`이지만 반영 확정이 거절되는 경우. 셋째, 예비 경로로 응답은 성공했지만 패자 자원이 새는 경우다. 후보 설계 설명서가 이 세 가지 반례 앞에서 정확한 책임 주체와 안전한 종료 상태를 제시하지 못하면 미완성 문서로 반려한다. 평온한 정상 경로 그래프만 보고 승인 도장을 찍지 않는다.
 
-또 세 성능 반례를 요구한다. Higher hit but slower ready, faster move but worse commit queue, lower p50 but larger retry/loser bytes다.
-End-to-end total과 goodput/resource cost가 이 반례를 설명해야 한다. Marketing throughput과 microbenchmark를 input evidence로는 쓸
-수 있지만 final verdict로 쓰지 않는다.
+이어서 **세 가지 성능 반례**도 함께 요구한다. 첫째, 캐시 적중률은 더 높은데 목적지 준비가 느려 전체 시간이 길어지는 경우. 둘째, 순수 이동은 더 빠른데 반영 확정 대기열이 밀리는 경우. 셋째, 중앙값(p50)은 더 낮은데 재시도와 패자 바이트가 훨씬 큰 경우다. 종단 간 총시간과 유효 처리량, 자원 비용 장부가 이 세 가지 역전 현상을 명쾌하게 설명해 내야 한다. 홍보용 최대 대역폭과 미세 벤치마크는 참고 입력 증거로는 쓸 수 있어도 최종 판정문으로 삼지는 않는다.
 
-마지막 rollback drill은 current candidate를 의도적으로 unavailable하게 만들고 selector가 compatible fallback만 고르는지 본다.
-Original handles가 drain되고 fallback commit one, old events rejected, credits/resources baseline으로 돌아와야 한다. Drill 뒤 selector
-forced override가 남지 않고 normal conditional policy로 복귀하는지도 확인한다.
+마지막 롤백 실전 훈련에서는 현재 주력 후보를 일부러 사용 불가 상태로 만든 뒤 선택기가 호환성이 검증된 예비 경로만 정확히 골라잡는지 확인한다. 원래 후보의 작업 손잡이들이 깔끔히 비워지고 예비 경로 반영 확정은 단 1회만 일어나며, 뒤늦은 옛 사건은 거절되고 수신 여유분과 자원이 기준선으로 돌아와야 한다. 훈련이 끝난 뒤 임시로 걸어 둔 강제 우회 설정이 남지 않고 원래의 조건부 선택 정책으로 깨끗이 복귀하는지도 점검한다.
 
-Evidence terminal은 source links pinned, runtime coverage threshold 충족, unknown required cells0 또는 explicit reject, incident fixture
-pass와 ledger reconciliation이다. Performance terminal은 representative W1–W7에서 SLO-goodput/bytes/capacity guardrail이다. Verdict
-expiry와 owner가 설정돼야 문서가 오래된 default로 굳지 않는다.
+증거 종료 기준은 소스 링크 고정 완료, 실행 관측 커버리지 기준 충족, 미검증 필수 칸 0개(또는 명시적 기각), 장애 시나리오 통과, 장부 대조 일치다. 성능 종료 기준은 대표 부하 `W1`–`W7`에서 유효 처리량·바이트·용량 안전장치 통과다. 판정의 유효기간과 관리 책임자가 지정되어야만 한 번 쓴 문서가 세월이 흘러도 무비판적인 영구 기본값으로 굳어 버리는 일을 막을 수 있다.
 
-결국 공정한 비교는 모든 후보를 같은 모양으로 만드는 일이 아니다. 각 제품과 library가 소유하는 층이 다름을 인정하고, 빈
-경계를 caller/deployment evidence로 연결하며, required path가 닫힌 후보만 workload cost로 비교하는 일이다. 차이를 지우지
-않아야 조합 가능성과 incompatibility가 동시에 보인다.
+결국 공정한 비교란 서로 다르게 생긴 후보들을 억지로 똑같은 모양의 틀에 욱여넣는 일이 아니다. 각 제품과 라이브러리가 직접 책임지는 층위가 서로 다름을 있는 그대로 인정하고, 비어 있는 경계를 상위 호출부와 배포 증거로 빈틈없이 이어 붙인 뒤, 필수 경로가 끝까지 안전하게 닫힌 후보들만 골라 실제 작업 부하 비용으로 겨루는 일이다. 층위 간 차이를 지우지 않아야만 무엇과 무엇을 안전하게 조합할 수 있고 어디서 호환성이 깨지는지가 동시에 또렷이 보인다.
 
-최종 terminal 표에는 current object commits/consumes, old generation rejects, retry conflicts, active/loser handles, partial objects,
-registered/pool inventory, committed-waiting age, fallback and SLO-goodput가 있다. 모든 수치가 expected state로 돌아온 뒤 selector
-verdict를 다시 연다. Error graph 하나가 정상으로 돌아온 시각을 incident 종료로 쓰지 않는다.
+최종 종료 점검표에는 현재 세대 객체의 반영 확정·소비 건수, 옛 세대 거절 건수, 재시도 충돌 건수, 활성·패자 손잡이 수, 부분 도착 객체 수, 등록 메모리 풀 재고, 확정 후 소비 대기 나이, 예비 전환율, 그리고 목표 기준 유효 처리량이 나란히 오른다. 이 모든 수치가 기대 상태로 돌아온 것을 확인한 뒤에야 선택기 판정을 다시 연다. 오류율 그래프 선 하나가 바닥으로 내려온 시각을 장애 종료 시각으로 적지 않는다.
 
-최종적으로 선택 결과는 세 종류로만 납작하게 만들지 않는다. `selected`, `rejected`, `fallback` 외에 `canary-only`,
-`unverified-required-cell`, `temporarily-degraded`, `expired-verdict`를 둔다. 운영자는 왜 production traffic을 받지 못하는지와
-어떤 evidence가 있어야 승격되는지 알 수 있다. Unknown을 rejected performance로 오해하지 않고 다음 조사 작업으로 남긴다.
+후보 판정 결과 역시 `선택됨(selected)`, `기각됨(rejected)`, `예비 경로(fallback)` 세 가지로만 단순화하지 않는다. 여기에 `카나리아 전용(canary-only)`, `필수 칸 미검증(unverified-required-cell)`, `일시적 성능 저하(temporarily-degraded)`, `판정 유효기간 만료(expired-verdict)` 상태를 함께 둔다. 그래야 운영자가 특정 후보가 왜 지금 당장 실전 트래픽을 받지 못하는지, 앞으로 어떤 증거를 보강해야 정식 승격되는지 한눈에 알 수 있다. 아직 확인하지 못한 `미확인` 상태를 성능 미달 탈락과 헷갈리지 않고 다음 검증 과제로 남긴다.
 
-승격 evidence는 source owner mapping, synthetic generation fixture, representative workload observation과 rollback drill 네 묶음이다.
-Source만 맞아도 deployment config가 다를 수 있고 benchmark만 좋아도 retry/cleanup이 깨질 수 있다. Rollback drill만 성공해도
-normal commit correctness를 증명하지 않는다. 네 묶음이 같은 candidate/configuration digest를 사용해야 한다.
+정식 승격을 위한 증거 꾸러미는 **소스 책임 주체 매핑, 합성 세대 검증 시나리오, 대표 부하 실행 관측, 롤백 실전 훈련** 네 묶음으로 이루어진다. 코드 분석만 완벽해도 실제 배포 설정이 어긋날 수 있고, 벤치마크 속도만 좋아도 재시도와 뒷정리에서 무너질 수 있으며, 롤백 훈련만 잘돼도 평시 반영 확정 무결성을 대신 증명해 주지는 못한다. 네 묶음의 증거가 모두 동일한 후보·설정 요약 해시값을 가리켜야 한다.
 
-W1 verdict가 유효해도 W2로 자동 확장하지 않는다. Object size와 reuse, cold/warm, deadline, concurrency, destination credit,
-failure domain 중 하나가 policy bucket 경계를 넘으면 새 estimate와 canary가 필요하다. Bucket 수를 지나치게 늘리지 않고 실제
-decision을 바꾸는 dimensions만 유지한다. Mapping되지 않는 요청은 conservative default나 explicit reject로 보낸다.
+`W1` 부하에서 유효한 판정이 나왔다고 해서 `W2` 부하로 자동 확장해 적용하지 않는다. 객체 크기와 재사용률, 콜드·웜 상태, 마감 시간, 동시성, 목적지 여유분, 장애 도메인 가운데 하나라도 정책 구간 경계를 벗어나면 새로운 예측치와 카나리아 검증이 필요하다. 구간 개수를 감당 못 할 만큼 잘게 쪼개는 대신 실제 선택 결정을 바꾸는 핵심 축만 남기고, 어느 구간에도 해당하지 않는 낯선 요청은 보수적인 기본 경로로 보내거나 명시적으로 거절한다.
 
-Selector decision trace는 chosen candidate뿐 아니라 rejected candidates와 bounded reasons를 표본으로 남긴다. 그러면 특정 path가
-느려 선택되지 않은 것인지 generation gate에 걸린 것인지 구분할 수 있다. 모든 후보의 raw score와 descriptor를 metric label로
-노출하지 않고 privileged trace에 제한한다.
+선택기 의사결정 추적 기록에는 최종 낙점된 후보뿐만 아니라 **탈락한 후보들과 제한된 탈락 사유 코드**도 표본으로 함께 남긴다. 그래야 특정 경로가 속도가 느려서 선택받지 못한 것인지, 아니면 세대 번호 안전 관문에 걸려 애초에 자격 박탈당한 것인지 명확히 가려낼 수 있다. 다만 모든 후보의 세부 점수와 기술서 정보를 지표 라벨로 퍼뜨리지 않고 열람 권한이 통제된 추적 기록에만 담는다.
 
-사건 뒤 회고에서는 “더 빠른 backend로 교체”를 action item으로 쓰지 않는다. Eligibility generation check, winner validation,
-retry join key, loser drain, commit visibility와 evidence expiry 중 어떤 contract를 수정했는지 쓴다. Performance tuning은 이
-correctness change를 통과한 뒤 별 experiment로 기록한다.
+장애 사후 회고 회의에서도 “더 빠른 백엔드로 교체할 것” 같은 막연한 문구를 후속 조치로 적지 않는다. 후보 자격 세대 검사, 승자 검증 조건, 재시도 조인 열쇠, 패자 잔여 비우기, 반영 확정 가시성, 증거 만료 규칙 가운데 **정확히 어느 계약을 고쳤는지**를 적는다. 순수 속도 튜닝은 이러한 무결성 계약 수정이 검증을 통과한 뒤 별도의 실험으로 분리해 진행한다.
 
-마지막으로 제품이 하나만 남아 선택지가 없어도 비교 좌표는 유효하다. Current path의 owned/not-owned/unverified cells와 fallback
-부재, failure blast radius를 드러내고 admission/recompute policy를 설계할 수 있다. 비교는 반드시 여러 vendor를 순위 매기는
-작업이 아니라 한 request path의 계약이 끝까지 닫혔는지 감사하는 방법이다.
+설령 우리 시스템에 쓸 수 있는 제품이 단 하나뿐이어서 다른 대안을 고를 여지가 없더라도 이 비교 좌표계는 여전히 강력한 힘을 발휘한다. 현재 단일 경로 안에서 직접 책임지는 칸과 책임지지 않는 칸, 미검증 칸, 예비 경로 부재, 고장 피해 반경을 투명하게 드러내어 진입 제어와 로컬 재계산 정책을 빈틈없이 설계할 수 있게 해 주기 때문이다. 비교란 꼭 여러 공급사 제품을 줄 세우는 일이 아니라, 하나의 요청 경로가 시작부터 끝까지 안전한 계약으로 닫혀 있는지 감사하는 방법이다.
 
-승인 시점에는 canonical canary의 raw 결과도 보존한다. K7 current commit/consume, K8 conflict reject, D20 stale reject,
-D21 success, fallback winner one, loser refs zero와 credit baseline을 selector/config digest에 묶는다. 요약 dashboard만 남기면
-다음 revision에서 metric 정의가 바뀌었을 때 과거 verdict를 재검증하기 어렵다.
+승인 시점에는 표준 카나리아 실험의 원본 결과 데이터도 함께 봉인해 보관한다. `K7` 현재 세대 확정·소비, `K8` 충돌 거절, `D20` 낡은 기술서 거절, `D21` 정상 성공, 예비 경로 단일 승자 확정, 패자 참조 0, 여유분 기준선 복원 기록을 선택기·설정 요약 해시값에 단단히 묶어 둔다. 요약 대시보드 화면 캡처만 남겨 두면 다음 버전에서 지표 계산식이 살짝 바뀌었을 때 과거 판정을 다시 검증할 길이 막힌다.
 
-이 evidence가 없거나 만료됐다면 안전한 결론은 “느리다”나 “빠르다”가 아니라 “현재 조건에서 검증되지 않았다”이다. 새
-source mapping과 bounded canary로 빈 cell을 채운 뒤 workload score를 다시 계산한다. 불확실성을 숨기지 않는 것이 잘못된
-connector 조합을 production default로 굳히지 않는 마지막 방어선이다.
+만약 이 증거 꾸러미가 비어 있거나 유효기간이 지났다면 가장 안전하고 정직한 결론은 “이 후보는 느리다”거나 “빠르다”가 아니라 **“현재 조건에서 아직 검증되지 않았다”**이다. 새 소스 코드 매핑과 제한된 카나리아 실험으로 빈칸을 먼저 채운 뒤에 작업 부하 점수를 다시 매긴다. 모르는 것을 아는 척 숨기지 않는 태도야말로 결함 있는 연결기 조합이 운영 환경의 기본값으로 굳어지는 사고를 막는 최후의 방어선이다.
 
-선택 정책을 코드로 구현할 때 hard gate와 score를 분리한다. Hard gate는 identity/layout/current generation, authorization,
-destination credit, supported memory path, known commit/recovery contract다. Score는 expected total latency, tail, useful/physical bytes,
-failure/fallback와 resource residence다. Score가 아무리 좋아도 hard gate false를 뒤집지 못한다. Boolean과 weighted score를 한
-식에 섞으면 큰 throughput 값이 correctness penalty를 상쇄할 수 있다.
+선택 정책을 실제 코드로 옮길 때는 **강성 통과 관문(hard gate)**과 **성능 점수(score)**를 완전히 두 단계로 분리한다. 강성 관문은 식별성·배치·현재 세대 일치, 접근 권한, 목적지 수신 여유분, 지원 메모리 경로, 확인된 반영 확정·복구 계약이다. 성능 점수는 예상 총지연 시간, 꼬리 지연, 유효 대 물리 바이트 비율, 실패·예비 전환 비용, 자원 점유 시간이다. 성능 점수가 아무리 만점이라도 강성 관문 하나가 거짓(`false`)이면 절대 뒤집을 수 없다. 참·거짓 관문과 가중치 점수를 하나의 덧셈 수식에 섞어 넣으면 엄청나게 큰 대역폭 점수가 심각한 무결성 감점을 상쇄해 버리는 참사가 벌어진다.
 
-Score 입력은 동일 시간 window와 workload를 사용한다. Candidate A warm p50와 B cold p99를 비교하지 않고 cold/warm population을
-각각 둔다. Queue depth와 concurrency, object size/reuse, topology/memory kind를 맞춘다. Telemetry loss가 candidate마다 다르면
-observed success만 비교하지 않고 unknown outcomes를 denominator에 넣는다.
+점수 계산에 넣는 입력값은 동일한 관측 시간창과 동일한 작업 부하에서 뽑아야 한다. 후보 A의 예열 상태 중앙값(p50)과 후보 B의 콜드 상태 꼬리 지연(p99)을 맞비교하는 반칙을 막고 콜드 모집단과 예열 모집단을 각각 따로 겨룬다. 대기열 깊이와 동시성, 객체 크기와 재사용률, 망 구조와 메모리 종류를 나란히 맞추며, 후보마다 관측 유실 비율이 다르면 확인된 성공 건수만 보지 않고 미확인 결과를 분모에 그대로 넣는다.
 
-Selector shadow mode는 안전한 도구다. 실제 path는 known-good로 유지하고 new policy가 고를 candidate와 reason, predicted cost를
-기록한다. 그러나 shadow에는 실제 contention/failure가 없으므로 readiness와 cleanup correctness를 증명하지 못한다. Static
-conformance→shadow→small active canary→bounded rollout 순으로 evidence를 확장한다.
+선택기 **그림자 모드(shadow mode)**는 새 정책을 안전하게 시험하는 훌륭한 도구다. 실제 데이터 이동은 검증된 기존 경로로 처리하면서, 새 선택기 공식이 골랐을 후보와 사유, 예측 비용만 옆에 조용히 기록해 비교한다. 다만 그림자 모드에서는 새 경로의 실제 자원 경합이나 전송 실패가 일어나지 않으므로 준비 상태와 뒷정리 무결성까지 증명해 주지는 못한다. 따라서 **정적 적합성 검사 → 그림자 모드 → 소규모 실전 카나리아 → 제한된 단계적 배포** 순서로 증거를 넓혀 나간다.
 
-Active canary는 distinct namespace와 credits를 사용해 production object와 generation을 섞지 않는다. Synthetic K7/K8 marker,
-same-slot pool20/21, duplicate retry와 visibility loss를 실행한다. Canary result가 product metric이 아니라 canonical five-coordinate
-ledger에 들어와야 selector implementation까지 검증된다.
+실전 카나리아는 운영 트래픽과 겹치지 않는 별도 이름공간과 전용 여유분을 써서 실제 고객 객체와 세대 번호가 섞이지 않게 격리한다. 합성 표식 객체 `K7/K8`, 동일 슬롯의 풀 세대 `20/21`, 중복 재시도, 가시성 알림 유실 시나리오를 주기적으로 흘려보낸다. 카나리아 결과가 제품별 개별 지표가 아니라 표준 5좌표 원장에 정확히 들어와 찍혀야 선택기 코드까지 검증이 끝난 것이다.
 
-Workload policy가 바뀔 때 fairness도 본다. Large high-reuse objects가 remote path credits를 모두 점유하면 small deadline requests가
-기다릴 수 있다. Candidate별 byte/token/request credits와 oldest age를 보고 class reservation 또는 bounded wait를 둔다. Fairness를
-높이려고 incompatible fallback을 허용하지 않는다.
+작업 부하 정책을 바꿀 때는 요청 크기별 **공정성(fairness)**도 함께 살핀다. 덩치 크고 재사용률 높은 객체들이 원격 전송 여유분을 독차지해 버리면 마감 시간이 짧은 자잘한 요청들이 문 앞에서 하염없이 밀릴 수 있다. 후보별 바이트·토큰·요청 여유분과 최장 대기 나이를 살피며 등급별 최소 예약 공간이나 최대 대기 한도를 둔다. 물론 공정성을 높이겠다며 호환되지 않는 예비 경로를 억지로 열어 주지는 않는다.
 
-Cost accounting에는 cache warm value도 있다. Candidate를 자주 바꾸면 locality가 깨지고 cold lookup/registration이 늘 수 있다.
-Hysteresis와 minimum residence를 둘 수 있지만 generation conflict나 security hard failure에는 즉시 fence한다. Performance churn과
-correctness invalidation trigger를 같은 debounce로 처리하지 않는다.
+비용 장부에는 캐시가 데워져 있는 **예열 가치**도 들어간다. 주력 후보를 너무 자주 이리저리 바꾸면 캐시 지역성이 깨지고 콜드 조회와 메모리 재등록 비용이 치솟는다. 성능 출렁임을 막기 위해 완충 구간(hysteresis)과 최소 유지 시간을 둘 수는 있지만, 세대 번호 충돌이나 보안 중대 결함이 터졌을 때는 망설임 없이 즉시 차단한다. 성능 흔들림 완화와 무결성 침해 즉시 차단을 똑같은 지연 필터(debounce)로 묶어 처리해서는 안 된다.
 
-Failure domain도 verdict 조건이다. Same node host tier, remote store, direct peer transfer와 recompute는 장애 상관관계가 다르다.
-Two candidates가 같은 NIC/pool/plugin을 공유하면 OR race가 redundancy를 주지 않을 수 있다. Owner graph에 shared dependencies를
-표시하고 correlated failure fixture를 둔다.
+**장애 도메인(failure domain)**의 독립성 역시 중요한 판정 조건이다. 같은 서버 안의 호스트 메모리 계층, 원격 저장소, 상대 워커 직접 전송, 로컬 재계산은 고장이 함께 터지는 상관관계가 저마다 다르다. 만약 동시 경주(OR race)에 내보낸 두 후보가 뒤에서 똑같은 네트워크 카드(NIC)나 메모리 풀, 플러그인을 공유하고 있다면 그 부품이 고장 날 때 둘 다 함께 멈추므로 아무런 이중화 효과를 주지 못한다. 책임 주체 그래프 위에 공유 의존성을 빠짐없이 표시하고 동시 고장 시나리오를 시험한다.
 
-Recovery time objective는 cleanup을 포함한다. Traffic을 fallback으로 옮긴 시간만 재지 않고 old handles/descriptors/partials가
-terminal하고 normal candidate를 다시 안전하게 열 때까지 측정한다. Fast containment와 slow residue cleanup을 별 phase로 보고
-capacity가 버틸 수 있는지 계산한다.
+목표 복구 시간(RTO)에는 뒷정리가 끝나는 시간까지 포함해야 한다. 단순히 신규 트래픽을 예비 경로로 돌리는 데 걸린 시간만 재지 말고, 이전 작업 손잡이와 기술서, 부분 도착 데이터가 모두 종료 상태로 정리되어 원래 주력 후보를 다시 안전하게 열 수 있을 때까지의 전체 시간을 잰다. 빠른 초기 격리와 느린 잔여물 청소를 두 단계로 나누어 그사이 서버 용량이 버텨 낼 수 있는지 계산한다.
 
-Audit trail에는 누가 override를 걸었고 언제 만료되는지 남긴다. Emergency `force_host`나 `disable_cache`가 incident 뒤 영구 default로
-남으면 비교 verdict와 실제 path가 달라진다. Effective selector/config digest와 per-request selected path를 reconcile한다.
+감사 추적 기록에는 누가 언제 긴급 강제 우회 설정을 걸었고 언제 만료되는지를 남긴다. 장애 와중에 급히 걸어 둔 `호스트 강제 사용(force_host)`이나 `캐시 끄기(disable_cache)` 임시 스위치가 장애가 끝난 뒤에도 영구 기본값처럼 잊힌 채 남아 있으면 문서상의 판정과 실제 서버 동작이 완전히 따로 놀게 된다. 현재 적용 중인 선택기·설정 해시값과 요청별 실제 선택 경로를 주기적으로 대조한다.
 
-제품별 source가 제공하지 않는 보장은 명확히 요청한다. Peer authentication, descriptor protection, commit durability, crash recovery,
-exactly-once effect와 telemetry retention은 deployment artifact가 필요할 수 있다. Source absence를 unsupported로 단정하지 않되
-unverified 상태에서 production eligibility를 주지 않는다.
+제품 오픈소스 코드 자체에 들어 있지 않은 보안·운영 보장은 배포 환경 쪽에 명확히 요구한다. 상대 워커 신원 인증, 기술서 위변조 보호, 반영 확정 영속성, 비정상 종료 복구, 정확히 한 번 반영 보장, 관측 기록 보관 정책은 별도의 인프라 산출물이 뒷받침해야 할 수 있다. 오픈소스 코드에 없다고 해서 무조건 `미지원`으로 단정할 필요는 없지만, 배포 증거로 검증되기 전에는 운영 적격 자격을 주지 않는다.
 
-판정 review의 마지막 표에는 candidate, hard gates, workload bucket, total/failure estimates, shared dependencies, rollback path,
-observability coverage, evidence revision과 expiry가 있다. 한 행이 너무 넓어도 기능 목록보다 유용하다. 왜 선택했고 어떤 변화가
-그 결론을 무효화하는지가 한눈에 보이기 때문이다.
+최종 판정 심사표의 마지막 요약 장에는 후보 이름, 강성 관문 통과 여부, 적합 작업 부하 구간, 정상·실패 기대 비용, 공유 의존성, 롤백 경로, 관측 커버리지, 증거 기준 버전, 그리고 유효기간이 한 줄로 나란히 들어간다. 가로 칸이 다소 넓더라도 단순 기능 체크리스트보다 백배 더 쓸모가 크다. 왜 이 구성을 골랐고 앞으로 어떤 변화가 오면 이 결론이 무효가 되는지가 한눈에 들어오기 때문이다.
 
-Incident 재발 여부는 stale D20 reject만으로 끝나지 않는다. Current D21 success, K7/K8 separation, fallback winner commit one,
-loser ref0, no extra retry bytes where status query suffices, destination credits baseline과 W1 service guardrail을 모두 확인한다.
-Negative/positive/resource/performance evidence가 한 terminal을 이룬다.
+장애 재발 방지 확인 역시 낡은 `D20` 거절 하나만 보고 끝내지 않는다. 최신 `D21` 정상 성공, `K7/K8` 분리, 예비 경로 단일 승자 확정, 패자 참조 0, 상태 조회만으로 충분할 때 불필요한 재시도 바이트 0, 목적지 여유분 기준선 회복, 그리고 `W1` 서비스 유효 처리량 안전장치를 모두 한 세트로 확인한다. 부정 방어 증거, 긍정 정상 증거, 자원 재고 증거, 성능 증거 네 가지가 모여 하나의 완결된 종료 상태를 이룬다.
 
-이 비교법을 지키면 “LMCache를 쓸까 Mooncake를 쓸까”, “HiCache와 NIXL 중 무엇이 빠른가”라는 질문을 더 정확하게 바꿀 수 있다.
-어느 workload에서 어떤 identity/policy owner와 transport/commit owner를 조합하며, 실패할 때 어느 generation을 fence하고 어떤
-cost로 복구할 것인가를 묻게 된다. 그 질문에 답한 구성만 후보가 된다.
+이 비교 원칙을 끝까지 지키면 “LMCache를 쓸까, Mooncake를 쓸까?”, “HiCache와 NIXL 중 어느 쪽이 더 빠른가?”라는 막연한 질문을 훨씬 정교하고 실용적인 질문으로 바꿀 수 있다. “우리의 어떤 작업 부하 구간에서 어떤 식별성·정책 주체와 전송·반영 확정 주체를 짝지을 것이며, 실패가 터졌을 때 어느 세대를 차단하고 얼마의 비용으로 복구할 것인가?”를 묻게 되는 것이다. 이 질문에 빈칸 없이 답한 구성만이 비로소 실전 서빙의 후보 자격을 얻는다.
 
-## 64.13 Reference/source note — 소스가 증명한 범위에서만 선택한다
+## 64.13 출처 및 근거 메모 — 소스가 증명한 범위에서만 선택한다
 
 ### 출처와 증거 경계
 
-이 절은 앞의 판단을 새 revision에서 재현하기 위한 좌표 모음이다. 여기 나온 symbol과 commit은 제품
-순위를 정하는 지식이 아니라, identity·registration·terminal·commit 중 어느 경계가 바뀌었는지 찾는
-재검색 시작점이다. 따라서 좌표를 선형으로 암기하지 말고, 앞 절의 경쟁 가설이 갈리는 대표 owner만
-고른 뒤 caller와 consumer 방향으로 확장한다.
+이 절은 앞선 비교 판단을 향후 새로운 소프트웨어 버전에서도 똑같이 재현하기 위한 고정 코드 좌표 모음이다. 여기에 적힌 함수 이름과 커밋 해시는 제품 순위를 매기는 암기 과목이 아니라, 버전이 올라갔을 때 식별성·메모리 등록·전송 종료·서빙 반영 확정 가운데 어느 경계의 의미가 달라졌는지 찾아가는 재검색 출발점이다. 따라서 코드 줄 번호를 기계적으로 외우지 말고, 앞 절에서 경쟁 가설이 갈렸던 핵심 책임 주체 지점만 짚은 뒤 상위 호출자와 하위 소비자 양방향으로 시야를 넓혀 읽으면 된다.
 
-vLLM은 v0.27.1 commit `6e448d0e`, SGLang은 v0.5.18 commit `71de97b2`, NIXL은 commit `8770b655`의 위 immutable links에 고정했다. Source는 child aggregation, connector/storage boundaries, registration과 handle state를 보여 주지만 runtime latency, security deployment와 exactly-once application commit을 자동 보장하지 않는다.
+이 장의 코드 근거는 vLLM v0.36.0 커밋 `770a0d5e`, SGLang v1.0.1 커밋 `48602b70`, NIXL 커밋 `8770b655`의 변경 불가능한 고정 링크에 못 박아 두었다. 고정 소스 코드는 하위 연결기 집계 구조, 연결기·저장소 경계, 메모리 등록과 손잡이 상태 전이를 명확히 보여 주지만, 실행 환경의 실제 지연 시간이나 보안 배포 구성, 정확히 한 번 이루어지는 서빙 반영 확정까지 저절로 보증해 주지는 않는다.
 
-vLLM source에서 직접 주장할 수 있는 것은 MultiConnector가 child config/order와 common interface를 구성하고,
-load/finished/request-finish 경계를 aggregate하며, NixlConnector facade가 layout/scheduler/worker registration과
-finished/error를 잇는다는 범위다. 어느 child 순서가 C64 workload에서 최적이라는 결론, Multi race의 loser가
-항상 안전하게 cancel된다는 보장과 commit p99는 runtime/caller evidence가 필요하다.
+vLLM 소스 코드에서 직접 사실로 주장할 수 있는 범위는 `MultiConnector`가 하위 연결기 설정·순서와 공통 인터페이스를 조립하고 적재·완료·요청 종료 경계를 집계한다는 점, 그리고 `NixlConnector` 창구가 메모리 배치·스케줄러·워커 등록과 완료·오류 전달을 잇는다는 점까지다. 어느 하위 연결기 순서가 `C64` 부하에서 가장 빠른지, `Multi` 동시 경주의 패자 작업이 언제나 안전하게 취소되는지, 반영 확정 꼬리 지연(p99)이 몇 밀리초인지는 실행 환경 관측과 상위 호출부 증거가 뒷받침해야 한다.
 
-SGLang source에서 직접 볼 수 있는 것은 HiCacheStorage interface의 exists/get/set/batch result 모양,
-HiCacheNixl의 query·registered host pool·batch xfer/postprocess와 decode mixin의 prefix/restore 경계다. Exists가
-항상 valid payload를 뜻하거나 `_xfer_and_wait` 성공이 model runner commit과 동일하다는 주장은 caller/trace로
-확인한다. Pool generation authorization과 deployment transport security도 별 증거다.
+SGLang 소스 코드에서 직접 눈으로 확인할 수 있는 범위는 `HiCacheStorage` 인터페이스의 존재 확인·가져오기·저장·묶음 결과 형식, `HiCacheNixl`의 키 조회·등록된 호스트 메모리 풀·묶음 전처리 및 후처리 흐름, 그리고 디코드 믹스인의 앞부분 매칭과 복원 경계까지다. `exists` 참이 언제나 유효한 데이터 본문을 보장한다거나 `_xfer_and_wait` 반환 성공이 모델 실행기의 최종 반영 확정과 똑같다는 주장은 상위 호출부와 추적 기록으로 따로 검증해야 한다. 메모리 풀 세대 권한 검증과 전송 구간 암호화·보안 역시 별도의 배포 증거가 필요하다.
 
-NIXL API source는 register/deregister, local/remote descriptor preparation, transfer handle과 state check를
-증명한다. Prefix key, cache placement, contiguous-token policy, block table commit과 scheduler admission은
-`not owned here`다. Backend별 memory kind, progress와 cancel semantics가 다를 수 있으므로 API 이름이 같다는
-이유로 UCX/GDS 등 결과를 합치지 않는다.
+NIXL API 소스 코드는 메모리 등록·해제, 로컬·원격 기술서 목록 준비, 전송 작업 손잡이 생성과 진행 상태 확인을 증명한다. 반면 프롬프트 앞부분 캐시 키, 캐시 계층 배치, 빈틈없는 연속 토큰 정책, 엔진 블록 테이블 반영 확정, 스케줄러 진입 허가는 `이 층의 책임 아님(not owned here)`이다. 또한 하부 전송 플러그인(UCX, GDS 등)마다 지원하는 메모리 종류와 진행·취소 동작이 다를 수 있으므로 상위 API 함수 이름이 같다는 이유만으로 서로 다른 플러그인 실험 결과를 한데 섞어 합치지 않는다.
 
-소스 범위을 읽을 때 함수 entry/return만 보지 않고 caller가 반환값을 어떻게 소비하고 cleanup하는지 잇는다.
-`get_finished`, `Success`, `DONE`처럼 비슷한 이름이 같은 protocol row인지 확인한다. Exact source state가
-transport terminal이면 canonical mapping도 terminal에 멈추고 application commit으로 승격하지 않는다.
+소스 코드 범위를 읽을 때는 함수의 입구와 반환문만 훑고 멈추지 말고, 상위 호출자가 그 반환값을 받아 어떻게 소비하고 어떻게 뒷정리하는지까지 실을 꿰듯 이어 읽어야 한다. `get_finished`, `Success`, `DONE`처럼 어감이 비슷한 이름들이 실제로 비교표의 같은 프로토콜 행을 뜻하는지 대조한다. 코드가 증명하는 상태가 전송 종료까지라면 표준 비교표의 매핑 역시 전송 종료 칸에서 정확히 멈추어야 하며, 이를 서빙 반영 확정으로 멋대로 격상시키지 않는다.
 
-Runtime claim은 configuration/source pin, workload hash, memory/topology, start/end boundary와 telemetry coverage를
-가져야 한다. 이 장의 12ms, 42ms, pool 64GiB와 failure 숫자는 비교 산술을 보여 주는 fixture다. 실측값이나
-제품 기본 성능으로 인용하지 않는다.
+실행 성능 주장을 펼칠 때는 설정·소스 고정 해시, 작업 부하 해시, 메모리·망 구조, 측정 시작·종료 경계, 관측 커버리지를 반드시 함께 제시해야 한다. 이 장 본문에 등장한 12ms, 42ms, 호스트 풀 64 GiB, 각종 실패율 숫자는 비교 산술 공식을 투명하게 보여 주기 위한 모의 계산값(fixture)일 뿐이므로 실제 벤치마크 측정치나 특정 제품의 기본 성능으로 인용해서는 안 된다.
 
-Security는 source absence를 guarantee로 바꾸지 않는다. Descriptor redaction, peer authentication/authorization,
-integrity/replay와 tenant namespace는 deployment artifact가 있어야 supported다. Compatibility 또는 layout hash는
-인증을 대신하지 않는다. Correctness/security cell이 unverified면 candidate selection에서 performance score를
-계산하지 않는다.
+보안 영역에서는 “소스 코드에 반대 내용이 없다”는 사실을 안전 보장으로 둔갑시키지 않는다. 기술서 민감 정보 가림 처리, 상대 워커 상호 인증·인가, 무결성 및 재전송 공격 방어, 다중 고객사 이름공간 격리는 실제 배포 산출물이 확인되어야만 `지원됨`으로 적을 수 있다. 호환성 해시나 메모리 배치 해시는 우발적 오배치를 막는 안전핀일 뿐 보안 인증을 대신하지 못한다. 정확성과 보안 칸이 `미검증`인 후보는 성능 점수를 매기지 않는다.
 
-새 revision을 비교할 때는 immutable line range의 symbol과 semantic diff를 다시 확인한다. Main branch URL로
-조용히 교체하지 않는다. Child aggregation rule, descriptor generation, terminal/commit mapping과 cleanup owner가
-바뀌면 6 incidents와 selection surface를 다시 평가한다.
+새로운 소프트웨어 버전을 비교할 때는 고정된 줄 번호 구간의 심벌과 의미론적 변경분(semantic diff)을 다시 대조하며, 슬그머니 유동적인 최신 브랜치(`main`) 주소로 링크를 갈아 끼우지 않는다. 하위 연결기 집계 규칙, 기술서 세대 관리, 전송 종료 대 반영 확정 매핑, 뒷정리 책임 주체 가운데 하나라도 바뀌었다면 64.8절의 여섯 가지 반례 사건과 선택 정책 표면을 처음부터 다시 점검한다.
 
-이 장의 C64 숫자와 incident timings는 계산 fixture다. 실제 결과처럼 인용하지 않는다. 62/63장의 lifecycle 결과는 비교 열로만 가져오고 내부 allocator/policy를 다시 설명하지 않았다. 배포 controller와 automated recovery는 다음 장의 책임이다.
+거듭 강조하듯 이 장의 `C64` 수치와 장애 시간표는 비교 원리를 연습하는 계산 모형이다. 62장과 63장에서 다룬 내부 메모리 할당기와 캐시 수명 주기는 비교표의 열 항목으로만 불러왔을 뿐 내부 동작을 중복 설명하지 않았으며, 실제 쿠버네티스 배포 제어기와 자동 복구 절차는 바로 다음 장인 65장이 이어받아 책임진다.
 
-최종 comparison artifact에는 canonical ten rows, candidate별 supported/not-owned/unsupported/unverified, source
-anchor, runtime metric/trace, first-divergence incidents와 cleanup condition이 들어간다. Selection artifact에는
-기각 이유, matched fixture, latency/byte/failure workbook, policy condition, canary와 expiry trigger가 들어간다.
-두 artifact가 같은 C64 generation과 configuration digest를 사용해야 한다.
+완성된 최종 비교 산출물에는 열 개의 표준 프로토콜 행, 후보별 `지원됨 / 이 층의 책임 아님 / 미지원 / 미검증` 판정, 고정 소스 위치, 실행 지표·추적 항목, 최초 분기 반례 사건, 뒷정리 종료 조건이 담겨야 한다. 짝을 이루는 선택 산출물에는 부적격 기각 사유, 조건을 맞춘 실험 기준, 지연·바이트·실패 계산 워크북, 조건부 라우팅 규칙, 카나리아 계획, 만료 방아쇠가 담기며, 두 문서는 동일한 `C64` 세대와 설정 해시값을 공유해야 한다.
 
-완성된 artifact의 한 행은 다음처럼 읽힌다. `candidate=direct-nixl-pull`, identity/layout supported, discovery는
-scheduler remote metadata, descriptor/registration은 connector worker+NIXL, placement는 scheduler policy,
-submit/terminal은 NIXL handle, commit은 engine reconciliation, retry는 generation-fenced 새 attempt, composition은
-single child, observability coverage 99.9%다. 각 cell에 immutable source와 runtime field가 있다.
+잘 채워진 비교 산출물의 한 행은 다음처럼 명확하게 읽힌다. `후보 = direct-nixl-pull`, 식별성·배치 지원됨, 탐색은 스케줄러 원격 메타데이터, 기술서·메모리 등록은 연결기 워커 + NIXL, 배치 선택은 스케줄러 정책, 제출·전송 종료는 NIXL 손잡이, 서빙 반영 확정은 엔진 상태 대조, 재시도는 세대 차단막이 걸린 신규 시도, 조합은 단일 하위 연결기, 관측 커버리지 99.9%이며 모든 칸에 고정 소스와 실행 관측 필드가 연결되어 있다.
 
-HiCache 행은 discovery/placement가 storage/tier policy, descriptor/registration이 HiCacheNixl host pool,
-completion이 NIXL terminal→postprocess accepted→decode restore commit으로 세 단계다. Multi 행은 child roles,
-range/required algebra와 loser cleanup이 추가된다. NIXL-only 열의 identity/placement/commit은 `not owned here`다.
-이 차이가 제품 ranking보다 중요한 결과다.
+반면 HiCache 행은 탐색·배치 선택이 저장소·계층 정책이고, 기술서·등록이 `HiCacheNixl` 호스트 메모리 풀이며, 완료 과정이 `NIXL 전송 종료 → 후처리 수락 → 디코드 복원 반영 확정`의 3단계로 펼쳐진다. `MultiConnector` 행에는 하위 역할 분담과 구간·필수 합성 공식, 패자 뒷정리가 추가된다. NIXL 단독 열의 식별성·배치 선택·서빙 반영 확정 칸에는 `이 층의 책임 아님`이 적힌다. 이 구조적 책임 지도의 차이야말로 단순한 속도 순위표보다 훨씬 값진 비교의 결론이다.
 
-Cross-source mapping에는 방향도 기록한다. vLLM pull과 push, SGLang host-pool get/set, NIXL READ/WRITE는 initiator,
-readiness와 notification owner가 다르다. 함수가 같은 transfer library를 호출한다는 이유로 protocol direction을
-지우지 않는다. Direction별 descriptor access, credit과 retry residue가 selection 조건에 들어간다.
+소스 간 교차 매핑에는 전송 방향도 빠짐없이 적는다. vLLM의 당기기(pull)와 밀어 넣기(push), SGLang의 호스트 풀 가져오기·저장하기(`get/set`), NIXL의 읽기·쓰기(`READ/WRITE`)는 먼저 시작하는 주체와 준비 확인, 완료 알림 책임자가 모두 다르다. 밑단에서 똑같은 전송 라이브러리를 호출한다는 이유로 프로토콜 방향 차이를 지워 버리지 않으며, 방향별 기술서 접근 범위와 여유분 관리, 재시도 잔여물을 선택 조건에 넣는다.
 
-Memory kind도 mapping의 일부다. GPU↔GPU와 GPU↔host, preregistered pool과 per-object 준비는 registration amortization,
-copy engine/PCIe/network path와 consumer visibility를 바꾼다. `backend=nixl` 하나로 합치지 않고 source/destination
-kind와 backend/plugin pin을 configuration digest에 넣는다.
+메모리 종류 역시 매핑의 핵심 축이다. GPU 간 직통 이동과 GPU–호스트 간 이동, 미리 등록해 둔 대형 메모리 풀 재사용과 객체별 즉석 준비는 등록 비용 상각률, 복사 엔진·PCIe·네트워크 경로, 소비자 메모리 가시성을 통째로 바꾸어 놓는다. `backend=nixl`이라는 한 단어로 뭉개지 말고 출발지·목적지 메모리 종류와 하부 전송 플러그인 고정 버전을 설정 해시값에 함께 기록한다.
 
-Claims는 source fact, derived comparison과 runtime observation을 구분한다. C64의 `1GiB/12ms≈83.3GiB/s`는 fixture
-calculation, `transfer()`가 handle state를 제공하는 것은 source fact, production p99는 실행 observation이다.
-한 evidence grade로 합치지 않는다.
+모든 문장은 **코드 사실, 파생 비교 계산, 실제 실행 관측** 세 등급을 엄격히 가른다. `C64`에서 `1 GiB / 12 ms ≈ 83.3 GiB/s`는 모의 계산값이고, `transfer()` 함수가 손잡이 상태를 돌려준다는 점은 코드 사실이며, 운영 서버의 상위 99백분위수 지연 시간은 실행 관측이다. 세 등급을 한 바구니에 섞지 않는다.
 
-검증 가능한 비교는 값이 비어 있는 cell도 보존한다. `unverified commit`, `not owned placement`, `unsupported
-memory`는 서로 다른 다음 행동을 만든다. Caller source를 더 읽을지, 상위 policy owner를 연결할지, 후보를
-기각할지가 분명해진다. 빈 칸을 제품 marketing 문구로 채우지 않는다.
+검증 가능한 비교표는 아직 채우지 못한 빈칸도 정직하게 보존한다. `반영 확정 미검증`, `배치 선택 책임 아님`, `미지원 메모리 종류`는 제각기 다른 다음 행동을 지시한다. 상위 호출부 코드를 더 파고들어야 할지, 상위 정책 계층을 짝지어 연결해야 할지, 아니면 후보를 즉시 기각해야 할지가 빈칸의 이름에서 곧바로 결정된다. 빈칸을 제품 홍보 브로셔의 화려한 문구로 메우지 않는다.
 
-Runtime 전에는 source와 static fixture로 schema, generation, range, AND/OR algebra와 cleanup condition을 검사한다.
-Runtime 후에는 같은 artifact에 actual timestamps, bytes, outcomes와 resource inventory를 채운다. 정적 요구와
-관측 결과가 같은 field를 쓰되, 관측하지 않은 수치를 0으로 쓰지 않는다.
+실제 서버를 돌리기 전에는 고정 소스와 정적 시나리오로 스키마, 세대 번호, 주소 범위, 논리곱·논리합 공식, 뒷정리 조건을 먼저 검증한다. 서버를 돌린 뒤에는 똑같은 산출물 양식 위에 실제 타임스탬프와 바이트, 결과, 자원 재고를 채워 넣는다. 정적 설계 요구 사항과 실행 관측 결과가 똑같은 필드 이름을 공유하되, 관측하지 않은 빈 항목을 절대 숫자 `0`으로 적지 않는다.
 
-이 evidence boundary를 지키면 다음 revision에서 비교를 다시 수행할 수 있다. Source diff가 owner/semantics를
-바꾸면 mapping을 갱신하고, workload/topology만 바뀌면 runtime selection surface를 갱신한다. 어느 변화가
-결론을 만료시켰는지 추적할 수 있다.
+이 증거 경계를 지켜 두면 몇 달 뒤 새 버전이 나왔을 때도 비교를 손쉽게 재현할 수 있다. 코드 변경분이 책임 주체나 상태 의미를 바꾸었다면 매핑 표를 갱신하고, 코드는 그대로인데 작업 부하 분포나 망 구조만 바뀌었다면 실행 선택 표면만 다시 계산하면 된다. 정확히 어떤 변화가 이전 결론의 유효기간을 만료시켰는지 명쾌하게 추적할 수 있다.
 
-비교 결과에는 재검토 trigger와 owner가 붙는다. 만료된 verdict는 자동 default가 아니라 새 canary 후보로 내려간다. Evidence gap이 닫히기 전에는 과거 성능 margin으로 안전 조건을 대신하지 않는다.
+비교 결론마다 재검토 방아쇠와 관리 책임자를 붙여 두면, 만료된 판정은 영구 기본값으로 남는 대신 자동으로 신규 카나리아 재검증 후보로 내려간다. 증거 공백이 메워지기 전에는 과거에 남았던 여유 성능 수치를 방패 삼아 안전 검증을 건너뛰지 않는다.
 
-검토자는 artifact에서 세 질문을 한다. 동일 C64와 start/end인가, each success state가 다음 owner에 어떻게
-승격되는가, 실패와 loser의 resource가 언제 0으로 수렴하는가. 하나라도 답이 없으면 성능 숫자를 후보 선택에
-사용하지 않는다. Missing source와 missing runtime observation을 서로 다른 gap으로 표시한다.
+심사자는 최종 비교 문서를 앞에 두고 딱 세 가지를 묻는다. 첫째, 동일한 `C64` 기준과 동일한 시작·종료 경계 위에서 쟀는가? 둘째, 각 단계의 부분 성공 상태가 어떤 검증을 거쳐 다음 책임 주체의 상태로 승격되는가? 셋째, 실패한 작업과 경주 패자의 점유 자원이 언제 정확히 0으로 수렴하는가? 이 세 질문 중 하나라도 답이 비어 있다면 아무리 빠른 성능 숫자도 후보 선택의 근거로 쓰지 않으며, 소스 코드 확인 누락과 실행 관측 누락을 서로 다른 공백으로 구분해 표시한다.
 
-Artifact validation은 canonical incident를 역으로 대입한다. Child-stall 행에 required set이 없으면 incident 1을
-진단할 수 없다. DONE/reject에 generation field가 없으면 incident 2/4를, restore/recompute estimates가 없으면
-incident 3을, rank slice가 없으면 incident 5를, original/fallback attempt가 없으면 incident 6을 닫지 못한다.
+산출물 자체의 건전성 검증은 64.8절의 여섯 가지 표준 장애 사건을 거꾸로 대입해 본다. 하위 연결기 정체 행에 필수 집합 정의가 빠져 있으면 사건 1을 진단할 수 없다. `DONE` 후 거절 행에 세대 번호 필드가 없으면 사건 2와 사건 4를 막지 못하고, 복원 대 재계산 예측치가 없으면 사건 3을, 랭크별 조각 지도가 없으면 사건 5를, 원래 시도와 예비 시도 구분이 없으면 사건 6을 종결할 수 없다.
 
-Outgoing selection table은 candidate 하나를 영구 default로 선포하지 않는다. Workload bucket, memory/topology
-health, pool generation, reuse/deadline/queue condition, expected total/failure, reject/fallback과 verdict expiry를
-가진다. 다음 배포 장은 이 표를 rollout/rollback 입력으로 사용할 수 있지만 64장은 실제 external state를
-변경하지 않는다.
+다음 장으로 넘기는 최종 선택표는 특정 후보 하나를 영구 불변의 기본값으로 선포하지 않는다. 작업 부하 구간, 메모리·망 건강 상태, 메모리 풀 세대 번호, 재사용·마감 시간·대기열 조건, 예상 총시간과 실패 비용, 거절 및 예비 전환 경로, 그리고 판정 만료 조건을 한 세트로 담는다. 바로 이어지는 65장 배포 장에서는 이 조건부 선택표를 롤아웃과 롤백의 입력 계약으로 받아 쓰되, 64장 자체는 외부 클러스터 상태를 직접 변경하지 않는다.
 
-이렇게 source, calculation과 observation을 같은 행에 두면 “HiCache hit가 높다”, “NIXL bandwidth가 빠르다”,
-“Multi가 둘을 지원한다”가 서로 경쟁하는 slogan이 아니게 된다. 각각 discovery/policy, move capability,
-composition이라는 다른 cell의 사실이며, end-to-end 선택은 모든 required cells와 cleanup이 닫힐 때만 가능하다.
+이처럼 소스 코드 근거와 손계산, 실행 관측을 하나의 프로토콜 좌표 위에 나란히 세우면 “HiCache는 적중률이 높다”, “NIXL은 대역폭이 빠르다”, “`MultiConnector`는 둘 다 묶어 준다”는 말들이 더는 서로 싸우는 홍보 구호가 아니게 된다. 각각 탐색·정책, 데이터 이동 역량, 다중 조합이라는 서로 다른 칸의 사실일 뿐이며, 실제 서빙을 위한 종단 간 선택은 필요한 모든 칸과 뒷정리가 한 치의 빈틈도 없이 닫힐 때 비로소 완성된다.
 
-### 현재까지의 판정: 더 빠른 이름이 아니라 더 닫힌 경로를 고른다
+### 현재까지의 판정: 더 빠른 이름이 아니라 끝까지 닫힌 경로를 고른다
 
-Connector 비교의 답은 NIXL, HiCache 또는 MultiConnector라는 단어 하나가 아니다. 같은 request에서 identity와 discovery, descriptor와 registration, placement, submit, transport completion, serving commit, retry와 cleanup이 어느 owner에 의해 닫히는지다.
+연결기 비교의 정답은 NIXL이나 HiCache, 혹은 `MultiConnector`라는 제품 이름 하나가 아니다. 하나의 사용자 요청 안에서 식별성과 탐색, 기술서와 메모리 등록, 배치 선택, 전송 제출, 전송 완료, 서빙 반영 확정, 재시도와 자원 뒷정리가 각각 어느 책임 주체의 손에서 안전하게 닫히는지를 밝히는 일이다.
 
-빠른 `T_move`가 긴 lookup/ready를 숨기거나 DONE이 commit을 대신하면 비교는 틀렸다. 높은 hit가 느린 restore와 fallback 비용을 숨겨도 틀렸다. 여러 child가 각각 성공해도 generation이 다르거나 loser cleanup이 남으면 composition은 실패다.
+짧은 이동 시간(`T_move`)이 긴 조회·준비 시간을 가려 버리거나 전송 `DONE`이 서빙 반영 확정을 대신 행세하면 비교 자체가 틀어진다. 높은 캐시 적중률이 느린 복원 시간과 예비 경로 재계산 비용을 그림자 뒤로 숨겨도 틀어진다. 여러 하위 연결기가 제각기 성공을 외쳐도 세대 번호가 어긋나거나 패자 뒷정리 찌꺼기가 남으면 그 조합은 실패다.
 
-따라서 먼저 protocol guardrail로 후보를 기각하고, 같은 workload/topology에서 `T_total`, physical/retry bytes, SLO-goodput와 correctness를 비교한다. 결과를 조건부 routing policy와 관측 plan으로 남긴다. 이 방식이면 제품 이름이 바뀌어도 같은 열 행에서 새 구현의 책임과 공백을 찾을 수 있다.
+따라서 먼저 프로토콜 안전장치로 부적격 후보를 가차 없이 걸러 내고, 똑같은 작업 부하와 망 구조 위에서 전체 인수인계 시간(`T_total`), 물리·재시도 바이트, 목표 기준 유효 처리량(SLO-goodput), 정답 무결성을 나란히 겨룬다. 그리고 그 결론을 조건부 라우팅 정책과 관측 계획으로 남긴다. 이 좌표계를 손에 쥐고 있으면 내일 전혀 새로운 이름의 연결기가 등장하더라도 똑같은 열 개의 질문 행 위에서 그 도구의 진짜 책임 범위와 빈틈을 단번에 찾아낼 수 있다.

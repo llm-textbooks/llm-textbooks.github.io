@@ -1,8 +1,13 @@
 # 12장. 행렬 optimizer와 최신 계보
 
+> **이 장의 킥** — 선형층 가중치는 낱개 숫자의 묶음이 아니라 공간을 변환하는 행렬이다. Muon과 Shampoo 계열은 한두 개 거대 특잇값 방향이 업데이트 보폭을 독식하지 못하도록 **뉴턴-슐츠(Newton–Schulz) 행렬 곱셈 반복으로 주축들의 보폭을 고르게 펴 주지만(직교화)**, 임베딩이나 라우터까지 무턱대고 넣으면 오히려 학습을 망친다.
+>
+> - **왜 읽는가:** 최신 행렬 옵티마이저(Muon·Shampoo·SOAP·Sophia·Schedule-Free)를 도입할 때 어떤 텐서에만 적용해야 하는지, 분산 샤딩에서 조각별 직교화와 전체 직교화가 왜 다른 알고리즘이 되는지 명확한 기준을 세워 준다.
+> - **읽기 가이드:** **꼭 읽을 때** — Muon 등 행렬 기반 옵티마이저를 실험하거나 AdamW와 공정한 탐색 예산·토큰 기준으로 성능을 비교하려 할 때 정독한다. · **건너뛰어도 될 때** — 표준 AdamW만 사용해 파인튜닝할 계획이라면 이 장은 건너뛰고 13장(스케줄러·배치 크기)으로 넘어가도 무방하다.
+
 11장의 좌표별 AdamW state를 행렬 구조와 비교하고, 13장의 token clock·learning-rate schedule이 preconditioner 재사용·warmup에 미치는 영향을 받는다. 14장은 Newton–Schulz·orthogonalization·moment update가 저정밀·fused kernel에서 안정하게 누적되는지 검증한다.
 
-AdamW는 각 좌표에 쌓인 1차·2차 moment로 그 좌표의 보폭을 정한다. 반면 linear layer의 weight는 단순히 긴 벡터로 펴도 되는 저장 공간인 동시에, 입력 특징 공간을 출력 특징 공간으로 보내는 선형사상이다. 행렬 optimizer는 이 두 번째 사실을 이용한다. 행과 열 사이의 관계, singular direction, 좌우 공간의 곡률을 update에 반영한다. 그 대가로 “2차원 tensor면 적용한다”보다 훨씬 엄격한 정의역, 더 복잡한 수치 경계, state 소유권과 collective 계약을 요구한다.
+AdamW는 수억 개의 가중치를 마치 서로 남남인 낱개 숫자 알갱이처럼 일렬로 늘어놓고, 각 칸마다 따로 쌓은 1차·2차 모멘트로 그 칸의 보폭을 정한다. 하지만 선형층(linear layer)의 가중치 행렬 `W`는 단순히 숫자를 담아 둔 네모난 창고가 아니라, 입력 특징 벡터 공간을 출력 특징 벡터 공간으로 회전·확대해 보내는 하나의 **선형 변환 렌즈**다. 행렬 옵티마이저(matrix optimizer)는 바로 이 두 번째 정체에 주목한다. 개별 칸만 따로 보는 대신 행과 열이 서로 맞물려 돌아가는 방향(특이 벡터, singular direction)과 좌우 공간의 휘어짐을 통째로 읽어 업데이트에 반영하는 것이다. 물론 공짜 점심은 없다. “2차원 텐서면 무조건 넣는다”는 주먹구구 대신 훨씬 엄격한 적용 대상 구분(정의역), 섬세한 저정밀 수치 경계, 그리고 여러 GPU에 쪼개진 행렬 조각을 누가 합쳐 변환할지에 관한 소유권·통신 계약을 함께 요구한다.
 
 이 장을 읽는 중심선은 다음 한 줄이다.
 
@@ -55,13 +60,13 @@ Muon이 행렬 gradient의 방향과 singular spectrum을 어떻게 바꾸는지
 
 ### 왜 직교화하는가
 
-Muon 계열은 보통 raw gradient가 아니라 momentum matrix `M`의 singular value를 비슷한 크기로 보내는 polar 방향을 update에 사용한다. `M=UΣVᵀ`라면 기준이 되는 polar factor는 `UVᵀ`다. `σ₁≫σ₂`인 경우 raw update는 첫 singular direction에 대부분의 보폭을 쓰지만, polar 방향은 nonzero singular direction마다 단위 크기를 부여한다. “큰 방향을 자르고 작은 방향을 살린다”는 직관은 여기까지는 맞다. 다만 작은 singular value가 noise라면 그 방향까지 상대적으로 키울 수 있으므로, 직교화 자체가 유용성을 보장하지는 않는다.
+왜 굳이 행렬을 직교화(orthogonalization)해 업데이트할까? 오케스트라 녹음실의 이퀄라이저에 비유해 보자. 한 악기 소리(첫 번째 주축 특잇값 `σ₁`)만 마이크가 터질 듯이 크고 나머지 악기들(`σ₂, σ₃, …`)은 작게 녹음된 상태에서 볼륨만 조절해 반영하면, 매번 가장 시끄러운 한 방향에만 학습 보폭을 거의 다 써 버리고 정작 배워야 할 섬세한 방향들은 묻혀 버린다. Muon 계열은 날것의 기울기 대신 모멘텀 행렬 `M = UΣVᵀ`에서 방향 틀은 그대로 살리면서 살아 있는 모든 주축의 세기(`Σ`)를 1 근처의 비슷한 크기로 고르게 펴 주는 **극분해 인자(polar factor `UVᵀ`)** 방향을 업데이트에 사용한다. “지나치게 독주하는 큰 방향은 눌러 주고 묻혀 있던 작은 방향은 살려 낸다”는 직관은 여기까지는 정확하다. 다만 아주 작은 특잇값이 유의미한 신호가 아니라 단순한 잡음(noise)이었다면 그 잡음 방향까지 똑같이 키워 줄 위험도 있으므로, 직교화라는 이름 자체가 언제나 성능 향상을 보증하는 마법은 아니다.
 
-왜 이런 방향이 수학적으로 자연스러운가. 작은 update `Δ`에 대해 `L(W+Δ)≈L(W)+⟨G,Δ⟩`로 선형화하고 update의 크기를 어떤 norm으로 제한하면, 가장 가파른 방향은 그 norm의 dual norm으로 정해진다. Frobenius norm ball에서는 정규화된 raw gradient가 나오지만, matrix의 spectral norm과 nuclear norm을 사용하면 singular vector가 중심이 된다. polar 방향은 행렬을 가장 가까운 orthogonal 또는 semi-orthogonal map으로 보내는 문제와도 연결된다. 따라서 이것은 “Adam보다 더 정확한 gradient”가 아니라 **update budget을 좌표가 아니라 singular direction에 배분하는 다른 기하**다.
+수학적으로도 이 선택은 아주 자연스러운 뿌리를 갖는다. 가중치 행렬에 작은 변화 `Δ`를 주었을 때 손실을 1차 근사 `L(W+Δ)≈L(W)+⟨G,Δ⟩`로 어림잡고 “한 걸음의 크기 `||Δ||`를 일정 한도 안으로 제한할 때 어느 방향으로 디뎌야 손실이 가장 가파르게 줄어드는가?”를 물어보자. 만약 모든 칸의 제곱합(프로베니우스 노름, Frobenius norm)으로 보폭을 재면 평소 익숙한 원래 기울기 방향이 나오지만, 행렬이 입력 벡터를 최대 몇 배까지 증폭시키는지 재는 **스펙트럼 노름(spectral norm)**으로 한도를 정하면 쌍대 관계에 의해 특이 벡터들의 크기를 고르게 맞춘 극분해 방향이 가장 가파른 내리막길이 된다. 즉 Muon은 “Adam보다 더 진짜에 가까운 기울기”를 찾는 것이 아니라, **제한된 업데이트 예산을 개별 숫자 칸이 아니라 행렬의 주축 방향들에 공평하게 나누어 쓰는 다른 자(기하학)**를 택한 것이다.
 
 rectangular matrix에서는 말을 더 조심해야 한다. `m≥n`이고 full column rank라면 `Q=UVᵀ`에 대해 `QᵀQ=I_n`이지만 `QQᵀ=I_m`일 수는 없다. wide matrix는 반대다. 그래서 residual은 무조건 `||XᵀX-I||`를 쓰지 않고 작은 차원의 orthogonality를 검사해야 한다. rank-deficient matrix의 null space에서는 exact polar factor 선택이 유일하지 않을 수 있다. production의 finite polynomial output을 SVD oracle과 원소별 exact equality로 판정하면 올바른 구현도 실패시킬 수 있다.
 
-Newton–Schulz 반복은 명시적 SVD 대신 accelerator가 잘 수행하는 matrix multiplication으로 polar 방향을 근사한다. 이 장에서 고정한 계열은 `X_{k+1}=aX_k+bX_kX_kᵀX_k+cX_kX_kᵀX_kX_kᵀX_k` 꼴의 다항식을 쓴다. scalar singular value 관점에서는 각 `σ`에 같은 다항 map을 반복 적용해 목표 구간으로 보낸다고 읽을 수 있다. 입력을 먼저 norm으로 안정 영역에 넣지 않으면 큰 singular value가 다항식의 발산 구간으로 나갈 수 있다. 반대로 norm이 지나치게 작은 입력과 BF16 반올림에서는 약한 singular direction이 0으로 사라질 수 있다. 반복 횟수는 정확도 knob인 동시에 matmul 수, rounding 누적, workspace lifetime을 바꾸는 실행 옵션이다.
+그렇다면 매 스텝 느리고 무거운 특잇값 분해(SVD)를 직접 계산할까? 그렇지 않다. **뉴턴-슐츠(Newton–Schulz) 반복**은 SVD를 직접 푸는 대신, GPU의 텐서 코어가 가장 눈부신 속도로 해치우는 **행렬 곱셈만 몇 차례 되풀이해** 극분해 방향을 근사한다. 이 장에서 고정한 계열은 `X_{k+1}=aX_k+bX_kX_kᵀX_k+cX_kX_kᵀX_kX_kᵀX_k` 꼴의 홀수 차수 다항식을 사용한다. 개별 특잇값 `σ` 하나만 떼어 놓고 보면 `0`과 `1` 사이의 숫자를 S자 모양의 다항 함수에 대여섯 번 거듭 통과시켜 모두 `1` 근처의 목표 지점으로 끌어올리는 과정이다. 단, 시작하기 전에 먼저 입력 행렬을 전체 노름으로 나누어 `[0, 1]` 안쪽의 안전 구간에 넣어 주지 않으면 큰 특잇값이 다항식의 수렴 범위를 벗어나 무한대로 발산해 버린다. 반대로 입력 노름이 너무 작고 BF16처럼 반올림이 거친 환경에서는 미약한 주축 방향이 도중에 0으로 깎여 사라질 수도 있다. 결국 반복 횟수(`ns_steps`)는 단순한 정밀도 다이얼인 동시에 행렬 곱셈 횟수, 반올림 오차 누적, 임시 메모리 수명을 한꺼번에 바꾸는 실행 계약이다.
 
 따라서 `ns_steps`를 늘려 residual 하나가 작아졌다는 이유만으로 개선이라 하지 않는다. 각 반복에서 finite, 작은 차원의 orthogonality residual, output norm, matmul latency를 함께 본다. zero·rank-one·ill-conditioned·tall·wide matrix를 포함하고, FP64 SVD는 작은 fixture의 oracle로만 쓴다. 실제 모델의 장기 수렴은 별도의 behavioral evidence다.
 
@@ -104,7 +109,7 @@ Schedule-Free 계열은 평균화된 평가 지점과 빠르게 움직이는 학
 
 ### 적용 범위 경계
 
-embedding lookup의 gradient는 방문 row에만 생길 수 있다. 이를 dense matrix처럼 직교화하면 주소 희소성과 token frequency 의미를 지운다. expert parameter도 active token이 없는 rank에서 gradient가 비어 있을 수 있다. parameter group은 `ndim==2` 같은 한 줄 조건이 아니라 역할·희소성·sharding·tied 여부를 함께 판정해야 한다.
+겉모양이 가로×세로 2차원 배열이라고 해서 아무 파라미터나 행렬 옵티마이저에 집어넣어서는 안 된다. 임베딩 표(`E[V,C]`)는 선형 변환 렌즈가 아니라 번호표로 한 줄씩 꺼내 읽는 사물함 장부라서, 역전파 기울기도 이번 배치에 등장한 몇 줄에만 드문드문 맺힌다. 이 희소한 사물함 표를 밀집 행렬처럼 직교화해 버리면 어느 단어가 등장했는지 알려 주는 주소 희소성과 빈도 정보가 뭉개진다. MoE의 전문가 가중치 역시 이번 스텝에 배정된 토큰이 하나도 없는 GPU에서는 기울기가 텅 비어 있을 수 있다. 따라서 파라미터 그룹을 나눌 때는 `ndim==2` 같은 외형 조건 한 줄에 기대지 말고 부품의 실제 역할·희소성·분산 샤딩·가중치 공유(tying) 여부를 목록표로 꼼꼼히 따져 배정해야 한다.
 
 ### 선택 실험과 handoff
 

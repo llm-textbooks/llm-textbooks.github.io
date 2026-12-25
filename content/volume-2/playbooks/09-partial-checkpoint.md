@@ -1,5 +1,10 @@
 # Playbook 09. partial checkpoint
 
+> **이 장의 킥** — 저장소 폴더에 가장 큰 스텝 번호가 찍힌 체크포인트 파일들이 보인다고 해서 그 체크포인트가 온전한 것은 아니다. 모든 GPU 조각이 디스크에 완전히 내려앉고 해시 검증이 끝난 뒤에만 찍히는 **완료 도장(committed pointer)**만 믿어야 하며, 가중치뿐 아니라 옵티마이저 모멘트·난수·데이터 커서가 똑같은 `UpdateID`에서 함께 묶여 있지 않은 반쪽짜리 세대는 과감히 건너뛰고 직전 완전 세대로 돌아가야 한다.
+>
+> - **왜 읽는가:** 비동기 저장 도중 학습 스레드가 다음 스텝으로 가중치를 덮어써 서로 다른 시점의 텐서가 한 체크포인트에 섞이는 논리적 손상, 오래된 체크포인트를 지우는 청소 작업이 막 읽고 있는 샤드를 지워 버리는 경합 사고, `load()` 함수가 에러 없이 끝났다는 이유만으로 누락된 스케줄러·샘플러 초기화를 눈치채지 못하는 문제를 막아 준다.
+> - **읽기 가이드:** **꼭 읽을 때** — 장애 뒤 재개한 학습의 첫 스텝 손실이나 학습률이 끊기기 전과 다르게 튀거나, 분산 체크포인트 샤드 누락·해시 불일치가 발생했을 때 · **건너뛰어도 될 때** — 체크포인트 무결성은 확인되었는데 재개 뒤 똑같은 데이터가 두 번 들어오는 샘플러 문제만 남았다면 [Playbook 03 sample repeat](03-sample-repeat.md)을 이어서 보면 된다.
+
 ## 실행 순서
 
 ### generation 검증
@@ -47,7 +52,7 @@ gradient accumulation 중간 저장을 지원한다면 이미 계산된 gradient
 
 ### 손상 패턴으로 commit 경계를 추적한다
 
-marker가 없고 shard 일부만 있으면 writer 중단이지만 reader가 이를 무시하면 protocol은 정상일 수 있다. marker가 있는데 shard가 없거나 hash가 틀리면 marker가 durability 전에 publish되었거나 후속 mutation이 있었다. shard는 정상인데 manifest 영역이 겹치거나 빈틈면 distributed planner·reshard mapping을 본다.
+marker가 없고 shard 일부만 있으면 writer 중단이지만 reader가 이를 무시하면 protocol은 정상일 수 있다. marker가 있는데 shard가 없거나 hash가 틀리면 marker가 durability 전에 publish되었거나 후속 mutation이 있었다. shard는 정상인데 manifest 영역이 겹치거나 빈틈이 있으면 distributed planner·reshard mapping을 본다.
 
 model logits은 같지만 resume 첫 LR이 다르면 scheduler/optimizer step 소유권을 본다. 첫 batch가 다르면 sampler·worker·packer/prefetch cursor를 본다. batch는 같지만 dropout·augmentation이 다르면 RNG state와 restore 순서를 본다. 첫 forward는 같지만 optimizer step 후 다르면 moment·master weight·scaler·gradient accumulation state를 본다.
 
@@ -75,7 +80,7 @@ upstream failure-propagation test PASS는 object-store 원자성, directory cras
 
 rank shard를 쓰는 중간, rank 보고 직후, manifest를 쓰는 중간, marker 기록 직전과 직후, committed pointer 교체 중간, retention cleanup 중간에 writer, coordinator, node를 차례로 종료한다. 다음 reader는 최신 번호가 아니라 최신 durable generation을 골라야 한다. incomplete generation은 quarantine하되 forensics가 끝나기 전에 삭제하지 않는다.
 
-silent corruption test에서는 shard 한 byte, manifest size, tensor layout, schema version, rank mapping을 각각 바꾴 reader가 적절한 경계에서 거부하는지 본다. 누락 state test에서는 RNG, sampler, scheduler, optimizer shard를 하나씩 빼 load success만으로 통과하지 않는지 본다. 검증기가 각 mutation을 잡지 못하면 checkpoint 파일이 아니라 검증 계약을 먼저 고친다.
+조용한 데이터 손상(silent corruption) 시험에서는 샤드 파일의 바이트 하나, 매니페스트 크기, 텐서 배치, 스키마 버전, rank 매핑을 각각 하나씩 바꿔 놓고 읽는 쪽(reader)이 정확한 관문에서 적재를 거부하는지 확인한다. 상태 누락 시험에서는 RNG, 샘플러, 스케줄러, 옵티마이저 샤드를 하나씩 빼서 단순히 `load` 호출이 성공했다는 이유만으로 통과 처리되지 않는지 본다. 만약 검증기가 각 변이를 잡아내지 못한다면 체크포인트 파일보다 검증 계약 코드부터 먼저 고친다.
 
 kill matrix는 단순히 프로세스를 종료하는 시점만 바꾸지 않는다. coordinator와 data rank를 따로 죽이고, object upload 완료 응답 유실, pointer 조건부 갱신 충돌, 느린 rank 보고, manifest truncate, cleanup 동시 실행을 주입한다. 각 주입마다 기대하는 durable generation과 orphan 목록을 미리 적는다. 시험 결과를 보고 기대값을 바꾸면 protocol의 결함을 합리화하기 쉽다.
 

@@ -1,42 +1,49 @@
-# 57장. 선은 보이는데 왜 느린가: PCIe·NVLink topology를 rank의 길로 읽기
+# 57장. 선은 보이는데 왜 느린가: PCIe·NVLink 토폴로지를 일꾼의 길로 읽기
 
-GPU가 여덟 장 보이고 모두 정상이라고 하자. `nvidia-smi`에도 오류가 없고, 모델도 여덟 rank에 잘 올라갔다. 그런데 TP=8로 실행하면 네 GPU까지는 잘 늘던 처리량이 갑자기 꺾인다. 더 이상한 일도 있다. 같은 서버에서 GPU 0–3과 4–7로 나누어 TP=4 replica 두 개를 띄우면 각 replica는 더 짧은 지연을 낸다. 흔히 여기서 “NVLink가 느리다”, “NCCL이 잘못 골랐다”, “PCIe 병목이다”라는 말이 나온다. 세 문장 모두 가능하지만, 아직 어느 것도 진단은 아니다.
+> **이 장의 킥** — `nvidia-smi topo -m` 행렬의 한 칸은 그 두 GPU만 독점해서 쓰는 전용 차선이 아니다. 프로세스가 붙인 임시 번호표(오디널)에 속아 랭크 배치가 한 칸만 엇갈려도, 여덟 일꾼이 주고받는 통신 화살표들이 하나의 좁은 요금소(공유 상향 통로)로 한꺼번에 접혀 들어가면서 고속도로 전체가 주차장으로 변한다.
+>
+> - **왜 읽는가:** “NVLink가 달린 8-GPU 서버인데 왜 `TP=8`만 돌리면 급격히 느려지고 `TP=4` 두 개로 쪼개면 빨라질까?”라는 단골 현장 미스터리를 감이나 환경 변수 미신이 아니라 장치 신원(`UUID`·`PCI BDF`)과 공유 구간 합산표로 단번에 풀어 준다.
+> - **읽기 가이드:** **꼭 읽을 때** — 멀티 GPU 집합 통신(`all-reduce`) 지연이 예상보다 튀거나 컨테이너·MIG 재시작 뒤 조용히 성능이 반토막 난 원인을 찾고 싶을 때 · **건너뛰어도 될 때** — 서버 한 대 내부의 물리 토폴로지와 랭크 배치 검증이 이미 끝났고 서버 간 네트워크(`RDMA`·`NIXL`) 전송 수명주기가 당장 급하다면 58장으로 바로 넘어가도 좋다.
 
-이 장에서는 선 하나를 끝까지 따라간다. 프로세스가 보는 device ordinal에서 출발해 UUID와 PCI BDF를 확인하고, PCI switch와 root complex를 거쳐 NVLink island를 그린다. 그 위에 rank와 TP group을 얹고, collective의 논리적 edge를 물리 경로에 투영한다. 마지막에는 여러 논리 edge가 같은 uplink를 공유하는지 확인한다. 이 흐름을 놓치지 않으면 topology matrix는 암호표가 아니라 원인 지도에 가까워진다.
+서버 한 대에 GPU가 여덟 장 보이고 모두 정상이라고 해 보자. `nvidia-smi` 화면에도 오류가 없고, 모델도 여덟 개의 통신 순번(랭크, `rank`)에 잘 올라갔다. 그런데 텐서 병렬화 규모를 여덟 장(`TP=8`)으로 키워 실행하면 네 장까지는 시원하게 늘던 처리량이 갑자기 꺾인다. 더 이상한 일도 있다. 똑같은 서버에서 GPU 0–3번과 4–7번으로 나누어 네 장짜리 복제본(`TP=4` 레플리카) 두 개를 띄우면 각 복제본은 훨씬 짧은 지연을 낸다. 흔히 여기서 “NVLink가 느리다”, “NCCL이 경로를 잘못 골랐다”, “PCIe 병목이다”라는 말이 나온다. 세 문장 모두 가능한 이야기지만, 아직 어느 것도 정확한 진단은 아니다.
 
-## 57.1 ROUTE-57: NVLink 장비의 ring 두 edge가 SYS였던 사건
+고속도로에 비유해 보자. 여덟 대의 화물차가 원을 그리며 짐을 넘기는데, 어떤 차들은 전용 고가도로(NVLink)로 곧장 이어져 있고 어떤 차들은 일반 국도와 좁은 요금소(PCIe 스위치와 소켓 경계)를 거쳐야 한다. 차 두 대만 따로 달리게 하면 좁은 요금소도 막히지 않으니 멀쩡해 보인다. 하지만 좌석 배치가 엇갈려 네 쌍의 화물차가 동시에 같은 요금소로 밀려드는 순간, 아무리 빠른 차도 요금소 줄에 갇혀 버린다.
 
-ROUTE-57은 “NVLink가 있다”는 inventory와 실제 collective route가 같지 않음을 보여 준다. GPU UUID·PCI BDF·NUMA, peer matrix, NCCL topology graph, rank placement, 선택된 ring edge와 edge별 counter를 한 시간선에 놓는다. 뒤 절의 PCI tree·XML·path 계산은 모두 두 SYS edge가 언제 후보가 되고 언제 실제 route로 확정됐는지를 찾는 조사 단계다.
+이 장에서는 그 배선 하나를 출발점부터 끝까지 따라간다. 프로세스가 보는 내부 장치 순번(오디널, `ordinal`)에서 출발해 고유 일련번호(`UUID`)와 물리 슬롯 주소(`PCI BDF`)를 확인하고, PCI 스위치와 루트 컴플렉스(root complex)를 거쳐 고속 연결 구역인 NVLink 섬(island) 지도를 그린다. 그 지도 위에 랭크와 텐서 병렬(`TP`) 그룹을 얹고, 집합 통신(collective)의 논리적 화살표(간선, edge)를 실제 물리 경로 위에 겹쳐 놓는다. 마지막에는 여러 논리 화살표가 똑같은 상향 통로(uplink)를 함께 쓰고 있는지 확인한다. 이 흐름만 놓치지 않으면 복잡해 보이던 토폴로지 행렬(topology matrix)은 외워야 할 암호표가 아니라 병목을 짚어 주는 원인 지도에 가까워진다.
 
-### 57.1.1 “GPU 여덟 장”은 topology가 아니다
+## 57.1 ROUTE-57: NVLink 장비의 링 경로 두 구간이 SYS였던 사건
 
-장애 티켓에는 보통 `8x GPU, TP=8, all-reduce slow`라고 적힌다. 이 정보로 알 수 있는 것은 장치 수와 병렬화 의도뿐이다. GPU 0과 GPU 1이 같은 PCIe switch 아래 있는지, GPU 3과 GPU 4 사이에 NVLink가 있는지, 두 rank의 traffic이 같은 root uplink를 공유하는지는 알 수 없다. 더구나 여기서 0과 1은 물리 슬롯 번호가 아니라 프로세스가 재배열한 ordinal일 수 있다.
+`ROUTE-57` 사건은 “서버에 NVLink가 달려 있다”는 장비 목록과 실제 집합 통신이 타는 경로가 같지 않음을 또렷이 보여 준다. 우리는 GPU `UUID`·`PCI BDF`·`NUMA` 소속, 장치 간 연결 행렬(peer matrix), NCCL 토폴로지 그래프, 랭크 배치, 실제 선택된 링(ring) 구간과 구간별 전송량 카운터를 하나의 시간선 위에 나란히 놓는다. 뒤이어 나오는 PCI 트리·XML·경로 계산은 모두 느린 시스템 경유 구간(`SYS`) 두 개가 언제 후보로 올라왔고 언제 실제 경로로 확정됐는지를 찾는 조사 단계다.
 
-그러므로 첫 기록은 성능 숫자가 아니라 identity다. 프로세스 ordinal, CUDA UUID, PCI domain:bus:device.function, physical GPU UUID, MIG instance UUID가 있다면 GI와 CI, NUMA node, rank를 한 행에 적는다. 이 행을 만들기 전에는 “rank 0이 첫 번째 GPU에 있다”는 표현을 사용하지 않는다.
+### 57.1.1 “GPU 여덟 장”은 연결 구조가 아니다
 
-### 57.1.2 반복해서 사용할 8-GPU fixture
+장애 티켓에는 보통 `8x GPU, TP=8, all-reduce slow`라고 적힌다. 이 한 줄로 알 수 있는 것은 장치 개수와 병렬화 의도뿐이다. 0번 GPU와 1번 GPU가 같은 PCIe 스위치 아래 매달려 있는지, 3번 GPU와 4번 GPU 사이에 NVLink가 있는지, 두 랭크가 주고받는 트래픽이 같은 루트 상향 통로를 공유하는지는 알 수 없다. 더구나 여기에 적힌 0과 1은 물리 슬롯 번호가 아니라 프로세스가 자기 시야에 맞춰 다시 매긴 임시 장치 순번(`ordinal`)일 수 있다.
 
-이 장의 서버는 설명용 가상 장비다. GPU `G0..G3`은 island A, `G4..G7`은 island B에 있다. island 내부에는 충분한 NVLink/NVSwitch 경로가 있고, 두 island 사이에는 초당 100 GB의 유효 payload만 통과할 수 있는 공유 경계 `E_AB`가 있다고 가정한다. 이 숫자는 특정 NVIDIA 제품의 사양이 아니다. shared edge 계산을 손으로 할 수 있게 만든 실험 상수다.
+그러므로 가장 먼저 적어야 할 첫 기록은 성능 숫자가 아니라 장치의 신원(identity)이다. 프로세스 순번, CUDA `UUID`, `domain:bus:device.function` 형식의 `PCI BDF`, 물리 GPU `UUID`, 만약 GPU를 쪼개 쓰는 MIG 인스턴스 `UUID`가 있다면 GPU 인스턴스(`GI`)와 컴퓨트 인스턴스(`CI`), `NUMA` 노드 번호, 그리고 통신 랭크를 한 줄에 나란히 적는다. 이 줄을 완성하기 전에는 “랭크 0이 첫 번째 GPU에 있다”는 표현을 쓰지 않는다.
 
-각 TP collective round에서 인접 rank edge 하나가 20 GB/s의 payload를 요구한다고 하자. 동시에 경계를 건너는 논리 edge가 여섯 개면 요구량은 120 GB/s가 되고 `E_AB`에서 20 GB/s가 모자란다. 반면 각 island 안에서 끝나는 edge는 그 경계를 소비하지 않는다. 중요한 것은 matrix의 각 칸이 따로 100 GB/s를 받는다고 생각하지 않는 것이다. 여러 칸이 동일한 물리 선에 합쳐질 수 있다.
+### 57.1.2 반복해서 사용할 8-GPU 실험 모형
+
+이 장의 서버는 원리를 선명하게 드러내기 위한 가상 실험 모형(fixture)이다. 물리 GPU `G0..G3`은 섬 A(island A)에, `G4..G7`은 섬 B(island B)에 놓여 있다. 각 섬 내부에는 충분한 대역폭의 NVLink·NVSwitch 경로가 깔려 있고, 두 섬 사이에는 초당 100 GB의 유효 데이터(payload)만 통과할 수 있는 공유 다리 `E_AB`가 놓여 있다고 가정한다. 이 숫자는 특정 NVIDIA 상용 제품의 사양표가 아니라, 공유 구간(shared edge) 계산을 손으로 직접 검산할 수 있게 맞춘 실험 상수다.
+
+텐서 병렬 집합 통신을 한 바퀴 돌 때마다 이웃한 두 랭크를 잇는 화살표 하나가 20 GB/s의 유효 전송량을 요구한다고 하자. 동시에 섬 경계를 건너는 논리 화살표가 여섯 개라면 총 요구량은 120 GB/s가 되어 공유 다리 `E_AB`에서 20 GB/s가 모자란다. 반면 각 섬 안에서 출발해 같은 섬 안에서 끝나는 화살표는 그 경계 다리를 조금도 소비하지 않는다. 여기서 가장 중요한 점은 행렬의 각 칸이 따로따로 전용 100 GB/s를 보장받는다고 착각하지 않는 것이다. 표에서는 여러 칸으로 나뉘어 보여도 실제 물리 배선에서는 똑같은 선 하나로 합쳐질 수 있다.
 
 ### 57.1.3 관찰 시계를 맞춘다
 
-topology snapshot과 collective 측정의 시간이 다르면 존재하지 않는 인과를 만든다. hostname, boot ID, driver·CUDA·NCCL version, container ID, `CUDA_VISIBLE_DEVICES`, MIG mode, Fabric Manager 상태, UTC 시각을 측정 묶음에 붙인다. topology dump의 hash도 남긴다. 재부팅이나 MIG 재구성 뒤에는 같은 파일 이름이라도 내용의 시대가 다르다.
+토폴로지 스냅샷을 찍은 시각과 집합 통신을 측정한 시각이 서로 어긋나면 현실에 존재하지 않는 가짜 인과관계를 만들게 된다. 호스트 이름, 부팅 ID, 드라이버·CUDA·NCCL 버전, 컨테이너 ID, `CUDA_VISIBLE_DEVICES` 값, MIG 모드, 패브릭 매니저(Fabric Manager) 상태, 협정 세계시(UTC) 시각을 측정 기록 묶음마다 함께 붙인다. 토폴로지 덤프 파일의 해시(hash)도 반드시 남긴다. 재부팅이나 MIG 재구성 뒤에는 파일 이름이 어제와 똑같더라도 그 안에 담긴 물리 세계의 시대가 이미 다르기 때문이다.
 
-## 57.2 ordinal을 UUID와 PCI BDF에 묶는다
+## 57.2 프로세스 순번을 고유 일련번호와 PCI BDF에 묶는다
 
-### 57.2.1 ordinal은 process-local 별명이다
+### 57.2.1 장치 순번은 프로세스 안에서만 통하는 임시 별명이다
 
-`CUDA_VISIBLE_DEVICES=4,5,0,1`인 프로세스에서 CUDA device 0은 host의 네 번째 또는 물리 GPU 4를 가리킬 수 있다. container runtime이 UUID 목록을 전달하면 순서는 다시 달라진다. scheduler가 어제 저장한 ordinal을 오늘 재사용하면 rank placement 표는 멀쩡해 보이면서 실제 장치는 바뀐다.
+작업실 입구에서 들어오는 순서대로 나눠 주는 임시 번호표를 떠올려 보자. `CUDA_VISIBLE_DEVICES=4,5,0,1`이 설정된 프로세스 안에서 `CUDA device 0`을 부르면, 호스트 전체 기준으로는 다섯 번째 슬롯이거나 물리 GPU 4번을 가리킬 수 있다. 컨테이너 런타임이 `UUID` 목록을 전달해 장치를 마운트하면 순서는 또 한 번 달라진다. 스케줄러가 어제 저장해 둔 프로세스 순번(`ordinal`)을 오늘 그대로 다시 쓰면, 랭크 배치표는 겉보기에 멀쩡하면서 실제 밑바탕의 물리 장치는 완전히 뒤바뀐다.
 
-안정적인 조인 키는 UUID와 PCI BDF다. CUDA runtime의 device property, NVML inventory, `nvidia-smi -L`, sysfs를 이 키로 결합한다. BDF는 `0000:65:00.0`처럼 domain까지 보존한다. bus 번호만 저장하면 multi-domain 시스템에서 충돌할 수 있다. UUID도 physical GPU UUID와 MIG UUID를 구분한다.
+변하지 않는 안정적인 연결 열쇠(조인 키)는 고유 일련번호(`UUID`)와 물리 슬롯 주소(`PCI BDF`)다. CUDA 런타임이 돌려주는 장치 속성, NVML 장비 목록, `nvidia-smi -L` 출력, 리눅스 `sysfs` 정보를 모두 이 두 열쇠로 결합한다. 이때 `BDF`는 `0000:65:00.0`처럼 맨 앞의 도메인(domain) 번호까지 온전히 보존해야 한다. 버스(bus) 번호만 잘라 저장하면 멀티 도메인 대형 시스템에서 주소가 충돌할 수 있다. `UUID` 역시 물리 GPU 본체의 `UUID`와 MIG 조각의 `UUID`를 명확히 구분한다.
 
 ### 57.2.2 BDF가 알려 주는 것과 알려 주지 않는 것
 
-BDF는 PCI hierarchy의 endpoint 위치를 찾는 열쇠다. `lspci -tv`와 `/sys/bus/pci/devices/<BDF>`를 통해 어느 bridge와 root complex 아래 있는지, 어느 NUMA node와 가까운지 확인할 수 있다. 그러나 BDF만으로 NVLink peer, 현재 link training 상태, CUDA P2P 허용 여부를 알 수는 없다. PCI 지도와 NVLink fabric 지도는 겹치지만 동일하지 않다.
+`BDF` 주소는 PCI 계층 구조 안에서 해당 종단점(endpoint)이 어디에 꽂혀 있는지 찾아가는 열쇠다. `lspci -tv` 명령과 `/sys/bus/pci/devices/<BDF>` 경로를 따라가면 어느 브리지와 루트 컴플렉스 아래 있는지, 어느 `NUMA` 노드와 가까운지 한눈에 확인할 수 있다. 그러나 `BDF` 주소만으로는 어느 GPU끼리 NVLink 동료인지, 현재 링크가 정상 속도로 훈련(link training)되어 켜져 있는지, CUDA 직접 통신(P2P)이 허용되는지는 알 수 없다. 건물의 전기 배선도와 구름다리 지도가 일부 겹치지만 똑같은 지도는 아닌 것과 같다.
 
-따라서 원장은 다음처럼 채운다.
+따라서 신원 원장은 다음과 같이 두 지도의 정보를 한 줄로 합쳐 채운다.
 
 | process ordinal | CUDA UUID | PCI BDF | physical/MIG | PCI root | NVLink island | rank | group |
 |---:|---|---|---|---|---|---:|---|
@@ -44,788 +51,789 @@ BDF는 PCI hierarchy의 endpoint 위치를 찾는 열쇠다. `lspci -tv`와 `/sy
 | 1 | GPU-b | 0000:22:00.0 | G1 | R0 | A | 1 | TP0 |
 | 2 | GPU-c | 0000:41:00.0 | G4 | R1 | B | 2 | TP0 |
 
-표의 세 번째 행처럼 ordinal 2가 G2라고 가정하지 않는 습관이 중요하다. 이후 모든 graph는 이 원장을 입력으로 다시 그릴 수 있어야 한다.
+표의 세 번째 행처럼 프로세스 순번 2번이 당연히 물리 장치 `G2`일 것이라고 넘겨짚지 않는 습관이 중요하다. 이후에 그리는 모든 통신 그래프는 반드시 이 원장을 입력으로 삼아 다시 그릴 수 있어야 한다.
 
-### 57.2.3 visibility와 reachability를 분리한다
+### 57.2.3 눈에 보이는 것과 실제로 닿는 것을 분리한다
 
-장치가 CUDA에 보인다는 것은 커널을 실행할 수 있다는 뜻에 가깝다. 다른 GPU memory를 NVLink P2P로 읽을 수 있다는 뜻은 아니다. peer access capability, IOMMU와 virtualization 정책, MIG 지원 범위, fabric registration은 별도 조건이다. `nvidia-smi` inventory, CUDA peer query, NCCL 선택 결과를 서로 대신 쓰지 않는다.
+장치가 CUDA에 보인다는 것(가시성, visibility)은 그 장치 위에 커널을 실행할 수 있다는 뜻에 가깝다. 옆 GPU 메모리를 NVLink P2P로 곧장 읽을 수 있다는 뜻(도달 가능성, reachability)은 결코 아니다. 장치 간 직접 접근 권한(peer access capability), IOMMU와 가상화 보안 정책, MIG 지원 범위, 패브릭 등록 여부는 모두 별도로 통과해야 하는 조건이다. `nvidia-smi` 장비 목록, CUDA P2P 가능 여부 질의, NCCL의 최종 경로 선택 결과를 서로 같은 뜻인 양 대신 쓰지 않는다.
 
-## 57.3 PCI tree에서 공유되는 목을 찾는다
+## 57.3 PCI 트리에서 함께 쓰는 병목 길목을 찾는다
 
-### 57.3.1 endpoint 사이의 길을 손으로 그린다
+### 57.3.1 종단점 사이의 길을 손으로 그린다
 
-GPU 두 장이 같은 PCI switch에 붙으면 두 endpoint 사이 path는 짧아 보인다. 그러나 GPU 네 장이 동시에 host memory 또는 NIC로 나가면 switch uplink를 공유한다. pair별 matrix만 보면 모든 쌍이 좋게 표시될 수 있지만, 동시 traffic의 합은 하나의 uplink를 누른다.
+GPU 두 장이 같은 PCI 스위치 아래 붙어 있으면 두 종단점 사이의 길은 무척 짧아 보인다. 그러나 스위치에 매달린 GPU 네 장이 동시에 호스트 CPU 메모리나 네트워크 카드(NIC) 쪽으로 빠져나가면 스위치 위쪽의 상향 통로(uplink) 하나를 네 장이 공유하게 된다. 두 장씩 짝지은 행렬만 보면 모든 쌍이 쾌적하게 표시될 수 있지만, 동시에 쏟아지는 트래픽의 합계는 결국 하나의 상향 통로를 짓누른다.
 
 ```mermaid
 flowchart TB
-  CPU0[CPU/NUMA 0] --- R0[PCI Root R0]
-  R0 --- S0[PCI Switch S0]
-  S0 --- G0[G0 / rank 0]
-  S0 --- G1[G1 / rank 1]
-  R0 --- S1[PCI Switch S1]
-  S1 --- G2[G2 / rank 2]
-  S1 --- G3[G3 / rank 3]
-  CPU1[CPU/NUMA 1] --- R1[PCI Root R1]
-  R1 --- S2[PCI Switch S2]
-  S2 --- G4[G4 / rank 4]
-  S2 --- G5[G5 / rank 5]
-  R1 --- S3[PCI Switch S3]
-  S3 --- G6[G6 / rank 6]
-  S3 --- G7[G7 / rank 7]
-  CPU0 == shared socket boundary ==> CPU1
+  CPU0["CPU/NUMA 0"] --- R0["PCI Root R0"]
+  R0 --- S0["PCI Switch S0"]
+  S0 --- G0["G0 / rank 0"]
+  S0 --- G1["G1 / rank 1"]
+  R0 --- S1["PCI Switch S1"]
+  S1 --- G2["G2 / rank 2"]
+  S1 --- G3["G3 / rank 3"]
+  CPU1["CPU/NUMA 1"] --- R1["PCI Root R1"]
+  R1 --- S2["PCI Switch S2"]
+  S2 --- G4["G4 / rank 4"]
+  S2 --- G5["G5 / rank 5"]
+  R1 --- S3["PCI Switch S3"]
+  S3 --- G6["G6 / rank 6"]
+  S3 --- G7["G7 / rank 7"]
+  CPU0 == "공유 소켓 경계 (shared socket boundary)" ==> CPU1
 ```
 
-이 그림은 NVLink를 아직 그리지 않았다. 일부러 그렇다. 먼저 PCI와 NUMA의 공유점을 찾아야 NVLink가 사용되지 않았을 때 traffic이 어디로 떨어지는지 설명할 수 있다.
+이 그림에는 아직 NVLink 선을 그리지 않았다. 일부러 그렇게 비워 둔 것이다. 먼저 바닥의 PCI와 `NUMA` 공유 길목을 찾아 두어야, 어떤 이유로 NVLink가 쓰이지 못했을 때 트래픽이 어느 길로 굴러떨어져 막히는지 설명할 수 있기 때문이다.
 
-### 57.3.2 link width와 generation은 capacity의 입력일 뿐이다
+### 57.3.2 링크 폭과 세대는 용량 계산의 출발점일 뿐이다
 
-PCIe generation과 lane width로 theoretical line rate를 계산할 수 있다. 하지만 application payload는 encoding, transaction, protocol, direction, DMA engine, memory subsystem의 영향을 받는다. `x16`이라고 표시된 slot도 현재 negotiated width가 `x8`일 수 있다. capability와 현재 상태를 같은 열에 쓰지 않는다.
+PCIe 세대와 레인 폭(lane width)을 알면 이론적인 선로 속도(line rate)를 계산할 수 있다. 하지만 애플리케이션이 실제로 전달하는 유효 데이터양은 인코딩 방식, 트랜잭션 단위, 프로토콜 헤더, 전송 방향, DMA 엔진, 메모리 하위 시스템의 영향을 받는다. 슬롯 규격이 `x16`이라고 적혀 있어도 현재 협상된 동작 폭(negotiated width)은 `x8`로 반토막 나 있을 수 있다. 장비의 최대 잠재 능력과 현재 체결된 동작 상태를 장부의 같은 열에 적어서는 안 된다.
 
-성능 분석 표에는 `maximum capability`, `negotiated speed/width`, `single-flow payload`, `concurrent aggregate payload`를 따로 둔다. 마지막 두 값이 없으면 공유 병목은 아직 가설이다.
+성능 분석 표에는 `최대 지원 사양(maximum capability)`, `현재 협상된 속도·폭(negotiated speed/width)`, `단일 흐름 유효 전송량(single-flow payload)`, `동시 합산 유효 전송량(concurrent aggregate payload)` 네 열을 따로 둔다. 마지막 두 실측값이 비어 있다면 공유 병목이라는 말은 아직 검증 전 가설일 뿐이다.
 
-### 57.3.3 root와 NUMA를 건너는 순간
+### 57.3.3 루트와 NUMA 경계를 건너는 순간
 
-서로 다른 root complex에 붙은 장치 사이 path는 CPU interconnect나 platform-specific route를 포함할 수 있다. `SYS`라는 기호 하나가 모든 서버에서 같은 latency를 뜻하지 않는다. socket topology, BIOS, ACS/IOMMU, peer routing 정책이 다르기 때문이다. 이 장에서는 기호의 서열보다 실제 bridge chain과 P2P 가능 여부를 우선한다.
+서로 다른 루트 컴플렉스에 매달린 장치 사이의 경로는 CPU 소켓 간 연결망이나 메인보드 고유의 우회 경로를 포함할 수 있다. 행렬에 찍히는 `SYS`라는 기호 하나가 모든 서버에서 똑같은 지연 시간을 뜻하지는 않는다. 소켓 연결 구조, BIOS 설정, ACS·IOMMU 보안 정책, 장치 간 라우팅 방식이 서버마다 다르기 때문이다. 이 장에서는 알파벳 기호의 서열을 외우기보다 실제 브리지 연결 사슬과 P2P 허용 여부를 우선해 확인한다.
 
-## 57.4 topology matrix를 경로의 요약으로 읽는다
+## 57.4 토폴로지 행렬을 경로 요약표로 읽는다
 
-### 57.4.1 PIX·PXB·PHB·SYS·NVL은 제품 등급이 아니다
+### 57.4.1 PIX·PXB·PHB·SYS·NVL은 제품 등급표가 아니다
 
-`nvidia-smi topo -m`의 표기는 관측된 두 endpoint 사이 경로를 요약한다. 일반적으로 PIX는 하나의 PCIe switch, PXB는 여러 PCIe bridge, PHB는 host bridge, SYS는 더 먼 CPU/NUMA 경계를 암시하고 NVL은 NVLink 연결을 나타낸다. 그러나 도구 version의 정의를 확인해야 하며, 이름이 비슷한 NCCL `PATH_*` 상수와 완전히 같은 public contract라고 가정하지 않는다.
+`nvidia-smi topo -m`이 출력하는 기호는 두 종단점 사이에서 관측된 경로를 짧게 요약해 보여 준다. 일반적으로 `PIX`는 단일 PCIe 스위치 내부 경로, `PXB`는 여러 PCIe 브리지를 거치는 경로, `PHB`는 호스트 브리지를 거치는 경로, `SYS`는 더 먼 CPU·`NUMA` 경계 통과를 암시하며 `NVL`은 NVLink 연결을 나타낸다. 그러나 사용 중인 도구 버전의 정확한 정의를 먼저 확인해야 하며, 이름이 비슷하다고 해서 NCCL 내부의 `PATH_*` 상수와 완전히 똑같은 공개 계약이라고 가정하지 않는다.
 
-matrix를 읽는 순서는 기호, BDF tree, 공유 uplink, peer capability, 동시 측정이다. `NVL4` 같은 표기가 있다면 link 수 또는 연결 표현의 정확한 도구 정의를 확인하고, 곧바로 “네 배의 실효 throughput”으로 바꾸지 않는다.
+행렬을 읽는 순서는 요약 기호 확인, `BDF` 트리 대조, 공유 상향 통로 파악, P2P 권한 점검, 동시 전송 실측 순이다. `NVL4` 같은 표기가 보이더라도 링크 개수를 뜻하는지 연결 표현 방식인지 도구의 정확한 정의를 확인해야지, 곧바로 “단일 링크 대비 네 배의 실효 처리량”으로 바꾸어 읽어서는 안 된다.
 
-### 57.4.2 matrix의 한 칸은 전용 선이 아니다
+### 57.4.2 행렬의 한 칸은 전용 차선이 아니다
 
-G0–G4와 G1–G5가 모두 같은 종류의 경로로 표시되어도 두 pair가 동일한 `E_AB`를 공유할 수 있다. pair를 하나씩 측정하면 각각 80 GB/s가 나오지만 동시에 실행하면 합이 100 GB/s 근처에서 멈출 수 있다. 이때 각 pair의 장치나 kernel이 느려진 것이 아니라 공유 edge의 합산 제약이 드러난 것이다.
+`G0`–`G4`와 `G1`–`G5`가 표에서 모두 똑같은 종류의 경로로 표시되어도 두 쌍이 동일한 공유 다리 `E_AB`를 함께 쓰고 있을 수 있다. 한 쌍씩 따로 측정하면 각각 80 GB/s가 나오지만, 두 쌍을 동시에 실행하면 합계가 100 GB/s 근처에서 딱 멈춰 설 수 있다. 이때 개별 GPU나 연산 커널이 갑자기 느려진 것이 아니라 공유 구간의 합산 한계가 수면 위로 드러난 것이다.
 
-### 57.4.3 반례를 먼저 찾는다
+### 57.4.3 내 가설을 깨뜨릴 반례를 먼저 찾는다
 
-matrix를 review할 때는 각 결론 옆에 관측 도구를 쓴다. “G0과 G1은 같은 PCI switch 아래 있다”는 BDF tree로 확인하고, “P2P가 허용된다”는 CUDA/NVML capability로 확인하며, “현재 NVLink가 정상 throughput을 낸다”는 link state와 측정으로 확인한다. 한 도구의 출력이 세 문장을 모두 증명한다고 쓰지 않는다.
+행렬을 검토할 때는 내려진 결론마다 그 옆에 직접 확인한 관측 도구를 함께 적는다. “`G0`과 `G1`은 같은 PCI 스위치 아래 있다”는 문장은 `BDF` 트리로 확인하고, “P2P가 허용된다”는 문장은 CUDA·NVML 권한 질의로 확인하며, “지금 NVLink가 정상 처리량을 낸다”는 문장은 링크 상태 값과 전송 실측으로 확인한다. 한 도구의 출력 화면 하나가 이 세 문장을 모두 증명해 준다고 적지 않는다.
 
-도구끼리 모순될 때는 freshness와 scope를 비교한다. `lspci`는 host physical view, container의 CUDA query는 process-visible view, NCCL dump는 communicator init 시점 view일 수 있다. 모두 정확하면서 서로 다른 세계를 말할 수 있다. hostname과 namespace, process PID, timestamp와 generation을 붙이면 거짓 모순을 줄일 수 있다.
+도구끼리 말이 엇갈릴 때는 언제 찍은 정보인지(신선도)와 어디서 본 시야인지(관측 범위)를 비교한다. `lspci`는 호스트 전체의 물리 시야, 컨테이너 안의 CUDA 질의는 해당 프로세스에 허용된 가시 시야, NCCL 덤프는 통신 그룹(communicator) 초기화 시점의 시야일 수 있다. 세 도구가 모두 정확하면서도 서로 다른 범위의 세계를 말하고 있을 수 있다. 호스트 이름과 네임스페이스, 프로세스 `PID`, 시각과 세대 번호를 함께 붙여 두면 이런 헛된 모순을 줄일 수 있다.
 
-matrix screenshot만 티켓에 붙이는 관행도 개선한다. 텍스트 원본, command version과 timestamp를 보존해야 diff와 자동 조인이 가능하다. 표의 row/column label이 ordinal인지 physical index인지 명시하고 UUID/BDF mapping 파일을 함께 둔다. screenshot은 빠른 사람 검토용이지 machine-readable evidence가 아니다.
+행렬 화면을 캡처한 스크린샷 한 장만 장애 티켓에 붙이는 관행도 고친다. 텍스트 원본과 실행 명령어 버전, 수집 시각을 그대로 보존해야 이전 상태와의 차이 비교(diff)와 자동 조인이 가능하다. 표의 행·열 번호가 프로세스 순번인지 물리 인덱스인지 분명히 밝히고 `UUID`·`BDF` 대응 파일을 함께 묶어 둔다. 스크린샷은 사람이 눈으로 빠르게 훑어보는 참고용이지 기계가 대조할 수 있는 증거가 아니다.
 
-기호가 좋아 보이는데 성능이 나쁘면 곧바로 NCCL bug라고 하지 않는다. 첫째, negotiated link state와 health를 확인한다. 둘째, current graph가 그 path를 실제로 선택했는지 확인한다. 셋째, shared concurrent flow를 합산한다. 넷째, endpoint HBM/SM과 synchronization을 반증한다. 이 순서로 “좋은 adjacency, 나쁜 실행” 사이의 빈칸을 채운다.
+연결 기호는 좋아 보이는데 성능이 나쁘다고 해서 성급하게 “NCCL 버그”라고 단정하지 않는다. 첫째, 협상된 링크 속도와 건강 상태를 확인한다. 둘째, 현재 통신 그래프가 실제로 그 빠른 경로를 선택했는지 확인한다. 셋째, 같은 길을 동시에 지나는 공유 흐름들의 전송량을 합산한다. 넷째, 양 끝 종단점의 HBM 메모리·연산 유닛(SM) 경합과 동기화 대기를 반증한다. 이 순서대로 짚어 가면 “이웃 관계는 좋은데 실행은 느린” 수수께끼 사이의 빈칸이 차례로 채워진다.
 
-반대로 `SYS` 경로가 있다고 항상 배치를 실패시키지 않는다. TP=8 model fit 때문에 경계가 필수이고 message가 작거나 compute가 지배적이면 SLO를 만족할 수 있다. topology risk는 실제 traffic frequency와 size를 곱해 평가한다. 존재하는 느린 path와 critical path인 느린 path는 다르다.
+반대로 표에 `SYS` 경로가 섞여 있다고 해서 무조건 배치를 실패 처리하지도 않는다. `TP=8` 모델 메모리 수용 조건 때문에 섬 경계를 넘는 배치가 필수이고, 주고받는 메시지가 작거나 연산 시간이 압도적으로 길다면 서비스 목표 지연 시간(SLO)을 충분히 만족할 수 있다. 토폴로지 위험도는 실제 트래픽 발생 빈도와 메시지 크기를 곱해 평가해야 한다. 지도에 느린 골목길이 존재하는 것과 핵심 실행 경로(critical path)가 그 골목길을 통과하는 것은 전혀 다르다.
 
-세대별 NVLink 숫자는 이 판단에 필요한 때만 가져온다. official 문서의 per-link 또는 aggregate, one-way 또는 bidirectional, 특정 form factor와 platform 조건을 그대로 적는다. 다른 GPU 세대나 PCIe card에 숫자를 이식하지 않는다. runtime effective bandwidth는 별도 측정 열에 둔다.
+GPU 세대별 NVLink 사양 숫자는 꼭 이 판단에 필요한 순간에만 공식 문서에서 가져온다. 공식 문서에 적힌 링크당 수치인지 전체 합산인지, 단방향인지 양방향인지, 특정 보드 규격(폼팩터)과 플랫폼 조건인지를 있는 그대로 옮겨 적는다. 다른 세대 GPU나 PCIe 카드형 모델에 그 숫자를 대충 이식하지 않고, 실제 실행 시 나온 유효 대역폭은 별도의 실측 열에 따로 적는다.
 
-이 절의 최종 산출물은 matrix를 다시 그린 제품표가 아니다. 각 cell에서 실제 endpoint identity, path category, shared parent edge, current capability와 health로 이동할 수 있는 링크드 worksheet다. 독자는 “NVL”을 보고 멈추지 않고 “어느 port와 switch를 누구와 공유하며 지금도 정상인가”를 다음 질문으로 이어 간다.
+이 절을 마칠 때 손에 쥐는 최종 산출물은 행렬을 예쁘게 다시 그린 제품 홍보표가 아니다. 표의 각 칸에서 실제 종단점 신원, 경로 범주, 함께 쓰는 상위 구간, 현재 권한과 건강 상태로 곧장 따라갈 수 있는 연결 작업표(worksheet)다. 독자는 표에서 `NVL` 글자를 보고 멈추는 대신 “어느 포트와 스위치를 누구와 나눠 쓰며 지금 이 순간에도 건강한가?”라는 다음 질문으로 나아간다.
 
-이 질문에 답이 없으면 해당 cell은 성능 근거가 아니라 미확인 가설로 표시한다. 빈칸을 그럴듯한 세대 사양으로 채우지 않는 태도가 정확한 topology 분석의 출발점이다.
+이 질문에 아직 답이 없다면 해당 칸은 성능 보증 근거가 아니라 ‘미확인 가설’로 표시해 둔다. 모르는 빈칸을 그럴듯한 세대별 사양 수치로 메우지 않는 정직한 태도가 정확한 토폴로지 분석의 출발점이다.
 
-topology 가설이 맞다면 rank를 island 안으로 재배치했을 때 cross-edge traffic과 tail latency가 함께 줄어야 한다. 줄지 않는다면 HBM bandwidth, SM contention, kernel launch, protocol 선택, message size가 더 가까운 원인일 수 있다. topology는 강력한 설명이지만 모든 collective 문제의 만능 원인은 아니다.
+우리의 토폴로지 가설이 맞다면, 랭크들을 같은 섬 안으로 모아 재배치했을 때 섬 경계를 넘는 트래픽과 꼬리 지연(tail latency)이 나란히 줄어들어야 한다. 만약 줄어들지 않는다면 HBM 메모리 대역폭, 연산 유닛(SM) 경합, 커널 실행 지연, 프로토콜 선택, 메시지 크기가 더 가까운 진짜 원인일 수 있다. 토폴로지는 강력한 설명 틀이지만 모든 집합 통신 문제의 만능 원인은 아니다.
 
-## 57.5 NCCL topology XML은 어떻게 만들어지는가
+## 57.5 NCCL 토폴로지 XML은 어떻게 만들어지는가
 
-### 57.5.1 입력 XML과 자동 탐지의 경계
+### 57.5.1 외부 입력 XML과 자동 탐지의 경계
 
-이 절의 구현 좌표는 NCCL v2.30.7-1의 [`ncclTopoGetSystem`](https://github.com/NVIDIA/nccl/blob/73cf112295c33aee2b895f329f592f2a9b4b0f97/src/graph/topo.cc#L1765-L1933)이다.
+이 절에서 따라갈 실제 코드 기준점은 NCCL v2.30.7-1의 [`ncclTopoGetSystem`](https://github.com/NVIDIA/nccl/blob/73cf112295c33aee2b895f329f592f2a9b4b0f97/src/graph/topo.cc#L1765-L1933) 함수다.
 
-함수의 순서는 운영자가 수집할 증거의 순서이기도 하다. 먼저 process environment에서 `NCCL_TOPO_FILE`의 존재와 실제 문자열 값을 가져온다. 다음에는 그 경로가 container mount 안에서 어느 inode와 content hash를 가리키는지 확인한다. host의 `/etc/nccl/topo.xml`과 container 안의 같은 경로가 같은 파일이라는 보장은 없다. symbolic link와 ConfigMap 갱신도 실제 process가 읽은 generation을 흐릴 수 있다.
+이 함수가 밟아 가는 순서는 곧 현장 운영자가 증거를 수집해야 할 순서이기도 하다. 가장 먼저 프로세스 환경 변수에서 `NCCL_TOPO_FILE`이 존재하는지, 그 실제 경로 문자열이 무엇인지 확인한다. 그다음에는 그 경로가 컨테이너 마운트 공간 안에서 실제로 어느 파일(inode)과 어느 내용 해시(content hash)를 가리키는지 확인한다. 호스트의 `/etc/nccl/topo.xml`과 컨테이너 안의 같은 경로가 똑같은 파일이라는 보장은 없다. 심볼릭 링크 변경이나 쿠버네티스 설정 맵(ConfigMap) 갱신 시점 차이도 프로세스가 실제로 읽어들인 파일 세대를 흐릴 수 있다.
 
-파일이 없을 때 시도되는 virtual topology XML도 무시하지 않는다. topology daemon이 만든 파일이 존재한다면 “override를 설정하지 않았다”와 “오직 live sysfs만 자동 탐지했다”는 같은 뜻이 아니다. startup log와 입력 file hash를 함께 남겨 library가 어떤 선행 정보를 가졌는지 확정한다. file read failure가 warning인지 fallback인지도 current source와 log에서 확인한다.
+사용자가 파일을 지정하지 않았을 때 자동으로 시도되는 가상 토폴로지 XML도 놓치지 않는다. 시스템의 토폴로지 데몬이 만들어 둔 파일이 그 자리에 존재한다면, “수동 덮어쓰기(override)를 설정하지 않았다”는 말과 “오직 실시간 `sysfs`만 자동 탐지했다”는 말은 같은 뜻이 아니다. 시작 로그와 입력 파일 해시를 함께 남겨 라이브러리가 어떤 사전 지도를 들고 출발했는지 확정하고, 파일 읽기 실패가 단순 경고로 넘어가는지 자동 탐지로 되돌아가는지(fallback)도 해당 소스와 로그에서 직접 확인한다.
 
-그 뒤 current rank의 `peerInfo[rank].busId`가 중요한 조인점이 된다. 이 값이 앞서 만든 UUID/BDF 원장의 BDF와 같은 장치를 가리키는지 비교한다. NCCL은 process가 관리하는 GPU를 채우고 rank 속성을 붙이므로, launcher의 device 선택이 이미 틀렸다면 topology code는 그 잘못된 선택을 충실히 모델링할 수 있다. topology parser가 정확하다고 placement가 정확한 것은 아니다.
+그 뒤에는 현재 랭크의 `peerInfo[rank].busId` 값이 결정적인 연결 지점이 된다. 이 값이 앞서 만든 `UUID`·`BDF` 신원 원장의 `BDF`와 똑같은 물리 장치를 가리키는지 비교한다. NCCL은 프로세스가 맡은 GPU 정보를 채우고 그 위에 랭크 속성을 붙이므로, 앞단 실행기(launcher)의 장치 선택이 이미 틀어졌다면 토폴로지 코드는 그 잘못된 선택을 아주 성실하게 그대로 모델링할 뿐이다. 토폴로지 파서가 정확하게 동작했다고 해서 랭크 배치가 정확한 것은 아니다.
 
-rank-local discovery와 XML fusion도 관찰 의미가 다르다. 각 rank가 자기 GPU 주변 정보를 채운 결과는 local view이고, all-gather 뒤 fusion된 XML은 communicator의 합성 view다. 일부 rank가 다른 mount namespace, driver state 또는 visibility를 가졌다면 local views가 비대칭일 수 있다. 최종 dump만 볼 때는 fusion 과정에서 어느 rank가 어떤 node를 기여했는지 추가 log가 필요할 수 있다.
+각 랭크가 제 주변만 탐색한 결과(rank-local discovery)와 이를 하나로 합치는 병합(XML fusion) 단계도 관측 의미가 다르다. 각 랭크가 자기 GPU 주변 정보를 채운 결과는 좁은 지역 시야이고, 전체 수집(all-gather) 뒤에 병합된 XML은 통신 그룹 전체의 합성 시야다. 만약 일부 랭크만 마운트 네임스페이스나 드라이버 상태, 장치 가시성이 달랐다면 각자 내놓은 지역 시야가 비대칭일 수 있다. 최종 덤프 파일만 봐서는 병합 과정에서 어느 랭크가 어떤 노드를 보탰는지 알기 어려울 때가 있으므로 추가 시작 로그가 필요할 수 있다.
 
-정상 fixture에서는 여덟 rank의 UUID/BDF set과 fused XML의 GPU endpoint set이 일치해야 한다. set equality 외에도 rank attribute가 올바른 endpoint에 붙었는지 검사한다. 여덟 endpoint가 모두 있어도 rank 2와 rank 4가 뒤바뀌면 graph node 수 검사는 통과하지만 logical edge의 physical projection은 틀린다.
+정상적인 8-GPU 실험 모형에서는 여덟 랭크의 `UUID`·`BDF` 집합과 병합된 최종 XML의 GPU 종단점 집합이 정확히 일치해야 한다. 단순히 집합이 같은지 보는 데 그치지 않고 `rank` 번호 속성이 올바른 물리 종단점에 붙었는지도 검사한다. 여덟 종단점이 빠짐없이 다 들어 있어도 랭크 2번과 랭크 4번이 서로 뒤바뀌어 있으면 그래프 노드 개수 검사는 통과하지만 논리 화살표를 물리 배선에 투영한 결과는 완전히 틀어진다.
 
-XML을 재사용해야 한다면 canonicalization이 필요하다. attribute 순서와 whitespace 때문에 hash가 달라지는 문제와 의미 있는 edge 변화는 구분한다. 원본 byte hash는 provenance용으로 보존하고, 구조적으로 정렬한 node/edge digest는 semantic comparison에 사용한다. canonicalizer version도 metadata에 남긴다.
+XML 파일을 비교하거나 재사용해야 할 때는 정규화(canonicalization)가 필요하다. 속성 순서나 공백 줄바꿈 차이 때문에 해시가 달라지는 현상과 실제 연결 구조가 바뀐 의미 있는 변화를 구분해야 한다. 원본 바이트 해시는 출처 증명(provenance)용으로 그대로 보존하고, 구조적으로 정렬한 노드·간선 요약 해시는 의미 비교에 사용한다. 이때 사용한 정규화 도구의 버전도 메타데이터에 함께 남겨 둔다.
 
-source excerpt를 읽을 때는 함수 전체를 복사하지 않는다. 환경 변수 분기, bus ID 변환과 fill, local XML all-gather/fusion, dump와 system 변환의 네 부분만 짧게 보여 준다. 각 부분 뒤에는 “이 줄이 운영 원장의 어느 열을 만든다”는 해설을 붙인다. 코드가 독자에게 낯선 C++ macro의 벽이 아니라 관찰 순서의 근거가 되게 한다.
+소스를 읽을 때는 긴 함수 전체를 통째로 복사해 올 필요가 없다. 환경 변수 분기, 버스 ID 변환과 장치 채우기, 지역 XML 전체 수집 및 병합, 최종 덤프와 내부 시스템 변환이라는 네 마디만 짚어 보면 충분하다. 각 코드 마디가 우리 운영 원장의 어느 열을 만들어 내는지 대응시켜 읽으면, 낯선 C++ 매크로 장벽이 아니라 현장 관찰 순서를 뒷받침하는 설계 근거가 된다.
 
-마지막으로 init 성공과 topology 적합성을 나눈다. XML parse, fusion과 graph search가 성공해 communicator가 만들어져도 서비스의 SLO에 맞는 placement라는 뜻은 아니다. 성공은 실행 가능한 후보를 찾았다는 증거에 가깝다. TP group이 island를 몇 번 가로지르는지와 shared-edge load는 serving layer가 별도로 평가해야 한다.
+마지막으로 통신 그룹 초기화(init) 성공과 토폴로지 적합성을 분명히 나눈다. XML 파싱과 병합, 그래프 탐색이 무사히 끝나 통신 그룹이 만들어졌더라도 그것이 우리 서비스의 지연 목표(SLO)에 알맞은 배치라는 뜻은 아니다. 초기화 성공은 “실행 가능한 통신 후보를 하나 찾았다”는 증거에 가깝다. 텐서 병렬 그룹이 섬 경계를 몇 번이나 가로지르는지, 공유 구간에 부하가 얼마나 몰리는지는 서빙 계층에서 별도로 평가해야 한다.
 
-고정한 NCCL v2.30.7-1의 `ncclTopoGetSystem`은 먼저 `NCCL_TOPO_FILE`을 확인한다. 값이 있으면 그 XML을 읽고, 없으면 `/var/run/nvidia-topologyd/virtualTopology.xml`을 시도한다. 그 뒤 현재 rank의 peer info에 든 bus ID를 문자열 BDF로 바꾸고 `ncclTopoFillGpu`를 호출한다. 즉 override는 실행 뒤 결과에 덧칠하는 메모가 아니라 topology 구성의 선행 입력이다.
+다시 코드 흐름으로 못 박아 정리하자. 고정한 NCCL v2.30.7-1의 `ncclTopoGetSystem`은 가장 먼저 `NCCL_TOPO_FILE`을 확인한다. 값이 있으면 그 XML을 읽고, 없으면 `/var/run/nvidia-topologyd/virtualTopology.xml`을 시도한다. 그 뒤 현재 랭크의 동료 정보에 담긴 버스 ID를 문자열 `BDF`로 바꾸고 `ncclTopoFillGpu`를 호출한다. 즉, 덮어쓰기 파일은 실행이 끝난 뒤 결과 위에 덧칠하는 메모가 아니라 토폴로지 조립의 맨 앞단 선행 입력이다.
 
-각 process는 자신이 관리하는 GPU를 채우고 `rank`와 `keep`을 표시한다. rank-local XML은 intra-node all-gather로 교환되고 `ncclTopoFuseXml`로 합쳐진다. 이 순서를 알면 stale XML의 위험이 선명해진다. 파일이 parse됐다는 사실과 현재 rank의 BDF, NVLink target, PCI parent가 올바르게 결합됐다는 사실은 다르다.
+이어 각 프로세스는 자신이 관리하는 GPU 노드를 채우고 `rank`와 `keep` 표시를 남긴다. 이렇게 만들어진 랭크별 지역 XML은 노드 내부 전체 수집으로 서로 교환된 뒤 `ncclTopoFuseXml`로 합쳐진다. 이 순서를 알면 낡은(stale) XML 파일이 왜 위험한지 선명해진다. 파일 파싱이 성공했다는 사실과 현재 랭크의 `BDF`, NVLink 대상, 상위 PCI 부모 노드가 현실에 맞게 결합됐다는 사실은 전혀 별개다.
 
-### 57.5.2 XML node가 in-memory graph가 되는 순간
+### 57.5.2 XML 노드가 메모리 속 그래프로 바뀌는 순간
 
-자료 구조와 변환은 [`topo.h`](https://github.com/NVIDIA/nccl/blob/73cf112295c33aee2b895f329f592f2a9b4b0f97/src/graph/topo.h#L40-L115)와 [`ncclTopoGetSystemFromXml` 주변](https://github.com/NVIDIA/nccl/blob/73cf112295c33aee2b895f329f592f2a9b4b0f97/src/graph/topo.cc#L592-L975)을 함께 읽는다.
+내부 자료 구조와 변환 과정은 [`topo.h`](https://github.com/NVIDIA/nccl/blob/73cf112295c33aee2b895f329f592f2a9b4b0f97/src/graph/topo.h#L40-L115)와 [`ncclTopoGetSystemFromXml` 주변 코드](https://github.com/NVIDIA/nccl/blob/73cf112295c33aee2b895f329f592f2a9b4b0f97/src/graph/topo.cc#L592-L975)를 함께 읽으면 또렷해진다.
 
-`ncclTopoGetSystemFromXml` 주변 코드는 XML의 GPU, PCI, NVS, CPU, NIC 정보를 `ncclTopoNode`와 `ncclTopoLink`로 바꾼다. link에는 type과 bandwidth, 반대편 node가 있다. CPU node는 소스 주석상 실제 NUMA domain의 역할을 한다. 이 detail은 “CPU를 지났다”는 문장을 socket/NUMA 관점에서 읽게 한다.
+`ncclTopoGetSystemFromXml` 주변 코드는 XML에 적힌 `GPU`, `PCI`, `NVS`(NVSwitch), `CPU`, `NIC` 정보를 메모리 안의 `ncclTopoNode`와 `ncclTopoLink`로 바꾼다. 링크마다 연결 종류와 대역폭 점수, 반대편 노드 포인터가 들어간다. 소스 주석을 보면 `CPU` 노드는 실제로는 `NUMA` 메모리 도메인 역할을 맡는다. 이 세부 사실을 알고 나면 “경로가 CPU를 지났다”는 문장을 막연한 연산이 아니라 소켓·`NUMA` 경계 통과라는 물리적 관점으로 정확히 읽게 된다.
 
-NVLink target이 physical GPU인지 NVSwitch인지에 따라 node와 link가 연결된다. XML에 이름이 있다는 것만으로 runtime P2P가 보장되지는 않는다. 이후 path computation에서 capability와 정책이 다시 적용된다.
+또한 NVLink 건너편 대상이 다른 물리 GPU인지 중앙의 NVSwitch인지에 따라 노드와 링크가 이어지는 모양이 달라진다. XML에 연결 이름이 적혀 있다는 것만으로 실행 시점의 P2P 직접 통신이 자동 보장되지는 않으며, 뒤이은 경로 계산 단계에서 하드웨어 권한과 시스템 정책이 다시 한 번 적용된다.
 
-### 57.5.3 dump를 증거로 보존한다
+### 57.5.3 토폴로지 덤프를 현장 증거로 보존한다
 
-입력과 dump의 public contract는 [NCCL environment 공식 문서](https://docs.nvidia.com/deeplearning/nccl/user-guide/docs/env.html#nccl-topo-file)에 고정한다.
+입력과 덤프에 관한 공개 계약은 [NCCL 환경 변수 공식 문서](https://docs.nvidia.com/deeplearning/nccl/user-guide/docs/env.html#nccl-topo-file)에 고정되어 있다.
 
-NCCL source도 사건의 순서로 읽어야 한다. 먼저 `ncclTopoGetSystem`이 어떤 입력 XML과 process bus ID를 보았는지 묻는다. 다음에는 rank-local XML이 무엇을 `keep`했고 fusion 뒤 어떤 endpoint가 남았는지 묻는다. 이어서 node/link 변환, path 계산, graph search를 차례로 본다. environment, discovery, path와 execution을 한 문장으로 뭉개면 first divergence를 놓친다.
+NCCL 소스 역시 사건이 일어난 시간순으로 끊어 읽어야 한다. 먼저 `ncclTopoGetSystem`이 어떤 입력 XML과 프로세스 버스 ID를 보았는지 묻는다. 다음에는 랭크별 지역 XML이 무엇을 남겼고(`keep`) 병합 뒤에 어떤 종단점이 살아남았는지 묻는다. 이어서 노드·링크 변환, 경로 계산, 채널 그래프 탐색을 차례로 따라간다. 환경 설정, 장치 탐지, 경로 계산과 실제 실행을 한 문장으로 뭉뚱그리면 어디서 현실과 처음 갈라졌는지(최초 분기점, first divergence)를 놓치게 된다.
 
-이 답을 한 log level에서 모두 얻을 수 있다고 기대하지 않는다. startup environment, topology dump, NCCL graph log, UUID/BDF inventory를 결합한다. production에서 verbose log를 늘 켤 수 없다면 commissioning baseline과 재현 canary를 둔다. 장애 뒤 처음 debug를 켜면서 정상 상태가 사라졌음을 깨닫지 않도록 최소 identity와 dump hash는 평소에도 남긴다.
+이 모든 답을 로그 레벨 하나만으로 한꺼번에 얻을 수 있으리라 기대하지 말자. 시작 시점의 환경 변수, 토폴로지 덤프, NCCL 그래프 로그, `UUID`·`BDF` 장비 목록을 서로 엮어 결합한다. 상용 운영 환경에서 상세 디버그 로그를 늘 켜 둘 수 없다면 초기 인수 기준선(commissioning baseline)과 재현용 소형 점검 작업(canary)을 마련해 둔다. 장애가 터진 뒤에야 처음 디버그 로그를 켜면서 정작 비교해야 할 정상 상태 기록이 사라졌음을 뒤늦게 깨닫지 않도록, 최소한의 신원 장부와 덤프 해시는 평소에도 항상 남겨 둔다.
 
-`NCCL_TOPO_DUMP_FILE`은 탐지된 XML을 파일로 남기는 관찰점이다. 원본 override와 dump를 둘 다 hash해 비교한다. multi-node NVLink domain에서는 공식 문서가 dump 범위와 load 파일 범위의 차이를 경고하므로, full-domain dump를 그대로 single-node override로 재사용하지 않는다. 파일 이름이 `topo-good.xml`이라는 사실은 provenance가 아니다.
+`NCCL_TOPO_DUMP_FILE`은 탐지·병합된 최종 XML을 파일로 남겨 주는 소중한 관찰 지점이다. 외부에서 준 원본 덮어쓰기 파일과 이 덤프 파일을 둘 다 해시해 비교한다. 여러 노드가 NVLink로 묶인 멀티노드 NVLink 도메인에서는 공식 문서가 덤프 범위와 로드 파일 범위의 차이를 경고하므로, 전체 도메인 덤프 파일을 단일 노드 덮어쓰기 입력으로 그대로 재사용하지 않는다. 파일 이름이 `topo-good.xml`이라고 적혀 있다는 사실은 그 파일의 출처와 신뢰성을 조금도 증명해 주지 못한다.
 
-## 57.6 path 계산은 가장 좁은 선을 기억한다
+## 57.6 경로 계산은 길에서 가장 좁은 선을 기억한다
 
-### 57.6.1 `bw=min(path, link)`의 직관
+### 57.6.1 `bw = min(path, link)`의 물리적 직관
 
-아래 설명은 [`ncclTopoSetPaths`](https://github.com/NVIDIA/nccl/blob/73cf112295c33aee2b895f329f592f2a9b4b0f97/src/graph/paths.cc#L48-L121)의 실제 갱신 조건을 따른다.
+아래 설명은 [`ncclTopoSetPaths`](https://github.com/NVIDIA/nccl/blob/73cf112295c33aee2b895f329f592f2a9b4b0f97/src/graph/paths.cc#L48-L121) 함수의 실제 갱신 조건을 그대로 따른다.
 
-작은 graph로 갱신을 따라가 보자. G0에서 PCI switch S0까지 64, S0에서 root R0까지 48, R0에서 목적지 쪽 bridge까지 32라는 내부 bandwidth 후보가 있다고 하자. path가 link를 하나씩 붙일 때 병목값은 64, 48, 32로 내려간다. 마지막 endpoint link가 64여도 전체 path 후보는 32다. 빠른 마지막 선이 앞의 좁은 uplink를 복구하지 못한다.
+작은 도로망 그래프로 대역폭 갱신 과정을 따라가 보자. 출발지 `G0`에서 PCI 스위치 `S0`까지 내부 대역폭 점수가 64, `S0`에서 루트 `R0`까지가 48, `R0`에서 목적지 쪽 브리지까지가 32라고 하자. 경로가 링크를 한 마디씩 이어 붙일 때마다 전체 길의 병목값은 `64 → 48 → 32`로 차례로 깎여 내려간다. 목적지 바로 앞 마지막 종단점 링크가 다시 64짜리 넓은 길이어도 전체 경로 후보는 여전히 32다. 뒤쪽의 넓은 길이 이미 앞에서 지나온 좁은 상향 통로의 한계를 되돌려 놓지는 못하기 때문이다.
 
-같은 path type을 가진 다른 후보가 병목 40이라면 source의 비교 규칙상 40 후보가 앞선다. bandwidth도 같으면 hop 수가 더 짧은 후보가 선택될 수 있다. 그러므로 matrix category만 같아도 NCCL 내부 후보값과 hop이 다를 수 있다. 반대로 category가 더 가까워 보인다는 이유만으로 runtime에서 반드시 빠르다고 단정하지 않는다.
+만약 똑같은 경로 등급(path type)을 가진 다른 우회 후보의 병목 점수가 40이라면 소스의 비교 규칙에 따라 40짜리 후보가 선택된다. 대역폭 점수까지 같다면 거치는 정거장 수(hop count)가 더 짧은 후보가 앞선다. 그러므로 행렬에 찍힌 세 글자 범주가 똑같아 보여도 NCCL 내부에서 매긴 대역폭 후보값과 홉 수는 다를 수 있고, 반대로 범주 기호가 더 가까워 보인다는 이유만으로 실행 시 무조건 더 빠르다고 단정할 수도 없다.
 
-여기서 `min`은 직렬 path 하나의 bottleneck 근사다. G0→G4와 G1→G5가 같은 32 edge를 동시에 쓸 때 각각 32를 얻는다는 뜻이 아니다. 두 flow의 aggregate capacity와 arbitration은 path list 두 개를 별도로 본 뒤 shared edge에서 합산해야 드러난다. source path computation과 우리의 traffic projection이 서로 보완되는 지점이다.
+여기서 `min` 계산은 어디까지나 **단일 직렬 경로 하나**의 병목 근사치다. `G0 → G4` 흐름과 `G1 → G5` 흐름이 똑같은 32짜리 구간을 동시에 쓸 때 각각 32씩 온전히 얻는다는 뜻이 결코 아니다. 두 흐름의 합산 한계와 통행 중재(arbitration)는 두 경로 목록을 나란히 펼쳐 놓고 공유 구간에서 직접 더해야 비로소 드러난다. 소스의 단일 경로 계산과 우리의 트래픽 투영 계산이 서로를 보완하는 지점이 바로 여기다.
 
-path type 변화도 실제 node traversal에서 이해한다. 하나의 PCI switch 내부에서 끝나는 길, 여러 PCI node를 잇는 길, CPU/NUMA 경계를 포함하는 길은 다른 구조를 가진다. 기호를 외우기보다 reverse link까지 포함한 node sequence를 출력해 “왜 이 type이 되었는가”를 설명한다. source가 reverse path를 찾지 못하면 internal error를 내는 부분은 graph가 방향 없는 그림이 아니라 양쪽 link consistency를 요구함을 보여 준다.
+경로 등급이 바뀌는 과정도 실제 노드를 밟아 가는 발걸음(traversal) 속에서 이해하면 쉽다. 하나의 PCI 스위치 안에서 끝나는 길, 여러 PCI 브리지를 징검다리처럼 잇는 길, CPU·`NUMA` 경계를 건너는 길은 물리 구조가 다르다. 세 글자 약어를 외우기보다 반대 방향 링크(reverse link)까지 포함한 노드 순서를 출력해 “왜 이 등급이 매겨졌는가”를 확인한다. 소스가 반대 방향 경로를 찾지 못했을 때 내부 오류를 내는 대목은 이 그래프가 대충 그린 단방향 그림이 아니라 양방향 링크의 일관성을 엄격히 요구함을 보여 준다.
 
-path table을 운영 증거로 저장할 때 source와 destination identity를 ordinal로만 적지 않는다. UUID/BDF pair와 NCCL rank를 함께 둔다. `type=PHB,bw=...` 옆에 실제 node sequence와 generation hash가 있어야 다음 incident와 비교할 수 있다. source upgrade 뒤 type ordering이나 내부 상수가 달라질 수 있으므로 NCCL commit도 붙인다.
+경로 표를 운영 증거로 저장할 때도 출발지와 목적지 신원을 프로세스 순번으로만 적지 않는다. `UUID`·`BDF` 쌍과 NCCL 랭크 번호를 함께 적어 둔다. `type=PHB, bw=...` 옆에 실제 거쳐 간 노드 순서와 세대 해시가 함께 남아 있어야 다음 장애 때와 정확히 비교할 수 있으며, 버전 업그레이드 뒤 등급 우선순위나 내부 상수가 달라질 수 있으므로 NCCL 커밋 해시도 함께 붙인다.
 
-path computation 결과가 예상과 다르면 XML부터 되짚는다. parent PCI node가 잘못됐는지, NVLink target이 누락됐는지, P2P capability 때문에 route가 수정됐는지 순서대로 본다. graph search 환경을 먼저 강제하면 discovery 오류를 가릴 수 있다. 입력과 path가 정확하다는 증거 뒤에 graph 후보를 조정한다.
+경로 계산 결과가 예상과 다르게 나왔다면 XML 입력부터 거꾸로 되짚어 본다. 상위 PCI 부모 노드가 잘못 연결됐는지, NVLink 대상이 빠졌는지, P2P 권한 제약 때문에 경로가 꺾였는지 순서대로 살핀다. 그래프 탐색 환경 변수를 성급하게 강제하면 밑바탕의 탐지 오류를 가려 버릴 수 있으므로, 입력과 경로가 정확하다는 증거를 먼저 확보한 뒤에 그래프 후보를 조정한다.
 
-`ncclTopoSetPaths`는 기존 path와 새 link를 이어 후보를 만들 때 bandwidth를 둘 중 작은 값으로 둔다. 직렬로 이어진 길의 throughput이 가장 좁은 구간에 제한된다는 직관이다. 또한 PCI node가 연속되면 PXB, CPU 경계를 만나면 PHB처럼 path type을 조정한다.
+다시 코드의 핵심 규칙을 요약하면, `ncclTopoSetPaths`는 기존 경로에 새 링크를 이어 후보를 만들 때 대역폭을 두 값 중 작은 쪽으로 잡는다. 직렬로 이어진 수도관의 통과 유량이 가장 좁은 마디에 의해 결정된다는 물리적 직관 그대로다. 아울러 PCI 노드가 연달아 이어지면 `PXB`, CPU 경계를 만나면 `PHB`처럼 경로 등급도 함께 조정한다.
 
-후보 path는 더 나은 type, 같은 type이면 더 높은 bandwidth, 그것도 같으면 더 적은 hop을 기준으로 갱신된다. 이 규칙은 source가 graph를 어떻게 요약하는지 알려 준다. 다만 여러 collective flow가 한 edge에 동시에 몰리는 contention까지 `min` 한 줄이 계산해 주는 것은 아니다. 그것은 우리가 traffic matrix를 물리 edge에 투영해 별도로 계산해야 한다.
+후보 경로는 ① 더 나은 경로 등급, ② 등급이 같으면 더 높은 대역폭, ③ 대역폭도 같으면 더 적은 홉 수를 기준으로 갱신된다. 이 세 줄짜리 규칙은 NCCL이 복잡한 그래프를 어떻게 요약하는지 선명히 보여 준다. 다만 여러 집합 통신 흐름이 한 구간에 동시에 몰리는 경합까지는 `min` 한 줄이 대신 계산해 주지 않으므로, 우리가 직접 트래픽 행렬을 물리 구간 위에 투영해 별도로 합산해야 한다.
 
-### 57.6.2 P2P 가능성은 adjacency보다 늦게 확정된다
+### 57.6.2 P2P 직접 통신 가능성은 물리적 인접성보다 늦게 확정된다
 
-전체 path 단계는 [`ncclTopoComputePaths`](https://github.com/NVIDIA/nccl/blob/73cf112295c33aee2b895f329f592f2a9b4b0f97/src/graph/paths.cc#L721-L866)에서 확인한다.
+전체 경로 계산 단계는 [`ncclTopoComputePaths`](https://github.com/NVIDIA/nccl/blob/73cf112295c33aee2b895f329f592f2a9b4b0f97/src/graph/paths.cc#L721-L866)에서 확인한다.
 
-`ncclTopoComputePaths`는 direct path를 만든 뒤 GPU P2P와 GDR 조건, intermediate GPU/NVSwitch 경로 같은 제약을 반영한다. 따라서 “NVLink cable이 있다”와 “이 communicator가 그 path를 쓴다” 사이에는 driver capability와 policy 검증이 있다. CUDA peer query가 실패했는데 matrix 기호만 믿고 NVLink traffic이라고 결론 내리면 안 된다.
+`ncclTopoComputePaths`는 인접 연결을 바탕으로 기본 경로를 만든 뒤 GPU 간 P2P와 GPUDirect RDMA(`GDR`) 조건, 중간 GPU나 NVSwitch를 거치는 경유 제약 같은 현실의 문턱들을 반영한다. 따라서 “두 카드 사이에 NVLink 케이블이 꽂혀 있다”는 사실과 “이 통신 그룹이 실제로 그 길을 쓴다”는 결과 사이에는 드라이버 권한과 시스템 정책 검증이 가로놓여 있다. CUDA P2P 질의가 실패했는데 행렬 기호만 믿고 NVLink 트래픽이 흐르고 있다고 결론 내려서는 안 된다.
 
-### 57.6.3 graph search와 path discovery를 섞지 않는다
+### 57.6.3 채널 그래프 탐색과 경로 탐지를 뒤섞지 않는다
 
-graph 후보 탐색의 고정점은 [`ncclTopoCompute`](https://github.com/NVIDIA/nccl/blob/73cf112295c33aee2b895f329f592f2a9b4b0f97/src/graph/search.cc#L1074-L1144)다.
+채널 그래프 후보를 탐색하는 기준점은 [`ncclTopoCompute`](https://github.com/NVIDIA/nccl/blob/73cf112295c33aee2b895f329f592f2a9b4b0f97/src/graph/search.cc#L1074-L1144) 함수다.
 
-source의 node type은 graph가 장비 사진의 복사본이 아니라 route 결정을 위한 추상화임을 보여 준다. GPU, PCI, NVS, CPU, NIC와 network endpoint가 분리된다. CPU node를 NUMA domain으로 읽어야 하는 이유도 source 주석에 있다. 이 추상화의 목적을 이해하면 graph에 없는 chassis detail을 억지로 추론하지 않고, 필요한 parent edge도 생략하지 않는다.
+소스에 정의된 노드 종류(`GPU`, `PCI`, `NVS`, `CPU`, `NIC`, 그리고 네트워크 종단점)는 이 그래프가 서버 내부 사진의 복사본이 아니라 경로 결정을 위해 꼭 필요한 뼈대만 남긴 추상화임을 보여 준다. `CPU` 노드를 `NUMA` 도메인으로 읽어야 하는 이유도 소스 주석에 그대로 적혀 있다. 이 추상화의 목적을 이해하면 그래프에 없는 케이스 외형 세부를 억지로 추측하지 않으면서도 병목에 관여하는 상위 공유 구간은 빠뜨리지 않는다.
 
-link의 `bw`도 절대 진실의 측정값이 아니다. architecture와 link type에 따른 내부 기대값 또는 XML 속성이 graph cost에 쓰일 수 있다. degraded hardware, virtualization, concurrent traffic의 실효값은 달라진다. 내부 graph가 기대한 bandwidth와 runtime counter가 보인 throughput을 나란히 놓고, 둘의 차이를 진단 신호로 사용한다.
+링크에 적힌 대역폭(`bw`) 값도 계측기가 잰 절대 진실이 아니다. 아키텍처와 링크 종류에 따른 내부 기대치나 XML 속성값이 그래프 탐색 비용에 쓰일 뿐이며, 하드웨어 열화나 가상화, 동시 트래픽 경합이 끼어들면 실제 유효 속도는 달라진다. 따라서 내부 그래프가 기대한 대역폭 점수와 실행 중 카운터에 찍힌 실제 처리량을 나란히 놓고, 두 값의 괴리를 진단 신호로 삼는다.
 
-path type ordering도 비율표로 번역하지 않는다. source가 type, bandwidth와 hop count를 사용해 후보를 비교하는 것은 내부 선택 질서를 보여 준다. `PIX`가 `PXB`보다 모든 서버에서 정확히 몇 배 빠르다는 뜻은 아니다. 구조 category, 후보 bandwidth, concurrent contention은 서로 다른 열이다.
+경로 등급 서열 역시 고정된 배율표로 번역하지 않는다. 소스가 등급과 대역폭, 홉 수를 기준으로 후보를 비교하는 것은 내부 선택 질서를 보여 줄 뿐, `PIX`가 `PXB`보다 모든 서버에서 정확히 몇 배 빠르다는 뜻은 아니다. 구조적 범주, 후보 대역폭 점수, 동시 경합 부하는 장부의 서로 다른 열에 적어야 한다.
 
-NVSwitch가 있는 경우 point-to-point cable 그림만으로 부족하다. 여러 endpoint pair가 잘 연결돼 보여도 access port와 internal route, trunk와 switch health를 공유할 수 있다. 하나의 access link failure는 특정 GPU의 fabric 참여를 바꾸고, switch 또는 trunk 정책은 더 넓은 partition에 영향을 줄 수 있다. failure domain을 pair 하나로만 모델링하지 않는다.
+NVSwitch가 장착된 시스템에서는 일대일 케이블 연결 그림만으로는 부족하다. 여러 종단점 쌍이 겉보기에 잘 이어져 있어도 각 GPU의 스위치 접속 포트(access port), 스위치 내부 경로, 스위치 간 트렁크(trunk), 스위치 건강 상태를 공유하기 때문이다. 접속 링크 하나가 고장 나면 특정 GPU의 패브릭 참여 상태가 바뀌고, 스위치나 트렁크 정책 변화는 더 넓은 구역 분할(partition)에 영향을 줄 수 있다. 장애 도메인을 단 두 장의 쌍 하나로만 좁게 모델링하지 않는다.
 
-Fabric Manager의 초기화·routing·monitoring 책임은 platform generation과 ALI 지원에 따라 달라질 수 있다. 다른 장비의 “FM을 재시작하라”는 runbook을 복사하지 않는다. 자신의 platform support 범위와 official guidance를 먼저 확인한다. 재시작은 실행 중 CUDA job과 증거에 영향을 주는 상태 변경이다.
+패브릭 매니저(Fabric Manager)의 초기화·라우팅·감시 책임 역시 플랫폼 세대와 자율 링크 초기화(ALI) 지원 여부에 따라 달라질 수 있다. 다른 장비에서 쓰던 “일단 패브릭 매니저를 재시작하라”는 수칙을 생각 없이 복사해 쓰지 말고, 자신의 플랫폼 지원 범위와 공식 안내를 먼저 확인한다. 재시작은 현재 돌고 있는 CUDA 작업과 현장 증거에 직접 영향을 주는 상태 변경 행위다.
 
-readiness는 정상 link 개수보다 required peer set으로 판단한다. TP group 네 rank가 요구하는 graph edge 중 하나가 사라지면, 사용하지 않는 다른 link 열 개가 정상이어도 group은 위험하다. current graph의 channel edge와 representative message size를 기준으로 required set을 만든다. ring neighbor만 검사하면 tree나 NVLS 선택에서 필요한 edge를 놓칠 수 있다.
+서비스 투입 준비(readiness) 판정도 단순히 살아 있는 링크 개수보다 **필수 동료 집합(required peer set)** 기준으로 내린다. 네 랭크짜리 `TP` 그룹이 요구하는 그래프 간선 중 하나가 끊어지면, 당장 쓰지 않는 다른 링크 열 개가 멀쩡해도 그 그룹은 제 성능을 못 낸다. 현재 선택된 채널 그래프의 간선과 대표 메시지 크기를 기준으로 필수 집합을 정의해야 하며, 링 이웃만 검사하면 트리나 `NVLS` 선택 때 꼭 필요한 간선을 놓칠 수 있다.
 
-운영 기록에는 `discovered topology`, `computed path`, `selected graph`를 세 artifact로 둔다. topology가 같아도 message size, capability와 environment 때문에 graph가 달라질 수 있고, graph 이름이 같아도 rank placement 때문에 physical edge가 달라질 수 있다. 세 artifact의 hash와 communicator ID를 연결하면 “NCCL이 같은 선택을 했다”는 문장을 검증할 수 있다. 강제 graph 실험은 current communicator를 새로 만들고, unsupported candidate의 fallback 여부를 startup log에서 확인한다. 환경 변수 문자열만으로 effective graph를 판정하지 않는다.
+운영 기록에는 `탐지된 토폴로지(discovered topology)`, `계산된 경로(computed path)`, `선택된 그래프(selected graph)`를 세 개의 독립 증거물(artifact)로 나누어 보관한다. 토폴로지가 같아도 메시지 크기와 권한, 환경 변수에 따라 선택 그래프가 달라질 수 있고, 그래프 이름이 같아도 랭크 배치에 따라 실제 물리 구간이 달라질 수 있다. 세 증거물의 해시와 통신 그룹 ID를 엮어 두어야 “NCCL이 똑같은 선택을 했다”는 문장을 검증할 수 있다. 강제 그래프 실험은 반드시 새 통신 그룹을 만들어 수행하고, 지원되지 않는 후보가 기각되어 자동 탐색으로 되돌아갔는지 시작 로그에서 확인한다. 환경 변수 문자열이 적혀 있다는 사실만으로 실제 적용 그래프를 단정하지 않는다.
 
-`ncclTopoCompute`는 계산된 path 범위, GPU compute capability, graph pattern과 환경 설정을 바탕으로 ring/tree/NVLS 등에 필요한 graph를 찾는다. `NCCL_GRAPH_FILE`이 있으면 graph XML도 별도 입력이 된다. topology node를 발견한 단계, source-destination path를 분류한 단계, channel graph를 선택한 단계는 서로 다른 관찰점이다.
+요약하면 `ncclTopoCompute`는 계산된 경로 범위, GPU 연산 능력(compute capability), 그래프 패턴과 환경 설정을 바탕으로 링·트리·`NVLS` 등에 쓸 채널 그래프를 찾아내며, `NCCL_GRAPH_FILE`이 지정되어 있으면 그래프 XML도 별도 입력으로 받는다. 토폴로지 노드를 발견한 단계, 출발지–목적지 경로를 분류한 단계, 최종 채널 그래프를 선택한 단계는 서로 다른 관찰 지점이다.
 
-## 57.7 rank placement를 topology 위에 얹는다
+## 57.7 랭크 배치를 토폴로지 지도 위에 얹는다
 
-### 57.7.1 rank 번호순 배치가 locality를 보장하지 않는다
+### 57.7.1 랭크 번호순 배치가 물리적 가까움을 보장하지 않는다
 
-launcher는 visible device 순서로 local rank를 붙이는 경우가 많다. visible 순서가 BDF나 NVLink island 순서와 같다는 보장은 없다. `0,1,4,5,2,3,6,7`처럼 섞인 visibility에서는 연속 rank ring이 island 경계를 반복해서 건널 수 있다.
+실행기(launcher)는 프로세스에 보이는 장치 순서대로 로컬 랭크 번호를 붙이는 경우가 많다. 하지만 눈에 보이는 순서가 `BDF` 주소나 NVLink 섬 순서와 같다는 보장은 없다. `0, 1, 4, 5, 2, 3, 6, 7`처럼 두 섬이 뒤섞인 가시성 목록에서는 연속 번호를 따라 만든 링이 섬 경계를 반복해서 왕복할 수 있다.
 
 ```mermaid
 flowchart LR
-  subgraph A[Island A]
-    G0[G0 r0] --- G1[G1 r1]
-    G2[G2 r4] --- G3[G3 r5]
+  subgraph A["섬 A (Island A)"]
+    G0["G0 / r0"] --- G1["G1 / r1"]
+    G2["G2 / r4"] --- G3["G3 / r5"]
   end
-  subgraph B[Island B]
-    G4[G4 r2] --- G5[G5 r3]
-    G6[G6 r6] --- G7[G7 r7]
+  subgraph B["섬 B (Island B)"]
+    G4["G4 / r2"] --- G5["G5 / r3"]
+    G6["G6 / r6"] --- G7["G7 / r7"]
   end
-  G1 == r1→r2 ==> G4
-  G5 == r3→r4 ==> G2
-  G3 == r5→r6 ==> G6
-  G7 == r7→r0 ==> G0
+  G1 == "r1 → r2" ==> G4
+  G5 == "r3 → r4" ==> G2
+  G3 == "r5 → r6" ==> G6
+  G7 == "r7 → r0" ==> G0
 ```
 
-연속 rank만 보면 깔끔한 ring이지만 물리적으로는 경계를 네 번 지난다. placement 검토에서는 rank sequence를 BDF/island sequence로 번역한 그림이 필요하다.
+연속된 랭크 번호만 보면 매끈한 원이지만, 물리 지도 위에 얹어 보면 한 바퀴에 섬 경계를 네 번이나 가로지른다. 배치 검토에서는 랭크 나열 순서를 반드시 `BDF`와 섬 소속 순서로 번역한 그림이 필요하다.
 
-### 57.7.2 group별 locality 목표가 다르다
+### 57.7.2 병렬 그룹마다 가까움의 목표가 다르다
 
-TP는 token step마다 빈번한 collective가 있어 NVLink locality의 가치가 크다. DP replica는 주로 독립 request를 처리하므로 replica 내부 TP group을 island에 가두는 편이 유리할 수 있다. EP는 token dispatch pattern과 expert placement에 따라 traffic이 달라진다. “모든 연속 rank를 같은 island에”가 보편 규칙은 아니다. 가장 빈번하고 큰 collective의 group을 먼저 배치한다.
+텐서 병렬(`TP`)은 토큰 생성 단계마다 빈번한 집합 통신이 일어나므로 같은 NVLink 섬 안에 모아 둘 가치가 무척 크다. 데이터 병렬(`DP`) 복제본은 주로 독립된 요청을 각자 처리하므로 복제본 내부의 `TP` 그룹을 하나의 섬 안에 가두는 편이 유리할 수 있다. 전문가 병렬(`EP`)은 토큰 배분 패턴과 전문가 배치에 따라 트래픽 모양이 달라진다. “모든 연속 랭크를 무조건 같은 섬에 넣자”는 것이 만능 규칙은 아니며, 가장 빈번하고 가장 큰 데이터를 주고받는 집합 통신 그룹부터 좋은 자리에 먼저 배치한다.
 
-### 57.7.3 placement는 scheduler 상태이기도 하다
+### 57.7.3 배치는 스케줄러가 관리하는 살아 있는 상태이기도 하다
 
-placement record에는 단순 rank list 대신 `plan_generation`, `topology_generation`, `worker_generation`을 둔다. scheduler가 만든 plan의 topology hash와 worker가 startup 때 보고한 hash가 다르면 ready를 보류한다. 같은 host에서 worker 하나만 재시작했어도 visibility와 override environment가 달라질 수 있기 때문이다.
+배치 기록에는 단순한 랭크 목록 대신 `계획 세대(plan_generation)`, `토폴로지 세대(topology_generation)`, `워커 세대(worker_generation)`를 함께 남겨 둔다. 스케줄러가 계획을 짤 때 쓴 토폴로지 해시와 워커가 켜질 때 보고한 해시가 서로 다르면 준비 완료(`ready`) 승인을 보류한다. 같은 호스트에서 워커 하나만 재시작했더라도 가시성 목록이나 덮어쓰기 환경 변수가 달라졌을 수 있기 때문이다.
 
-재스케줄링은 locality와 안정성을 함께 본다. degraded GPU를 제외한 뒤 TP group을 여덟 장에 억지로 유지하면 남은 rank가 더 느린 경계를 반복해서 지날 수 있다. world size를 유지하는 것과 SLO를 유지하는 것은 별개다. model fit, healthy peer set과 expected shared-edge load를 다시 계산한다.
+재스케줄링을 할 때도 물리적 가까움과 서비스 안정성을 함께 본다. 열화된 GPU 한 장을 빼낸 뒤 `TP` 그룹을 억지로 여덟 장에 맞춰 유지하려 들면 남은 랭크들이 훨씬 느린 경계를 반복해서 건너게 될 수 있다. 참여 장치 수(world size)를 유지하는 것과 서비스 목표 지연(SLO)을 지키는 것은 별개이므로, 모델 메모리 수용 여부, 건강한 동료 집합과 공유 구간의 예상 부하를 처음부터 다시 계산한다.
 
-placement log는 결정 이유를 남긴다. “G0–G3을 TP group으로 선택”만 쓰지 말고 “weight fit 통과, required peers 모두 capable, island span 1, NIC distance cost 2, failure-domain policy 통과”처럼 predicate 결과를 저장한다. 나중에 topology가 변했을 때 어느 predicate가 처음 거짓이 됐는지 찾을 수 있다.
+배치 로그에는 결과뿐 아니라 결정 이유를 조건식(predicate) 단위로 남긴다. “`G0`–`G3`을 `TP` 그룹으로 선택”이라고만 적지 말고 “가중치 수용 통과, 필수 동료 P2P 모두 가능, 걸쳐 있는 섬 개수 1, NIC 거리 비용 2, 장애 도메인 분리 정책 통과”처럼 항목별 판정 결과를 저장한다. 그래야 나중에 토폴로지가 변했을 때 어느 조건이 가장 먼저 거짓으로 바뀌었는지 단번에 찾아낼 수 있다.
 
-운영 중 request router도 placement의 일부다. 두 TP=4 replica가 물리적으로 잘 나뉘어도 모든 request가 한 replica에 몰리면 topology 이점이 queueing에 묻힌다. replica별 admission, cache affinity와 load shedding을 함께 관찰한다. GPU 배치만 바꾸고 router 상태를 고정하지 않은 A/B는 해석하기 어렵다.
+운영 중 앞단의 요청 라우터(request router) 역시 배치의 일부다. 네 장짜리 `TP=4` 복제본 두 개가 물리적으로 아무리 이상적으로 나뉘어 있어도 모든 요청이 한쪽 복제본에만 몰리면 토폴로지 이점이 대기열 지연(queueing) 속에 묻혀 버린다. 복제본별 요청 수락량(admission), 캐시 친화성(cache affinity), 과부하 차단(load shedding)을 함께 관찰해야 하며, GPU 배치만 바꾸고 라우터 상태를 통제하지 않은 A/B 비교는 원인을 해석하기 어렵다.
 
-마지막으로 rollback plan을 둔다. 새 placement canary가 latency나 correctness gate를 통과하지 못하면 이전 topology generation에서 검증된 plan으로 돌아간다. 단, 이전 plan이 degraded edge를 포함하면 그대로 복원하지 않는다. rollback도 current health predicate를 다시 평가하는 새 결정이다.
+마지막으로 되돌리기(rollback) 계획을 마련한다. 새 배치 카나리가 지연 시간이나 정확성 관문을 통과하지 못하면 이전 토폴로지 세대에서 검증된 계획으로 돌아간다. 단, 그 사이에 물리 구간 하나가 열화되어 이전 계획이 고장 난 길을 포함하게 됐다면 옛 계획을 그대로 복원해서는 안 된다. 되돌리기 역시 현재 시점의 건강 조건을 다시 평가해 승인하는 새로운 결정이다.
 
-서빙 scheduler가 replica와 worker를 재시작할 때 동일한 rank→UUID 결합을 유지하는지 확인한다. 장애 대체 GPU가 들어오면 world size는 같아도 topology가 바뀐다. placement plan에는 topology snapshot hash와 generation을 넣고, 다른 generation에서 복원된 worker는 재검증 전 ready로 만들지 않는다.
+서빙 스케줄러가 복제본과 워커를 재시작할 때도 동일한 `랭크 → UUID` 결합이 유지되는지 확인한다. 장애 대체용 GPU가 새로 들어오면 전체 개수는 같아도 물리 토폴로지가 바뀐다. 배치 계획마다 토폴로지 스냅샷 해시와 세대 번호를 박아 두고, 다른 세대에서 복원된 워커는 재검증을 마칠 때까지 서비스 투입 상태로 올리지 않는다.
 
-## 57.8 TP=8과 두 TP=4를 손으로 비교한다
+## 57.8 TP=8 한 개와 두 개의 TP=4를 손으로 비교한다
 
-### 57.8.1 논리 traffic matrix를 만든다
+### 57.8.1 논리 트래픽 행렬을 만든다
 
-단순화를 위해 ring 한 round의 directed edge를 `r0→r1, r1→r2, …, r7→r0`로 둔다. 각 edge traffic은 20 GB/s다. physical placement가 `r0..r3`은 A, `r4..r7`은 B라면 경계를 넘는 edge는 `r3→r4`와 `r7→r0` 두 개다. `E_AB` load는 `20+20=40 GB/s`다.
+계산을 단순하고 명쾌하게 하기 위해 링 한 라운드의 단방향 화살표를 `r0 → r1, r1 → r2, ..., r7 → r0`으로 두고, 화살표 하나당 요구 트래픽을 20 GB/s라고 하자. 물리 배치가 `r0..r3`은 섬 A, `r4..r7`은 섬 B라면 섬 경계를 넘는 화살표는 `r3 → r4`와 `r7 → r0` 딱 두 개뿐이다. 이때 공유 다리 `E_AB`에 걸리는 양방향 부하는 `20 + 20 = 40 GB/s`다.
 
-visibility가 섞여 rank island가 `A,A,B,B,A,A,B,B`가 되면 경계 edge는 `r1→r2`, `r3→r4`, `r5→r6`, `r7→r0` 네 개다. load는 80 GB/s다. 같은 TP=8, 같은 message, 같은 algorithm 이름인데 placement 하나로 공유 edge 요구량이 두 배가 됐다.
+그런데 가시성이 뒤섞여 랭크별 소속 섬이 `A, A, B, B, A, A, B, B`가 되면 경계를 건너는 화살표는 `r1 → r2`, `r3 → r4`, `r5 → r6`, `r7 → r0` 네 개로 늘어난다. 부하는 단숨에 80 GB/s가 된다. 똑같은 `TP=8`, 똑같은 메시지 크기, 똑같은 알고리즘 이름인데 배치 순서 하나만으로 공유 다리 요구량이 두 배로 뛴 것이다.
 
-### 57.8.2 두 TP=4 replica 계산
+### 57.8.2 두 개의 TP=4 복제본 계산
 
-replica P의 rank 0–3을 island A, replica Q의 rank 0–3을 island B에 둔다. 각 ring edge는 island 안에서 닫힌다. 이 fixture에서 TP collective가 `E_AB`에 주는 load는 0이다. 두 replica가 request를 독립 처리하면 cross-island TP bytes가 사라진다.
+이번에는 복제본 P의 랭크 0–3을 섬 A에, 복제본 Q의 랭크 0–3을 섬 B에 둔다. 각 복제본의 링 화살표는 모두 자기 섬 안에서 닫힌다. 이 실험 모형에서 `TP` 집합 통신이 공유 다리 `E_AB`에 주는 부하는 `0`이다. 두 복제본이 요청을 독립적으로 처리하는 한 섬 사이를 건너는 `TP` 통신 바이트는 완전히 사라진다.
 
-그러나 공짜가 아니다. 모델 weight가 두 번 복제되고, 각 replica에 KV cache 여유와 scheduler queue가 따로 필요하다. 모델이 네 GPU shard에 들어가지 않으면 이 배치는 불가능하다. 한 replica에 긴 prefill이 몰리고 다른 replica가 놀면 평균 capacity도 낭비한다. request router와 cache affinity가 새 병목이 될 수 있다.
+그러나 공짜는 아니다. 모델 가중치가 두 벌로 복제되어 올라가고, 각 복제본마다 KV 캐시 여유 공간과 스케줄러 대기열이 따로 필요하다. 모델 가중치가 워낙 커서 네 장의 GPU 조각(shard) 안에 들어가지 않으면 이 배치는 애초에 불가능하다. 또한 한쪽 복제본에 긴 프리필 요청이 몰리는 동안 반대쪽 복제본이 놀면 전체 평균 처리 용량도 낭비되어 요청 라우터와 캐시 친화성이 새로운 병목으로 떠오를 수 있다.
 
-### 57.8.3 무엇을 측정해야 결론이 되는가
+### 57.8.3 무엇을 측정해야 최종 결론이 되는가
 
-수계산은 direction을 포함해야 한다. contiguous sequence `A,A,A,A,B,B,B,B`의 ring에서는 `r3→r4`가 A→B, `r7→r0`가 B→A다. 각 20 GB/s이므로 방향별 demand는 20 GB/s, 양방향 합은 40 GB/s다. 섞인 sequence `A,A,B,B,A,A,B,B`에서는 A→B 두 edge와 B→A 두 edge가 있어 방향별 40, 합 80 GB/s다. 완전 교차 `A,B,A,B,A,B,A,B`에서는 방향별 네 edge, 80 GB/s이고 합은 160 GB/s다.
+손계산에는 반드시 전송 방향(direction)을 포함해야 한다. 연속 배치 `A, A, A, A, B, B, B, B`의 링에서는 `r3 → r4`가 `A → B` 방향, `r7 → r0`이 `B → A` 방향이다. 각각 20 GB/s이므로 방향별 요구량은 20 GB/s, 양방향 합계는 40 GB/s다. 섞인 배치 `A, A, B, B, A, A, B, B`에서는 `A → B` 두 개와 `B → A` 두 개가 생겨 방향별 40 GB/s, 양방향 합계 80 GB/s다. 한 칸씩 완전히 엇갈린 교차 배치 `A, B, A, B, A, B, A, B`에서는 방향별 네 개씩 80 GB/s이고 양방향 합계는 160 GB/s에 이른다.
 
-이 값을 one-way capacity와 비교할 때는 방향별 값을 사용한다. 문서의 “aggregate 100 GB/s”가 양방향 합이라면 같은 기준으로 바꾸고, full-duplex 독립 자원인지도 확인한다. 방향 단위를 빠뜨리면 같은 측정을 두 배 빠르거나 두 배 느리게 해석한다. 표의 모든 bandwidth 열 이름에 `one-way`, `bidirectional sum`, `payload` 또는 `line rate`를 적는다.
+이 계산값을 단방향(one-way) 한계 용량과 비교할 때는 방향별 수치를 써야 한다. 사양서의 “총합(aggregate) 100 GB/s”가 양방향 합계를 적은 것이라면 같은 기준으로 맞추어 환산하고, 양방향 전이중(full-duplex) 전송이 내부 경합 없는 독립 자원인지도 확인한다. 방향 단위를 빼먹으면 똑같은 측정 결과를 두고 두 배 빠르거나 두 배 느리게 거꾸로 해석하게 된다. 따라서 표의 모든 대역폭 열 제목에 `단방향(one-way)`, `양방향 합계(bidirectional sum)`, `유효 페이로드(payload)`, `선로 속도(line rate)` 구분을 분명히 적어 둔다.
 
-ring edge 모델은 placement의 상대 비용을 보여 주는 근사다. 실제 NCCL은 chunk와 channel을 pipeline하고 message size와 topology에 따라 다른 graph를 선택할 수 있다. 그러므로 계산값은 observed link bytes와 반드시 같아야 하는 정답이 아니다. 대신 “완전 교차 배치는 contiguous보다 경계 요구 횟수가 네 배”라는 검증 가능한 예측을 준다.
+이 링 화살표 모델은 배치에 따른 상대 비용 차이를 또렷이 보여 주는 1차 근사다. 실제 NCCL은 청크와 채널을 파이프라인으로 겹쳐 흘려보내고 메시지 크기와 토폴로지에 따라 다른 그래프를 고를 수도 있다. 그러므로 손계산 수치가 실제 링크 카운터 바이트와 무조건 일치해야 하는 정답지는 아니다. 대신 “완전 교차 배치는 연속 배치보다 섬 경계를 건너는 요구 횟수가 네 배 많다”는 검증 가능한 예측을 건네준다.
 
-측정이 예측과 다르면 assumption을 검사한다. effective graph가 ring인지, rank order가 예상과 같은지, edge당 payload가 20인지, channels가 다른 route로 분산됐는지 확인한다. link counter의 sampling window가 collective 구간과 맞는지도 본다. 모델을 무작정 복잡하게 만들기 전에 가장 큰 배율을 만든 assumption부터 고친다.
+실측값이 예측과 다르게 나오면 깔아 둔 가정을 하나씩 점검한다. 실제 선택된 그래프가 링이 맞는지, 랭크 순서가 예상과 같은지, 화살표당 유효 전송량이 20 GB/s가 맞는지, 여러 채널이 다른 경로로 분산됐는지 확인하고, 링크 카운터의 수집 시간 창이 실제 집합 통신 실행 구간과 정확히 맞물렸는지도 본다. 모델을 성급히 복잡하게 부풀리기 전에 가장 큰 배율 차이를 만든 핵심 가정부터 바로잡는다.
 
-TP=4 두 replica의 `E_AB` TP demand가 0이라는 계산도 scope를 붙인다. request router, KV transfer, weight loading과 NIC traffic은 별도다. 분리 prefill/decode가 island를 건너 KV를 보내면 TP collective가 사라진 자리에 더 큰 cache traffic이 올 수 있다. traffic matrix는 class별로 나눠 합산한다.
+`TP=4` 두 복제본의 공유 다리 `TP` 요구량이 `0`이라는 계산에도 적용 범위를 분명히 붙인다. 요청 라우터 전달, 복제본 간 KV 캐시 전송, 초기 가중치 적재, 네트워크 카드(NIC) 트래픽은 별도다. 프리필과 디코드를 분리한 서빙 구조에서 섬 경계를 건너 KV 캐시를 실어 나르면, `TP` 통신이 사라진 자리에 훨씬 더 큰 캐시 트래픽이 밀려올 수 있다. 따라서 트래픽 행렬은 통신 종류(class)별로 나누어 합산한다.
 
-memory feasibility를 함께 수치화한다. resident weight 200 GB, GPU당 usable HBM 75 GB, runtime reserve 10 GB라고 하자. TP=8이면 GPU당 weight 25 GB와 KV/activation budget 40 GB가 남는다. TP=4이면 GPU당 weight 50 GB와 budget 15 GB가 남는다. 두 replica가 link latency를 줄여도 aggregate KV capacity는 크게 감소할 수 있다.
+메모리 수용 가능성도 숫자로 함께 검산한다. 상주 가중치가 200 GB, GPU당 쓸 수 있는 HBM이 75 GB, 런타임 예비 공간이 10 GB라고 하자(실제 가용 65 GB). `TP=8`이면 GPU당 가중치 25 GB를 빼고 KV 캐시와 활성값 예산으로 40 GB가 남는다. 반면 `TP=4`면 GPU당 가중치가 50 GB를 차지해 남는 예산이 15 GB로 줄어든다. 복제본 두 개로 쪼개 링크 지연을 줄였더라도 전체 합산 KV 수용 용량은 크게 줄어들 수 있다.
 
-resident weight가 280 GB라면 TP=4의 GPU당 70 GB가 usable 65 GB를 넘어 아예 실행할 수 없다. 이 경우 TP=8 cross-island cost를 받아들이거나 quantization/offload/model 변경을 검토해야 한다. topology optimizer가 model fit hard constraint를 먼저 적용해야 하는 이유다.
+만약 상주 가중치가 280 GB라면 `TP=4`에서 GPU당 가중치만 70 GB가 되어 가용 한계 65 GB를 넘기므로 아예 실행조차 할 수 없다. 이 경우에는 `TP=8`의 섬 경계 통과 비용을 감수하거나 양자화·오프로딩·모델 변경을 검토해야 한다. 토폴로지 최적화기가 모델 메모리 수용 여부를 절대 어길 수 없는 선행 제약 조건으로 먼저 걸어야 하는 이유다.
 
-반대로 짧은 decode request가 많고 15 GB KV면 충분하며 router가 queue를 균형 있게 나누면 두 TP=4가 더 나을 수 있다. 한 replica에 cache affinity가 몰리면 다른 replica의 idle capacity를 쓰지 못한다. 따라서 비교에는 replica별 queue depth, batch size, cache hit, TTFT와 ITL을 넣는다.
+반대로 짧은 디코드 요청이 많고 15 GB KV 공간이면 충분하며 라우터가 두 대기열을 균형 있게 나누어 준다면 두 개의 `TP=4`가 더 나은 선택일 수 있다. 다만 특정 복제본에 캐시 친화성이 쏠리면 옆 복제본의 빈 용량을 활용하지 못하므로, 비교 표에는 복제본별 대기열 깊이, 배치 크기, 캐시 적중률, 첫 토큰 지연(`TTFT`)과 토큰 간 지연(`ITL`)을 모두 넣는다.
 
-측정 run은 동일 prompt mix와 arrival trace, warmup, clock/power 상태를 사용한다. TP size 변화가 NCCL algorithm/protocol/channel 선택을 바꿀 수 있으므로 startup effective log를 저장한다. 성능 차이가 island locality 때문인지 smaller communicator의 실행 변화인지 구분한다.
+측정 실험은 동일한 프롬프트 조합과 도착 흔적(arrival trace), 워밍업, 클록·전력 상태에서 수행한다. `TP` 크기가 달라지면 NCCL의 알고리즘·프로토콜·채널 선택 자체가 바뀔 수 있으므로 시작 시점의 실제 적용 로그를 함께 저장해, 성능 차이가 섬 내부 인접성 덕분인지 아니면 통신 그룹 크기가 줄어든 실행 경로 변화 덕분인지 구분한다.
 
-최종 결정표에는 세 층이 있다. feasibility 층은 model fit과 required context를 검증한다. topology 층은 group span, cross-edge demand와 health를 비교한다. service 층은 queueing, cache와 SLO를 비교한다. 세 층을 모두 통과한 배치만 production 후보가 된다.
+최종 의사결정 표는 세 층으로 구성한다. ① **수용 가능성 층**은 모델 가중치 적재와 목표 문맥 길이를 검증한다. ② **토폴로지 층**은 그룹이 걸친 섬 범위, 경계 요구량과 링크 건강 상태를 비교한다. ③ **서비스 층**은 대기열, 캐시 효율과 지연 목표(SLO) 달성률을 비교한다. 이 세 층을 모두 통과한 배치만 상용 배포 후보가 된다.
 
-비교표에는 model fit, replica당 weight bytes, KV capacity, batch shape, collective bytes/step, `E_AB` 추정 load, measured link payload, TTFT, ITL, throughput, p99를 함께 쓴다. 동일 prompt mix, warmup, clock/power 상태에서 비교한다. TP=4가 빨라졌다는 결과만 보고 원인을 topology로 확정하지 않는다. smaller group의 algorithm/channel 변화도 함께 기록한다.
+비교 요약표에는 모델 적재 여부, 복제본당 가중치 바이트, KV 수용량, 배치 모양, 단계당 집합 통신 바이트, `E_AB` 추정 부하, 실측 링크 전송량, `TTFT`, `ITL`, 처리량, `p99` 꼬리 지연을 나란히 적고 동일한 워밍업·전력 조건에서 대조한다. `TP=4`가 빨라졌다는 결과 숫자 하나만 보고 원인을 성급히 토폴로지로 확정하지 않으며, 작아진 그룹의 알고리즘·채널 변화 기록을 반드시 함께 남긴다.
 
-## 57.9 shared edge로 논리 edge를 투영한다
+## 57.9 공유 구간 위로 논리 화살표를 투영한다
 
-### 57.9.1 식은 단순하지만 원장이 필요하다
+### 57.9.1 식은 단순하지만 밑바탕에 신원 원장이 필요하다
 
-rank pair `i,j`의 traffic을 `T[i,j]`, 그 pair가 physical edge `e`를 지나면 `R[i,j,e]=1`이라고 하자.
+랭크 쌍 `(i, j)`의 트래픽을 `T[i, j]`라 하고, 그 쌍이 물리 구간 `e`를 지나가면 `R[i, j, e] = 1`이라고 하자.
 
 `load(e) = Σ(i,j) T[i,j] × R[i,j,e]`
 
-계산은 한 줄이지만 `R`을 만들려면 rank→UUID→BDF→path가 정확해야 한다. ordinal이 한 칸 밀리면 예쁜 heatmap이 잘못된 장비를 설명한다.
+덧셈 식은 단 한 줄이지만 `R`을 정확히 채우려면 `랭크 → UUID → BDF → 물리 경로` 사슬이 한 치도 틀리지 않아야 한다. 프로세스 순번이 한 칸만 밀려도 보기 좋게 칠해진 열지도(heatmap)가 실제로는 엉뚱한 장비를 설명하게 된다.
 
 ```mermaid
 flowchart LR
-  L1[r1→r2 20] --> E[E_AB shared edge]
-  L2[r3→r4 20] --> E
-  L3[r5→r6 20] --> E
-  L4[r7→r0 20] --> E
-  E --> LOAD[합계 80 GB/s]
-  LOAD --> CAP[유효 한계 100 GB/s]
+  L1["r1 → r2 (20 GB/s)"] --> E["공유 다리 E_AB"]
+  L2["r3 → r4 (20 GB/s)"] --> E
+  L3["r5 → r6 (20 GB/s)"] --> E
+  L4["r7 → r0 (20 GB/s)"] --> E
+  E --> LOAD["합산 요구량 80 GB/s"]
+  LOAD --> CAP["유효 한계 100 GB/s"]
 ```
 
-### 57.9.2 utilization과 saturation을 구분한다
+### 57.9.2 평상시 사용률과 한계 포화를 구분한다
 
-shared-edge heatmap은 평균보다 동시성을 보여 줘야 한다. 1분 평균 40%인 edge도 50밀리초 decode burst마다 100%에 닿아 ITL p99를 만들 수 있다. request와 collective timestamp를 작은 window로 bucket하고, 해당 window에 active했던 rank-pair route의 demand를 합산한다. metric 해상도보다 작은 현상은 trace sampling으로 보완한다.
+공유 구간 열지도는 느슨한 평균보다 **동시 겹침**을 보여 주어야 한다. 1분 평균 사용률이 40%인 링크도 50밀리초짜리 디코드 폭발(burst)마다 순간적으로 100% 천장에 부딪혀 `ITL p99` 지연을 만들 수 있다. 요청과 집합 통신 시각을 촘촘한 시간 구간(bucket)으로 나누고, 그 창 안에서 동시에 깨어 있던 모든 랭크 쌍 경로의 요구량을 합산한다. 일반 지표 수집 간격보다 짧은 현상은 트레이스 표본 추출로 보완한다.
 
-utilization 상승과 latency 상승의 선후도 본다. link demand가 먼저 증가하고 queueing과 collective duration이 뒤따르면 capacity 가설이 강해진다. GPU kernel이 먼저 길어지고 link가 늦게 비는 경우에는 compute/HBM이 원인일 수 있다. 상관관계 한 장 대신 ordered event를 만든다.
+사용률 상승과 지연 상승의 시간적 선후도 살핀다. 링크 요구량이 먼저 치솟고 그 뒤를 이어 대기열과 집합 통신 소요 시간이 늘어났다면 선로 용량 부족 가설이 힘을 얻는다. 반대로 GPU 연산 커널이 먼저 길어지고 그 여파로 링크가 늦게 비워진다면 연산이나 HBM 메모리가 원인일 수 있다. 막연한 상관관계 산점도 한 장 대신 시간순 사건 열을 만든다.
 
-동시 pair 실험에서는 G0→G4만 실행한 값, G1→G5만 실행한 값, 둘을 함께 실행한 각 flow와 aggregate를 모두 기록한다. 단독 70과 70, 동시 48과 48, aggregate 96이라면 약 100의 shared edge 가설이 자연스럽다. 동시에도 70과 70이라면 두 route가 생각과 달리 독립 edge를 쓰거나 capacity 추정이 틀렸다.
+동시 쌍 실험에서는 `G0 → G4`만 단독 실행한 값, `G1 → G5`만 단독 실행한 값, 두 쌍을 동시에 실행했을 때의 각 흐름 속도와 합계를 모두 적는다. 단독일 때 70과 70이던 흐름이 동시 실행에서 48과 48, 합계 96으로 눌렸다면 약 100 한계를 가진 공유 다리 가설이 자연스럽게 맞아떨어진다. 만약 동시 실행에서도 70과 70이 그대로 나온다면 두 경로가 예상과 달리 독립 배선을 쓰고 있거나 용량 추정이 틀린 것이다.
 
-세 번째 pair를 추가해 aggregate가 계속 늘어나는지 보면 plateau를 더 선명하게 찾을 수 있다. 다만 sender/receiver의 HBM과 copy engine이 먼저 포화되지 않았는지 검사한다. endpoint 자체가 병목이면 서로 다른 physical edge를 써도 같은 감소가 생긴다. control 실험으로 한 endpoint를 공유하는 pair와 edge만 공유하는 pair를 나눈다.
+여기에 세 번째 쌍을 더해 합계가 더 늘지 않는 평평한 천장(plateau)을 확인하면 병목을 한층 선명하게 잡을 수 있다. 단, 보내는 쪽이나 받는 쪽 종단점의 HBM과 복사 엔진이 선로보다 먼저 포화되지 않았는지 대조 실험으로 확인한다. 종단점 자체가 병목이면 서로 다른 물리 배선을 타더라도 똑같이 속도가 줄어들기 때문에, 한 종단점을 공유하는 쌍과 중간 다리만 공유하는 쌍을 나누어 실험한다.
 
-serving workload에서는 synthetic copy와 collective를 번갈아 사용한다. copy test는 physical reachability와 capacity를 좁히고, collective는 NCCL graph와 synchronization을 포함하며, end-to-end request는 scheduler와 model kernel까지 포함한다. 아래 단계가 정상인데 위 단계만 나쁘면 원인 범위가 위로 좁혀진다. 처음부터 end-to-end 숫자만 보면 어느 layer가 갈라졌는지 알기 어렵다.
+서빙 부하를 분석할 때는 인위적 복사 시험(synthetic copy), 집합 통신 시험, 실제 종단 간 서빙 요청을 번갈아 사용한다. 복사 시험은 순수 물리 도달 가능성과 용량을 좁히고, 집합 통신 시험은 NCCL 그래프와 동기화를 포함하며, 종단 간 요청은 스케줄러와 모델 커널까지 아우른다. 아래 계층이 정상인데 위 계층만 느리다면 원인 범위가 위쪽으로 단숨에 좁혀진다. 처음부터 종단 간 지연 숫자 하나만 들여다보면 어느 층에서 갈라졌는지 알기 어렵다.
 
-saturation 판정에는 recovery도 포함한다. concurrency를 절반으로 줄이거나 placement를 island-local로 바꿨을 때 per-flow throughput과 ITL이 회복돼야 한다. 회복하지 않으면 edge capacity만으로 설명할 수 없다. 이 negative result도 버리지 않고 가설 원장에 남긴다.
+한계 포화(saturation) 판정에는 **회복 확인**까지 포함한다. 동시 전송 수를 절반으로 줄이거나 배치를 섬 내부로 모았을 때 흐름당 처리량과 `ITL` 지연이 원래대로 회복되어야 한다. 회복되지 않으면 선로 용량만으로는 설명할 수 없는 다른 원인이 있는 것이며, 이 부정적 결과 역시 버리지 않고 가설 원장에 남겨 둔다.
 
-counter가 높다는 것은 traffic이 있다는 뜻이지 반드시 병목이라는 뜻은 아니다. demand가 capacity에 접근하고 queueing 또는 latency가 함께 증가하며 placement A/B에서 반응해야 saturation 가설이 강해진다. 반대로 link counter는 낮은데 collective가 느리면 P2P fallback, synchronization, kernel launch, HBM이 원인일 수 있다.
+카운터 숫자가 높다는 것은 그 길로 트래픽이 많이 흐른다는 뜻이지 무조건 병목이라는 뜻은 아니다. 요구량이 한계 용량에 다가서면서 대기열이나 지연이 함께 늘어나고, 배치 전환 실험(A/B)에서 즉각 반응해야 포화 가설이 확정된다. 반대로 링크 카운터는 한산한데 집합 통신이 느리다면 P2P 우회(fallback), 동기화 대기, 커널 실행 지연, HBM 병목이 원인일 수 있다.
 
-### 57.9.3 pair test와 collective test를 함께 한다
+### 57.9.3 단일 쌍 시험과 집합 통신 시험을 함께 한다
 
-single pair test는 경로의 최대 가능성을 좁힌다. concurrent pair test는 공유 uplink를 드러낸다. collective test는 NCCL graph, protocol, channel과 application ordering까지 포함한다. 셋은 대체재가 아니다. single pair가 정상이고 concurrent pair만 무너지면 shared edge 가설이 강해진다.
+단일 쌍 시험은 경로 하나가 낼 수 있는 최대 가능성을 좁혀 준다. 동시 쌍 시험은 뒤에서 함께 쓰는 공유 상향 통로를 드러낸다. 집합 통신 시험은 여기에 NCCL 그래프, 프로토콜, 채널 분할과 애플리케이션 호출 순서까지 얹어 검증한다. 세 시험은 서로를 대신할 수 있는 대체재가 아니다. 단일 쌍은 멀쩡한데 동시 쌍만 무너지면 공유 구간 병목 가설이 가장 유력해진다.
 
-## 57.10 degraded NVLink 사건
+## 57.10 일부가 열화된 NVLink 사건
 
 ### 57.10.1 “연결됨”과 “정상 대역폭” 사이
 
-degraded mode의 범위는 [NVIDIA Fabric Manager User Guide](https://docs.nvidia.com/datacenter/tesla/fabric-manager-user-guide/index.html)를 기준으로 제한한다.
+열화 모드(degraded mode)의 정확한 동작 범위는 [NVIDIA Fabric Manager User Guide](https://docs.nvidia.com/datacenter/tesla/fabric-manager-user-guide/index.html) 공식 문서를 기준으로 삼는다.
 
-어느 날 topology matrix는 여전히 NVLink path를 표시하지만 TP=8 p99가 두 배가 됐다고 하자. Fabric Manager 공식 문서는 access NVLink와 trunk NVLink failure, NVSwitch failure에 따라 GPU를 P2P fabric에서 제외하거나 일부 switch/link를 비활성화해 reduced bandwidth로 운용할 수 있음을 설명한다. GPU가 CUDA inventory에 계속 보이는 경우도 있다.
+어느 날 토폴로지 행렬은 여전히 NVLink 경로(`NVL`)를 표시하는데 `TP=8` 서빙의 `p99` 지연이 평소보다 두 배로 뛰었다고 해 보자. 패브릭 매니저 공식 문서는 접속(access) NVLink나 스위치 간 트렁크(trunk) NVLink 장애, 혹은 NVSwitch 장애가 생겼을 때 설정 정책에 따라 해당 GPU를 P2P 패브릭에서 제외하거나 일부 스위치·링크만 비활성화해 **줄어든 대역폭(reduced bandwidth)**으로 계속 운용할 수 있음을 설명한다. 이때도 GPU 자체는 CUDA 장치 목록에 계속 멀쩡히 보일 수 있다.
 
-정적 adjacency, fabric registration, trained/enabled 상태, negotiated link 상태, error/recovery counter, utilization을 별도 열로 둔다. “보인다”는 상태가 “정상 full path에 참여한다”는 상태를 덮지 못하게 한다.
+따라서 원장에는 정적인 인접 관계, 패브릭 등록 여부, 훈련·활성화(trained/enabled) 상태, 현재 협상된 링크 속도, 오류·복구 카운터, 실제 사용률을 각각 별도 열로 나누어 적는다. “장치가 보인다”는 한 칸의 표시가 “정상 전체 대역폭으로 패브릭에 참여하고 있다”는 상태를 덮어 가리지 못하게 막는 것이다.
 
-### 57.10.2 first divergence를 시간순으로 찾는다
+### 57.10.2 처음 어긋난 지점을 시간순으로 찾는다
 
-baseline은 commissioning 때 미리 만든다. UUID/BDF map, PCI negotiated width, NVLink port state, Fabric Manager fabric state, pair bandwidth, concurrent-pair aggregate와 NCCL dump를 한 generation으로 묶는다. firmware, driver, BIOS 또는 GPU가 바뀌면 새 baseline을 만든다. 이전 값은 비교점이지 영원한 정상 범위가 아니다.
+비교 기준선(baseline)은 장비를 처음 인수할 때(commissioning) 미리 만들어 둔다. `UUID`·`BDF` 대응표, PCI 협상 폭, NVLink 포트 상태, 패브릭 매니저 상태, 단일 쌍 대역폭, 동시 쌍 합계와 NCCL 덤프를 하나의 세대(generation)로 묶어 보관한다. 펌웨어, 드라이버, BIOS 또는 GPU가 바뀌면 새 기준선을 만든다. 과거 기준선은 비교 출발점일 뿐 영원불변의 정상 범위가 아니다.
 
-incident timeline에는 네 clock을 잇는다. fabric event 시각, NCCL communicator 생성 시각, serving latency가 처음 변한 시각, operator가 오류를 관찰한 시각이다. 초기 communicator가 degradation 뒤에도 살아 있으면 startup graph와 current health가 다른 시대를 설명한다. 새 communicator에서 graph 또는 latency가 바뀌는지 controlled canary로 확인한다.
+장애 시간선 위에는 네 개의 시계를 잇는다. ① 패브릭 이벤트 발생 시각, ② NCCL 통신 그룹 생성 시각, ③ 서빙 지연이 처음 흔들린 시각, ④ 운영자가 오류를 처음 관측한 시각이다. 서버 시작 때 만든 초기 통신 그룹이 링크 열화 뒤에도 재시작 없이 계속 살아 있었다면, 시작 시점의 채널 그래프와 현재 패브릭 건강 상태는 서로 다른 시대를 설명하고 있는 셈이다. 통제된 카나리에서 새 통신 그룹을 띄웠을 때 선택 그래프나 지연 시간이 바뀌는지 확인한다.
 
-link counter는 누적 byte인지 rate인지, port별인지 aggregate인지, reset과 wrap이 어떻게 보이는지 먼저 확인한다. scrape 실패가 이전 값을 반복해 안정 상태처럼 보일 수 있다. counter window와 request trace는 monotonic clock 또는 보정된 공통 시각으로 맞춘다. 1초 counter로 20밀리초 request 하나의 원인을 확정하지 않는다.
+링크 카운터는 누적 바이트인지 초당 속도인지, 개별 포트 값인지 합산 값인지, 초기화(reset)와 한계치 회전(wrap)이 어떻게 찍히는지 먼저 확인한다. 수집 실패로 직전 숫자가 그대로 반복되는 현상이 평온한 안정 상태처럼 착시를 일으킬 수도 있다. 카운터 수집 구간과 요청 트레이스는 단조 증가 시계나 보정된 공통 시각으로 맞추되, 1초 단위 카운터 하나로 20밀리초짜리 개별 요청 하나의 원인을 단정하지 않는다.
 
-static adjacency, trained/enabled, fabric registered, P2P capable, healthy bandwidth를 boolean 하나로 합치지 않는다. GPU가 visible하지만 fabric participant가 아닐 수 있고, path가 enabled지만 reduced bandwidth일 수 있다. readiness는 required TP peers 모두의 현재 reachability와 작은 known-result collective를 단계적으로 확인한다.
+정적 인접성, 훈련·활성화, 패브릭 등록, P2P 허용, 건강한 실효 대역폭 다섯 가지를 참·거짓 한 칸으로 합치지 않는다. GPU가 눈에 보이지만 패브릭 참여자가 아닐 수 있고, 경로가 켜져 있지만 대역폭이 깎인 상태일 수 있다. 서비스 준비 완료(readiness) 검사는 필수 `TP` 동료 전원의 현재 도달 가능성과 결과가 알려진 작은 집합 통신 워밍업을 단계적으로 확인해야 한다.
 
-placement swap은 강한 반증이다. 같은 workload를 다른 healthy island에 옮겼을 때 느림이 edge에 남는지 rank와 함께 이동하는지 본다. 단, CPU affinity, NIC locality, power state가 함께 바뀌지 않게 통제한다. 한 번에 여러 shared domain을 바꾸면 결과가 다시 모호해진다.
+배치 맞바꾸기(placement swap)는 강력한 반증 수단이다. 똑같은 작업을 다른 건강한 섬으로 옮겼을 때 느림 현상이 원래 물리 구간에 남는지, 아니면 랭크를 따라 새 자리로 이동하는지 본다. 단, CPU 코어 친화성, NIC 인접성, 전력 상태가 덩달아 바뀌지 않도록 한 번에 하나만 통제해야 결과가 다시 모호해지지 않는다.
 
-정상 snapshot hash `H0`, 장애 직전 FM/NVLink event, 장애 시점 snapshot `H1`, NCCL communicator 재생성 여부, 첫 latency 상승 시각을 정렬한다. startup 때 만든 communicator가 link degradation 뒤에도 오래 살아 있었다면 초기 graph와 현재 fabric health가 다를 수 있다. 재시작 후 graph가 달라지는지도 중요한 관찰이다.
+요약하면 정상 기준선 해시 `H0`, 장애 직전 패브릭 매니저·NVLink 이벤트, 장애 시점 스냅샷 `H1`, 통신 그룹 재생성 여부, 첫 지연 상승 시각을 한 줄로 정렬한다. 시작 때 만든 통신 그룹이 링크 열화 뒤에도 오래 살아남아 있었다면 초기 그래프와 현재 패브릭 상태가 어긋나 있을 수 있으므로 재시작 후 선택 그래프가 달라지는지 관찰한다.
 
-### 57.10.3 복구보다 증거가 먼저다
+### 57.10.3 성급한 복구보다 현장 증거 보존이 먼저다
 
-Fabric Manager restart, link reset, host reboot는 상태를 바꾸고 증거를 지운다. 운영 승인을 받은 runbook 단계로 분리한다. 먼저 event log, topology dump, current UUID/BDF, link state와 counter, collective trace를 보존한다. degraded-mode 정책은 플랫폼 세대와 설정에 따라 다르므로 다른 DGX/HGX의 결과를 그대로 대입하지 않는다.
+패브릭 매니저 재시작, 링크 리셋, 호스트 재부팅은 상태를 덮어쓰고 증거를 지운다. 이런 조치는 운영 승인을 거치는 별도 복구 수칙 단계로 분리하고, 그 전에 이벤트 로그, 토폴로지 덤프, 현재 `UUID`·`BDF` 대응표, 링크 상태와 카운터, 집합 통신 트레이스를 먼저 보존한다. 열화 모드 동작 정책은 플랫폼 세대와 설정마다 다르므로 다른 DGX·HGX 서버의 경험을 그대로 대입하지 않는다.
 
-## 57.11 stale topology override 사건
+## 57.11 낡은 토폴로지 덮어쓰기 파일 사건
 
-### 57.11.1 성공적으로 읽힌 오래된 지도
+### 57.11.1 성공적으로 읽혔지만 어제를 설명하는 오래된 지도
 
-BDF만 비교해도 충분하지 않은 사례가 있다. GPU를 같은 slot에서 교체하면 새 UUID가 같은 BDF를 차지한다. 반대로 BIOS enumeration 변화는 같은 GPU UUID에 새 bus 번호를 줄 수 있다. 그러므로 endpoint identity는 physical UUID와 BDF의 pair, inventory generation으로 비교한다.
+`BDF` 주소만 비교해서는 불일치를 놓치는 사례가 있다. 고장 난 GPU를 같은 슬롯에서 새 카드로 교체하면 새 `UUID`가 어제와 똑같은 `BDF` 번지수를 차지한다. 반대로 BIOS의 버스 번호 매기기(enumeration)만 바뀌면 똑같은 GPU `UUID`가 새 버스 번호를 받는다. 그러므로 종단점 신원은 반드시 물리 `UUID`와 `BDF`의 쌍, 그리고 장비 목록 세대 번호로 함께 대조해야 한다.
 
-semantic diff는 XML node 수가 아니라 canonical tuple을 사용한다. GPU마다 UUID를 얻을 수 있는 범위, busid, PCI parent chain, NVLink target과 width, rank binding을 정렬한다. current dump와 비교해 stale endpoint, missing endpoint, parent change, target change와 width change를 별도 category로 낸다. whitespace diff와 의미 변화가 섞이지 않게 canonicalizer version을 기록한다.
+의미 비교(semantic diff) 역시 단순히 XML 노드 개수만 세지 않고 정규화된 튜플을 사용한다. 각 GPU의 식별 정보, `busid`, 상위 PCI 부모 사슬, NVLink 연결 대상과 링크 폭, 랭크 결합을 정렬해 현재 자동 탐지 덤프와 비교하고, `낡은 종단점 잔존`, `현재 종단점 누락`, `부모 변경`, `연결 대상 변경`, `링크 폭 변경`을 별도 범주로 뽑아낸다. 공백 차이와 실제 구조 변화가 섞이지 않도록 정규화 도구 버전도 함께 기록한다.
 
-override에는 생성 이유, owner, 대상 host class, source inventory digest, NCCL version 범위와 expiry를 붙인다. 자동 탐지 bug의 임시 workaround였는지 virtual topology의 필수 입력인지 알아야 제거 A/B를 안전하게 설계할 수 있다. 해결된 workaround가 새 hardware에서 영구 미신이 되지 않게 한다.
+덮어쓰기(`override`) 파일에는 만든 이유, 담당자, 대상 호스트 종류, 원본 장비 목록 요약 해시, 검증된 NCCL 버전 범위와 만료 시점을 꼬리표로 붙인다. 자동 탐지 버그를 피하기 위한 임시 우회책이었는지 가상 토폴로지 환경의 필수 입력인지 알아야 제거 실험(A/B)을 안전하게 설계할 수 있으며, 이미 해결된 옛 우회책이 새 하드웨어 위에서 영구적인 미신으로 굳어지지 않게 막을 수 있다.
 
-GPU 교체 뒤에도 배포 이미지에 `NCCL_TOPO_FILE=/etc/nccl/topo.xml`이 남아 있다고 하자. NCCL log에는 파일을 성공적으로 loading했다고 나온다. 하지만 XML의 BDF와 NVLink target은 어제 장비를 설명할 수 있다. parser 성공은 현재성 검증이 아니다.
+GPU를 교체한 뒤에도 배포 이미지 안에 `NCCL_TOPO_FILE=/etc/nccl/topo.xml`이 그대로 남아 있다고 해 보자. NCCL 로그에는 파일을 성공적으로 읽어들였다고 찍히지만, 그 XML 안의 `BDF`와 NVLink 대상은 어제 뽑아 낸 옛 장비를 설명하고 있을 수 있다. 문법 파싱 성공은 현재 물리 장비와의 일치 검증이 아니다.
 
-override path, SHA-256, mtime, image digest, 배포 주체를 기록한다. current auto-detected dump와 node 수, UUID/BDF, PCI parent, NVLink target, link width를 구조적으로 비교한다. 문자열 diff가 아니라 endpoint identity와 edge의 의미를 비교한다.
+따라서 덮어쓰기 파일 경로, `SHA-256` 해시, 수정 시각(`mtime`), 컨테이너 이미지 다이제스트, 배포 주체를 모두 기록하고, 현재 자동 탐지된 덤프와 노드 수, `UUID`·`BDF`, 상위 PCI 부모, NVLink 대상, 링크 폭을 구조적으로 대조한다. 단순 문자열 비교가 아니라 종단점 신원과 연결 간선의 의미를 비교하는 것이다.
 
-### 57.11.2 topology override와 graph override는 다른 위험이다
+### 57.11.2 토폴로지 덮어쓰기와 채널 그래프 덮어쓰기는 위험이 다르다
 
-`NCCL_TOPO_FILE`은 node/link topology 입력이고 `NCCL_GRAPH_FILE`은 graph/channel 선택 입력이다. 두 파일을 “NCCL 설정” 하나로 묶으면 어느 단계에서 현실과 갈라졌는지 찾기 어렵다. 각각 provenance와 적용 log를 남긴다. graph XML의 channel endpoint가 current communicator membership과 맞는지도 확인한다.
+`NCCL_TOPO_FILE`은 노드와 링크로 이루어진 토폴로지 지도 입력이고, `NCCL_GRAPH_FILE`은 그 위에서 채널과 경로를 고른 그래프 선택 입력이다. 두 파일을 뭉뚱그려 “NCCL 설정” 하나로 묶어 부르면 어느 단계에서 물리 현실과 갈라졌는지 찾기 어렵다. 각각의 출처와 실제 적용 로그를 따로 남기고, 그래프 XML의 채널 종단점이 현재 통신 그룹의 참여 멤버들과 맞는지도 확인한다.
 
-### 57.11.3 안전한 A/B
+### 57.11.3 안전한 제거 대조 실험
 
-override를 제거한 A/B는 동일한 process visibility와 workload에서 새 communicator로 수행한다. 살아 있는 communicator에 환경 변수만 바꾸고 결과가 바뀌길 기대하지 않는다. multi-node NVLink domain의 dump는 공식 NCCL 문서가 요구하는 load 범위와 다를 수 있으므로 그대로 재입력하지 않는다.
+덮어쓰기 파일을 걷어낸 A/B 대조 실험은 동일한 프로세스 가시성과 작업 부하에서 **새 통신 그룹을 띄워** 수행한다. 이미 살아 있는 통신 그룹에 환경 변수만 바꾼다고 해서 내부 그래프가 바뀌지는 않는다. 또한 멀티노드 NVLink 도메인의 덤프는 공식 NCCL 문서가 요구하는 로드 파일 범위와 다를 수 있으므로 검증 없이 그대로 재입력하지 않는다.
 
-## 57.12 MIG와 visibility remap 사건
+## 57.12 MIG 분할과 가시성 재배열 사건
 
-### 57.12.1 physical GPU와 MIG device를 한 번호로 세지 않는다
+### 57.12.1 물리 GPU 본체와 MIG 조각을 한 번호 체계로 세지 않는다
 
-instance와 visibility의 지원 범위는 [NVIDIA MIG User Guide](https://docs.nvidia.com/datacenter/tesla/mig-user-guide/latest/index.html)를 기준으로 확인한다.
+MIG 인스턴스와 장치 가시성의 공식 지원 범위는 [NVIDIA MIG User Guide](https://docs.nvidia.com/datacenter/tesla/mig-user-guide/latest/index.html)를 기준으로 확인한다.
 
-MIG는 physical GPU의 compute와 memory resource를 격리된 instance로 나눈다. process는 MIG UUID를 볼 수 있고 ordinal은 다시 매겨진다. parent physical GPU에 NVLink가 있다는 사실만으로 특정 MIG instance 사이 P2P가 가능하다고 결론 내리지 않는다. GPU 세대, driver와 MIG 지원표, CUDA/NVML peer query의 현재 결과를 확인한다.
+MIG는 물리 GPU 한 장의 연산과 메모리 자원을 격리된 여러 인스턴스 조각으로 나눈다. 프로세스는 분할된 MIG `UUID`를 보게 되고 내부 장치 순번(`ordinal`)은 다시 매겨진다. 부모 물리 GPU 본체에 NVLink가 달려 있다는 사실만으로 특정 MIG 인스턴스 조각들 사이에 P2P 직접 통신이 가능하다고 결론 내려서는 안 된다. GPU 세대, 드라이버 버전과 공식 MIG 지원표, 그리고 CUDA·NVML P2P 질의의 현재 결과를 직접 확인한다.
 
-### 57.12.2 remap이 만드는 조용한 placement 오류
+### 57.12.2 번호 재배열이 만드는 조용한 배치 오류
 
-worker readiness handshake에 scheduler가 기대한 UUID set과 worker가 실제 연 UUID set을 넣는다. count만 비교하지 않는다. 네 장이 보이더라도 다른 네 장이면 TP group은 전혀 다른 island에 있을 수 있다. worker는 ordinal, CUDA/MIG UUID, parent UUID와 BDF를 보고하고 control plane은 assignment generation과 대조한다.
+워커가 준비 완료를 알리는 악수(handshake) 단계에는 스케줄러가 기대한 `UUID` 집합과 워커가 실제로 연 `UUID` 집합을 함께 넣어 대조한다. 단순히 장치 개수만 비교해서는 안 된다. 네 장이 보이더라도 예정과 다른 네 장이면 `TP` 그룹이 전혀 엉뚱한 섬에 흩어져 앉아 있을 수 있다. 워커는 내부 순번, CUDA·MIG `UUID`, 부모 물리 `UUID`와 `BDF`를 보고하고 제어 평면(control plane)은 배정 세대와 맞는지 대조한다.
 
-MIG configuration digest가 바뀌면 ordinal cache뿐 아니라 communicator, memory reservation과 captured CUDA graph의 수명도 재검토한다. rank 수가 우연히 같다는 이유로 이전 object를 재사용하지 않는다. instance profile 변화는 compute와 memory capacity baseline도 바꾼다.
+MIG 분할 구성 해시가 바뀌면 순번 캐시뿐 아니라 통신 그룹, 메모리 예약, 캡처해 둔 CUDA 그래프의 수명도 모두 재검토한다. 랭크 개수가 우연히 어제와 같다는 이유로 이전 객체를 재사용하지 않는다. 인스턴스 프로파일이 바뀌면 연산 조각과 메모리 용량 기준선 자체가 달라지기 때문이다.
 
-monitoring에서는 child instance metric을 parent GPU UUID와 BDF로 group할 수 있어야 한다. 여러 MIG instance alert가 하나의 parent link 또는 fatal error에서 왔는지 찾기 위해서다. 동시에 GI/CI label을 유지해 한 instance의 memory pressure를 parent fabric failure로 확대하지 않는다.
+모니터링 지표에서는 자식 MIG 인스턴스의 수치를 부모 물리 GPU `UUID`와 `BDF` 기준으로 묶어(group) 볼 수 있어야 한다. 여러 MIG 조각에서 동시에 울린 경보가 사실은 부모 링크 하나나 치명적 카드 오류 하나에서 비롯됐는지 즉시 찾기 위해서다. 동시에 `GI`·`CI` 꼬리표도 그대로 유지해, 조각 하나 안의 메모리 압박을 부모 패브릭 전체의 장애로 과장하지 않게 구분한다.
 
-어제 `ordinal 0→GPU-a`였던 cache가 남아 있는데 오늘 container에는 `MIG-b/1/0`이 ordinal 0으로 보일 수 있다. launcher는 rank 0을 정상 생성하고 world size도 맞춘다. 그러나 topology 원장의 parent BDF와 island가 달라진다. 장애는 init failure가 아니라 예상 밖의 slow path로 나타날 수 있다.
+현장에서는 어제까지 `순번 0 → GPU-a`였던 캐시가 남아 있는데 오늘 컨테이너에는 `MIG-b/1/0` 조각이 `순번 0`으로 들어오는 일이 흔히 벌어진다. 실행기는 아무 오류 없이 랭크 0을 띄우고 전체 개수도 맞춘다. 그러나 토폴로지 원장의 부모 `BDF`와 소속 섬이 달라지면서 초기화 실패 대신 예상 밖의 느린 우회 경로로 증상이 나타난다.
 
-원장은 `process ordinal→MIG UUID→GI/CI→parent GPU UUID→BDF→rank`를 기록한다. MIG reconfiguration generation이 바뀌면 scheduler placement cache와 NCCL communicator를 폐기하고 다시 검증한다.
+따라서 원장에는 `프로세스 순번 → MIG UUID → GI/CI → 부모 GPU UUID → BDF → 랭크` 사슬을 빠짐없이 기록하고, MIG 재구성 세대가 바뀌면 스케줄러 배치 캐시와 NCCL 통신 그룹을 폐기한 뒤 처음부터 다시 검증한다.
 
-### 57.12.3 격리와 장애 도메인의 차이
+### 57.12.3 연산 격리와 물리 장애 도메인의 차이
 
-두 MIG instance가 compute/memory 면에서 격리돼도 같은 physical GPU, PCI endpoint, power/thermal domain을 공유할 수 있다. 이를 독립 physical failure domain 두 개로 세면 replica placement가 허술해진다. 성능 locality와 고가용성 anti-affinity를 별도 제약으로 표현한다.
+두 MIG 인스턴스가 연산과 메모리 면에서 격리되어 있더라도 같은 물리 GPU 본체, 같은 PCI 종단점, 같은 전원·발열 도메인을 고스란히 공유한다. 이를 서로 독립된 물리 장애 도메인 두 개로 세면 고가용성 복제본 배치가 허술해진다. 성능을 위한 인접성(locality)과 생존을 위한 분산 배치(anti-affinity)는 별도의 제약 조건으로 나누어 표현한다.
 
-## 57.13 현장에서 쓰는 topology 디깅 순서
+## 57.13 현장에서 쓰는 토폴로지 추적 순서
 
-### 57.13.1 identity부터 얼린다
+### 57.13.1 장치 신원부터 먼저 얼린다
 
-첫째, workload를 죽이기 전에 process environment와 rank별 ordinal·UUID·BDF를 수집한다. 둘째, PCI tree와 NUMA, NVLink/NVSwitch fabric, peer capability를 snapshot한다. 셋째, NCCL log와 topology dump, override hash를 보존한다. 넷째, logical group과 collective edge를 그린다. 다섯째, physical shared edge에 traffic을 합산한다.
+첫째, 실행 중인 작업을 성급히 내리기 전에 프로세스 환경 변수와 랭크별 `순번 · UUID · BDF`를 먼저 수집한다. 둘째, PCI 트리와 `NUMA` 소속, NVLink·NVSwitch 패브릭, P2P 직접 접근 권한을 스냅샷으로 남긴다. 셋째, NCCL 시작 로그와 토폴로지 덤프, 덮어쓰기 파일 해시를 보존한다. 넷째, 논리 병렬 그룹과 집합 통신 화살표를 그린다. 다섯째, 물리 공유 구간 위에 트래픽을 포개어 합산한다.
 
-이 순서는 도구 목록이 아니라 의존성 순서다. identity가 틀리면 뒤의 모든 그래프가 틀리고, logical edge가 없으면 높은 counter의 의미를 설명할 수 없다.
+이 순서는 단순한 도구 나열이 아니라 앞 단계가 뒷단계의 전제가 되는 의존성 순서다. 첫 단계인 신원이 틀리면 뒤에 그리는 모든 그래프가 틀리고, 논리 화살표가 없으면 카운터 숫자가 아무리 높아도 그 의미를 설명할 수 없다.
 
-### 57.13.2 최소 반증 세트
+### 57.13.2 가설별 최소 반증 세트
 
-가설마다 반증 실험을 하나 둔다. shared island edge가 원인이라면 island-local placement에서 개선돼야 한다. stale override가 원인이라면 current auto-discovery와 새 communicator에서 graph 또는 성능이 달라져야 한다. degraded link가 원인이라면 event/counter와 성능 변화의 시간이 맞아야 한다. MIG remap이 원인이라면 UUID/BDF 조인이 예상 placement와 갈라져야 한다.
+가설마다 그것을 깨뜨릴 수 있는 반증 실험을 하나씩 짝지어 둔다. 섬 사이 공유 구간 포화가 원인이라면 섬 내부로 모은 배치에서 지연이 개선되어야 한다. 낡은 덮어쓰기 파일이 원인이라면 현재 자동 탐지와 새 통신 그룹에서 선택 그래프나 성능이 달라져야 한다. 열화된 링크가 원인이라면 패브릭 이벤트·카운터 변화와 성능 저하의 시각이 맞아떨어져야 한다. MIG 번호 재배열이 원인이라면 `UUID`·`BDF` 조인 결과가 원래 의도한 배치와 갈라져 있어야 한다.
 
-### 57.13.3 topology는 선이 아니라 공유 계약이다
+### 57.13.3 토폴로지는 배선 그림이 아니라 공유 자원 계약이다
 
-실전에서는 이 순서를 작은 종이 한 장으로 먼저 연습하는 편이 좋다. 여덟 rank의 행을 만들고 각 행에 ordinal, UUID, BDF, island를 적는다. 다음에는 collective round의 edge를 한 줄씩 적는다. `r0→r1`이 어느 물리 GPU 쌍인지 번역하고, 그 쌍의 경로에 포함된 edge를 나열한다. 마지막 열에는 같은 edge를 쓰는 다른 rank pair를 적는다. 이 작업은 자동화할 수 있지만 처음 한 번은 손으로 해야 한다. 그래야 자동화가 잘못된 ordinal을 조인했을 때 이상함을 알아챌 수 있다.
+실전에서는 이 순서를 먼저 작은 종이 한 장 위에서 손으로 연습해 보는 편이 좋다. 여덟 랭크의 행을 만들고 각 행에 프로세스 순번, `UUID`, `BDF`, 소속 섬을 적는다. 다음에는 집합 통신 한 라운드의 화살표를 한 줄씩 적는다. `r0 → r1`이 실제로 어느 물리 GPU 쌍인지 번역하고, 그 쌍을 잇는 길에 포함된 물리 구간들을 나열한다. 마지막 열에는 똑같은 물리 구간을 함께 쓰는 다른 랭크 쌍들을 적는다. 물론 이 작업은 스크립트로 자동화할 수 있지만 처음 한 번은 꼭 손으로 해 보아야 한다. 그래야 나중에 자동화 도구가 잘못된 순번을 엮었을 때 단번에 이상함을 알아챌 수 있다.
 
-fixture의 섞인 배치를 다시 계산해 보자. rank island sequence가 `A,A,B,B,A,A,B,B`이고 ring의 여덟 directed edge가 모두 20 GB/s라면 island 내부 edge는 `r0→r1`, `r2→r3`, `r4→r5`, `r6→r7` 네 개다. island 경계 edge는 나머지 네 개다. 경계가 양방향을 독립적으로 처리한다고 해도 방향별 합을 따로 계산해야 한다. `A→B`가 두 개, `B→A`가 두 개라면 각 방향 demand는 40 GB/s다. 앞서 말한 80 GB/s는 양방향 payload의 합이다. 장비 문서가 bidirectional aggregate를 제시했는지 one-way를 제시했는지 확인하지 않으면 여기서 두 배 오류가 생긴다.
+실험 모형의 섞인 배치를 다시 한 번 차근차근 계산해 보자. 랭크별 소속 섬 순서가 `A, A, B, B, A, A, B, B`이고 링의 여덟 단방향 화살표가 모두 20 GB/s를 요구한다면, 섬 내부에서 끝나는 화살표는 `r0 → r1`, `r2 → r3`, `r4 → r5`, `r6 → r7` 네 개다. 섬 경계를 건너는 화살표는 나머지 네 개다. 경계 다리가 양방향을 독립적으로 처리한다 해도 방향별 합계는 따로 계산해야 한다. `A → B`가 두 개, `B → A`가 두 개라면 각 방향 요구량은 40 GB/s이고, 앞서 말한 80 GB/s는 양방향 유효 전송량의 합계다. 장비 문서가 양방향 합산(bidirectional aggregate) 수치를 적어 놓았는지 단방향(one-way) 수치를 적어 놓았는지 확인하지 않으면 바로 이 지점에서 두 배 오류가 생긴다.
 
-collective가 ring이라고 해서 매 순간 여덟 edge가 같은 양을 동시에 보내는 단순 모델과 정확히 같지는 않다. chunk, channel, protocol과 pipeline stage가 시간을 나눈다. 이 계산은 “어느 경계를 얼마나 자주 요구하는가”를 비교하기 위한 상한 또는 근사다. 실제 검증에서는 NCCL trace와 link counter의 time bucket을 맞춰 peak overlap을 본다. 근사 모델의 목적은 완벽한 simulator가 아니라, 측정 전에 병목 후보와 반증 가능한 예측을 만드는 것이다.
+물론 집합 통신 알고리즘이 링이라고 해서 매 순간 여덟 화살표가 똑같은 양을 동시에 흘려보내는 단순 모형과 100% 똑같지는 않다. 청크 분할, 채널 다중화, 프로토콜과 파이프라인 단계가 시간을 잘게 쪼개 나누기 때문이다. 이 손계산은 “어느 경계 다리를 얼마나 자주, 많이 요구하는가”를 비교하기 위한 상한선이자 1차 근사다. 실제 검증 단계에서는 NCCL 트레이스와 링크 카운터의 시간 구간을 맞춰 순간 최대 겹침(peak overlap)을 확인한다. 근사 모형의 목적은 완벽한 시뮬레이터를 만드는 것이 아니라, 측정에 들어가기 전에 유력한 병목 후보와 반증 가능한 예측을 손에 쥐는 것이다.
 
-TP=8의 contiguous 배치 `A,A,A,A,B,B,B,B`에서는 ring boundary가 두 번이다. 각 edge가 20 GB/s라면 aggregate cross demand는 40 GB/s, 방향별로는 20 GB/s가 된다. 섞인 배치의 절반이다. 만약 `E_AB`의 one-way effective limit가 30 GB/s라면 contiguous 배치는 방향별 한계 아래지만 섞인 배치는 40 GB/s로 넘는다. 이 경우 single pair test는 20 GB/s를 무리 없이 내므로 정상처럼 보인다. 두 cross pair를 동시에 실행하거나 실제 collective를 돌릴 때만 queue가 생긴다. 이것이 pair matrix만으로 shared bottleneck을 놓치는 전형적인 이유다.
+`TP=8`의 연속 배치 `A, A, A, A, B, B, B, B`에서는 링이 섬 경계를 건너는 횟수가 딱 두 번이다. 각 화살표가 20 GB/s라면 양방향 합산 경계 요구량은 40 GB/s, 단방향으로는 각각 20 GB/s가 되어 섞인 배치의 절반으로 줄어든다. 만약 공유 다리 `E_AB`의 단방향 유효 한계가 30 GB/s라면 연속 배치는 방향별 한계(30 GB/s) 아래에 머물지만 섞인 배치는 40 GB/s를 요구해 한계를 넘긴다. 이 경우 두 GPU만 짝지어 시험하는 단일 쌍 측정에서는 20 GB/s가 무리 없이 나오므로 아무 문제 없는 정상 장비처럼 보인다. 오직 경계를 넘는 두 쌍을 동시에 돌리거나 실제 집합 통신을 실행할 때만 대기열이 터져 나오는 것이다. 두 장씩 짝지은 행렬만 쳐다보다가 공유 병목을 놓치는 가장 전형적인 이유가 바로 이것이다.
 
-두 TP=4 replica에서는 각 ring이 island 안에서 닫히므로 이 단순 모델의 `E_AB` TP demand는 0이다. 하지만 request router가 한 replica의 KV를 다른 replica로 이동하거나, 분리 serving에서 prefill 결과를 island 사이로 보내거나, 두 replica가 같은 NIC uplink를 사용하면 다른 traffic이 `E_AB` 또는 PCI root에 생긴다. “TP edge가 0”을 “서버의 cross-island traffic이 0”으로 확대하면 안 된다. topology 원장은 traffic class마다 색을 달리한다. TP collective, KV transfer, weight load, host staging, NIC DMA를 서로 다른 층으로 그린다.
+네 장짜리 `TP=4` 복제본 두 개로 나누면 각 링이 자기 섬 안에서 닫히므로 이 단순 모형에서 `E_AB`에 걸리는 `TP` 요구량은 `0`이 된다. 하지만 앞단 요청 라우터가 한 복제본의 KV 캐시를 옆 복제본으로 옮기거나, 프리필·디코드 분리 서빙에서 프리필 결과를 섬 건너편으로 보내거나, 두 복제본이 똑같은 네트워크 카드(NIC) 상향 통로를 함께 쓰면 다른 종류의 트래픽이 `E_AB`나 PCI 루트에 그대로 쌓인다. “`TP` 경계 화살표가 0개”라는 사실을 “서버 내 섬 간 트래픽이 0”으로 확대 해석해서는 안 된다. 토폴로지 원장은 트래픽 종류마다 색깔을 달리해 `TP` 집합 통신, KV 캐시 전송, 가중치 적재, 호스트 우회 복사, NIC DMA를 서로 다른 층으로 겹쳐 그려야 한다.
 
-모델 memory도 수치로 확인한다. 예를 들어 quantization과 runtime buffer를 포함한 resident weight가 280 GB이고 GPU당 안전한 weight budget이 60 GB라면 네 GPU 총 240 GB에는 들어가지 않는다. 두 TP=4 replica 선택지는 성능 비교 전에 탈락한다. weight가 200 GB라면 네 GPU에 50 GB씩 배치할 수 있지만, GPU당 남는 HBM이 줄어 KV cache capacity가 작아진다. TP=8 한 replica가 GPU당 weight 25 GB를 갖는 경우와 비교하면 concurrency와 maximum context가 달라진다.
+모델 메모리 용량 역시 구체적인 숫자로 확인한다. 예를 들어 양자화와 런타임 버퍼를 포함한 상주 가중치가 280 GB이고 GPU 한 장당 안전하게 담을 수 있는 가중치 예산이 60 GB라면 네 장 합산 240 GB 안에는 아예 들어가지 않는다. 두 개의 `TP=4` 복제본이라는 선택지는 성능 비교를 시작하기도 전에 탈락하는 것이다. 상주 가중치가 200 GB라면 네 장에 50 GB씩 나누어 올릴 수는 있지만, GPU당 남는 HBM 공간이 줄어들어 KV 캐시 수용량이 확 작아진다. `TP=8` 단일 복제본이 GPU당 가중치 25 GB만 쓰는 경우와 비교하면 동시에 받을 수 있는 요청 수(동시성)와 최대 문맥 길이가 크게 달라진다.
 
-가령 GPU당 usable HBM이 75 GB이고 runtime reserve가 10 GB라고 하자. TP=8에서 weight 25 GB를 빼면 KV와 activation에 40 GB가 남는다. TP=4 replica에서는 weight 50 GB를 빼면 15 GB가 남는다. 두 replica의 합산 KV가 `15×8=120 GB`, TP=8의 합산 KV가 `40×8=320 GB`가 된다. 실제 KV shard 방식과 metadata overhead에 따라 계산은 달라지지만, “replica 두 개이니 concurrency도 두 배”라는 직관이 틀릴 수 있음을 보여 준다.
+가령 GPU당 쓸 수 있는 HBM이 75 GB이고 런타임 예비 공간이 10 GB라고 해 보자. `TP=8`에서 가중치 25 GB를 빼면 KV 캐시와 활성값에 40 GB가 남는다. 반면 `TP=4` 복제본에서는 가중치 50 GB를 빼고 나면 15 GB밖에 남지 않는다. 결국 여덟 장 전체의 합산 KV 공간이 두 개의 `TP=4`에서는 `15 × 8 = 120 GB`, 단일 `TP=8`에서는 `40 × 8 = 320 GB`가 된다. 실제 KV 샤딩 방식과 메타데이터 오버헤드에 따라 세부 수치는 조금씩 달라지지만, “복제본이 두 개니까 동시 처리량도 당연히 두 배겠지”라는 막연한 직관이 얼마나 쉽게 틀릴 수 있는지 똑똑히 보여 준다.
 
-반대로 latency-sensitive한 짧은 decode request가 많고 15 GB KV로 충분하며 `E_AB`가 실제 critical path라면 두 TP=4가 더 나을 수 있다. scheduler가 두 queue를 균등하게 채울 수 있어야 한다. cache affinity 때문에 사용자가 한 replica에 고정되면 Q 쪽이 비어 있어도 P의 queue를 돕지 못한다. 이때 관찰해야 할 값은 전체 GPU utilization 평균이 아니라 replica별 queue depth, batch composition, ITL과 link demand다.
+반대로 지연 시간에 민감한 짧은 디코드 요청이 주를 이루고 15 GB KV 공간으로도 충분하며 공유 다리 `E_AB`가 실제 핵심 병목 구간이라면 두 개의 `TP=4`가 훨씬 나은 결과를 낼 수 있다. 단, 스케줄러가 두 대기열을 고르게 채울 수 있어야 한다. 캐시 친화성 때문에 특정 사용자의 요청이 한쪽 복제본(P)에만 묶여 버리면 옆 복제본(Q)이 텅 비어 놀고 있어도 P의 대기열을 덜어 주지 못한다. 이때 눈여겨봐야 할 지표는 서버 전체의 평균 GPU 사용률이 아니라 복제본별 대기열 깊이, 배치 구성, `ITL` 지연과 링크 요구량이다.
 
-placement optimizer를 설계할 때도 같은 제약을 쓴다. objective는 단순히 NVL edge 수를 최대화하는 것이 아니다. model fit을 hard constraint로 두고, TP collective의 cross-edge cost, DP failure-domain separation, EP token traffic, NIC locality를 weighted cost로 둔다. weight는 workload에서 측정한다. prefill 중심 workload와 decode 중심 workload는 collective message size와 빈도가 다르므로 같은 topology에서 다른 placement가 최적일 수 있다.
+자동 배치 최적화기(placement optimizer)를 설계할 때도 똑같은 제약식을 쓴다. 목표 함수는 단순히 `NVL` 연결 개수를 최대화하는 것이 아니다. 모델 메모리 수용 가능성을 절대 어길 수 없는 선행 조건(hard constraint)으로 걸고, `TP` 집합 통신의 경계 통과 비용, `DP` 장애 도메인 분리, `EP` 토큰 교환 트래픽, NIC 인접성을 가중 비용으로 놓는다. 각 가중치는 실제 서비스 부하에서 측정해 넣는다. 프리필 중심 부하와 디코드 중심 부하는 집합 통신 메시지 크기와 호출 빈도가 다르므로 똑같은 물리 서버 위에서도 최적 배치가 달라질 수 있다.
 
-이제 stale override 사건을 worksheet에 대입해 보자. 교체 전 GPU-a의 BDF가 `0000:21:00.0`이고 교체 후 GPU-z가 같은 slot과 BDF를 차지했다면 BDF만 비교해서는 stale 상태를 놓칠 수 있다. UUID와 serial/inventory generation까지 비교해야 한다. 반대로 BIOS 변화로 bus enumeration만 바뀌었는데 physical wiring은 같을 수도 있다. 이 경우 UUID는 같고 BDF가 달라진다. 어느 경우든 XML의 endpoint identity와 current inventory를 재결합해야 한다.
+이제 낡은 덮어쓰기(stale override) 사건을 우리 작업표에 대입해 보자. 교체 전 `GPU-a`의 `BDF`가 `0000:21:00.0`이었고 교체 후 새 카드 `GPU-z`가 같은 슬롯과 같은 `BDF`를 차지했다면 `BDF`만 비교해서는 파일이 낡았다는 사실을 놓칠 수 있다. 반드시 `UUID`와 일련번호, 장비 목록 세대 번호까지 함께 대조해야 한다. 반대로 BIOS 설정 변화로 버스 번호 매기기만 바뀌었는데 실제 물리 배선은 그대로인 경우도 있다. 이때는 `UUID`는 그대로이고 `BDF`만 달라진다. 어느 쪽이든 XML에 적힌 종단점 신원과 현재 장비 목록을 처음부터 다시 결합해 확인해야 한다.
 
-XML 구조 diff는 node 수가 같다는 이유로 성공해서는 안 된다. GPU node마다 busid, parent PCI chain, NVLink target, width와 rank binding을 canonical tuple로 만든다. current dump에서도 같은 tuple을 만들고 set difference를 계산한다. `missing current endpoint`, `unknown stale endpoint`, `parent changed`, `link target changed`, `width changed`를 별도 category로 출력한다. diff 결과가 비어야 override가 안전하다고 단정하는 것도 이르다. runtime peer capability와 health는 XML 외부에서 다시 확인한다.
+XML 구조 비교 역시 노드 개수가 같다는 이유만으로 통과시켜서는 안 된다. GPU 노드마다 `busid`, 상위 PCI 부모 사슬, NVLink 연결 대상, 링크 폭과 랭크 결합을 정규화된 튜플로 뽑아내고, 현재 자동 탐지 덤프에서도 똑같은 튜플을 만들어 집합 차이를 계산한다. `누락된 현재 종단점`, `정체불명의 낡은 종단점`, `상위 부모 변경`, `링크 대상 변경`, `링크 폭 변경`을 별도 범주로 출력한다. 심지어 이 비교 결과가 깨끗이 비어 있더라도 덮어쓰기 파일이 완전히 안전하다고 단정하기는 이르다. 실행 시점의 P2P 허용 여부와 실시간 링크 건강 상태는 XML 바깥에서 다시 확인해야 하기 때문이다.
 
-override가 필요한 이유도 기록한다. 자동 탐지 버그의 임시 우회인지, 특정 virtual topology를 제공하는 환경인지, graph search 실험인지가 없으면 파일은 영구 미신이 된다. owner, 생성 도구 version, 대상 host class, 만료 조건, 검증 fixture를 metadata로 둔다. NCCL upgrade 때 XML schema와 path logic이 바뀔 수 있으므로 commit 또는 release 범위를 명시한다. override를 모든 노드에 복사하는 행위는 topology가 정말 동형이라는 증명이 있을 때만 허용한다.
+덮어쓰기 파일을 둔 이유도 반드시 적어 남긴다. 자동 탐지 버그를 피하는 임시 우회인지, 특정 가상 토폴로지를 주입해야 하는 환경인지, 그래프 탐색 실험용인지 기록이 없으면 그 파일은 아무도 건드리지 못하는 영구 미신이 된다. 담당자, 생성 도구 버전, 적용 대상 호스트군, 만료 조건, 검증 실험 모형을 메타데이터로 함께 박아 둔다. NCCL 버전을 올릴 때 XML 스키마나 경로 계산 로직이 바뀔 수 있으므로 적용 가능한 커밋·릴리스 범위도 명시하고, 한 덮어쓰기 파일을 여러 노드에 복사해 쓰는 일은 물리 토폴로지가 완전히 동형(isomorphic)이라는 증명이 있을 때만 허용한다.
 
-`NCCL_GRAPH_FILE`은 더 조심스럽다. topology가 현재와 맞더라도 이전 NCCL version의 channel graph가 현재 cost model과 capability를 반영하지 못할 수 있다. graph file을 사용했다면 startup log에서 실제 load와 channel 수를 확인하고, current auto-search 결과와 비교한다. 파일을 설정했지만 후보가 유효하지 않아 search로 돌아간 경우도 있으므로 환경 변수 존재를 effective selection으로 쓰지 않는다.
+`NCCL_GRAPH_FILE` 덮어쓰기는 한층 더 조심스럽게 다루어야 한다. 물리 토폴로지가 현재와 맞더라도 예전 NCCL 버전에서 뽑아 둔 채널 그래프가 새 버전의 비용 모델과 하드웨어 기능을 제대로 반영하지 못할 수 있다. 그래프 파일을 지정했다면 시작 로그에서 실제로 파일이 읽혔는지, 채널 수가 몇 개인지 확인하고 현재 자동 탐색 결과와 대조한다. 환경 변수는 설정해 두었지만 후보 그래프가 유효하지 않아 조용히 자동 탐색으로 되돌아간 경우도 있으므로 환경 변수가 존재한다는 사실만으로 실제 적용 여부를 단정하지 않는다.
 
-degraded link 사건에서는 정상 baseline이 중요하다. incident 뒤에 처음 수집한 topology만 있으면 원래부터 비대칭이었는지, link가 downtrained됐는지 알 수 없다. commissioning 시점에 UUID/BDF map, PCI negotiated width, NVLink state, Fabric Manager fabric state, pair/concurrent bandwidth와 NCCL dump를 저장한다. firmware, driver, BIOS, GPU 교체 뒤에는 baseline generation을 새로 만든다. baseline은 영원한 정답이 아니라 비교 가능한 이전 상태다.
+열화된 링크 사건에서는 평상시 정상 기준선(baseline)이 결정적이다. 장애가 터진 뒤에야 처음 수집한 토폴로지 덤프만 들고 있으면 원래부터 비대칭 배선이었던 것인지, 아니면 운영 도중 링크 속도가 내려앉은(downtrained) 것인지 가려낼 길이 없다. 서버 인수 시점에 `UUID`·`BDF` 대응표, PCI 협상 폭, NVLink 상태, 패브릭 매니저 상태, 단일·동시 쌍 대역폭과 NCCL 덤프를 한 묶음으로 저장하고, 펌웨어·드라이버·BIOS·GPU 교체 뒤에는 기준선 세대를 새로 갱신한다. 기준선은 영원한 정답이 아니라 오늘의 이상 징후를 비춰 볼 믿을 만한 어제의 기록이다.
 
-link failure가 났을 때 application 증상은 정책에 따라 다르다. CUDA initialization이 준비되지 않았다는 오류로 곧바로 실패할 수도 있고, 특정 GPU가 NVLink P2P를 잃지만 CUDA device로는 남을 수도 있으며, fabric 일부가 reduced bandwidth로 동작할 수도 있다. 따라서 “프로세스가 살아 있다”는 health check는 부족하다. 서비스 readiness는 required TP group의 모든 pair가 요구된 reachability를 갖고, communicator warmup collective가 SLO 안에 끝나는지 확인해야 한다.
+링크 장애가 났을 때 애플리케이션에 드러나는 증상은 시스템 정책에 따라 제각각이다. CUDA 초기화가 준비되지 않았다는 오류를 내며 즉시 멈출 수도 있고, 특정 GPU가 NVLink P2P만 잃은 채 일반 CUDA 장치로는 그대로 남아 있을 수도 있으며, 패브릭 일부가 깎인 대역폭으로 계속 돌아갈 수도 있다. 따라서 “프로세스가 죽지 않고 살아 있다”는 수준의 단순 생존 확인만으로는 턱없이 부족하다. 서빙 투입 준비(readiness) 관문은 필수 `TP` 그룹의 모든 쌍이 요구된 도달 가능성을 갖추고 워밍업 집합 통신이 목표 지연(SLO) 안에 끝나는지까지 확인해야 한다.
 
-readiness를 지나치게 무겁게 만들 필요는 없다. identity generation 확인, Fabric Manager registered state, required peer capability, 작은 known-result collective를 단계로 나눌 수 있다. 첫 단계 실패는 배치 오류, 둘째는 fabric 상태, 셋째는 reachability, 넷째는 execution path 문제로 좁혀진다. health probe 자체가 production traffic과 경합하지 않도록 주기와 message size를 제한한다.
+그렇다고 준비 검사를 매번 무겁게 돌릴 필요는 없다. ① 신원 세대 일치 확인, ② 패브릭 매니저 등록 상태, ③ 필수 동료 P2P 권한, ④ 정답을 아는 작은 워밍업 집합 통신의 네 단계로 가볍게 나누면 된다. 첫 단계에서 실패하면 배치 오류, 둘째는 패브릭 상태, 셋째는 도달 권한, 넷째는 실행 경로 문제로 원인 범위가 즉각 좁혀진다. 점검 신호 자체가 실제 상용 트래픽과 대역폭을 다투지 않도록 주기와 메시지 크기는 작게 제한한다.
 
-MIG에서는 `nvidia-smi -L` 한 줄을 문자열로 parsing해 ordinal을 저장하는 방식이 특히 위험하다. MIG UUID의 형태와 visibility 규칙은 driver/CUDA release에 따라 지원 범위를 공식 문서에서 확인해야 한다. 관리 plane은 parent GPU UUID, GI ID, CI ID와 instance UUID를 구조화된 field로 저장한다. data plane worker는 startup 때 자신이 실제로 연 device의 UUID를 보고하고, scheduler의 assignment와 일치해야 ready가 된다.
+MIG 환경에서는 `nvidia-smi -L` 출력 한 줄을 단순 문자열로 잘라 순번을 저장하는 방식이 특히 위험하다. MIG `UUID` 표기 형식과 가시성 규칙은 드라이버·CUDA 릴리스별 공식 지원 범위를 확인해야 한다. 관리 평면은 부모 GPU `UUID`, `GI` ID, `CI` ID와 인스턴스 `UUID`를 구조화된 필드로 나누어 저장하고, 데이터 평면 워커는 시작할 때 자신이 실제로 연 장치의 `UUID`를 보고해 스케줄러 배정표와 일치할 때만 준비 완료 상태가 되게 만든다.
 
-MIG reconfiguration은 단순한 device count 변화가 아니다. 같은 parent GPU 안에서 instance profile이 바뀌면 compute slice와 memory slice, cache resource가 달라지고 이전 performance baseline도 무효가 된다. topology generation에 MIG configuration digest를 포함한다. rank 수가 우연히 같더라도 instance identity와 resource profile이 달라지면 communicator와 CUDA graph, memory reservation을 재생성해야 한다.
+MIG 재구성은 단순한 장치 개수 변경이 아니다. 같은 부모 GPU 안에서도 인스턴스 프로파일이 바뀌면 연산 조각과 메모리 조각, 캐시 자원이 달라져 이전 성능 기준선이 무효가 된다. 따라서 토폴로지 세대 번호에 MIG 구성 해시를 반드시 포함하고, 랭크 개수가 우연히 같더라도 인스턴스 신원과 자원 프로파일이 달라졌다면 통신 그룹과 CUDA 그래프, 메모리 예약을 모두 새로 만든다.
 
-가용성 설계에서 두 replica를 서로 다른 MIG instance에 두었다는 이유만으로 안전하다고 보지 않는다. 같은 parent GPU의 전원, thermal, PCI function, fatal error를 공유할 수 있다. anti-affinity에는 `parent_gpu_uuid`, `PCI_root`, `NVLink_island`, `host`처럼 여러 failure-domain label을 둔다. latency 최적화는 같은 island를 선호할 수 있지만 redundancy는 다른 parent나 host를 선호한다. 충돌하는 목표를 명시적으로 trade-off해야 한다.
+고가용성 설계에서도 두 복제본을 서로 다른 MIG 인스턴스에 올렸다는 사실만으로 안심하지 않는다. 같은 부모 GPU의 전원, 발열, PCI 기능, 치명적 오류를 그대로 공유하기 때문이다. 분산 배치(anti-affinity) 규칙에는 `부모 GPU UUID`, `PCI 루트`, `NVLink 섬`, `물리 호스트`처럼 여러 층위의 장애 도메인 꼬리표를 붙인다. 지연 시간 최적화는 같은 섬 안으로 모으려 하고 생존성 설계는 다른 부모 카드나 다른 호스트로 떼어 놓으려 하므로, 충돌하는 두 목표의 타협점을 명시적으로 정해 두어야 한다.
 
-관측 데이터의 해상도도 맞춰야 한다. link counter가 1초 간격이고 token ITL이 수십 밀리초라면 한 request spike와 정확히 대응시키기 어렵다. request trace에 rank와 communicator ID, collective sequence와 timestamp를 붙이고, counter window에는 monotonic clock 기준을 둔다. host별 wall clock만 비교하면 NTP 조정이나 clock skew가 first divergence를 흐린다.
+관측 데이터의 시간 해상도도 서로 맞추어야 한다. 링크 카운터 수집 주기가 1초 간격인데 토큰 간 지연(`ITL`)이 수십 밀리초 단위라면 개별 요청 하나의 지연 스파이크와 정확히 일대일로 대응시키기 어렵다. 요청 트레이스마다 랭크와 통신 그룹 ID, 집합 통신 일련번호와 시각을 붙여 두고, 카운터 창에는 단조 증가 시계(monotonic clock) 기준을 함께 둔다. 호스트별 벽시계(wall clock) 시각만 단순 비교하면 NTP 시간 보정이나 시계 오차(clock skew)가 최초 분기점을 흐려 놓는다.
 
-counter의 단위와 reset semantics도 기록한다. 누적 byte인지 순간 rate인지, link별인지 port aggregate인지, read와 write가 분리되는지 확인한다. scrape가 실패해 이전 값을 반복한 것을 안정 상태로 오판하지 않는다. counter reset이나 wrap은 negative rate를 만들 수 있다. monitoring query는 이런 상태를 label과 annotation으로 드러내야 한다.
+카운터의 단위와 초기화 규칙도 정확히 적어 둔다. 누적 바이트인지 순간 속도인지, 개별 링크 값인지 포트 합산인지, 읽기와 쓰기가 분리되는지 확인한다. 수집 실패로 직전 숫자가 반복된 구간을 평온한 안정 상태로 오판하지 않으며, 카운터 리셋이나 한계치 회전이 음수 속도로 튀지 않도록 모니터링 질의에 상태 꼬리표와 주석을 남긴다.
 
-shared bottleneck의 반증은 placement swap으로 강해진다. 동일 rank pair를 다른 physical edge로 옮겼을 때 느림이 rank와 함께 움직이면 software 또는 workload 요인이 의심되고, 특정 edge에 남으면 topology/health 요인이 강해진다. 다만 swap 과정에서 NUMA CPU affinity, NIC locality, power state까지 함께 바뀌지 않도록 통제한다. 한 번에 하나의 독립 변수를 바꾸는 것이 핵심이다.
+공유 병목 가설에 대한 가장 확실한 반증은 배치 맞바꾸기(placement swap)에서 나온다. 똑같은 랭크 쌍을 다른 물리 구간으로 옮겼을 때 느림 현상이 랭크를 따라 함께 이사 가면 소프트웨어나 작업 부하 요인이 의심되고, 원래 물리 구간 자리에 그대로 남으면 토폴로지나 링크 건강 요인이 유력해진다. 다만 자리를 옮기는 과정에서 `NUMA` CPU 코어 고정, NIC 거리, 전력 상태까지 덩달아 바뀌지 않도록 한 번에 독립 변수 하나만 바꾸는 것이 핵심이다.
 
-message size sweep도 필요하다. 작은 message에서 latency가 나쁘고 큰 message의 bandwidth는 정상이라면 link capacity보다 launch, synchronization, protocol threshold가 원인일 수 있다. 큰 message에서만 aggregate가 plateau를 만들면 shared capacity 가설이 강해진다. prefill과 decode는 message shape와 호출 빈도가 다르므로 synthetic 한 점만으로 serving SLO를 예측하지 않는다.
+메시지 크기를 작은 것부터 큰 것까지 훑어 보는 실험(size sweep)도 필요하다. 작은 메시지에서만 지연이 나쁘고 큰 메시지의 대역폭은 멀쩡하다면 선로 용량보다는 커널 실행 지연, 동기화, 프로토콜 전환 임계값이 원인일 가능성이 크다. 반대로 큰 메시지에서만 합산 속도가 천장에 부딪힌다면 공유 용량 한계 가설이 힘을 얻는다. 프리필과 디코드는 메시지 모양과 호출 빈도가 전혀 다르므로 인위적 시험 한 점만 보고 전체 서빙 지연(SLO)을 예단하지 않는다.
 
-이 모든 기록을 한 문장으로 압축하면 다음과 같다. “2026-08-23T00:00Z에 container C의 rank 3은 ordinal 1, UUID GPU-z, BDF `0000:41:00.0`, island B였고, collective sequence 812의 `r3→r4` 20 GB/s traffic은 `E_AB`를 지나 같은 시각 세 edge와 합산됐으며, 해당 fabric은 baseline H0과 다른 degraded state H1이었다.” 이런 문장은 길지만 반증 가능하다. “NCCL이 느렸다”는 짧은 문장보다 훨씬 유용하다.
+이 모든 추적을 단 한 줄의 현장 기록으로 압축하면 다음과 같다. “2026-08-23T00:00Z에 컨테이너 C의 랭크 3은 프로세스 순번 1, 고유 번호 `GPU-z`, 물리 주소 `0000:41:00.0`, 소속 섬 B에 있었고, 집합 통신 순번 812번의 `r3 → r4` 20 GB/s 흐름은 공유 다리 `E_AB`를 지나며 같은 시각 다른 세 화살표와 합산됐으며, 당시 패브릭은 초기 기준선 `H0`과 다른 열화 상태 `H1`이었다.” 문장은 길지만 마디마디 반증이 가능하다. “NCCL이 느렸다”는 짧은 한마디보다 훨씬 쓸모 있는 기록이다.
 
-topology를 장비 그림으로만 보면 matrix 기호와 bandwidth 숫자를 외우게 된다. 서빙에서 필요한 topology는 identity, reachability, placement, traffic과 health의 계약이다. PCI BDF는 endpoint를 찾게 하고, NCCL XML은 library가 본 node와 link를 보여 주며, path와 graph는 후보 실행 길을 드러낸다. rank placement는 논리 collective를 그 길에 올리고, shared-edge 합산은 왜 동시에 실행할 때만 느려지는지를 설명한다.
+토폴로지를 정적인 장비 그림으로만 바라보면 행렬 기호와 사양서 대역폭 숫자만 외우게 된다. 실제 서빙 현장에서 필요한 토폴로지는 **신원, 도달 권한, 랭크 배치, 트래픽, 실시간 건강 상태가 맞물린 계약**이다. `PCI BDF`는 물리 종단점을 찾아 주고, NCCL XML은 라이브러리가 인식한 노드와 링크를 보여 주며, 경로와 채널 그래프는 실행 후보 길을 드러낸다. 그 위에 랭크 배치가 논리 집합 통신을 올려놓고, 공유 구간 합산이 “왜 따로 돌릴 때는 빠른데 동시에 돌릴 때만 느려지는가”를 명쾌하게 설명해 준다.
 
-따라서 마지막 질문은 “NVLink가 있나?”가 아니다. “이 시각 이 rank의 이 bytes가 어느 edge를 지나며, 누구와 그 edge를 공유했고, 그 edge는 당시 어떤 상태였나?”다. 이 질문에 한 행씩 답할 수 있을 때 TP=8과 두 TP=4의 선택은 취향이 아니라 검증 가능한 설계가 된다.
+따라서 현장에서 던져야 할 마지막 질문은 “이 서버에 NVLink가 있나?”가 아니다. **“이 시각, 이 랭크의 이 바이트들이 어느 물리 구간을 지나며, 누구와 그 구간을 공유했고, 그 구간은 당시 어떤 건강 상태였나?”**다. 이 질문에 한 행씩 정확히 답할 수 있을 때 비로소 단일 `TP=8`과 두 개의 `TP=4` 사이의 선택은 감이나 취향이 아니라 검증 가능한 공학 설계가 된다.
 
-fixture에 완전 교차 배치 `A,B,A,B,A,B,A,B`를 추가해 보자. ring의 여덟 edge가 모두 `E_AB`를 건넌다. edge당 demand가 20 GB/s면 양방향 aggregate는 160 GB/s, 방향별 demand는 각각 80 GB/s다. `E_AB`의 one-way 유효 limit가 50 GB/s라면 demand/capacity ratio는 1.6이다. contiguous 배치의 방향별 20 GB/s, ratio 0.4와 뚜렷이 다르다.
+실험 모형에 한 칸씩 완전히 엇갈린 교차 배치 `A, B, A, B, A, B, A, B`를 한 번 더 얹어 보자. 링의 여덟 화살표가 모두 공유 다리 `E_AB`를 건넌다. 화살표당 요구량이 20 GB/s면 양방향 합계는 160 GB/s, 방향별 요구량은 각각 80 GB/s다. 만약 `E_AB`의 단방향 유효 한계가 50 GB/s라면 요구 대 용량 비율은 `1.6`에 이른다. 연속 배치의 단방향 20 GB/s(비율 `0.4`)와 극명하게 대비된다.
 
-이 계산은 구체적인 예측을 준다. 다른 조건이 같다면 완전 교차 배치의 collective tail이 길어야 한다. 측정 차이가 없다면 실제 graph가 가정한 ring과 다르거나, edge demand가 20보다 낮거나, 다른 단계가 이미 critical path라는 뜻이다. 계산을 숨기지 않고 assumption을 하나씩 고친다.
+이 손계산은 곧바로 시험해 볼 수 있는 구체적인 예측을 준다. 다른 모든 조건이 같다면 완전 교차 배치의 집합 통신 꼬리 지연이 뚜렷이 길어져야 한다. 만약 측정했는데도 차이가 없다면 실제 선택된 그래프가 우리가 가정한 링이 아니거나, 화살표당 요구량이 20 GB/s보다 훨씬 작거나, 이미 다른 단계가 더 큰 병목으로 전체 시간을 지배하고 있다는 뜻이다. 손계산을 숨기지 않고 가정을 하나씩 고쳐 나가면 된다.
 
-full-duplex 숫자를 합산할 때도 주의한다. 제품 문서의 aggregate가 양방향 합인지 one-way인지, counter가 transmit과 receive를 분리하는지 확인한다. `A→B` 40과 `B→A` 40을 단방향 capacity 50과 비교하면 각각 여유가 있지만, 둘을 80으로 합쳐 50과 비교하면 잘못된 saturation 결론이 나온다. 반대로 shared internal resource가 양방향 합을 제한한다면 방향별 독립 가정도 틀릴 수 있다.
+양방향 전이중(full-duplex) 숫자를 더할 때도 세심한 주의가 필요하다. 제품 사양서의 총합 숫자가 양방향 합계인지 단방향인지, 카운터가 송신(transmit)과 수신(receive)을 따로 세는지 먼저 확인한다. `A → B` 40 GB/s와 `B → A` 40 GB/s를 단방향 한계 50 GB/s와 각각 비교하면 양쪽 모두 여유가 있지만, 두 숫자를 80 GB/s로 덜컥 합쳐 단방향 한계 50 GB/s와 비교하면 엉뚱한 포화 결론을 내리게 된다. 반대로 스위치나 브리지 내부의 공유 자원이 양방향 합계를 제약하는 구조라면 방향별 완전 독립 가정 역시 틀릴 수 있다.
 
-collective bytes는 tensor logical bytes와 동일하지 않다. BF16 element 수에서 application input bytes를 계산하고, algorithm의 chunk volume, protocol transaction과 HBM read/write를 구분한다. topology 장에서는 어느 logical traffic이 어느 shared edge에 투영되는지를 책임지고, ring 단계와 channel의 정확한 volume은 56장의 실행 설명과 연결한다.
+집합 통신이 나르는 바이트 수는 텐서의 논리적 크기와 똑같지 않다. BF16 원소 개수에서 애플리케이션 입력 크기를 구한 뒤, 리덕션 알고리즘이 주고받는 청크 총량, 프로토콜 트랜잭션, HBM 읽기·쓰기 양을 각각 구분한다. 이 장에서는 어떤 논리 트래픽이 어느 공유 물리 구간에 포개지는지를 밝히는 데 집중하고, 링 단계와 채널 내부의 정확한 전송 부피 계산은 56장의 실행 원리와 이어 붙인다.
 
-rank당 logical partial이 64 MiB여도 link counter가 정확히 64 MiB 증가하리라 기대하지 않는다. reduction algorithm은 여러 단계와 chunk를 쓰며 protocol overhead와 padding이 있다. application bytes, estimated collective payload, observed link bytes를 세 열로 둔다. 차이가 생겼을 때 어느 변환에서 나온 것인지 설명한다.
+예컨대 랭크당 논리 조각이 64 MiB라고 해서 링크 카운터가 정확히 64 MiB만큼만 올라가리라 기대해서는 안 된다. 리덕션 알고리즘은 여러 단계와 청크로 나누어 데이터를 흘려보내며 프로토콜 오버헤드와 정렬 패딩도 붙는다. 애플리케이션 논리 바이트, 추정 집합 통신 페이로드, 실측 링크 카운터 바이트를 세 열에 나란히 두어야 차이가 어느 변환 단계에서 생겼는지 설명할 수 있다.
 
-PCIe shared bottleneck은 steady collective에만 나타나지 않는다. 여러 worker가 동시에 weight shard를 읽고 H2D copy를 하면 같은 switch uplink를 누른다. startup만 느린 사건과 decode가 지속적으로 느린 사건을 분리한다. model load 시점 PCIe counter가 높다는 이유로 token-step all-reduce도 PCIe를 탄다고 결론 내리지 않는다.
+PCIe 공유 병목은 정상 상태의 추론 통신에서만 나타나는 것도 아니다. 시작 시점에 여러 워커가 동시에 모델 가중치 조각을 디스크나 호스트 메모리에서 읽어 GPU로 복사(`H2D`)하면 똑같은 스위치 상향 통로를 짓누른다. 초기 구동만 유독 느린 사건과 토큰 생성 단계마다 계속 느린 사건을 분리해야 하며, 모델 적재 시점에 PCIe 카운터가 높았다는 이유만으로 추론 중 `all-reduce`까지 PCIe로 빠졌다고 오판하지 않는다.
 
-NUMA affinity도 기록한다. control/proxy thread와 pinned host memory가 먼 NUMA node에 있으면 GPU 또는 NIC까지의 host path가 길어진다. rank placement A/B에서 CPU binding이 함께 바뀌면 GPU topology 효과와 섞인다. 한 번에 하나를 바꾸거나 matrix에 CPU affinity를 명시한다.
+`NUMA` 친화성 역시 빠짐없이 기록한다. 제어·프록시 스레드와 고정(pinned) 호스트 메모리가 먼 `NUMA` 노드에 놓여 있으면 GPU나 NIC까지 가는 호스트 내부 길이 길어진다. 랭크 배치 대조 실험(A/B) 도중 CPU 코어 바인딩이 덩달아 바뀌면 순수 GPU 토폴로지 효과와 뒤섞이므로, 한 번에 하나만 바꾸거나 실험 행렬에 CPU 친화성을 명시한다.
 
-NIC locality는 다음 장에서 더 깊게 다루지만 node-local placement에 이미 영향을 준다. TP group을 한 island에 묶어도 remote NIC를 사용하면 multi-node collective가 root 또는 shared fabric을 건널 수 있다. placement objective에 TP edge와 NIC edge를 함께 넣되, 이 장에서는 identity와 physical adjacency를 확정한다.
+네트워크 카드(NIC) 인접성은 바로 다음 58장에서 훨씬 깊게 다루지만 단일 노드 내부 배치에도 이미 영향을 미친다. `TP` 그룹을 한 섬 안에 예쁘게 모아 두었더라도 먼 소켓에 달린 원격 NIC를 쓰게 되면 다중 노드 집합 통신이 루트나 공유 패브릭을 가로지르게 된다. 배치 목표 식에는 `TP` 간선과 NIC 간선을 함께 넣되, 이 장에서는 우선 장치 신원과 물리적 인접 관계를 흔들림 없이 확정한다.
 
-rolling update는 조용한 remap을 만든다. 새 image만 다른 `CUDA_VISIBLE_DEVICES` 순서나 topology override를 가질 수 있다. communicator world size는 맞지만 island grouping은 달라진다. deployment manifest가 의도한 환경과 process가 실제로 받은 환경을 비교하고, 모든 rank의 startup UUID/BDF를 중앙에서 조인한다.
+무중단 롤링 업데이트는 소리 없는 번호 재배열을 부르곤 한다. 새로 배포된 컨테이너 이미지만 다른 `CUDA_VISIBLE_DEVICES` 순서나 토폴로지 덮어쓰기 파일을 품고 있을 수 있다. 전체 랭크 개수는 맞으니 통신 그룹은 멀쩡히 뜨지만 섬 묶음은 완전히 틀어진다. 배포 매니페스트가 의도한 환경과 실제 프로세스가 건네받은 환경을 대조하고, 모든 랭크가 시작할 때 보고한 `UUID`·`BDF`를 중앙에서 하나로 묶어 검증한다.
 
-heterogeneous GPU가 섞이면 topology와 compute imbalance가 겹친다. memory size, compute capability, NVLink generation과 PCI path가 다르면 graph predicate와 shard capacity가 동시에 달라진다. 가장 느린 rank의 kernel이 barrier를 지배할 수 있으므로 faster link가 남아도 collective step은 빨라지지 않는다. GPU model은 predicate와 capacity 검증 field로 기록한다.
+서로 다른 기종의 GPU가 한데 섞이면 토폴로지 불균형과 연산 속도 불균형이 겹쳐 나타난다. 메모리 용량, 연산 능력, NVLink 세대와 PCI 경로가 다르면 그래프 선택 조건과 샤드 수용량이 동시에 달라진다. 가장 느린 랭크의 연산 커널이 동기화 장벽(barrier)을 지배하므로 아무리 빠른 링크가 남아돌아도 전체 집합 통신 단계는 빨라지지 않는다. 따라서 GPU 모델명 역시 그래프 조건과 용량 검증 필드로 함께 기록한다.
 
-power와 thermal throttling도 physical island에 붙는 성능 저하를 만든다. placement swap 뒤 느림이 같은 island에 남았다고 곧바로 link 문제라고 하지 않는다. GPU clock, power, temperature, kernel duration과 link counter를 함께 본다. cooling 또는 power domain이 island와 일치할 수 있다.
+전력 제한과 발열 스로틀링(thermal throttling)도 특정 물리 섬에 달라붙는 성능 저하를 만들어 낸다. 배치 맞바꾸기 실험 뒤 느림 현상이 원래 섬 구역에 그대로 남았다고 해서 성급하게 링크 고장이라고 단정하지 말자. GPU 클록, 전력, 온도, 커널 실행 시간과 링크 카운터를 함께 펼쳐 보아야 한다. 냉각 바람길이나 전원 공급 구역이 우연히 물리 섬 경계와 일치할 수도 있기 때문이다.
 
-HBM도 마찬가지다. collective kernel은 device memory를 읽고 쓰므로 link capacity가 충분해도 HBM traffic과 concurrent model kernel이 제한할 수 있다. link utilization은 낮고 memory throughput이 높다면 placement보다 overlap과 stream scheduling이 중요한 가설이다. NVLink 여유는 성능 개선의 충분조건이 아니다.
+HBM 메모리 대역폭도 마찬가지다. 집합 통신 커널은 장치 메모리를 읽고 쓰는 작업이므로 선로 용량이 넉넉해도 HBM 트래픽과 동시에 도는 모델 연산 커널이 발목을 잡을 수 있다. 링크 사용률은 낮은데 메모리 처리량이 천장에 닿아 있다면 랭크 재배치보다 연산·통신 겹침(overlap)과 스트림 스케줄링이 더 유력한 개선 지점이다. NVLink 대역폭이 남아돈다는 사실이 곧 성능 개선의 충분조건은 아니다.
 
-좋은 설명은 counterfactual을 가진다. BDF mapping이 틀렸다면 UUID로 다시 조인했을 때 graph가 바뀌어야 한다. stale override가 원인이면 current discovery와 새 communicator에서 path 또는 성능이 달라져야 한다. shared edge가 병목이면 concurrency를 줄였을 때 per-flow throughput이 회복돼야 한다. HBM이 병목이면 link placement를 바꿔도 kernel duration이 유지될 수 있다.
+좋은 진단 설명은 언제나 명확한 반사실적 검증(counterfactual)을 품고 있다. `BDF` 대응이 틀렸다면 `UUID` 기준으로 다시 엮었을 때 그래프가 바뀌어야 한다. 낡은 덮어쓰기가 원인이면 현재 자동 탐지와 새 통신 그룹에서 경로 또는 성능이 달라져야 한다. 공유 구간 포화가 병목이면 동시 전송 수를 줄였을 때 흐름당 처리량이 회복되어야 한다. HBM이 병목이면 링크 배치를 아무리 바꾸어도 커널 실행 시간이 그대로 유지될 것이다.
 
-dashboard도 identity에서 bottleneck으로 drill down하게 만든다. host에는 topology generation과 fabric health, replica에는 rank→UUID/BDF와 group island span, traffic에는 collective bytes와 shared-edge load 추정을 둔다. 모든 counter를 한 화면에 쌓기보다 서로 조인할 key와 timestamp를 제공한다.
+운영 대시보드 역시 **장치 신원에서 병목 지점으로 자연스럽게 파고들어 갈 수 있게(drill-down)** 설계한다. 호스트 화면에는 토폴로지 세대와 패브릭 건강 상태를, 복제본 화면에는 `랭크 → UUID/BDF` 대응과 그룹이 걸친 섬 범위를, 트래픽 화면에는 집합 통신 바이트와 공유 구간 추정 부하를 배치한다. 수많은 카운터를 한 화면에 어지럽게 쌓아 올리기보다 서로 엮어 볼 수 있는 조인 키와 시각을 맞추어 제공하는 것이 핵심이다.
 
-`TP_GROUP_SPANS_ISLANDS=1`은 그 자체로 오류가 아니다. 모델이 네 GPU에 들어가지 않아 TP=8이 필수일 수 있다. 이 risk label을 link health, edge utilization과 p99 ITL에 결합한다. policy는 가능한 설계를 금지하는 단순 pass/fail이 아니라 비용과 SLO를 드러내는 제약이어야 한다.
+`TP_GROUP_SPANS_ISLANDS=1`이라는 표시는 그 자체로 금지해야 할 오류가 아니다. 모델이 워낙 커서 네 장의 GPU에 들어가지 않으면 여덟 장을 묶는 `TP=8`이 필수일 수 있다. 이 위험 꼬리표를 링크 건강 상태, 공유 구간 사용률, `ITL p99` 지표와 결합해 관리하면 된다. 운영 정책은 가능한 설계를 무조건 막는 흑백 판정이 아니라 감수하는 비용과 지연 목표(SLO)를 투명하게 드러내는 제약식이어야 한다.
 
-commissioning baseline에는 pair별 P2P capability와 단독 bandwidth, 독립 pair를 동시에 실행한 aggregate, representative collective size sweep를 넣는다. 결과에는 UUID/BDF map, software version, clock/power condition이 붙는다. 장비 교체와 upgrade 뒤 baseline generation을 새로 만든다.
+초기 인수 기준선(commissioning baseline)에는 쌍별 P2P 허용 여부와 단독 대역폭, 서로 독립된 쌍들을 동시에 돌린 합산 대역폭, 대표 집합 통신 크기별 측정값을 함께 넣어 둔다. 측정 결과마다 `UUID`·`BDF` 대응표, 소프트웨어 버전, 클록·전력 조건을 꼬리표로 붙이고, 장비 교체나 업그레이드 뒤에는 기준선 세대를 새로 찍는다.
 
-pair test도 warmup, direction과 fallback을 확인한다. 첫 context 생성과 memory allocation 비용을 제외하고 buffer가 의도한 device에 있는지 검사한다. P2P가 아니라 host staging으로 흘렀다면 숫자가 비슷해 보여도 경로 설명은 틀리다. 실행 조건과 path evidence 없이 bandwidth 숫자 하나만 저장하지 않는다.
+쌍별 대역폭 시험에서도 워밍업 여부, 전송 방향, 우회 경로(fallback) 발동 여부를 꼼꼼히 확인한다. 첫 컨텍스트 생성과 메모리 할당 비용은 측정 구간에서 빼고, 버퍼가 실제로 의도한 장치 위에 놓여 있는지 검사한다. P2P 직접 전송이 아니라 호스트 메모리를 거쳐 가는 우회 복사로 흘렀다면 숫자가 비슷해 보여도 경로 설명은 완전히 틀린 것이다. 실행 조건과 경로 증거 없이 대역폭 숫자 하나만 덩그러니 저장하지 않는다.
 
-NCCL test의 `algbw`와 `busbw`도 physical link line rate와 다르다. collective semantic과 rank 수를 반영한 보고 지표이며 특정 port counter가 아니다. 낮은 값은 topology 가설의 출발점일 뿐 어느 edge가 병목인지 말해 주지 않는다. aggregate metric이 좋아도 작은-message serving tail은 나쁠 수 있다.
+`nccl-tests`가 찍어 주는 알고리즘 대역폭(`algbw`)과 버스 대역폭(`busbw`)도 물리 링크의 선로 속도와 혼동하지 않는다. 이는 집합 통신 공식과 참여 랭크 수를 반영해 환산한 보고 지표일 뿐 특정 물리 포트의 실측 카운터가 아니다. 이 숫자가 낮게 나왔다는 사실은 토폴로지 조사의 출발점일 뿐 정확히 어느 구간이 막혔는지는 말해 주지 않으며, 반대로 큰 메시지 평균 지표가 훌륭해도 서빙 현장의 작은 메시지 꼬리 지연은 나쁠 수 있다.
 
-stale override 예방은 파일 금지보다 수명 관리에 가깝다. 생성 pipeline은 inventory digest를 입력으로 받고 output metadata에 대상 host class, software version, owner와 expiry를 쓴다. worker startup은 current digest와 다르면 override를 거부하거나 canary로 자동 탐지한다. 임시 workaround가 영구 설정으로 굳지 않게 한다.
+낡은 덮어쓰기 파일 사고를 막는 최선의 길은 파일 사용 자체를 무조건 금지하는 것보다 철저한 수명 관리에 가깝다. 파일 생성 파이프라인은 장비 목록 해시를 입력으로 받아 출력 메타데이터에 대상 호스트군, 소프트웨어 버전, 담당자와 만료 시점을 박아 넣는다. 워커 시작 단계에서는 현재 호스트 해시와 파일 해시가 다르면 적용을 거부하거나 카나리로 자동 탐지를 돌린다. 임시 우회책이 영구 설정으로 굳어지지 않게 퇴로를 만들어 두는 것이다.
 
-Fabric event, MIG reconfiguration, GPU reset과 hot replacement가 생기면 topology generation을 올린다. scheduler는 이전 generation에서 만든 placement와 communicator를 재검증한다. 모든 host를 무조건 내리지 않더라도 failed edge를 쓰는 rank pair, communicator와 replica를 graph traversal로 찾아 영향 범위를 좁힌다.
+패브릭 이벤트, MIG 재구성, GPU 리셋, 핫스왑 교체가 일어나면 즉시 토폴로지 세대 번호를 하나 올린다. 스케줄러는 이전 세대에서 짠 배치와 통신 그룹을 모두 재검증한다. 서버 전체를 무조건 내리지 않더라도 고장 난 구간을 실제로 지나는 랭크 쌍, 통신 그룹, 복제본을 그래프 탐색으로 정확히 집어내어 영향 범위를 최소한으로 좁힌다.
 
-drain에서는 신규 admission, in-flight request, KV ownership과 communicator lifetime을 함께 본다. 즉시 kill이 correctness 위험을 막는 데 필요할 수도 있고, 안전하게 request를 완료한 뒤 교체할 수도 있다. error class와 official guidance가 결정한다. topology 최적화가 recovery 계약을 덮어서는 안 된다.
+안전한 퇴거(drain) 절차에서는 신규 요청 차단, 진행 중 요청 마무리, KV 캐시 소유권 정리와 통신 그룹 수명 종료를 한 호흡으로 본다. 계산 오염을 막기 위해 즉시 강제 종료(kill)가 필요한 심각한 오류인지, 진행 중인 요청을 무사히 끝낸 뒤 교체해도 되는 경미한 열화인지는 오류 등급과 공식 지침에 따라 결정한다. 토폴로지 최적화가 안전한 복구 계약을 덮어써서는 안 된다.
 
-MIG parent failure는 모든 child instance에 공통 원인이 될 수 있다. instance UUID alert를 parent GPU UUID와 BDF로 group한다. 반대로 한 instance의 memory pressure를 parent fabric failure로 확대하지 않도록 GI/CI metric도 보존한다. 계층 identity는 common cause와 local cause를 모두 분리한다.
+MIG 환경에서 부모 물리 카드 장애는 그 안의 모든 자식 인스턴스에 영향을 미치는 공통 원인이 된다. 인스턴스 `UUID` 경보를 부모 GPU `UUID`와 `BDF`로 묶어 한눈에 파악하되, 반대로 자식 인스턴스 하나 안의 메모리 부족을 부모 패브릭 전체의 고장으로 부풀리지 않도록 `GI`·`CI` 지표도 함께 보존한다. 계층화된 신원 장부가 있어야 공통 원인과 국소 원인을 깔끔하게 가려낼 수 있다.
 
-multi-tenant container가 보는 logical graph와 scheduler control plane의 physical graph는 다를 수 있다. 이것은 정상 격리일 수 있다. 계획된 UUID set과 worker-visible UUID set이 같은지, required peer capability가 있는지를 검사한다. device count equality만으로는 충분하지 않다.
+여러 테넌트가 함께 쓰는 컨테이너 환경에서는 컨테이너 내부에서 보이는 논리 그래프와 중앙 스케줄러 제어 평면이 쥔 물리 그래프가 서로 다를 수 있다. 이는 정상적인 자원 격리의 결과일 수 있으므로, 스케줄러가 계획한 `UUID` 집합과 워커에 실제로 열린 `UUID` 집합이 일치하는지, 필수 동료 간 P2P 권한이 살아 있는지를 검사한다. 단순히 보이는 장치 개수가 같다는 확인만으로는 충분하지 않다.
 
-세 필수 사건은 같은 구조다. degraded link는 physical health가 초기 graph assumption과 갈라진다. stale override는 topology input이 current inventory와 갈라진다. MIG remap은 process identity가 scheduler placement와 갈라진다. identity→input→path→graph→execution 순으로 first divergence를 찾는다.
+결국 우리가 살펴본 세 가지 대표 사건은 모두 똑같은 뼈대를 공유한다. **열화된 링크 사건**은 실시간 물리 건강 상태가 초기 그래프 가정과 갈라진 것이고, **낡은 덮어쓰기 사건**은 토폴로지 입력 파일이 현재 장비 목록과 갈라진 것이며, **MIG 재배열 사건**은 프로세스 내부 신원이 스케줄러 배치 의도와 갈라진 것이다. 언제나 `신원 → 입력 → 경로 → 그래프 → 실제 실행` 순서로 처음 갈라진 지점(최초 분기점)을 찾아 내려간다.
 
-이 순서를 거꾸로 시작하면 protocol과 channel을 바꾸고 library를 재설치해도 ordinal 오류가 남는다. low-level tuning 전에 identity와 topology generation을 확인하는 것은 절차주의가 아니다. 수많은 가능한 algorithm·hardware 가설 중 현실과 맞지 않는 가지를 먼저 자르는 가장 싼 최적화다.
-## 57.14 ROUTE-57 상세 장부와 route 조건 참고표
+이 순서를 거꾸로 뒤집어 시작하면 프로토콜과 채널 개수를 이리저리 바꾸고 라이브러리를 새로 깔아 봐도 맨 앞단의 순번 착오가 그대로 남는다. 저수준 파라미터 튜닝에 손대기 전에 장치 신원과 토폴로지 세대를 먼저 대조하는 일은 답답한 절차주의가 아니다. 수없이 많은 알고리즘·하드웨어 가설 가운데 물리 현실과 맞지 않는 헛된 가지를 가장 먼저 쳐내는 **가장 값싸고 확실한 최적화**다.
 
-fixture host에는 GPU0–GPU7 여덟 장이 있다. topology dump에서 GPU0–3은 fabric island A, GPU4–7은 island B에 속한다고 하자. island 내부 pair는 NVL-class path이고 islands 사이는 PCIe/root/socket 경로 SYS다. 정확한 link/fabric 구조는 current NVIDIA system official 자료와 dump로 고정한다.
+## 57.14 ROUTE-57 상세 장부와 경로 조건 참고표
 
-rank mapping M_bad는 process-local ordinal을 섞어 `[GPU0,GPU4,GPU1,GPU5,GPU2,GPU6,GPU3,GPU7]` 순서로 ring rank 0–7에 배치했다. 인접 ring edge 대부분이 island 경계를 넘는다. 서버에 NVLink/NVSwitch가 있다는 inventory는 이 mapping이 NVLink path를 쓰게 하지 않는다.
+실험 대상 호스트에는 물리 장치 `GPU0`–`GPU7` 여덟 장이 꽂혀 있다. 토폴로지 덤프에서 `GPU0`–`GPU3`은 패브릭 섬 A에, `GPU4`–`GPU7`은 패브릭 섬 B에 속해 있다고 하자. 같은 섬 내부 쌍은 고속 `NVL` 등급 경로로 이어지고, 두 섬 사이는 PCIe 루트와 소켓을 건너는 `SYS` 경로로 이어진다. 정확한 링크·패브릭 배선 구조는 해당 NVIDIA 시스템의 공식 사양 자료와 실제 덤프 파일로 고정한다.
 
-M_good은 `[GPU0,GPU1,GPU2,GPU3,GPU4,GPU5,GPU6,GPU7]`처럼 island locality를 모은다. single TP8 ring이면 두 island-crossing edge는 남을 수 있지만 M_bad의 반복 crossing보다 적다. 두 TP4 replica로 나누면 각 group을 한 island 안에 둘 수 있다. 이는 model parallel requirement가 허용할 때의 placement 대안이지 topology만으로 TP degree를 바꾸라는 뜻은 아니다.
+장애를 부른 나쁜 랭크 매핑 `M_bad`는 프로세스 내부 순번을 엇갈려 받아 `[GPU0, GPU4, GPU1, GPU5, GPU2, GPU6, GPU3, GPU7]` 순서로 링 랭크 0–7번을 앉혔다. 이웃한 링 화살표 전부가 섬 경계를 가로지른다. 서버 사양서에 NVLink·NVSwitch가 적혀 있다는 사실은 이 잘못된 매핑이 저절로 NVLink 길을 타게 만들어 주지 못한다.
 
-논리적 ring 트래픽은 1 GiB chunk per directed edge로 단순화한다. M_bad에서 eight crossing edges가 shared inter-socket/root bottleneck 32 GB/s에 투영되고 동시에 진행된다면 aggregate lower-bound time은 total 8GiB/32GB/s≈0.25s order다. 실제 ring protocol은 chunks/pipelines/directions가 다르므로 이 값은 contention intuition이며 NCCL plan/source와 measured timeline으로 교정한다.
+반면 바로잡은 정상 매핑 `M_good`은 `[GPU0, GPU1, GPU2, GPU3, GPU4, GPU5, GPU6, GPU7]`처럼 같은 섬 동료들을 한데 모은다. 단일 `TP=8` 링으로 묶으면 섬 경계를 넘는 화살표 두 개는 남지만 `M_bad`처럼 매 단계 경계를 왕복하던 낭비는 사라진다. 만약 두 개의 `TP=4` 복제본으로 나눌 수 있다면 각 그룹을 아예 한 섬 안에 완전히 가둘 수도 있다. 다만 이는 모델 병렬화 요구 조건이 허락할 때 선택할 수 있는 배치 대안이지, 토폴로지만 보고 `TP` 차수를 마음대로 쪼개라는 뜻은 아니다.
 
-M_good에서 island 내부 six edges가 fabric paths를 쓰고 cross edges two만 32 GB/s shared path를 쓴다면 cross traffic의 하한은 2GiB/32GB/s≈0.0625s다. link 하나의 peak를 collective bandwidth로 쓰지 않고 shared physical edge에 투영된 logical bytes 합을 분자로 둔다.
+비교를 위해 논리적 링 트래픽을 단방향 화살표 하나당 1 GiB 청크로 단순화해 보자. `M_bad`에서 여덟 개의 경계 통과 화살표가 초당 32 GB/s 한계를 가진 소켓 간 공유 병목에 한꺼번에 포개져 동시에 진행된다면, 합산 하한 시간만 잡아도 `8 GiB / 32 GB/s ≈ 0.25초(250 ms)` 자릿수가 나온다. 실제 링 프로토콜은 청크와 파이프라인, 양방향 흐름이 세밀하게 맞물리므로 이 숫자는 경합 크기를 가늠하는 직관용 기준점이며, 최종 판단은 NCCL 실행 계획 소스와 실측 시간선으로 보정한다.
 
-두 TP4 groups가 islands 안에 완전히 머물고 group별 all-reduce가 cross edge를 쓰지 않는다면 topology 병목은 달라진다. 그러나 DP synchronization, request routing, model memory capacity가 새 tradeoff를 만든다. 이 장은 physical rank-route 개선만 설명하고 parallel strategy 전체 손익은 55장에 맡긴다.
+반면 `M_good`에서는 섬 내부 여섯 화살표가 고속 패브릭 경로를 타고 오직 두 개의 경계 통과 화살표만 32 GB/s 공유 경로를 쓰므로, 경계 트래픽의 하한 시간은 `2 GiB / 32 GB/s ≈ 0.0625초(62.5 ms)`로 뚝 떨어진다. 개별 링크 하나의 최대 속도를 집합 통신 대역폭으로 착각하지 않고, **공유 물리 구간 하나에 포개진 논리 바이트의 총합**을 분자에 놓는 것이 핵심이다.
 
-topo matrix를 읽을 때는 ordinal label부터 UUID/BDF로 resolve한다. `GPU0` 표시는 process visibility remap에 따라 physical GPU0가 아닐 수 있다. rank PID/container의 `CUDA_VISIBLE_DEVICES`, runtime ordinal→UUID, UUID→BDF, BDF→NUMA/root/fabric를 한 표로 잇는다.
+두 개의 `TP=4` 그룹이 각 섬 안에 완전히 머물러 그룹별 `all-reduce`가 경계 다리를 전혀 쓰지 않는다면 토폴로지 병목 모양은 완전히 달라진다. 그러나 데이터 병렬(`DP`) 동기화, 앞단 요청 라우팅, 모델 메모리 수용 용량이 새로운 손익 조건을 만든다. 이 장에서는 물리 랭크 경로 개선만 명확히 책임지고 병렬화 전략 전체의 손익 계산은 55장의 기준과 연결한다.
 
-rank0 ordinal0가 physical GPU4이고 rank1 ordinal1이 GPU0라면 application log의 `rank0 GPU0`은 오해를 만든다. topology 사건은 physical identity 기준으로 분석한다. MIG가 있으면 parent GPU/fabric links와 MIG isolation/reachability를 별도 표시한다.
+토폴로지 행렬을 읽을 때는 행·열에 적힌 순번 이름표부터 `UUID`와 `BDF`로 풀어서 확인한다. 화면의 `GPU0` 표시가 가시성 재배열을 거친 뒤에는 물리 0번 카드가 아닐 수 있기 때문이다. 각 랭크의 `PID`·컨테이너 `CUDA_VISIBLE_DEVICES`, 런타임 `순번 → UUID`, `UUID → BDF`, `BDF → NUMA/루트/패브릭`을 한 장의 표로 잇는다.
 
-NCCL topology dump/XML은 detected devices, links, paths를 current run에서 보존하는 evidence다. XML override가 있으면 input override path/hash와 generated/effective graph를 구분한다. dump가 successfully parsed됐다는 사실만으로 hardware current state와 일치한다고 가정하지 않는다.
+만약 랭크 0의 내부 순번 0번이 실제로는 물리 `GPU4`이고 랭크 1의 순번 1번이 물리 `GPU0`이라면, 애플리케이션 로그에 찍힌 `rank0 GPU0`이라는 글자는 조사자를 엉뚱한 길로 유인한다. 모든 토폴로지 사건은 반드시 물리 신원을 기준으로 분석하며, MIG가 켜져 있다면 부모 물리 GPU·패브릭 링크와 MIG 조각의 격리·도달 범위를 따로 표시한다.
 
-path class `NVL`, `PIX`, `PXB`, `PHB`, `SYS`는 hop/path summary다. 정확한 bandwidth와 sharing은 device/system generation과 graph model에 따른다. `NVL` cell 하나를 dedicated full-bandwidth edge로 해석하지 않는다. 여러 logical pair가 같은 switch/fabric/uplink resource를 공유할 수 있다.
+NCCL 토폴로지 덤프 XML은 이번 실행에서 실제로 탐지된 장치, 링크, 경로를 박제해 둔 현장 증거다. 외부 XML 덮어쓰기가 켜져 있다면 입력 덮어쓰기 파일의 경로·해시와 최종 생성·적용된 그래프를 명확히 구분한다. 덤프 파일이 문법 오류 없이 파싱됐다는 사실만으로 현재 하드웨어 상태와 일치한다고 가정하지 않는다.
 
-NVIDIA 공식 세대 자료를 읽을 때 product name, GPU generation, NVLink generation, per-GPU links/bandwidth convention, NVSwitch/fabric topology, PCIe generation, supported system configuration을 한 row로 둔다. GB/s가 aggregate bidirectional인지 per-direction인지 표시한다. 서로 다른 표기 분모를 직접 비교하지 않는다.
+경로 등급 `NVL`, `PIX`, `PXB`, `PHB`, `SYS`는 거치는 정거장과 경로 성격을 압축한 요약어다. 정확한 대역폭과 자원 공유 구조는 장비 세대와 내부 그래프 모델에 따라 달라진다. `NVL` 칸 하나를 그 두 카드만 쓰는 전용 전속력 선로로 읽지 말자. 여러 논리 쌍이 똑같은 스위치·패브릭·상향 통로 자원을 뒤에서 나눠 쓰고 있을 수 있다.
 
-H100 SXM/DGX/HGX 계열과 PCIe add-in card, newer generation systems은 같은 “H100/Blackwell급” 이름 아래 topology가 다를 수 있다. 공식 system datasheet/block diagram의 exact SKU를 pin한다. GPU silicon capability와 chassis wiring을 분리한다.
+NVIDIA 공식 세대별 사양 자료를 대조할 때는 제품명, GPU 세대, NVLink 세대, GPU당 링크 수와 대역폭 표기 기준, NVSwitch·패브릭 구조, PCIe 세대, 지원 시스템 구성을 한 행에 나란히 적는다. 특히 `GB/s` 수치가 양방향 합산인지 단방향 기준인지 반드시 표시해 서로 분모가 다른 숫자를 직접 비교하지 않게 막는다.
 
-소스를 따라가면 NCCL topology discovery가 PCI devices/links/NVML/fabric 정보를 graph nodes/edges로 만드는 경로에서 paths compute, P2P capability, graph/ring/channel search, rank mapping consumer까지 이어진다. all-reduce wrapper나 communicator lifecycle 일반론은 56장에 맡긴다.
+같은 H100이나 차세대 Blackwell 계열이라는 큰 이름 아래서도 SXM·DGX·HGX 보드형 시스템과 PCIe 확장 카드형 서버는 연결 토폴로지가 전혀 다를 수 있다. 반드시 공식 시스템 데이터시트와 블록 다이어그램에서 정확한 시스템 `SKU`를 못 박아 확인하고, GPU 칩 자체의 잠재 능력과 서버 섀시 배선을 분리해서 읽는다.
 
-NCCL이 schedule/graph selection으로 ring/tree/channel을 만들 때 effective physical paths가 어떻게 score/constraint에 반영되는지 pinned source에서 확인한다. “NCCL이 알아서 최적”이라는 문장으로 rank placement 오류를 숨기지 않는다. NCCL이 process placement 자체를 마음대로 바꾸지 못하는 경계가 있다.
+NCCL 소스를 따라가 보면 시스템 탐지 진입점에서 출발해 PCI 장치·링크·NVML·패브릭 정보를 그래프 노드와 간선으로 바꾸고, 경로 계산과 P2P 가능성 판정을 거쳐 채널·링 탐색과 최종 랭크 매핑 소비자로 한 줄기처럼 이어진다(`all-reduce` 래퍼나 통신 그룹 수명주기 일반론은 56장과 연결한다).
 
-ROUTE-57 사건의 최초 불일치는 collective launch가 아니다. orchestrator가 rank ordinals를 alternating islands로 배치하고 rank mapping manifest가 UUID/BDF/topology group을 검증하지 않은 순간이다. NCCL은 주어진 ranks에서 가능한 plan을 만들었지만 cross paths를 제거할 수 없었다.
+NCCL이 채널 그래프와 링·트리를 고를 때 물리 경로 점수와 제약이 어떻게 반영되는지는 커밋이 고정된 소스에서 확인한다. “NCCL이 알아서 최적 경로를 찾아 주겠지”라는 막연한 기대로 랭크 배치 오류를 덮어 두어서는 안 된다. 이미 프로세스마다 특정 GPU가 묶여 넘어온 뒤에는 NCCL 혼자서 프로세스의 물리 좌석 배치를 마음대로 뒤바꾸지 못하는 분명한 경계가 있기 때문이다.
 
-반증 A는 ranks/collective payload/NCCL version을 고정하고 M_bad/M_good mapping만 바꾼다. topology dump, selected channels/rings, pair bandwidth, collective time를 비교한다. mapping 개선과 environment tuning을 동시에 바꾸지 않는다.
+`ROUTE-57` 사건의 최초 분기점(first divergence)은 집합 통신 커널이 실행된 순간이 아니었다. 앞단 오케스트레이터가 랭크 순번을 두 섬을 번갈아 오가도록 배정했고, 시작 시점에 랭크 매핑 매니페스트가 `UUID`·`BDF`·토폴로지 그룹 일치를 검증하지 않은 바로 그 순간이었다. NCCL은 주어진 좌석 배치 안에서 최선을 다해 실행 가능한 계획을 짰지만, 원천적으로 여덟 번이나 섬을 건너게 엉켜 버린 경계 통과 경로를 없앨 수는 없었다.
 
-반증 B는 pair tests로 island internal과 cross pairs를 측정한다. pair peak가 좋다고 collective가 좋다고 결론내리지 않고 shared-edge simultaneous test를 추가한다. M_bad의 여러 cross pairs를 함께 실행해 aggregate bottleneck을 본다.
+원인 확정을 위한 **반증 A**는 참여 랭크 수, 집합 통신 페이로드 크기, NCCL 버전을 모두 고정한 채 오직 `M_bad`와 `M_good` 매핑만 맞바꾸어 토폴로지 덤프, 선택된 채널·링, 쌍별 대역폭, 집합 통신 소요 시간을 비교하는 것이다. 이때 매핑 수정과 환경 변수 튜닝을 한꺼번에 섞어 바꾸지 않는다.
 
-반증 C는 stale XML override on/off다. auto-detected graph와 override graph의 device UUID/BDF/link set을 diff한다. override가 old host wiring을 설명하면 격리한다. graph override 알고리즘 설정과 topology input override를 구분한다.
+**반증 B**는 쌍별 전송 시험으로 섬 내부 쌍과 섬 경계 쌍을 각각 잰다. 개별 쌍 하나의 최고 속도가 잘 나온다고 해서 집합 통신도 빠를 것이라 성급히 결론 내리지 않고, 반드시 공유 구간 동시 전송 시험을 덧붙여 `M_bad`의 여러 경계 쌍이 동시에 달릴 때 드러나는 합산 병목을 확인한다.
 
-반증 D는 NUMA CPU binding을 바꾸되 GPU-GPU route는 고정한다. collective control/proxy path 영향과 actual GPU fabric path를 분리한다. 54장의 host byte path를 반복하지 않고 rank placement incident에서 CPU/root label consistency만 확인한다.
+**반증 C**는 낡은 XML 덮어쓰기 켜기·끄기 비교다. 자동 탐지 그래프와 덮어쓰기 그래프의 장치 `UUID`·`BDF`·링크 집합을 비교해 덮어쓰기 파일이 옛 호스트 배선을 설명하고 있다면 즉시 격리한다. 이때 채널 그래프 덮어쓰기와 토폴로지 입력 덮어쓰기는 엄격히 구분한다.
 
-되돌리기는 M_good physical mapping allowlist로 영향받은 replica를 재배치한다. in-flight communicator를 rank만 hot-swap하지 않고 processes/communicators를 drain/recreate한다. effective topology dump와 ring/channel manifest가 expected cross-edge count를 만족한 뒤 traffic을 재개한다.
+**반증 D**는 GPU 간 물리 경로는 그대로 고정한 채 호스트 스레드의 `NUMA` CPU 코어 바인딩만 바꾸어 보는 실험이다. 집합 통신 제어·프록시 경로가 주는 영향과 순수 GPU 패브릭 경로 영향을 깔끔하게 분리하기 위해서다(세부 호스트 메모리 경로는 54장을 따르고 여기서는 CPU·루트 소속 일관성만 점검한다).
 
-두 TP4로 바꾸는 되돌리기는 model/parallel semantics와 capacity 검토가 별도 승인됐을 때만 사용한다. topology가 나쁘다는 이유로 TP8 collective contract를 임의로 분할하지 않는다. 우선 같은 TP8에서 placement와 stale override를 고친다.
+안전한 되돌리기(복구)는 `M_good` 물리 매핑 허용 목록을 적용해 영향받은 복제본을 새로 배치하는 절차다. 돌아가고 있는 통신 그룹에서 랭크만 실시간으로 바꿔 끼우려 하지 말고 프로세스와 통신 그룹을 안전하게 비운 뒤 새로 만든다. 생성된 토폴로지 덤프와 링·채널 매니페스트가 기대한 경계 통과 횟수를 만족하는지 확인한 뒤에야 상용 트래픽을 다시 흘려보낸다.
 
-90분 soak에서 communicator restart, container ordinal remap, sibling traffic, degraded link simulation/health event를 섞는다. physical rank UUID/BDF mapping, cross-edge count, selected routes, collective p99, link errors/degrade state가 안정적이어야 한다.
+단일 `TP=8` 대신 두 개의 `TP=4`로 쪼개는 우회책은 모델 병렬화 의미와 KV 메모리 수용량 검토가 별도로 승인됐을 때만 꺼내 쓴다. 토폴로지 배치가 꼬였다는 이유만으로 `TP=8` 집합 통신 계약을 즉석에서 임의로 분할하지 않으며, 우선 똑같은 `TP=8` 안에서 물리 배치와 낡은 덮어쓰기부터 바로잡는다.
 
-종결 문장은 “NVLink가 느렸다”가 아니다. “M_bad가 island A/B를 번갈아 rank ring에 배치해 eight logical edges를 shared SYS path에 투영했다. UUID/BDF-aware M_good이 cross edges를 two로 줄였고 auto-detected topology/collective test가 이를 확인했다.” 이렇게 쓴다.
+이어지는 90분 내구성 시험(soak test)에서는 통신 그룹 재시작, 컨테이너 순번 재배열, 이웃 작업 트래픽, 링크 열화 모의 이벤트를 골고루 섞어 넣는다. 이 시간 내내 물리 랭크 `UUID`·`BDF` 매핑, 경계 통과 횟수, 선택 경로, 집합 통신 `p99` 지연, 링크 오류·열화 상태가 흔들림 없이 안정적이어야 한다.
 
-공식 SKU 원장은 제품 family 이름이 아니라 `system SKU`, `GPU form factor`, `GPU count`, `GPU generation`, `NVLink generation`, `NVSwitch/fabric structure`, `per-GPU link aggregate 표기`, `PCIe generation`, `CPU sockets/root layout`, `source revision` 열을 가진다. 빈 칸은 추정하지 않는다.
+사건을 닫는 최종 문장은 “NVLink가 느렸다”가 아니다. **“`M_bad` 매핑이 섬 A와 섬 B를 번갈아 링 랭크에 앉혀 여덟 개의 논리 화살표를 공유 `SYS` 경로 하나에 포개어 놓았다. `UUID`·`BDF`를 인식하는 `M_good` 매핑으로 경계 통과 화살표를 두 개로 줄였고, 자동 탐지 토폴로지와 집합 통신 시험으로 회복을 확인했다”**라고 적는다.
 
-NVIDIA 자료가 “aggregate bandwidth”라고 쓸 때 bidirectional 합인지 one-way인지 확인한다. 다른 세대 자료가 방향당 수치를 쓰면 같은 convention으로 환산한 뒤 비교한다. GB/s와 Gb/s, decimal/binary units도 맞춘다. headline 숫자만 모아 세대 배율을 만들지 않는다.
+공식 하드웨어 `SKU` 원장은 막연한 제품군 이름이 아니라 `시스템 SKU`, `GPU 폼팩터`, `GPU 개수`, `GPU 세대`, `NVLink 세대`, `NVSwitch/패브릭 구조`, `GPU당 링크 합산 표기 기준`, `PCIe 세대`, `CPU 소켓/루트 배치`, `문서 개정판` 열을 빠짐없이 갖춘다. 확인되지 않은 빈칸은 추측으로 메우지 않는다.
 
-SXM/HGX/DGX system의 NVSwitch fabric과 PCIe card 서버의 peer wiring은 다를 수 있다. 같은 GPU model silicon이 있어도 system topology가 같지 않다. exact baseboard/chassis block diagram과 `nvidia-smi topo -m`/fabric health를 current host evidence로 쓴다.
+NVIDIA 공식 자료가 “총합 대역폭(aggregate bandwidth)”이라고 적을 때는 양방향 합계인지 단방향 기준인지 각주까지 확인하고, 다른 세대 자료가 단방향 수치를 썼다면 똑같은 기준으로 환산한 뒤에야 나란히 비교한다. 바이트(`GB/s`)와 비트(`Gb/s`), 십진 단위와 이진 단위도 엄격히 맞추며 홍보용 대표 숫자만 모아 세대 간 배율표를 만들지 않는다.
 
-신세대 Blackwell 계열도 특정 product/platform마다 NVLink/NVSwitch domain과 scale-up configuration이 다를 수 있다. “Blackwell은 모두 완전 연결” 같은 문장을 피한다. 공식 datasheet의 해당 SKU와 deployed inventory serial/model을 연결한다.
+SXM·HGX·DGX 보드 시스템의 NVSwitch 패브릭과 PCIe 카드형 서버의 직접 배선은 구조가 다르다. 똑같은 GPU 칩이 들어 있어도 시스템 토폴로지는 전혀 같지 않으므로 정확한 베이스보드·섀시 블록 다이어그램과 현재 호스트의 `nvidia-smi topo -m` 및 패브릭 건강 상태를 함께 증거로 삼는다.
 
-공식 자료는 maximum supported topology를 말할 수 있고 current link가 degraded/down일 수 있다. runtime fabric/link health와 topology dump가 current effective graph를 말한다. datasheet와 dump가 다르면 software tuning 전에 health/wiring/firmware 상태를 조사한다.
+최신 Blackwell 계열 역시 세부 제품과 플랫폼 구성에 따라 NVLink·NVSwitch 도메인 크기와 스케일업 연결 범위가 달라질 수 있다. “Blackwell은 언제나 전부 완전 연결” 같은 섣부른 일반화를 피하고 공식 데이터시트의 해당 `SKU`와 실제 배포된 장비 일련번호·모델명을 일대일로 연결한다.
 
-topo dump 실습에서는 rows/columns의 physical identity table부터 만든다. GPU ordinal0–7을 UUID U0–U7과 BDF B0–B7에 묶는다. CPU affinity와 NUMA affinity column은 GPU-GPU path class와 별도다. NIC column이 있으면 GPUDirect locality를 보조하지만 이 장의 incident는 intra-node GPU group에 집중한다.
+또한 공식 사양서는 장비가 낼 수 있는 최대 정상 연결 구조를 보여 줄 뿐, 지금 당장 특정 링크가 열화되거나 끊겨 있을 가능성은 실시간 패브릭 건강 상태와 토폴로지 덤프만이 말해 준다. 데이터시트와 현재 덤프가 다르면 소프트웨어 파라미터를 만지기 전에 링크 건강·배선·펌웨어 상태부터 먼저 조사한다.
 
-matrix에서 U0-U1=NVL, U0-U4=SYS라고 하자. NVL은 current tool의 path classification이고 U0/U1 사이 전용 cable이라는 뜻은 아니다. U0-U2/U3도 NVL이면 동일 switch fabric resources를 공유할 수 있다. matrix pair cells만으로 contention graph를 완전히 복원하지 못한다.
+토폴로지 덤프 실습에서는 행과 열의 물리 신원 대조표부터 먼저 만든다. 프로세스 순번 `GPU0`–`GPU7`을 고유 번호 `U0`–`U7`과 물리 주소 `B0`–`B7`에 단단히 묶는다. 표 옆에 찍히는 CPU 친화성과 `NUMA` 친화성 열은 GPU 간 경로 등급과 별개의 정보이며, NIC 열이 함께 찍혀 있다면 GPUDirect 인접성 판단을 돕지만 이 장의 핵심 사건은 우선 노드 내부 GPU 그룹 경로에 집중한다.
 
-PCI tree/sysfs에서 BDF들의 least common ancestor를 찾는다. 같은 downstream switch면 PXB-like path, 같은 root complex면 PHB/PIX summary와 대응할 수 있다. sockets를 넘으면 SYS가 될 수 있다. tool version/path labels의 exact 의미는 documentation/source를 확인한다.
+행렬에서 `U0–U1 = NVL`, `U0–U4 = SYS`라고 찍혔다고 하자. 여기서 `NVL`은 현재 도구가 분류한 경로 등급일 뿐 `U0`과 `U1` 사이에 다른 누구도 쓰지 않는 전용 케이블이 깔려 있다는 뜻은 아니다. `U0–U2`, `U0–U3` 역시 `NVL`이라면 동일한 스위치 패브릭 자원을 함께 나누어 쓸 수 있으므로 행렬의 개별 칸만 봐서는 경합 그래프 전체를 복원할 수 없다.
 
-NVLink/NVSwitch 경로는 NVML/topology/fabric discovery source가 만드는 edge들에서 확인한다. link count/width/speed/health attributes가 graph에 어떻게 반영되는지 pinned NCCL source와 current dump를 연결한다. unavailable data가 default weight로 처리되는지도 확인한다.
+PCI 트리와 `sysfs`에서는 두 `BDF` 주소의 가장 가까운 공통 조상(least common ancestor)을 찾아 올라간다. 같은 하단 PCI 스위치 아래서 만나면 스위치 내부·브리지 등급(`PIX`·`PXB` 계열), 같은 루트 컴플렉스에서 만나면 호스트 브리지 등급(`PHB`), CPU 소켓 경계까지 넘어가면 `SYS` 요약과 대응되는 식이다. 각 기호의 정확한 판정 조건은 사용 중인 도구 버전의 문서와 소스를 기준으로 확인한다.
 
-rank mapping table에는 `(global_rank,local_rank,PID,container_ordinal,UUID,BDF,NUMA,island,TP/PP/DP/EP group)`이 들어간다. ordinal만 담은 launcher log로는 부족하다. communicator/group마다 ranks가 어떤 physical nodes를 잇는지 graph overlay를 만든다.
+NVLink·NVSwitch 경로 역시 NVML과 패브릭 탐지 소스가 만들어 내는 간선 정보에서 직접 확인한다. 링크 개수, 폭, 속도, 건강 속성이 내부 그래프 가중치에 어떻게 반영되는지 고정된 NCCL 소스와 현재 덤프를 이어 붙여 읽고, 조회에 실패한 값이 기본 가중치(default weight)로 대체되는 경로가 있는지도 점검한다.
 
-M_bad ring overlay에서 edge r0→r1은 U0→U4 SYS, r1→r2 U4→U1 SYS처럼 표기한다. closing edge r7→r0도 포함한다. ring path는 linear list 끝에서 멈추지 않는다. tree/other algorithm이면 parent-child/logical channel을 effective plan에서 추출한다.
+랭크 매핑 원장에는 `(전체 랭크, 로컬 랭크, PID, 컨테이너 내부 순번, UUID, BDF, NUMA, 소속 섬, TP/PP/DP/EP 그룹)`이 한 줄로 들어간다. 내부 순번만 적힌 실행기 로그로는 턱없이 부족하며, 통신 그룹마다 참여 랭크들이 실제로 어떤 물리 노드들을 잇는지 그래프 위에 겹쳐 그린 지도(overlay)를 만든다.
 
-collective의 논리 bytes는 algorithm과 protocol에 따라 계산한다. 단순 1GiB per edge fixture는 route comparison용이다. actual all-reduce ring은 reduce-scatter/all-gather phase와 chunk/channel을 가진다. NCCL plan과 trace counters로 physical edge 투영량을 보정한다.
+`M_bad` 링 겹침 지도에서는 `r0 → r1` 구간을 `U0 → U4 (SYS)`, `r1 → r2` 구간을 `U4 → U1 (SYS)`처럼 물리 신원과 등급을 함께 적고, 원을 닫는 마지막 구간 `r7 → r0`도 절대 빠뜨리지 않는다. 링 경로는 일렬 목록의 끝에서 멈추지 않기 때문이다. 트리나 다른 알고리즘이 선택됐다면 실제 실행 계획에서 부모–자식 논리 채널 간선을 뽑아 그려 넣는다.
 
-edge load ledger에는 physical shared resource마다 simultaneous logical transfer를 모은다. `SYS_interconnect`, root0 uplink, fabric island A/B, switch ports를 rows로 둔다. 각 logical edge의 bytes/time interval과 direction을 더한다. 가장 좁은 shared edge가 lower bound를 만든다.
+집합 통신이 실제로 나르는 논리 바이트는 알고리즘과 프로토콜에 맞춰 계산한다. 화살표당 1 GiB라는 단순 모형은 경로별 상대 비교를 위한 것이며, 실제 링 `all-reduce`는 `reduce-scatter`와 `all-gather` 두 단계와 청크·채널 분할을 거치므로 NCCL 실행 계획과 트레이스 카운터를 대조해 물리 구간 투영량을 보정한다.
 
-bandwidth 하한을 latency prediction으로 과장하지 않는다. startup latency, protocol efficiency, chunk pipeline, bidirectional contention, GPU memory path가 더해진다. 이 계산은 있을 수 없는 profiler 결과를 찾아내고 mapping 후보를 비교하는 도구다.
+공유 구간 부하 원장(edge load ledger)에는 물리 공유 자원마다 동시에 겹치는 논리 전송들을 한데 모은다. `소켓 간 SYS 연결망(Rsys)`, `루트 0 상향 통로`, `패브릭 섬 A/B`, `스위치 포트`를 행으로 두고, 같은 시간 구간을 지나는 논리 화살표들의 바이트와 방향을 모두 더한다. 그중 가장 좁은 공유 구간이 전체 통신 시간의 물리적 하한선을 결정한다.
 
-pair benchmark는 U0-U1 NVL과 U0-U4 SYS의 isolated ceiling을 보여 준다. simultaneous matrix는 U0↔U4, U1↔U5, U2↔U6, U3↔U7을 함께 실행해 shared inter-socket/root ceiling을 본다. isolated pair 네 개 수치를 더해 aggregate를 예측하지 않는다.
+물론 대역폭으로 나눈 이 물리적 하한선을 곧바로 전체 지연 시간 예측치라고 부풀려서는 안 된다. 커널 구동 지연, 프로토콜 효율, 청크 파이프라인 채우기, 양방향 경합, GPU 메모리 읽기·쓰기 시간이 그 위에 더해지기 때문이다. 이 하한선 계산의 진가는 말도 안 되는 프로파일러 해석 오류를 즉시 걸러내고 배치 후보들의 유불리를 명확히 가려 주는 데 있다.
 
-collective benchmark는 같은 message size, rank, algorithm/protocol environment에서 M_bad/M_good만 바꾼다. warmup, clock, other traffic을 고정한다. `NCCL_ALGO`/`PROTO`를 동시에 바꾸면 mapping 원인을 분리하지 못한다.
+단일 쌍 벤치마크는 `U0–U1(NVL)`과 `U0–U4(SYS)` 각각의 단독 최고 천장을 보여 준다. 이어지는 동시 전송 행렬 시험에서는 `U0↔U4`, `U1↔U5`, `U2↔U6`, `U3↔U7` 네 쌍을 한꺼번에 돌려 소켓 간 공유 천장을 직접 눈으로 확인한다. 단독 시험 네 번의 숫자를 단순 덧셈해 동시 합산 성능을 예측하는 실수를 피하는 것이다.
 
-NCCL graph dump에서 selected ring/channel이 mapping overlay와 일치하는지 본다. topology graph가 expected islands를 알고도 communicator ranks가 alternating이면 cross edges가 많을 수 있다. planner가 channels로 load를 분산해도 shared bottleneck ceiling은 남을 수 있다.
+집합 통신 벤치마크 역시 메시지 크기, 랭크 수, 알고리즘·프로토콜 환경 변수를 똑같이 묶어 둔 채 오직 `M_bad`와 `M_good` 배치만 바꾸어 비교한다. 워밍업 횟수, 클록, 주변 배경 트래픽도 고정한다. 배치와 함께 `NCCL_ALGO`나 `NCCL_PROTO`까지 동시에 바꾸면 배치 개선 효과를 깨끗하게 발라낼 수 없다.
 
-stale topology XML은 current UUID/BDF inventory와 strict diff한다. old device ID를 tool이 position/order로 매칭해 parse 성공할 수 있는지 source behavior를 확인한다. unknown/missing links, speeds, CPU nodes를 fail 또는 warning policy로 다룬다.
+NCCL 그래프 덤프에서는 실제로 선택된 링·채널이 우리가 그린 매핑 겹침 지도와 일치하는지 대조한다. 토폴로지 그래프가 두 섬의 존재를 아무리 정확히 알고 있어도 이미 넘어온 통신 그룹의 랭크 순서가 지그재그로 섞여 있으면 경계 통과 화살표가 많아질 수밖에 없으며, 플래너가 여러 채널로 부하를 나누더라도 공유 병목의 물리적 천장은 그대로 남는다.
 
-override A/B는 replica/process restart와 communicator recreation을 포함한다. running communicator가 topology XML 변경을 hot reload한다고 가정하지 않는다. auto-detect baseline을 먼저 얻고 override는 exact reason과 versioned artifact가 있을 때만 적용한다.
+낡은 토폴로지 XML은 현재 호스트의 `UUID`·`BDF` 목록과 한 치의 양보 없이 대조한다. 옛 장치 식별자가 적혀 있는데도 도구가 단순히 줄 순서나 위치만으로 끼워 맞추어 파싱 성공을 띄울 수 있는지 소스 동작을 확인하고, 정체불명이거나 누락된 링크·속도·CPU 노드는 명확한 실패 또는 경고 정책으로 다룬다.
 
-rank 배치의 출처는 orchestrator/device plugin/launcher/environment까지 거슬러 올라간다. NCCL topology planner는 ranks가 이미 processes/devices에 bind된 뒤 동작한다. physical placement owner가 Kubernetes/device allocation, Slurm mapping, mpirun/local rank code 가운데 어디인지 찾는다.
+덮어쓰기 파일 켜기·끄기 대조 실험은 반드시 복제본·프로세스 재시작과 통신 그룹 재생성을 동반해야 한다. 살아 움직이는 통신 그룹이 실행 도중 XML 변경을 실시간으로 다시 읽어들이리라 가정하지 않으며, 언제나 자동 탐지 기준선을 먼저 확보한 뒤 명확한 사유와 버전 관리가 갖춰진 경우에만 덮어쓰기를 적용한다.
 
-container visibility remap은 host ordinal과 container ordinal을 바꾼다. UUID device specification을 지원하는 stack이면 stable identity를 사용하고, local rank→visible list index mapping을 manifest에 기록한다. ordinal0 local이라는 이유로 islandA라고 가정하지 않는다.
+잘못된 랭크 배치의 뿌리는 오케스트레이터, 디바이스 플러그인, 실행기, 환경 변수 계층까지 거슬러 올라가 찾아낸다. NCCL 토폴로지 플래너는 이미 각 프로세스와 장치에 랭크 번호가 묶인 뒤에야 호출되기 때문이다. 물리 좌석 배정의 실제 결정권자(owner)가 쿠버네티스 장치 할당기인지, 슬럼(Slurm) 매핑인지, `mpirun`이나 로컬 랭크 초기화 코드인지 정확히 짚어낸다.
 
-MIG configuration은 parent GPU의 physical fabric과 MIG device의 P2P/reachability limitation을 current support matrix로 확인한다. parent UUID와 MIG UUID를 연결하지만 full-GPU topology edge를 MIG instance에 자동 상속하지 않는다. unsupported communicator group을 model-ready 전에 거부한다.
+컨테이너 가시성 재배열은 호스트 전체 순번과 컨테이너 내부 순번을 갈라놓는다. `UUID` 기반 장치 지정을 지원하는 환경이라면 변하지 않는 `UUID`를 직접 쓰고, 로컬 랭크가 가시 목록의 몇 번째 항목을 잡았는지 매니페스트에 박아 남긴다. 로컬 순번이 `0`번이라는 이유만으로 당연히 섬 A에 앉았으리라 가정하지 않는다.
 
-NUMA affinity는 rank CPU/proxy placement의 보조 축이다. GPU-GPU NVLink path incident와 host proxy/control overhead를 분리하기 위해 GPU mapping을 고정하고 CPU binding만 A/B한다. 54장의 page/DMA 설명을 반복하지 않는다.
+MIG 구성에서는 부모 GPU의 물리 패브릭 연결과 MIG 조각의 P2P 도달 제약을 해당 버전의 공식 지원 행렬로 확인한다. 부모 `UUID`와 MIG `UUID`를 장부에 나란히 연결하되 물리 카드 전체의 토폴로지 간선을 MIG 조각에 자동으로 물려주지 않으며, 지원되지 않는 통신 그룹 구성은 모델을 서비스 투입 상태로 올리기 전에 미리 거절한다.
 
-degraded link 사건은 topology class가 NVL로 남아도 effective bandwidth/error counters가 낮을 수 있다. link state/health, replay/errors, fabric manager status, pair bandwidth를 current run에서 본다. 제품 datasheet peak로 정상 판정하지 않는다.
+`NUMA` 친화성은 호스트 CPU·프록시 스레드 배치의 보조 축이다. 순수 GPU 간 NVLink 경로 사건과 호스트 프록시·제어 오버헤드를 분리하려면 GPU 매핑은 그대로 얼려 둔 채 CPU 코어 바인딩만 A/B로 바꾸어 시험한다(54장의 페이지·DMA 세부는 반복하지 않는다).
 
-degrade fixture는 U2-U3 link capacity를 낮게 가정하고 selected ring이 이 edge를 얼마나 쓰는지 본다. planner가 alternate fabric path를 선택할 수 있는지 effective graph에서 확인한다. hardware state를 software override로 정상이라고 속이지 않는다.
+열화된 링크 사건에서는 행렬의 경로 등급이 여전히 `NVL`로 남아 있어도 실효 대역폭은 반토막 나고 오류 카운터가 오를 수 있다. 링크 상태·건강, 재전송(replay)·오류 횟수, 패브릭 매니저 상태, 단일 쌍 실측 대역폭을 현재 실행 시점에서 직접 확인하며 제품 데이터시트의 최고치만 보고 정상 판정을 내리지 않는다.
 
-ROUTE-57 first-divergence table은 deployment event, rank manifest, NCCL init/dump, selected ring, collective trace, SLO regression 순서다. 가장 이른 불일치는 rank manifest가 alternating islands였던 순간이다. collective p99는 final symptom이다.
+열화 모의 검토에서는 가령 `U2–U3` 링크 용량이 낮아졌다고 놓고 현재 선택된 링이 이 구간을 얼마나 쓰는지, 플래너가 섬 내부의 다른 우회 패브릭 길을 골라낼 수 있는지 실제 적용 그래프에서 확인한다. 고장 난 하드웨어 상태를 소프트웨어 덮어쓰기 파일로 멀쩡한 양 속여 넘기지 않는다.
 
-되돌리기 1단계는 affected replica에 새 admission을 막는다. 2단계에서 communicator/process를 drain한다. 3단계는 UUID/BDF-aware mapping으로 restart한다. 4단계는 generated topology/ring cross-edge invariant를 확인한다. 5단계는 pair/simultaneous/collective canary 뒤 traffic을 늘린다.
+`ROUTE-57` 최초 분기점 대조표는 `배포 이벤트 → 랭크 매니페스트 생성 → NCCL 초기화·덤프 → 선택된 링 → 집합 통신 트레이스 → SLO 지연 악화` 시간순으로 적는다. 가장 먼저 어긋난 지점은 매니페스트가 두 섬을 지그재그로 번갈아 앉힌 바로 그 순간이며, 집합 통신 `p99` 상승은 맨 끝에 드러난 결과 증상일 뿐이다.
 
-cross-edge invariant는 expected count만이 아니라 shared-edge load ceiling을 포함한다. M_good ring의 두 crossing이 서로 opposite direction/physical resource를 쓰는지 effective route에서 본다. count가 같아도 same bottleneck에 집중될 수 있다.
+되돌리기 1단계는 영향받은 복제본으로 들어오는 신규 요청을 막는 것이다. 2단계에서 기존 통신 그룹과 프로세스를 안전하게 비워 내리고, 3단계에서 `UUID`·`BDF`를 인식하는 매핑으로 재시작한다. 4단계에서 새로 생성된 토폴로지와 링의 경계 통과 불변식을 확인하고, 5단계에서 단일 쌍·동시 쌍·집합 통신 카나리를 통과한 뒤 트래픽을 서서히 늘린다.
 
-TP4 islands 전략은 55장 parallel semantics/traffic와 함께 승인해야 한다. 이 장에서는 physical graph가 group placement를 지원하는지 판정한다. PP stage, DP replica, EP group마다 required communication pattern이 달라 one mapping이 모두 최적이지 않을 수 있다.
+이때 경계 통과 불변식은 단순히 경계 통과 횟수 두 번만 세는 데 그치지 않고 공유 구간의 부하 상한까지 함께 확인한다. `M_good` 링의 두 경계 통과 화살표가 서로 반대 방향의 독립 물리 자원을 쓰는지, 아니면 여전히 똑같은 내부 병목에 포개지는지를 실제 선택 경로에서 확인한다.
 
-placement optimizer는 우선순위를 명시한다. latency-critical TP dense group을 fabric-local에, EP all-to-all group을 broader fabric에, CPU-heavy proxy를 NUMA-local에 두는 식으로 objective를 정한다. 실제 application traffic matrix를 입력으로 쓰고 rank 번호 proximity를 objective로 쓰지 않는다.
+네 장씩 나누는 `TP=4` 섬 분리 대안은 55장의 병렬화 의미와 트래픽 요구량을 함께 놓고 승인해야 한다. 이 장에서는 물리 그래프가 해당 그룹 배치를 뒷받침하는지만 판정하며, 파이프라인 병렬(`PP`) 단계, 데이터 병렬(`DP`) 복제본, 전문가 병렬(`EP`) 그룹마다 요구하는 통신 무늬가 달라 한 가지 매핑이 모든 그룹에 동시에 최적은 아닐 수 있음을 명시한다.
 
-telemetry에는 physical identities와 topology signature를 bounded하게 노출한다. full matrix는 startup artifact/trace에 두고 metrics에는 topology hash, degraded links, cross-edge count, collective group kind를 둔다. UUID per-request label로 cardinality를 폭발시키지 않는다.
+따라서 배치 최적화기는 우선순위를 분명히 적는다. 지연에 가장 민감하고 촘촘한 `TP` 그룹을 패브릭 섬 내부에 최우선으로 앉히고, `EP` 전체 교환(all-to-all) 그룹은 더 넓은 패브릭에, CPU 작업이 많은 프록시는 가까운 `NUMA` 노드에 두는 식으로 목표 함수를 세운다. 단순한 랭크 번호 인접성이 아니라 실제 애플리케이션 트래픽 행렬을 입력으로 넣는 것이다.
 
-startup health gate는 official expected SKU topology와 current detected graph의 required edges/health를 비교한다. optional link 차이와 fatal missing fabric을 구분한다. mismatch인데도 replica ready를 올리고 collective SLO로 뒤늦게 발견하지 않는다.
+원격 모니터링 지표(telemetry)에는 물리 신원과 토폴로지 서명을 카디널리티(고유 라벨 조합 수)가 폭발하지 않게 절제해서 노출한다. 전체 행렬 원본은 시작 시점의 증거 파일과 트레이스에 보관하고, 상시 메트릭에는 토폴로지 해시, 열화 링크 수, 경계 통과 횟수, 집합 통신 그룹 종류만 간결히 둔다. 요청마다 `UUID`를 메트릭 라벨로 붙여 시계열 데이터베이스를 터뜨리지 않는다.
 
-90분 soak에서 communicator recreate, process/container ordinal reorder, sibling collective, CPU binding change, one link degradation alert를 섞는다. topology hash가 expected event 없이 바뀌지 않고 mapping manifest와 ring graph가 일치해야 한다.
+시작 시점의 건강 관문(startup health gate)은 공식 `SKU`가 기대하는 토폴로지와 현재 호스트에서 실제 탐지된 그래프의 필수 간선·건강 상태를 대조한다. 있어도 그만인 선택적 링크 차이와 치명적인 패브릭 누락을 구분하고, 필수 구조가 어긋났는데도 복제본을 서비스 투입 상태로 올려 뒤늦게 사용자 지연(`SLO`) 장애로 발견하는 일을 원천 차단한다.
 
-restart 시험은 cold auto-detection과 cached/override path가 동일 graph identity를 만드는지 본다. restart 뒤만 topology가 정상이고 hot deployment에서 stale XML을 쓰면 invalidation/override 관리가 문제다.
+90분 내구성 시험에는 통신 그룹 재생성, 프로세스·컨테이너 순번 뒤섞기, 이웃 집합 통신 경합, CPU 바인딩 변경, 링크 1개 열화 경보를 골고루 섞는다. 예정된 이벤트 밖에서 토폴로지 해시가 멋대로 바뀌지 않고 매핑 매니페스트와 실제 링 그래프가 끝까지 일치해야 합격이다.
 
-terminal report의 official table은 exact sources와 publication/retrieval date를 가진다. runtime table은 UUID/BDF/rank/island/path class/health다. calculation table은 logical bytes→shared physical edge→lower bound→measured다. 세 표를 하나의 marketing bandwidth 숫자로 합치지 않는다.
+재시작 시험에서는 아무 캐시 없이 새로 돌린 자동 탐지와 캐시·덮어쓰기 경로가 완전히 똑같은 그래프 신원을 만들어 내는지 확인한다. 완전 재시작 직후에만 토폴로지가 정상이고 무중단 배포 때 낡은 XML을 계속 물고 있다면 캐시 무효화와 덮어쓰기 수명 관리에 구멍이 난 것이다.
 
-사후 문장은 M_bad/M_good mapping diff와 source owner를 포함한다. 누가 alternating visible-device list를 만들었고 왜 topology validation이 없었는지 적는다. NCCL이나 NVLink 일반 문제로 책임을 흐리지 않는다.
+최종 보고서에는 세 장의 표를 나란히 싣는다. ① 출처와 발행·조회 날짜를 못 박은 **공식 사양 표**, ② `UUID`·`BDF`·랭크·섬·경로 등급·건강 상태를 담은 **실행 시점 실측 표**, ③ 논리 바이트에서 공유 물리 구간 투영, 물리 하한선, 실측 지연으로 이어지는 **손계산 검증 표**다. 이 세 표를 홍보용 대역폭 숫자 하나로 뭉뚱그리지 않는다.
 
-fix가 유지되려면 scheduler/launcher regression test가 fake eight-device topology에서 mapping invariant를 검사한다. 실제 hardware lab에서는 generated manifest/topo dump/collective threshold를 검증한다. unit test가 fabric bandwidth를 증명한다고 과장하지 않는다.
+사후 회고 문장에는 `M_bad`와 `M_good`의 매핑 차이와 해당 코드를 관리하는 실제 담당 계층을 명시한다. 어느 컴포넌트가 지그재그 가시 장치 목록을 만들었고 왜 시작 시점 토폴로지 검증이 빠져 있었는지 정확히 적어야지, 막연한 “NCCL 문제”나 “NVLink 특성”으로 책임을 흐리지 않는다.
 
-이 source drill을 완료하면 “8×H100 NVLink” 같은 inventory 문장은 조사 시작점일 뿐이다. exact SKU fabric, current health, rank UUID/BDF mapping, effective NCCL graph, shared-edge traffic이 collective 성능을 설명하는 실제 상태다.
+고친 코드가 다시 퇴행하지 않도록 스케줄러·실행기 회귀 테스트는 가짜 8-장치 토폴로지 모형 위에서 매핑 불변식을 상시 검사하고, 실제 하드웨어 실험실에서는 생성된 매니페스트와 토폴로지 덤프, 집합 통신 임계값을 실측 검증한다. 단위 테스트 통과만으로 실제 패브릭 대역폭까지 증명됐다고 과장하지는 않는다.
 
-workbook 첫 페이지는 immutable identity다. host serial/image, system SKU, baseboard/fabric SKU, GPU UUIDs, BDFs, driver, NCCL version, fabric manager/firmware, topology dump hash를 적는다. hostname과 ordinal만으로 다음 incident에서 동일 장비를 식별하지 않는다.
+이 모든 추적 훈련을 마치고 나면 “8×H100 NVLink 서버” 같은 한 줄짜리 장비 소개는 그저 조사의 출발선일 뿐임을 알게 된다. 정확한 `SKU` 패브릭 구조, 실시간 건강 상태, 랭크별 `UUID`·`BDF` 매핑, 실제 선택된 NCCL 그래프, 공유 구간에 포개진 트래픽 합계야말로 집합 통신 성능을 남김없이 설명하는 진짜 물리 상태다.
 
-둘째 페이지는 expected graph다. 공식 block diagram에서 GPUs, NVSwitches, PCIe switches/roots, CPU sockets를 nodes로 옮긴다. published link bandwidth에는 direction/unit convention과 source footnote를 붙인다. internal/proprietary detail을 상상하지 않고 공식 diagram이 제공한 granularity만 표현한다.
+현장 워크북의 **첫 페이지**는 변하지 않는 신원 기록이다. 호스트 일련번호와 이미지, 시스템 `SKU`, 베이스보드·패브릭 `SKU`, GPU `UUID` 목록, `BDF` 목록, 드라이버와 NCCL 버전, 패브릭 매니저·펌웨어 버전, 토폴로지 덤프 해시를 적는다. 호스트 이름과 프로세스 순번만 적어서 다음 장애 때 같은 장비를 식별하려 들지 않는다.
 
-셋째 페이지는 detected graph다. topo matrix cells, PCI tree, NVML/fabric health, NCCL topology XML/dump를 UUID/BDF nodes로 합친다. expected edge가 missing/degraded인지, unexpected path가 fallback인지 diff한다. tool끼리 label이 다르면 physical identities로 join한다.
+워크북 **둘째 페이지**는 공식 기대 그래프다. 공식 블록 다이어그램에서 GPU, NVSwitch, PCIe 스위치·루트, CPU 소켓을 노드로 옮겨 그리고 공개된 링크 대역폭 옆에 단방향·양방향 기준과 출처 각주를 붙인다. 비공개 내부 회로를 상상으로 채우지 않고 공식 다이어그램이 밝힌 해상도까지만 정확히 표현한다.
 
-넷째 페이지는 process graph다. ranks0–7의 PID/container/local ordinal/UUID/BDF/group membership을 적는다. 각 communicator마다 logical communication edge를 overlay한다. TP, DP, PP, EP groups를 한 ring으로 합치지 않는다.
+워크북 **셋째 페이지**는 실제 탐지 그래프다. 토폴로지 행렬의 각 칸, PCI 트리, NVML·패브릭 건강 상태, NCCL 토폴로지 XML·덤프를 `UUID`·`BDF` 노드 기준으로 하나로 합친다. 기대했던 간선이 빠졌거나 열화됐는지, 예상 밖의 우회 경로로 빠졌는지 대조하고, 도구마다 부르는 이름표가 달라도 물리 신원으로 단단히 묶는다.
 
-M_bad process graph의 ranks는 U0,U4,U1,U5,U2,U6,U3,U7이다. ring directed edge는 U0→U4, U4→U1, U1→U5, U5→U2, U2→U6, U6→U3, U3→U7, U7→U0이다. fixture에서는 여덟 모두 island-crossing SYS class다.
+워크북 **넷째 페이지**는 프로세스·랭크 그래프다. 랭크 0–7번의 `PID`, 컨테이너, 로컬 순번, `UUID`, `BDF`, 병렬 그룹 소속을 적고, 각 통신 그룹마다 논리 통신 화살표를 물리 지도 위에 겹쳐 그린다. 이때 `TP`, `DP`, `PP`, `EP` 그룹을 하나의 링으로 뒤섞어 그리지 않는다.
 
-M_good ranks U0,U1,U2,U3,U4,U5,U6,U7의 edge는 여섯 island-internal과 U3→U4, U7→U0 두 crossing이다. topology matrix에서 각 classification을 lookup해 expected count를 자동 검증한다. closing edge 누락은 count를 잘못 만든다.
+`M_bad` 프로세스 그래프의 랭크 순서는 `U0, U4, U1, U5, U2, U6, U3, U7`이다. 링의 단방향 화살표는 `U0 → U4`, `U4 → U1`, `U1 → U5`, `U5 → U2`, `U2 → U6`, `U6 → U3`, `U3 → U7`, `U7 → U0` 여덟 개이며, 이 실험 모형에서는 여덟 개 전부가 섬 경계를 건너는 `SYS` 등급이다.
 
-다섯째 페이지는 physical shared-edge projection이다. 각 logical ring edge를 route nodes/links에 펼치고 shared inter-socket/root resource Rsys를 지나는 bytes를 더한다. M_bad 8GiB, M_good 2GiB fixture다. island fabric resources에도 internal bytes를 투영한다.
+반면 `M_good`의 랭크 순서 `U0, U1, U2, U3, U4, U5, U6, U7`에서는 여섯 화살표가 섬 내부에 머물고 `U3 → U4`, `U7 → U0` 딱 두 개만 경계를 건넌다. 토폴로지 행렬에서 각 화살표의 등급을 조회해 기대 횟수를 자동 검증하되, 원을 닫는 마지막 화살표(`r7 → r0`)를 빼먹어 개수를 틀리지 않도록 주의한다.
 
-message가 1GiB여도 NCCL algorithm이 각 phase/chunk/channel에서 만드는 actual bytes는 단순 edge fixture와 다르다. selected plan의 channel/ring/protocol을 읽어 correction factor를 둔다. initial workbook은 mapping ratio 4×를 보여 주고 measured plan은 absolute estimate를 보완한다.
+워크북 **다섯째 페이지**는 물리 공유 구간 투영이다. 각 논리 링 화살표를 실제 거치는 경로 노드·링크 위에 펼쳐 놓고 소켓 간 공유 자원 `Rsys`를 지나는 바이트를 모두 더한다. 화살표당 1 GiB 기준 모형에서 `M_bad`는 8 GiB, `M_good`은 2 GiB가 `Rsys`에 걸리며, 섬 내부 패브릭 자원에도 내부 화살표 바이트를 똑같이 투영해 본다.
 
-Rsys capacity가 32GB/s라면 lower bound는 250ms와 62.5ms다. measured M_bad가 260ms, M_good 75ms면 order가 설명된다. 둘 다 measured 40ms라면 assumed route/capacity/bytes가 틀렸다. profiler 숫자를 맞추기 위해 bandwidth를 임의 조정하지 않는다.
+물론 원본 메시지가 1 GiB여도 실제 NCCL 알고리즘이 단계·청크·채널마다 만들어 내는 전송 바이트는 단순 화살표 모형과 다를 수 있으므로, 선택된 실행 계획의 채널·링·프로토콜을 읽어 보정 계수를 곱한다. 초기 워크북은 두 배치 사이의 **4배 부담 비율(`4×`)**을 한눈에 보여 주고, 실측 계획 보정이 절대 시간 추정치를 다듬어 준다.
 
-measured M_bad가 800ms라면 mapping bottleneck 외에 degraded link, protocol, rank skew, competing traffic가 있을 수 있다. 59장의 collective hang/imbalance 절차로 sequence/skew를 보고 이 장에서는 topology contribution만 분리한다.
+`Rsys` 용량이 32 GB/s라면 물리 하한선은 각각 250 ms와 62.5 ms다. 실제 측정에서 `M_bad`가 260 ms, `M_good`이 75 ms로 찍혔다면 자릿수와 비율이 깔끔하게 설명된다. 만약 둘 다 40 ms로 측정됐다면 우리가 가정한 경로·용량·바이트 중 하나가 틀린 것이므로 프로파일러 결과에 억지로 끼워 맞추려 대역폭 상수를 임의로 조작하지 않는다.
 
-NCCL topology source drill은 system discovery entry부터 시작해 PCI/fabric nodes와 edges를 만드는 functions, paths computation, P2P transport feasibility, graph/channel search, communicator selected plan으로 간다. 정확한 function name/line은 pinned NCCL commit claim으로 연결한다.
+반대로 실측된 `M_bad`가 800 ms에 달한다면 매핑 병목 외에 링크 열화, 프로토콜 전환, 랭크 간 도착 불균형, 외부 경쟁 트래픽이 겹쳐 있을 가능성이 높다. 이때는 59장의 집합 통신 멈춤·불균형 추적 절차로 일련번호와 쏠림을 살피고, 이 장에서는 물리 토폴로지가 기여한 몫만 정확히 분리해 낸다.
 
-topology XML parser가 bandwidth/type/width attributes를 어떻게 해석하고 missing values를 어떻게 처리하는지 본다. units와 defaults가 override file producer와 맞아야 한다. parsed graph dump를 다시 내보내 input/effective 차이를 확인한다.
+NCCL 토폴로지 소스 추적은 시스템 탐지 진입 함수에서 출발해 PCI·패브릭 노드와 간선을 조립하는 함수들, 경로 계산, P2P 전송 성립 조건, 그래프·채널 탐색, 통신 그룹의 최종 선택 계획까지 차례로 밟아 간다. 정확한 함수 이름과 줄 번호는 앞서 고정한 NCCL 커밋 링크를 기준으로 삼는다.
 
-path computation은 endpoint pair 사이의 class/bandwidth/hops를 만든다. 여러 path가 있을 때 어느 path/aggregate behavior인지 source로 확인한다. generic shortest-path intuition을 NCCL implementation 사실로 쓰지 않는다.
+토폴로지 XML 파서가 대역폭·종류·링크 폭 속성을 어떤 단위로 읽고 누락된 값에 어떤 기본값을 채우는지도 확인한다. 덮어쓰기 파일을 만든 도구와 파서의 단위 규약이 어긋나면 엉뚱한 가중치가 들어가므로, 파싱 뒤 다시 내보낸 덤프와 원본 입력을 비교해 차이를 점검한다.
 
-P2P feasibility는 graph adjacency뿐 아니라 runtime/driver/device capability와 policy/env gates의 영향을 받을 수 있다. NVL-class path가 보여도 actual transport가 P2P인지 selected channel/transport logs로 확인한다. `NVL` label 하나로 payload route를 확정하지 않는다.
+경로 계산 코드는 종단점 쌍마다 등급, 병목 대역폭, 홉 수를 산출한다. 여러 후보 길이 있을 때 하나만 고르는지 합산하는지도 막연한 최단 경로 상식이 아니라 실제 소스의 비교 규칙으로 확인한다.
 
-graph/channel search는 communicator ranks와 topology를 입력으로 algorithm candidate를 만든다. rank mapping이 physical node에 연결되는 지점을 pin한다. planner score가 좋은 plan을 골라도 original application rank placement constraints를 뒤집지 않는다는 경계를 확인한다.
+P2P 성립 여부는 그래프상 인접해 있다는 사실뿐 아니라 런타임·드라이버·장치 권한과 환경 변수 관문의 영향을 함께 받는다. 행렬에 `NVL` 등급이 찍혀도 실제 선택된 채널·전송 로그에 P2P 전송이 잡혔는지 직접 확인하며 `NVL` 글자 하나로 데이터 경로를 단정하지 않는다.
 
-selected plan evidence는 number of channels, rings/tree parents, transports/path classes, algorithm/protocol reason을 가능한 범위에서 기록한다. NCCL debug output format이 version마다 달라질 수 있어 parser artifact와 raw log hash를 보존한다.
+그래프·채널 탐색기는 통신 그룹의 랭크 목록과 토폴로지를 입력받아 알고리즘 후보를 짠다. 논리 랭크 번호가 물리 노드에 못 박히는 지점을 소스에서 확인해 두면, 플래너 점수가 아무리 좋은 계획을 골라도 애플리케이션이 처음에 넘긴 잘못된 좌석 배치 자체를 뒤집어 주지는 못한다는 경계가 명확해진다.
 
-official-source drill은 exact deployed system의 product page/datasheet와 architecture whitepaper 역할을 구분한다. product sheet는 configured system links/counts, architecture paper는 technology capability를 설명할 수 있다. technology maximum을 current chassis wiring으로 쓰지 않는다.
+선택된 실행 계획 증거로는 채널 수, 링 순서와 트리 부모–자식 관계, 전송 수단·경로 등급, 알고리즘·프로토콜 선택 근거를 확인 가능한 범위에서 남긴다. NCCL 디버그 로그 형식은 버전마다 조금씩 바뀔 수 있으므로 파서 결과물과 함께 원본 로그 해시를 그대로 보존한다.
 
-current_date 자료가 바뀌거나 datasheet revision이 갱신되면 retrieval date와 document revision을 기록한다. URL만 남기지 않는다. PDF/table footnotes의 bandwidth direction과 configuration condition을 요약한다. marketing prose를 과도하게 인용하지 않는다.
+공식 사양 문서를 읽을 때도 실제 도입한 시스템 제품 시트·데이터시트와 아키텍처 백서의 역할을 구분한다. 제품 시트는 해당 서버에 실제로 배선된 링크 개수를 말하고, 아키텍처 백서는 그 세대 기술이 지원하는 최대 가능성을 설명한다. 기술 백서의 최대치를 현재 서버 섀시의 실제 배선으로 착각하지 않는다.
 
-GPU generation 비교는 serving action으로 이어질 때만 포함한다. PCIe generation/link, scale-up fabric domain, per-GPU aggregate convention이 rank-group placement와 expected ceiling을 어떻게 바꾸는지 설명한다. 세대 역사 나열로 분량을 채우지 않는다.
+문서 개정판이 갱신될 수 있으므로 단순 URL만 적어 두지 않고 조회 날짜와 문서 리비전 번호를 함께 남기며, 표 아래 작은 각주에 적힌 대역폭 방향 기준과 구성 조건을 요약해 둔다. 과장된 홍보 문구는 걷어내고 검증 가능한 숫자만 옮긴다.
 
-예를 들어 fully connected/switch fabric system과 two-island fixture는 rank placement 민감도가 다르다. 하지만 fully connected logical reachability에서도 switch/link sharing과 degraded state는 남는다. “NVSwitch이므로 placement 무관”이라고 하지 않는다.
+GPU 세대 간 비교 역시 실제 서빙 배치 행동이 달라질 때만 포함한다. PCIe 세대, 스케일업 패브릭 도메인 크기, GPU당 합산 대역폭 기준 변화가 랭크 그룹 배치와 기대 상한선을 어떻게 바꾸는지에 초점을 맞추고 단순한 하드웨어 역사 나열로 지면을 채우지 않는다.
 
-ROUTE-57 deploy fault는 orchestrator device list sort key가 BDF가 아니라 inventory arrival order였던 것으로 둔다. reboot/driver discovery 뒤 visible list가 U0,U4,U1,U5...로 바뀌었다. application local ranks는 list order를 그대로 사용했고 topology-aware validation이 없었다.
+예를 들어 모든 카드가 NVSwitch로 완전 연결된 시스템과 두 섬으로 나뉜 실험 모형은 랭크 배치 순서에 대한 민감도가 다르다. 하지만 논리적으로 완전 연결된 스위치 패브릭 시스템에서도 스위치 포트·링크 공유와 일부 링크 열화 문제는 여전히 남으므로 “NVSwitch 장비니까 배치 순서는 아무래도 상관없다”고 말해서는 안 된다.
 
-previous deployment에서는 우연히 U0,U1,U2... order여서 성능이 정상이었다. code/NCCL version이 같아 regression diff에 library 변화가 없었다. first divergence는 boot 뒤 device manifest ordering change다. ordinal 안정성을 가정한 deployment bug다.
+다시 `ROUTE-57` 배포 결함의 발단을 짚어 보면, 오케스트레이터의 장치 목록 정렬 키가 `BDF`가 아니라 장치 탐색 도착 순서였던 것이 화근이었다. 재부팅과 드라이버 재탐색 직후 가시 목록이 `U0, U4, U1, U5, ...`로 뒤바뀌었고, 애플리케이션 로컬 랭크는 그 목록 순서를 그대로 집어 들었으며 토폴로지 검증 관문은 없었다.
 
-NCCL init log에서는 topology를 정상 탐지했고 errors가 없었다. communicator도 성공했다. correctness output이 맞고 performance만 느렸다. 성공 로그를 topology optimality evidence로 읽지 않는다.
+직전 배포에서는 우연히 탐색 도착 순서가 `U0, U1, U2, ...`여서 성능이 정상이었을 뿐이다. 애플리케이션 코드와 NCCL 버전이 완전히 똑같았기 때문에 코드 변경 비교(diff)만 봐서는 아무런 단서도 나오지 않았다. 최초 분기점은 부팅 뒤 장치 매니페스트 나열 순서가 바뀐 지점, 즉 **순번이 늘 일정하리라 믿은 배포 버그**였다.
 
-사건 관찰은 all-reduce duration p99 상승, SYS path counters/traffic 증가, NVLink aggregate utilization 감소, ranks mapping alternating을 시간순으로 잇는다. rank mapping snapshot을 startup에 보존하지 않았다면 current ordinal logs만으로 원인을 놓칠 수 있다.
+당시 NCCL 초기화 로그는 바뀐 토폴로지를 오류 없이 정상 탐지했고 통신 그룹 생성도 깔끔히 성공했다. 모델 계산 결과도 틀리지 않고 오직 속도만 느려졌다. 초기화 성공 로그를 최적 토폴로지 배치의 증거로 읽어서는 안 되는 이유가 여기에 있다.
 
-재현은 fake scheduler/device list ordering unit test와 real host mapping A/B를 가진다. unit test는 group이 island-local objective를 만족하는지 검사한다. real test는 topology dump와 collective threshold를 검증한다. hardware behavior를 unit test가 증명한다고 하지 않는다.
+사건 당시 관측된 현상은 `all-reduce p99 지연 상승`, `SYS 경로 카운터·트래픽 급증`, `NVLink 합산 활용률 하락`, `지그재그 랭크 매핑 확인` 순으로 이어졌다. 만약 시작 시점에 랭크별 물리 신원 스냅샷을 남겨 두지 않았다면 프로세스 내부 순번 로그만 쳐다보다가 원인을 끝내 놓쳤을 것이다.
 
-placement algorithm은 GPU UUID/BDF/fabric group metadata를 input으로 받고 TP group objective를 적용한다. selected visible device list와 expected topology signature를 output manifest에 저장한다. local-rank launcher가 manifest order를 정확히 소비하는지 test한다.
+재현 검증은 가짜 스케줄러·장치 목록 정렬을 시험하는 단위 테스트와 실제 호스트 위에서의 매핑 A/B 시험 두 겹으로 구성한다. 단위 테스트는 그룹 배치가 섬 내부 인접 목표를 만족하는지 빠르게 검사하고, 실장비 시험은 토폴로지 덤프와 집합 통신 지연 임계값을 실측한다.
 
-manifest validation은 process startup에서 각 rank의 actual UUID/BDF를 all-gather해 expected mapping과 비교한다. mismatch면 communicator/model ready를 중단한다. rank0 하나만 검사해서 다른 rank의 remap을 놓치지 않는다.
+개선된 배치 알고리즘은 GPU `UUID`·`BDF`·패브릭 그룹 메타데이터를 입력받아 `TP` 그룹 인접 목표를 적용한 뒤, 확정된 가시 장치 목록과 기대 토폴로지 서명을 출력 매니페스트에 박아 저장한다. 이어 로컬 랭크 실행기가 이 매니페스트 순서를 한 치의 어긋남 없이 소비하는지 테스트한다.
 
-auto-detected topology signature도 expected host/SKU template과 비교한다. exact dynamic values까지 고정하지 않고 required fabric groups/edges/health를 검사한다. hardware replacement나 valid topology change는 new manifest 승인 절차를 거친다.
+매니페스트 검증 관문은 프로세스 시작 시점에 모든 랭크가 실제 자신이 연 `UUID`·`BDF`를 전체 수집(all-gather)해 기대 매핑과 대조하게 만든다. 하나라도 어긋나면 통신 그룹과 모델의 준비 완료 전환을 즉시 중단한다. 랭크 0번 하나만 대표로 검사하다가 다른 랭크의 번호 뒤섞임을 놓치는 일이 없게 전수 검사한다.
 
-stale override가 동시에 있었던 변형에서는 override hash가 old UUID/BDF set을 가리킨다. parse에 성공해도 strict identity validation이 fail해야 한다. emergency로 override를 삭제하고 auto-detect한 뒤 new dump를 baseline으로 검토한다.
+자동 탐지된 토폴로지 서명 역시 기대하는 호스트·`SKU` 템플릿과 대조한다. 시시각각 변하는 동적 수치까지 억지로 고정하지는 않되 필수 패브릭 그룹과 간선, 건강 상태를 검사하고, 하드웨어 교체나 정당한 구성 변경이 있었다면 새 매니페스트 승인 절차를 밟게 한다.
 
-degraded link 변형에서는 mapping M_good이어도 U1-U2 path bandwidth가 낮아 ring bottleneck이 남는다. rank mapping fix와 link health fix를 분리한다. pair/simultaneous test가 어느 physical edge가 최초 불일치인지 보여 준다.
+만약 여기에 낡은 XML 덮어쓰기까지 겹친 변형 사건이라면 덮어쓰기 파일 해시가 옛 `UUID`·`BDF` 집합을 가리키고 있을 것이다. 문법 파싱에 성공하더라도 엄격한 신원 대조 관문에서 즉시 실패로 걸러내야 하며, 긴급 조치로 덮어쓰기를 걷어내고 자동 탐지로 띄운 뒤 새 덤프를 기준선으로 검토한다.
 
-MIG remap 변형에서는 여덟 visible device가 여덟 physical GPU가 아닐 수 있다. parent grouping과 P2P support matrix를 manifest validator가 확인한다. TP8 requirement가 full GPUs/fabric reachability를 요구하면 MIG instances group을 reject한다.
+열화된 링크가 겹친 변형 사건에서는 매핑을 `M_good`으로 바로잡아도 가령 `U1–U2` 구간의 대역폭이 주저앉아 링 병목이 여전히 남는다. 이때는 랭크 매핑 수정과 링크 건강 수리를 별개 과제로 분리하며, 단일 쌍·동시 쌍 시험을 통해 정확히 어느 물리 구간이 최초 불일치 지점인지 집어낸다.
 
-되돌리기 변경은 explicit physical device order를 deployment config에 pin하고 processes/communicators를 recreate한다. live communicator rank-device binding을 mutate하지 않는다. old replica drain과 new replica canary를 운영한다.
+MIG 재배열 변형 사건에서는 눈에 보이는 여덟 장치가 여덟 장의 온전한 물리 GPU가 아닐 수 있다. 매니페스트 검증기가 부모 카드 묶음과 P2P 지원 행렬을 확인해, 온전한 물리 GPU와 패브릭 도달성을 요구하는 `TP=8` 작업에 MIG 조각 묶음이 들어오면 시작 전에 명확히 거절한다.
 
-canary 1은 topology identity, expected/actual UUID/BDF/group equality다. canary 2는 selected ring cross-edge count/load다. canary 3은 internal/cross pair bandwidth다. canary 4는 representative all-reduce p50/p99다. canary 5는 model output/collective correctness다.
+되돌리기 배포 변경은 명시적인 물리 장치 순서를 배포 설정에 고정하고 프로세스와 통신 그룹을 새로 띄우는 방식으로 진행한다. 살아 있는 통신 그룹의 랭크–장치 결합을 실행 중에 뜯어고치지 않으며, 옛 복제본 퇴거와 새 복제본 카나리를 차분히 교대시킨다.
 
-threshold는 official peak percentage 하나가 아니라 known-good same-host path baseline과 topology invariant를 조합한다. degraded but safe mode를 허용할지 policy로 정하되 unexplained SYS routing을 정상으로 승인하지 않는다.
+다섯 단계 카나리는 ① 토폴로지 신원 및 기대·실제 `UUID`·`BDF`·그룹 일치, ② 선택된 링의 경계 통과 횟수와 투영 부하, ③ 섬 내부 쌍 및 경계 쌍 대역폭, ④ 대표 크기 `all-reduce p50/p99` 지연, ⑤ 모델 출력 및 집합 통신 계산 정확성을 차례로 점검한다.
 
-traffic ramp 중 sibling workload를 켜 production contention을 본다. M_good isolated improvement가 mixed workload에서도 유지되는지 확인한다. shared root/NVSwitch fabric counters와 collective tail을 연결한다.
+합격 임계값은 사양서 최고 속도의 몇 퍼센트라는 단순 비율 하나가 아니라, 동일 호스트에서 검증된 정상 경로 기준선과 토폴로지 불변식을 조합해 정한다. 열화됐지만 안전한 감속 운용을 허용할지는 운영 정책으로 정하되, 이유를 설명할 수 없는 `SYS` 우회 라우팅을 정상으로 승인해서는 안 된다.
 
-90분 soak에 process restart/device ordinal reorder를 의도적으로 포함한다. manifest가 UUID/BDF-aware라 mapping이 변하지 않아야 한다. ordinal number가 달라도 physical group과 cross-edge invariant가 동일하면 정상이다.
+트래픽을 단계적으로 올리는 동안에는 옆 이웃 작업(sibling workload)도 함께 켜서 실제 상용 환경의 공유 자원 경합을 확인한다. 단독 실험에서 확인한 `M_good`의 개선 효과가 혼합 부하 속에서도 흔들림 없이 유지되는지 공유 루트·NVSwitch 카운터와 꼬리 지연을 나란히 이어 본다.
 
-shutdown/rolling update는 communicator lifecycle detail을 56장에 맡기지만 topology 관점에서는 new process mapping/dump가 ready 전 검증됐는지 확인한다. old/new replicas가 서로 다른 expected topology signature를 쓸 수 있으면 rollout artifact에 명시한다.
+90분 내구성 시험 도중에는 프로세스 재시작과 장치 순번 뒤섞임을 일부러 일으켜 본다. 매니페스트가 `UUID`·`BDF` 기반이므로 내부 순번 숫자가 어떻게 바뀌든 실제 물리 그룹과 경계 통과 횟수 불변식은 꿈쩍도 하지 않아야 정상이다.
 
-incident terminal의 첫 문장은 “reboot 뒤 device enumeration order가 alternating islands로 바뀌었고 ordinal-based launcher가 M_bad를 만들었다”다. 둘째 문장은 “NCCL detected graph는 correct였으나 supplied rank placement의 여덟 SYS edge를 제거하지 못했다”다.
+종료와 롤링 업데이트의 세부 통신 그룹 수명주기는 56장의 원칙을 따르되, 토폴로지 관점에서는 새 프로세스의 매핑과 덤프가 서비스 투입 전에 검증을 마쳤는지 확인하고, 구버전과 신버전 복제본이 서로 다른 토폴로지 서명을 쓰는 전환기라면 배포 기록에 분명히 남겨 둔다.
 
-셋째 문장은 “UUID/BDF/fabric-aware manifest와 all-rank startup validation이 M_good two-crossing invariant를 만들었고 official/detected topology diff, pair/concurrent/collective soak가 통과했다”다. 이 세 문장이 blame과 fix를 정확히 분리한다.
+사건 종결 보고서의 **첫 문장**은 “재부팅 뒤 장치 번호 매기기 순서가 두 섬을 번갈아 오가도록 바뀌었고, 순번만 믿은 실행기가 `M_bad` 배치를 만들었다”다. **둘째 문장**은 “NCCL이 탐지한 물리 그래프 자체는 정확했으나, 이미 넘겨받은 랭크 배치에 박힌 여덟 개의 `SYS` 경계 구간을 스스로 없앨 수는 없었다”다.
 
-terminal artifact에는 official expected table, detected graph/dump, M_bad/M_good overlay, shared-edge arithmetic, selected NCCL plan, benchmark matrix, deployment manifest diff, rollback/soak result가 있다. 하나라도 없으면 topology claim 범위를 낮춘다.
+**셋째 문장**은 “`UUID`·`BDF`·패브릭을 인식하는 매니페스트와 전 랭크 시작 검증 관문을 도입해 `M_good`의 경계 통과 2회 불변식을 확립했고, 공식·탐지 토폴로지 대조와 단일·동시·집합 통신 내구성 시험을 모두 통과했다”다. 이 세 문장이 책임 소재와 해결책을 군더더기 없이 갈라 준다.
 
-운영 runbook 첫 질문은 “NVLink가 있나”가 아니다. “이 communicator의 rank UUIDs 사이 selected logical edges가 어떤 current physical resources를 공유하는가”다. 그 답이 path bandwidth와 contention, placement action을 결정한다.
+종결 증거 묶음에는 공식 기대 사양 표, 실제 탐지 그래프·덤프, `M_bad`·`M_good` 겹침 지도, 공유 구간 산술 검산표, 선택된 NCCL 실행 계획, 벤치마크 행렬, 배포 매니페스트 변경분, 되돌리기 및 내구성 시험 결과가 빠짐없이 들어간다. 하나라도 빠져 있다면 그만큼 주장의 범위를 정직하게 낮춘다.
 
-이 workbook은 exact SKU가 바뀌어도 재사용된다. official graph field와 measured ceiling은 갱신하지만 UUID/BDF identity, rank overlay, shared-edge projection, effective NCCL plan, deployment owner라는 질문은 유지된다.
+현장 운영 수칙의 첫 질문은 “NVLink가 달려 있나?”가 아니다. **“이 통신 그룹에 속한 랭크 `UUID`들 사이에서 선택된 논리 화살표들이 지금 어떤 물리 자원을 함께 나눠 쓰고 있는가?”**다. 그 답이 경로 대역폭과 경합 수준, 그리고 재배치 행동을 결정한다.
 
-실제 계산표는 channel도 포함한다. channel0/1이 같은 rank ring을 다른 chunk offset으로 사용하면 logical edge bytes가 두 channel에 분산되지만 physical Rsys에는 합쳐질 수 있다. channel 수 증가를 shared bottleneck bandwidth 증가로 계산하지 않는다. selected route가 독립 physical resource를 쓰는지 확인한다.
+이 워크북 구조는 서버 `SKU`가 새 세대로 바뀌어도 그대로 재사용할 수 있다. 공식 그래프 칸과 실측 천장 숫자만 새 장비 값으로 갈아 끼울 뿐, `UUID`·`BDF` 신원, 랭크 겹침 지도, 공유 구간 투영, 실제 NCCL 실행 계획, 배포 결정권자 확인이라는 다섯 기둥은 변하지 않는다.
 
-tree algorithm이면 parent-child edge를 rank overlay에 그린다. root rank가 islandA에 있고 children 대부분 islandB면 root-cross traffic이 집중될 수 있다. ring cross-edge count만으로 tree plan을 평가하지 않는다. effective algorithm별 logical traffic graph를 쓴다.
+실제 계산표에는 멀티 채널도 빠짐없이 반영한다. `channel 0`과 `channel 1`이 똑같은 랭크 링을 청크 오프셋만 달리해 돌면 논리 화살표 바이트는 두 채널로 나뉘어 보이지만 결국 똑같은 물리 다리 `Rsys` 위에서 다시 합쳐질 수 있다. 채널 수를 늘렸다고 해서 공유 병목의 물리 대역폭까지 두 배로 늘어난 것처럼 계산하지 말고, 각 채널이 실제로 독립된 물리 자원을 타는지 확인한다.
 
-CollNet/NVLS 같은 다른 path/algorithm이 선택되면 해당 official/NCCL capability와 effective plan source를 확인한다. 이름을 보고 모든 systems에서 사용된다고 가정하지 않는다. unsupported/disabled/fallback reason을 기록한다.
+트리 알고리즘이 선택됐다면 부모–자식 간선을 랭크 겹침 지도에 그린다. 루트 랭크는 섬 A에 있는데 자식 대부분이 섬 B에 몰려 있으면 루트 경계 트래픽이 한곳에 집중될 수 있으므로, 링 기준 경계 통과 횟수만 가지고 트리 계획을 평가하지 않고 실제 알고리즘의 논리 트래픽 그래프를 그대로 투영한다.
 
-NVSwitch fabric은 direct point-to-point cable graph와 다르게 switching resource를 가진다. endpoint reachability가 uniform해 보여도 port/link health와 aggregate contention이 있다. official system diagram과 fabric health counters 범위에서만 세부를 설명한다.
+`CollNet`이나 `NVLS` 같은 특수 패브릭 경로·알고리즘이 선택됐을 때도 해당 플랫폼의 공식 지원 범위와 NCCL 실행 계획 로그를 대조한다. 이름만 보고 모든 서버에서 똑같이 동작하리라 가정하지 않으며 비활성화나 우회 전환 사유도 함께 기록한다.
 
-PCIe fallback이 선택된 pair는 P2P over PCIe인지 host staging인지 transport evidence를 본다. 이 장은 local path class와 rank route만 판정하고 host staging byte lifecycle은 54장으로 연결한다. path label만으로 transport 세부를 추정하지 않는다.
+NVSwitch 패브릭은 일대일 직결 케이블망과 달리 중앙 스위칭 자원을 거친다. 모든 종단점 쌍의 도달 거리가 균일해 보여도 포트·링크 건강 상태와 다중 흐름 합산 경합은 여전히 존재하므로, 공식 시스템 다이어그램과 패브릭 건강 카운터가 보여 주는 범위 안에서 정확히 설명한다.
 
-NIC/GPU topology가 collective에 개입하는 multi-node case는 network chapter와 59/71장으로 넘긴다. 여기서는 intra-node ranks가 NIC bootstrap/proxy locality에 주는 보조 영향만 inventory에 남긴다. NVLink와 InfiniBand를 하나의 bandwidth로 합치지 않는다.
+PCIe 우회 경로가 선택된 쌍에 대해서는 PCIe 직접 통신(P2P over PCIe)인지 호스트 메모리를 거치는 우회 복사(host staging)인지 전송 계층 증거까지 확인한다. 이 장에서는 로컬 경로 등급과 랭크 길만 판정하고 호스트 스테이징 버퍼의 바이트 수명주기는 54장과 연결하며, 경로 기호 세 글자만으로 하위 전송 방식을 넘겨짚지 않는다.
 
-TP group traffic matrix는 model layer마다 반복되는 all-reduce/all-gather/reduce-scatter bytes를 가진다. 이 장의 1GiB fixture를 actual tensor/sequence parallel bytes로 교체하려면55장 logical collective 원장에서 가져온다. topology는 그 bytes를 physical edge에 투영한다.
+네트워크 카드(NIC)와 GPU 토폴로지가 맞물리는 다중 노드 집합 통신은 바로 다음 58장 및 59·71장으로 이어진다. 여기서는 노드 내부 랭크 배치가 NIC 부트스트랩과 프록시 인접성에 주는 보조 영향만 장비 목록에 기록해 두며, 노드 내부 NVLink 속도와 노드 간 InfiniBand·RoCE 속도를 하나의 대역폭 숫자로 뒤섞어 합치지 않는다.
 
-EP group은 all-to-all sparse traffic과 expert skew를 가진다. rank locality objective가 TP ring과 다를 수 있다. placement planner가 multiple group objective를 weighted traffic matrix로 받는 이유다. 단순 GPU index adjacency를 최적화하지 않는다.
+`TP` 그룹 트래픽 행렬에는 모델 레이어마다 되풀이되는 `all-reduce`·`all-gather`·`reduce-scatter` 바이트가 담긴다. 이 장의 1 GiB 기준 모형을 실제 모델의 텐서·시퀀스 병렬 바이트로 갈아 끼우려면 55장의 논리 집합 통신 원장에서 숫자를 가져와 물리 구간 위에 그대로 투영하면 된다.
 
-PP group은 stage-boundary activation traffic이 pairwise일 수 있고 DP group은 lower-frequency synchronization을 가질 수 있다. workload cadence와 criticality를 반영한다. 모든 groups를 같은 link-priority로 두지 않는다.
+전문가 병렬(`EP`) 그룹은 성긴 전체 교환(`all-to-all`) 트래픽과 특정 전문가 쏠림(skew) 특성을 지닌다. 랭크 인접성 목표가 `TP` 링과 다를 수밖에 없으므로 배치 플래너는 단순 GPU 번호 인접성이 아니라 여러 병렬 그룹의 가중 트래픽 행렬을 입력으로 받아 최적화한다.
 
-rank placement가 최적이어도 process-to-GPU binding 오류가 있으면 manifest와 runtime이 다르다. CUDA context current device, NCCL rank device, model runner device를 startup에서 확인한다. visible list expected order만 보고 실제 context binding을 생략하지 않는다.
+파이프라인 병렬(`PP`) 그룹은 스테이지 경계에서 일대일 활성값 전달이 일어나고 데이터 병렬(`DP`) 그룹은 상대적으로 낮은 빈도의 동기화를 수행한다. 각 통신의 호출 주기와 지연 민감도를 반영해 우선순위를 차등 부여하며 모든 그룹을 똑같은 링크 우선순위로 취급하지 않는다.
 
-여러 communicator가 같은 GPUs에서 서로 다른 rank order를 가질 수 있다. communicator ID/group별 overlay를 보존한다. global rank mapping 하나로 모든 TP/EP subgroup을 설명하지 않는다. worst shared-edge simultaneous schedule을 production trace에서 본다.
+배치 계획이 아무리 완벽해도 실제 프로세스가 엉뚱한 GPU에 컨텍스트를 묶는 바인딩 오류가 나면 매니페스트와 실행 현실이 갈라진다. 시작 시점에 CUDA 현재 장치, NCCL 랭크 장치, 모델 러너 장치가 모두 일치하는지 직접 확인하고, 가시 목록 순서만 믿은 채 실제 컨텍스트 바인딩 확인을 건너뛰지 않는다.
 
-topology signature는 sorted physical identities와 relevant links/health를 canonicalize해 hash한다. volatile ordinal/PID를 제외하고 current degraded state를 포함할지 목적별 signature를 나눌 수 있다. inventory signature와 health signature를 구분한다.
+한 서버의 같은 GPU들 위에서도 여러 통신 그룹이 서로 다른 랭크 순서를 가질 수 있으므로 통신 그룹 ID별 겹침 지도를 각각 보존한다. 전역 랭크 번호 하나만으로 모든 `TP`·`EP` 하위 그룹을 설명하려 들지 않고, 실제 상용 트레이스에서 공유 구간에 가장 가혹하게 동시 겹침이 일어나는 순간을 찾아낸다.
 
-startup dump artifact는 secrets가 아니더라도 infrastructure identifier를 포함할 수 있어 access policy를 따른다. metrics에는 hash/summary만 두고 full UUID/BDF graph는 protected diagnostics에 보존한다. debugging usefulness와 노출 범위를 균형 잡는다.
+토폴로지 서명(signature)은 정렬된 물리 신원과 핵심 링크·건강 상태를 정규화해 해시로 뽑는다. 실행 때마다 바뀌는 임시 순번이나 `PID`는 빼고, 목적에 따라 정적 장비 구성을 확인하는 **인벤토리 서명**과 실시간 열화까지 반영하는 **건강 서명**을 나누어 운용할 수 있다.
 
-link health alert가 발생하면 affected communicator group을 graph query로 찾는다. 모든 replica를 무조건 drain하지 않고 affected physical edge users를 식별한다. 그러나 mapping/current state가 불확실하면 broader isolation이 안전할 수 있다.
+시작 시점의 덤프 파일은 비밀번호 같은 비밀키가 아니더라도 내부 인프라 식별자를 담고 있으므로 접근 권한 정책에 맞춰 보호한다. 일상 메트릭에는 해시와 요약 수치만 내보내고 전체 `UUID`·`BDF` 그래프 원본은 보호된 진단 저장소에 보관해 디버깅 편의와 보안 노출 범위를 균형 있게 맞춘다.
 
-placement reoptimization은 active communicator를 in-place rearrange하지 않는다. new replica/process group을 desired mapping으로 만들고 state/model readiness 검증 뒤 traffic을 전환한다. communicator/rank identity는 lifecycle 동안 안정적이다.
+링크 건강 경보가 울리면 그래프 질의를 통해 그 물리 구간을 실제로 사용하는 통신 그룹만 정확히 골라낸다. 서버 전체의 모든 복제본을 무조건 내리는 대신 영향받는 물리 구간 사용자만 정밀하게 식별하되, 만약 매핑이나 현재 상태가 불확실하다면 더 넓게 격리하는 편이 안전하다.
 
-hardware service 후 BDF가 바뀔 수 있으므로 UUID/serial/fabric identity와 BDF를 함께 쓴다. UUID만으로 root locality를 알 수 없고 BDF만으로 physical replacement identity를 알기 어렵다. manifest 재승인을 수행한다.
+배치 재최적화를 할 때도 살아 돌아가는 통신 그룹의 좌석을 그 자리에서 억지로 바꾸지 않는다. 원하는 매핑을 적용한 새 복제본·프로세스 그룹을 옆에 띄워 상태와 모델 준비 검증을 마친 뒤 트래픽을 매끄럽게 넘긴다. 통신 그룹과 랭크의 물리 신원은 수명이 다할 때까지 흔들리지 않고 고정되어야 한다.
 
-firmware/fabric manager upgrade 뒤 detected graph/health 의미가 바뀔 수 있다. official compatibility/release 자료와 topology diff를 검토한다. baseline threshold를 자동 갱신하지 않는다. source/runtime evidence가 변화 원인을 설명해야 한다.
+하드웨어 수리·교체 뒤에는 `BDF`가 바뀔 수도 있고 같은 `BDF`에 새 카드가 들어올 수도 있으므로 언제나 `UUID`·일련번호·패브릭 신원과 `BDF`를 한 쌍으로 묶어 재승인한다. `UUID`만으로는 어느 루트 아래 꽂혔는지 알 수 없고 `BDF`만으로는 카드가 교체됐는지 알기 어렵기 때문이다.
 
-NCCL version upgrade는 path weight/search behavior를 바꿀 수 있다. same physical mapping에서 old/new selected plan과 collective matrix를 비교한다. placement bug와 planner change를 동시에 묶지 않는다. rollback artifact에 NCCL commit/version을 포함한다.
+펌웨어나 패브릭 매니저를 업그레이드한 뒤에는 탐지 그래프와 건강 상태 필드의 의미가 달라질 수 있으므로 공식 호환성·릴리스 노트와 토폴로지 비교 결과를 함께 검토한다. 기준선 임계값을 무턱대고 자동 갱신하지 말고 소스와 런타임 증거로 변화 이유를 먼저 설명해야 한다.
 
-environment variable로 algorithm/channel/P2P를 강제하면 effective plan이 topology optimum에서 벗어날 수 있다. current env snapshot을 source owner와 함께 본다. blind tuning knob을 제거한 auto-detect baseline을 먼저 측정한다.
+NCCL 버전 업그레이드 역시 내부 경로 가중치와 그래프 탐색 동작을 바꿀 수 있다. 똑같은 물리 매핑 위에서 구버전과 신버전이 고른 실행 계획과 집합 통신 성능을 비교해, 우리의 배치 버그와 라이브러리의 플래너 변화를 한데 뒤섞지 않도록 분리하고 되돌리기 기록에 NCCL 커밋·버전을 박아 둔다.
 
-NCCL debug logging은 overhead와 log volume이 있으므로 canary/startup/incident에 제한할 수 있다. topology dump와 selected plan summary를 bounded artifact로 남긴다. logging이 timing을 바꿔도 physical mapping identity는 보존된다.
+환경 변수로 알고리즘이나 채널 수, P2P 사용 여부를 강제로 못 박아 두면 실제 실행 계획이 토폴로지 최적점에서 벗어날 수 있다. 현재 켜져 있는 환경 변수 스냅샷을 설정 주체와 함께 점검하고, 출처 불명의 튜닝 노브를 걷어낸 깨끗한 자동 탐지 기준선부터 먼저 측정한다.
 
-pair benchmark의 direction을 양쪽으로 측정한다. asymmetric degrade나 direction convention을 잡는다. bidirectional simultaneous test는 one-way value 합과 다를 수 있다. official bidirectional headline과 unidirectional tool 결과를 직접 비교하지 않는다.
+NCCL 상세 디버그 로그는 실행 오버헤드와 로그 용량 부담이 크므로 카나리·시작 시점·장애 조사 구간으로 제한해 켤 수 있다. 평상시에는 토폴로지 덤프와 선택된 실행 계획 요약만 가벼운 증거물로 남긴다. 로깅 때문에 미세한 타이밍이 흔들리더라도 물리 매핑 신원 자체는 변함없이 보존된다.
 
-message size를 sweep할 때는 small latency-dominated와 large bandwidth-dominated regime을 나눈다. ROUTE-57의 1GiB는 bandwidth/contention fixture다. serving collective size가 작으면 mapping impact가 다른 형태로 나타날 수 있다. representative sizes를 terminal에 포함한다.
+단일 쌍 벤치마크는 반드시 양쪽 방향(`A → B`와 `B → A`)을 각각 측정해 비대칭 열화나 방향 표기 착오를 잡아낸다. 양방향 동시 측정값은 단방향 값의 단순 두 배와 다를 수 있으므로 공식 사양서의 양방향 대표 숫자와 단방향 측정 도구의 출력을 곧바로 나란히 놓고 비교하지 않는다.
 
-collective correctness는 performance와 별도로 확인한다. rank remap 이후 각 rank의 shard/group 배분이 launcher manifest와 일치해야 한다. physical reorder가 logical tensor rank assignment를 깨뜨리지 않도록 distributed initialization을 다시 수행한다.
+메시지 크기 스윕 실험에서는 지연 시간이 지배하는 작은 메시지 구간과 대역폭이 지배하는 큰 메시지 구간을 나누어 살핀다. `ROUTE-57`의 1 GiB 모형은 대역폭과 공유 경합을 뚜렷이 보기 위한 큰 메시지 기준점이며, 실제 서빙의 작은 집합 통신에서는 매핑 영향이 또 다른 지연 모양으로 나타날 수 있으므로 대표 서빙 크기를 최종 검증에 반드시 포함한다.
 
-model checkpoint shard나 RNG/sampling owner가 rank identity에 묶여 있으면 process restart/reload가 필요하다. placement만 바꾼다고 tensor를 old rank에서 자동 이전하지 않는다. 55장 logical ownership contract와 맞춘다.
+성능과 별개로 집합 통신의 계산 정확성도 반드시 따로 검증한다. 랭크 매핑을 바로잡은 뒤 각 랭크가 맡은 모델 샤드와 그룹 배분이 실행기 매니페스트와 정확히 맞물려야 하며, 물리 장치 순서를 바꾼 것이 논리 텐서 랭크 할당을 깨뜨리지 않도록 분산 초기화를 처음부터 깔끔하게 다시 수행한다.
 
-ROUTE-57 canary는 model-level output과 collective sequence도 확인한다. topology 개선 후 NCCL plan이 faster여도 wrong group/rank mapping이면 correctness failure다. physical/logical manifest를 함께 version한다.
+모델 체크포인트 샤드나 난수 생성기(RNG)·샘플링 상태가 특정 랭크 번호에 묶여 있다면 프로세스 재시작과 가중치 재적재가 필수다. 물리 배치만 바꾼다고 해서 옛 랭크 메모리에 올라가 있던 텐서가 새 자리로 저절로 이사 가지 않으므로 55장의 논리 소유권 계약과 발을 맞춘다.
 
-capacity planner는 degraded fallback ceiling으로 안전 traffic을 제한할 수 있다. link repair 전 service를 degraded로 운영할지 정책을 둔다. datasheet peak를 SLO promise로 쓰지 않고 current health/benchmark envelope를 사용한다.
+따라서 `ROUTE-57` 카나리는 모델 최종 출력과 집합 통신 일련번호까지 함께 확인한다. 토폴로지 개선 덕분에 NCCL 실행 계획이 훨씬 빨라졌더라도 엉뚱한 그룹이나 뒤바뀐 샤드를 합산하고 있다면 심각한 정확성 장애이기 때문이다. 물리 매니페스트와 논리 매니페스트는 늘 한 버전으로 묶어 관리한다.
 
-사후 시간표는 reboot enumeration change, replica launch M_bad, topology dump, first collective regression, rank overlay discovery, M_good canary, traffic recovery 순서다. 최초 불일치와 detection gap을 보여 준다. startup validation이 왜 필요했는지 설명한다.
+용량 계획 담당자는 링크 수리가 끝나기 전까지 열화된 우회 경로의 낮은 상한선에 맞춰 안전 트래픽 유입량을 제한하는 감속 운용 정책을 둘 수 있다. 이때도 데이터시트의 최고 사양을 서비스 지연(SLO) 약속의 근거로 삼지 않고 현재 건강 상태와 실측 벤치마크 범위를 기준으로 삼는다.
 
-예방 조치는 ordinal-free identity, topology-aware placement, all-rank manifest validation, detected-vs-expected graph health gate, representative collective canary다. “NCCL 튜닝” 한 항목으로 끝내지 않는다.
+사후 복기 시간표는 `재부팅 후 번호 매기기 변경 → M_bad 복제본 기동 → 토폴로지 덤프 기록 → 첫 집합 통신 지연 악화 → 랭크 겹침 지도 대조로 원인 발견 → M_good 카나리 검증 → 트래픽 정상 회복` 순서로 정리한다. 최초 분기점과 탐지까지의 시간 공백이 한눈에 드러나 왜 시작 시점 검증 관문이 꼭 필요했는지를 설득력 있게 보여 준다.
 
-마지막 audit 질문은 세 개다. official SKU가 기대하는 fabric은 무엇인가. current host가 실제로 탐지한 healthy graph는 무엇인가. current communicator의 논리 traffic이 그 graph의 어느 shared edge에 투영되는가. 세 답이 이어질 때만 collective topology를 이해했다고 말할 수 있다.
+재발 방지 대책은 다섯 가지로 요약된다. ① 임시 순번에 기대지 않는 물리 신원 사용, ② 토폴로지 인식 배치, ③ 전 랭크 시작 매니페스트 대조, ④ 탐지 그래프 대 공식 기대 그래프 건강 관문, ⑤ 대표 크기 집합 통신 카나리다. 막연한 “NCCL 파라미터 튜닝” 한 줄로 대책을 끝내지 않는다.
 
-fault campaign은 manifest 생성, process binding, NCCL topology detection, plan selection, link degradation, communicator recreation 위치에 실패를 넣는다. manifest 일부 rank가 빠지면 model-ready를 금지한다. actual rank UUID가 expected와 다르면 communicator init 성공 여부와 무관하게 replica를 격리한다.
+마지막 감사(audit) 질문은 세 가지다. 첫째, 공식 시스템 `SKU`가 기대하는 패브릭 구조는 무엇인가? 둘째, 현재 호스트가 실제로 탐지한 건강한 그래프는 무엇인가? 셋째, 현재 통신 그룹의 논리 트래픽이 그 그래프의 어느 공유 구간 위에 포개지는가? 이 세 대답이 빈틈없이 하나로 이어질 때 비로소 집합 통신 토폴로지를 제대로 이해했다고 말할 수 있다.
 
-topology dump 생성 실패는 unknown graph로 취급한다. 이전 host dump를 자동 재사용하지 않는다. fallback auto-detection/source가 있다면 effective evidence를 새로 만들고 required health invariant를 확인한다. 관측 실패를 healthy로 표시하지 않는다.
+모의 장애 캠페인(fault campaign)에서는 매니페스트 생성, 프로세스 바인딩, NCCL 토폴로지 탐지, 실행 계획 선택, 링크 열화, 통신 그룹 재생성의 각 마디에 의도적으로 오류를 주입해 방어막을 시험한다. 매니페스트에 일부 랭크가 빠져 있으면 모델 준비 완료를 즉시 금지하고, 실제 랭크 `UUID`가 기대값과 다르면 NCCL 초기화가 성공했더라도 해당 복제본을 트래픽에서 격리한다.
 
-plan selection 뒤 link가 degrade되면 async health/error와 collective performance가 영향을 받을 수 있다. 이 장은 communicator error lifecycle을 반복하지 않고 current topology signature/health가 selection 시점과 달라졌음을 기록한다. safe restart/replan 정책으로 넘긴다.
+토폴로지 덤프 생성 자체가 실패했을 때는 ‘알 수 없는 그래프(unknown graph)’로 취급해 차단해야지, 이전에 찍어 둔 옛 호스트 덤프를 몰래 끌어다 재사용하지 않는다. 관측 실패를 정상 건강 상태로 둔갑시키지 않는 것이 철칙이다.
 
-simultaneous test는 cross pair 네 개와 internal pair 네 개를 번갈아 실행한다. cross 합계가 32GB/s ceiling 근처이고 internal fabric 합계가 훨씬 높다면 M_bad projection 가설이 강화된다. 실제 숫자는 current SKU/system measurement로 대체한다.
+실행 계획이 이미 선택된 뒤에 운영 도중 링크가 열화되면 비동기 건강 경보와 집합 통신 성능 저하가 뒤따를 수 있다. 이 장에서는 통신 그룹 오류 수명주기를 중복해 다루지 않고 현재 토폴로지 건강 서명이 초기 계획 선택 시점과 달라졌음을 명확히 기록해 안전한 재시작·재계획 절차로 넘긴다.
 
-M_good에서도 두 cross edge가 같은 phase에 겹치면 Rsys load는 2GiB다. selected channel이 crossing을 여러 번 복제하면 ledger를 업데이트한다. crossing 수 두 개를 최종 bytes로 고정하지 않는다. effective plan이 계산의 소유자다.
+동시 전송 시험에서는 섬 경계 쌍 네 개와 섬 내부 쌍 네 개를 번갈아 돌린다. 경계 쌍 네 개의 합계가 32 GB/s 공유 천장 근처에서 막히고 섬 내부 패브릭 합계는 그보다 훨씬 높이 뻗어 올라간다면 `M_bad` 투영 가설이 확실하게 입증된다(실제 상용 검증에서는 해당 시스템 `SKU`의 실측치로 숫자를 채운다).
 
-TP4 대안 둘은 각 island communicator dump에서 cross edge 0을 기대한다. DP/other group의 cross traffic은 별도 ledger에 남는다. end-to-end throughput이 좋아져도 model semantics/replica count 변화 효과를 topology 효과와 분리한다.
+`M_good`에서도 두 개의 경계 통과 화살표가 같은 단계에 겹치면 `Rsys`에는 2 GiB 부하가 걸리며, 만약 선택된 멀티 채널이 그 경계 통과를 여러 번 복제한다면 원장 숫자를 그에 맞춰 갱신한다. 경계 통과 횟수가 ‘2개’라는 사실 자체를 최종 전송 바이트로 고정하지 않고 언제나 실제 선택된 실행 계획을 계산의 주인으로 삼는다.
 
-NCCL topology 소스 근거는 discovery/path/schedule/device 작업의 소비자를 잇는다. 공식 NVIDIA 자료는 hardware capability와 expected wiring을 제공한다. deployment manifest과 runtime dump는 current mapping/state를 제공한다. 세 evidence가 같은 UUID/BDF graph를 가리키는지 확인한다.
+두 개의 `TP=4`로 나누는 대안에서는 각 섬의 통신 그룹 덤프에서 경계 통과 화살표가 `0`개인 것을 확인하되, `DP`나 다른 상위 그룹이 만드는 경계 트래픽은 별도 원장에 남긴다. 종단 간 처리량이 좋아졌더라도 모델 병렬 의미와 복제본 개수가 바뀐 효과를 순수 토폴로지 개선 효과와 섞지 않고 분리해 기록한다.
 
-되돌리기 완료 뒤 M_bad artifact를 삭제하지 않고 failing manifest/dump/bench hash를 보존한다. M_good manifest와 diff를 남겨 enumeration order 하나가 physical group을 어떻게 바꿨는지 재현한다. forensic artifact 자체를 override로 재사용하지 않는다.
+이처럼 NCCL 토폴로지 소스는 `탐지 → 경로 → 스케줄 → 장치 작업`의 소비자를 한 줄로 이어 주고, NVIDIA 공식 자료는 하드웨어 잠재 능력과 기대 배선을 제공하며, 배포 매니페스트와 런타임 덤프는 지금 이 순간의 매핑과 상태를 보여 준다. 세 증거가 한목소리로 똑같은 `UUID`·`BDF` 그래프를 가리키는지 끝까지 대조한다.
 
-90분 soak에서 ordinal reorder event가 세 번 발생해도 physical group invariant가 유지돼야 한다. container restart마다 actual UUID/BDF all-gather와 topology signature가 expected다. collective p99가 known-good envelope 안이고 degraded health/error가 0이어야 한다.
+복구를 마친 뒤에도 장애를 일으켰던 `M_bad` 증거물을 지우지 않고 실패 매니페스트와 덤프, 벤치마크 해시를 그대로 박제해 보존한다. 정상 `M_good` 매니페스트와의 차이(diff)를 남겨 두어야 번호 매기기 순서 하나가 어떻게 물리 그룹 전체를 뒤흔들었는지 언제든 재현할 수 있다. 물론 이 사후 분석용 증거 파일을 실제 운영 덮어쓰기 입력으로 재사용해서는 절대 안 된다.
 
-terminal report 첫 그래프는 official expected, 둘째는 detected, 셋째는 rank overlay, 넷째는 shared-edge load다. 독자는 그래프 네 개를 순서대로 읽어 M_bad 최초 불일치와 M_good fix를 손으로 재계산할 수 있다.
+90분 내구성 시험 동안 순번 뒤섞임 이벤트가 세 번 발생하더라도 물리 그룹 불변식은 흔들림 없이 유지되어야 한다. 컨테이너가 재시작할 때마다 전 랭크의 실제 `UUID`·`BDF` 전체 수집 결과와 토폴로지 서명이 기대값과 일치하고, 집합 통신 `p99` 지연이 검증된 안전 범위 안에 머물며 열화·오류 카운터가 `0`이어야 한다.
 
-최종 승인 문장은 “NVLink available”이 아니다. “SKU S의 expected fabric과 detected health graph가 일치하고, TP8 rank manifest M_good은 여섯 internal/두 cross edge이며 selected NCCL plan의 Rsys projected load와 collective canary가 approved envelope을 만족한다”다.
+종결 보고서의 첫 번째 그래프는 공식 기대 배선도, 두 번째는 실제 탐지 그래프, 세 번째는 랭크 배치 겹침 지도, 네 번째는 공유 구간 합산 부하 그래프다. 독자는 이 네 장의 그림을 순서대로 짚어 가며 `M_bad`의 최초 불일치와 `M_good`의 해결 효과를 손으로 직접 재계산할 수 있다.
 
-이 판정까지 갖추면 장비 세대가 바뀌어도 제품명에 기대지 않는다. exact official graph를 다시 고정하고 current dump와 rank traffic을 투영한다. topology 최적화는 마케팅 bandwidth가 아니라 검증 가능한 배치 계약이 된다.
+따라서 최종 승인 문장은 막연한 “NVLink 사용 가능”이 아니다. **“시스템 `SKU S`의 공식 기대 패브릭과 실제 탐지된 건강 그래프가 일치하고, `TP=8` 랭크 매니페스트 `M_good`은 여섯 개의 섬 내부 구간과 두 개의 경계 통과 구간을 유지하며, 선택된 NCCL 실행 계획의 `Rsys` 투영 부하와 집합 통신 카나리가 승인된 안전 범위를 만족한다”**다.
 
-운영 runbook은 증상에서 시작해도 identity로 즉시 내려간다. collective p99가 상승하면 affected communicator의 rank UUID/BDF manifest와 topology signature를 먼저 가져온다. 다음으로 selected plan overlay와 shared-edge counter를 본다. algorithm tuning은 mapping과 health가 정상임을 확인한 뒤다.
+이 판정 틀까지 갖추고 나면 하드웨어 세대가 바뀌어도 제품 홍보 문구에 기대지 않게 된다. 새 장비의 공식 그래프를 다시 고정하고 현재 덤프와 랭크 트래픽을 그 위에 투영하면 그만이다. 토폴로지 최적화는 마케팅 대역폭 숫자 놀음이 아니라 검증 가능한 배치 계약이 된다.
 
-한 rank만 ordinal/UUID mismatch면 전체 group result를 신뢰하지 않는다. 여러 rank가 같은 logical operation에 참여하므로 일부만 올바른 placement로는 충분하지 않다. all-rank startup digest equality와 group overlay를 검증한다. 일치하지 않는 replica는 traffic 밖에서 recreate한다.
+현장 운영 수칙(runbook)은 지연 상승이라는 겉증상에서 출발하더라도 즉시 장치 신원 확인으로 내려간다. 집합 통신 `p99`가 튀면 영향받은 통신 그룹의 랭크 `UUID`·`BDF` 매니페스트와 토폴로지 서명부터 가져오고, 그다음 선택된 실행 계획 겹침 지도와 공유 구간 카운터를 본다. 알고리즘 파라미터 튜닝은 매핑과 하드웨어 건강이 모두 정상임을 확인한 맨 마지막 단계다.
 
-topology hash가 같지만 성능이 나쁘면 dynamic health/counter, sibling traffic, selected plan/version을 본다. inventory graph 일치만으로 runtime에 contention이 없음을 증명하지 않는다. 반대로 counter가 바빠도 current collective의 논리 edge가 그 resource를 쓰는지 overlay로 확인한다.
+여덟 랭크 가운데 단 한 랭크만 순번·`UUID` 불일치를 보여도 그룹 전체 결과를 신뢰하지 않는다. 여러 랭크가 하나의 논리 연산에 발을 맞추어 참여하므로 일곱 랭크만 바른 자리에 앉아서는 소용이 없다. 전 랭크 시작 다이제스트 일치와 그룹 겹침 지도를 확인하고, 어긋난 복제본은 트래픽 바깥으로 빼내어 새로 만든다.
 
-official document과 current dump가 다른 이유를 세 범주로 나눈다. exact SKU/config가 다른 경우, link/fabric가 degraded/down인 경우, tool/source 해석이 다른 경우다. 자료를 임의로 섞어 평균 topology를 만들지 않는다. deployed serial/config를 다시 확인한다.
+토폴로지 해시는 어제와 똑같은데 성능이 나빠졌다면 실시간 링크 건강·오류 카운터, 옆 이웃 작업의 경합 트래픽, 선택된 실행 계획과 소프트웨어 버전을 살핀다. 정적인 장비 목록 그래프가 일치한다는 사실만으로 실행 중 경합이 없음을 증명할 수는 없으며, 반대로 특정 포트 카운터가 바쁘게 올라가더라도 현재 집합 통신의 논리 화살표가 실제로 그 자원을 지나는지 겹침 지도로 먼저 확인한다.
 
-rank mapping fix 뒤 NCCL env override를 원래 baseline으로 복원하고 A/B한다. 이전 incident 중 추가한 channel/algorithm knob이 효과를 혼합할 수 있다. topology-aware placement만의 contribution과 remaining planner tuning을 분리한다.
+공식 문서와 현재 덤프가 다를 때는 원인을 세 범주로 깔끔히 나눈다. ① 실제 도입된 세부 `SKU`·구성이 문서와 다른 경우, ② 링크나 패브릭 일부가 열화되거나 끊긴 경우, ③ 도구 버전이나 소스의 표기 해석이 다른 경우다. 서로 다른 시스템 자료를 임의로 섞어 ‘평균 토폴로지’ 같은 허상을 만들지 않고 실제 배포된 일련번호와 구성을 다시 확인한다.
 
-collective threshold 실패가 남으면 59/71장의 rank skew/network/hang evidence로 넘긴다. 이 장의 terminal은 physical intra-node topology contribution이 설명되고 mapping invariant가 복구됐는가다. 모든 collective 느림을 NVLink 문제로 소유하지 않는다.
+랭크 매핑을 바로잡은 뒤에는 과거 장애 대응 도중 임시로 덧씌웠던 NCCL 환경 변수 덮어쓰기를 원래 기준선으로 되돌리고 A/B 대조를 수행한다. 예전에 넣어 둔 채널 수나 알고리즘 강제 설정이 섞여 있으면 토폴로지 인식 배치가 거둔 순수 기여분과 플래너 튜닝 효과를 분리해 낼 수 없기 때문이다.
 
-재발 방지 test는 reboot, driver update, container visibility reorder, GPU replacement 시 manifest validation을 mandatory로 실행한다. expected topology 승인이 없으면 model replica를 ready로 만들지 않는다. ordinal mapping 변화가 조용한 performance regression이 되는 경로를 닫는다.
+물리 토폴로지 기여분을 모두 설명하고 매핑 불변식을 완벽히 복구했는데도 집합 통신 임계값 실패가 여전히 남는다면, 그때는 59장과 71장의 랭크 연산 불균형·네트워크·멈춤(hang) 조사로 바통을 넘긴다. 이 장의 종착점은 노드 내부 물리 토폴로지의 몫을 남김없이 규명하고 매핑 불변식을 세우는 것이며, 세상의 모든 집합 통신 지연을 억지로 NVLink 탓으로 몰아가지 않는다.
 
-마지막으로 workbook의 계산을 다른 사람이 재현한다. M_bad/M_good edge list, Rsys projected bytes, capacity convention, measured interval을 독립 계산해 같은 order를 얻어야 한다. 계산과 source/dump가 일치할 때 ROUTE-57 postmortem을 최종 승인한다.
+재발 방지 자동 테스트는 서버 재부팅, 드라이버 업데이트, 컨테이너 가시성 순서 변경, GPU 카드 교체 때마다 매니페스트 검증을 의무적으로 실행한다. 기대 토폴로지 승인이 떨어지지 않으면 모델 복제본을 절대 서비스 투입 상태로 올리지 않음으로써 순번 매핑 변화가 소리 없는 성능 저하로 이어지는 뒷문을 완전히 닫는다.
 
-승인 artifact에는 실행 당시 공식 문서 revision과 NCCL source commit도 포함한다. 다음 release에서 path search나 topology label이 바뀌면 old 해석을 그대로 적용하지 않는다. 같은 physical host에서 generated dump와 selected plan을 다시 비교한다.
+마지막으로 워크북에 적힌 모든 손계산을 작성자가 아닌 다른 동료가 독립적으로 재현해 본다. `M_bad`와 `M_good`의 화살표 목록, `Rsys` 투영 바이트, 단방향·양방향 용량 기준, 실측 구간을 따로 계산해 똑같은 자릿수와 결론을 얻어야 하며, 손계산과 소스·덤프 증거가 한 치의 모순 없이 맞물릴 때 비로소 `ROUTE-57` 사후 보고서를 최종 승인한다.
 
-이 마지막 version pin이 있어야 topology workbook이 일회성 그림이 아니라 회귀 가능한 evidence가 된다. 장비 교체와 software upgrade 모두 expected→detected→rank overlay→shared load 순서로 최종 운영 배포 전에 다시 독립적으로 재검증하고 승인 기록을 남긴다.
+승인 증거 묶음에는 실행 당시 참조한 공식 문서 개정판과 NCCL 소스 커밋 해시도 함께 박아 넣는다. 다음 릴리스에서 경로 탐색 가중치나 토폴로지 이름표 규칙이 바뀌면 옛 해석을 관성적으로 덮어쓰지 않고, 똑같은 물리 호스트 위에서 새로 뽑은 덤프와 선택 계획을 다시 나란히 비교한다.
+
+이 마지막 버전 고정(version pin)까지 마쳐야 비로소 토폴로지 워크북은 한 번 보고 버리는 일회성 그림이 아니라 언제든 회귀 검증이 가능한 공학 증거가 된다. 하드웨어 교체와 소프트웨어 업그레이드 모두 `공식 기대 그래프 → 실제 탐지 그래프 → 랭크 배치 겹침 → 공유 구간 합산 부하` 순서로 배포 전 다시 독립 검증하고 승인 기록을 남긴다.

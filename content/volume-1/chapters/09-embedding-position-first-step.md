@@ -1,6 +1,11 @@
 # 9장. embedding lookup과 위치 정보의 첫걸음
 
-토크나이저가 `[17, 2048, 31]`이라는 정수 열을 만들었다고 하자. 이 숫자 자체에는 아직 방향도 거리도 문맥도 없다. 모델의 첫 계산은 각 정수를 거대한 표의 행 주소로 사용해 벡터를 꺼내는 일이다. 그런데 이 단순해 보이는 단계에서 vocab 행 수, dtype, device, tensor parallel shard, padding mask, position 좌표, multimodal placeholder 가운데 하나만 어긋나도 첫 decoder layer에 들어가기 전에 이미 결과가 틀린다.
+> **이 장의 킥** — 토큰 ID `2048`은 크기나 뜻이 담긴 숫자가 아니라 거대한 사물함 벽에서 몇 번째 서랍을 열지 가리키는 ‘행 주소’일 뿐이며, 그 서랍에서 꺼낸 벡터에 정확한 논리적 위치 번호와 멀티모달 특징 조각이 한 치의 오차 없이 맞물려야 비로소 첫 번째 트랜스포머 층에 들어갈 자격이 생긴다.
+>
+> - **왜 읽는가:** 단일 GPU에서는 즉시 에러로 드러나던 어휘 범위 초과(OOR)가 텐서 병렬(TP) 환경에서는 소리 없이 `0` 벡터로 흘러들어가 오답을 만드는 이유와, 패딩·프리픽스 캐시·이미지 결합에서 위치 좌표가 어긋나는 사고를 정확히 잡아내게 해 준다.
+> - **읽기 가이드:** **꼭 읽을 때** — 분산 임베딩(`VocabParallelEmbedding`), 입출력 가중치 공유(weight tying), 논리 위치 대 물리 캐시 슬롯 구분, 멀티모달 이미지 특징 접합(splice) 구조를 이해하고 싶을 때 · **건너뛰어도 될 때** — 첫 은닉 상태 텐서가 준비된 과정은 익숙하고 디코더 레이어 내부의 잔차 흐름(residual stream)과 정규화·어텐션·MLP 순환부터 따라가고 싶다면 10장으로 넘어가도 좋다.
+
+토크나이저가 `[17, 2048, 31]`이라는 정수 열을 만들었다고 하자. 이 숫자 자체에는 아직 방향도 거리도 문맥도 없다. `2048`이 `17`보다 숫자가 크다고 해서 뜻이 더 강하거나 거리가 먼 것도 아니다. 그저 거대한 사물함 벽에 붙은 서랍 번호표일 뿐이다. 모델의 첫 계산은 각 정수 번호에 해당하는 서랍(거대한 가중치 표의 행 주소)을 열어 그 안에 들어 있는 실수 묶음(벡터)을 꺼내는 일이다. 그런데 이 단순해 보이는 첫 단계에서 단어장 행 개수, 데이터 타입(dtype), 장치 위치, 텐서 병렬 조각(shard), 패딩 마스크, 위치 좌표, 멀티모달 자리표시자 가운데 단 하나만 어긋나도 첫 번째 디코더 층에 들어가기 전에 이미 결과가 조용히 틀어진다.
 
 이 장의 독자 문제는 “embedding이 단어의 의미를 담는다”는 비유를 배우는 것이 아니다. **token ID가 어느 parameter 행을 읽고, 어느 위치 좌표와 어느 modal feature를 만나 첫 hidden state가 되는지 소스와 shape로 증명하는 것**이다. embedding은 문맥화 이전의 시작점이다. 같은 ID는 같은 weight revision에서 같은 행을 읽지만, 위치와 주변 token이 다르면 뒤 layer의 hidden state는 달라진다. 이 비유의 한계부터 분명히 해야 “embedding 공간에서 가까우니 모델도 같은 판단을 한다”는 성급한 결론을 피할 수 있다.
 
@@ -74,17 +79,17 @@ pad ID가 EOS와 같게 설정되는 decoder-only serving도 있다. 그렇다�
 
 ## 9.2 device와 병렬 소유권은 lookup의 의미를 바꾼다
 
-단일 GPU에서는 ID와 embedding weight가 같은 device에 있고 output도 그 device에 생긴다고 생각하기 쉽다. 분산 serving에서는 embedding table이 vocabulary axis로 나뉘거나 pipeline 첫 rank에만 존재할 수 있다. `E[i]`라는 수식은 같지만 누가 그 행을 소유하고 어떻게 partial result를 합치는지가 실행 의미다.
+단일 GPU에서는 입력 ID와 임베딩 표가 한 메모리에 함께 놓여 있고 결과도 그 자리에서 바로 나온다고 생각하기 쉽다. 하지만 여러 GPU에 모델을 나누어 싣는 분산 서빙에서는 단어장 사물함 자체가 너무 커서 어휘 축(vocabulary axis)으로 여러 방(GPU)에 쪼개 놓거나, 파이프라인 맨 첫 번째 방에만 사물함을 두기도 한다. 수학 기호로 적으면 똑같은 `E[i]`지만 실제로는 **어느 GPU가 그 서랍을 갖고 있고 각자 꺼낸 반쪽 결과를 어떻게 합치는가**가 실행 의미를 좌우한다.
 
-vocabulary parallel을 두 rank로 손계산하자. `V=8`, rank 0이 global IDs `[0,4)`, rank 1이 `[4,8)`을 소유한다고 하자. 입력 `[1,6,3]`에서 rank 0은 ID 1과 3의 local row를 읽고 ID 6 위치에는 zero partial을 둔다. rank 1은 ID 6만 읽고 나머지를 zero로 둔다. 같은 `[S,H]` shape의 partial을 all-reduce sum하면 global lookup 결과가 된다. ID range mask와 local offset `global_id-vocab_start`가 정확해야 한다.
+어휘 병렬화(**vocabulary parallel**)를 GPU 두 대(rank 0, rank 1)로 손계산해 보자. 전체 단어장 크기 `V=8`일 때 rank 0이 앞쪽 번호 `[0, 4)`번 서랍을, rank 1이 뒤쪽 번호 `[4, 8)`번 서랍을 나누어 맡았다고 하자. 입력 `[1, 6, 3]`이 들어오면 rank 0은 자기 방에 있는 1번과 3번 서랍만 열어 값을 채우고 자기 방에 없는 6번 자리는 `0`으로 비워 둔다. 반대로 rank 1은 자기 방에 있는 6번 서랍만 열고 나머지 자리는 `0`으로 비워 둔다. 마지막으로 두 방이 만든 같은 모양(`[S, H]`)의 부분 결과를 자리별로 모두 더하면(**all-reduce sum**) 원래 하나의 큰 사물함에서 꺼낸 것과 똑같은 벡터가 완성된다. 이 과정이 맞으려면 내 방 번호 범위인지 판별하는 마스크와 내 방 안에서의 상대 서랍 번호(`global_id - vocab_start`) 계산이 한 칸도 틀리지 않아야 한다.
 
 rank 1이 ID 6을 local ID 6으로 그대로 사용하면 local table `[4,H]` 범위를 넘는다. shard 시작을 잘못 빼 ID 2를 읽으면 shape는 맞고 숫자만 틀린 silent failure가 된다. 그래서 분산 embedding 문제는 단지 collective가 성공했는지로 끝나지 않는다. global ID, shard `[start,end)`, local masked ID, partial nonzero owner, reduction 결과를 한 행에 둔다.
 
-vLLM의 `VocabParallelEmbedding`은 padding된 vocabulary, tensor-parallel rank별 shard index, quantization method를 구성한다. class와 shard 계산 경계는 [vLLM v0.27.1 `vocab_parallel_embedding.py:198-270`](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/model_executor/layers/vocab_parallel_embedding.py#L198-L270)에서 읽을 수 있다.
+vLLM의 `VocabParallelEmbedding`은 padding된 vocabulary, tensor-parallel rank별 shard index, quantization method를 구성한다. class와 shard 계산 경계는 [vLLM v0.36.0 `vocab_parallel_embedding.py:213-297`](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/model_executor/layers/vocab_parallel_embedding.py#L213-L297)에서 읽을 수 있다.
 
-shard index 계산은 [같은 파일 `:351-377`](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/model_executor/layers/vocab_parallel_embedding.py#L351-L377)에 있다. logical vocab과 padding된 physical rows를 구별해야 하는 소스 근거다.
+shard index 계산은 [같은 파일 `:410-436`](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/model_executor/layers/vocab_parallel_embedding.py#L410-L436)에 있다. logical vocab과 padding된 physical rows를 구별해야 하는 소스 근거다.
 
-Qwen3.5 vLLM model은 이 parallel embedding을 만들고 pipeline rank 경계를 고려한다. 고정 위치는 [vLLM v0.27.1 `qwen3_5.py:231-258`](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/model_executor/models/qwen3_5.py#L231-L258)이다. tied weight를 선택하는 wrapper 경계는 [같은 파일 `:316-337`](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/model_executor/models/qwen3_5.py#L316-L337)에 있다.
+Qwen3.5 vLLM model은 이 parallel embedding을 만들고 pipeline rank 경계를 고려한다. 고정 위치는 [vLLM v0.36.0 `qwen3_5.py:234-271`](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/model_executor/models/qwen3_5.py#L234-L271)이다. tied weight를 선택하는 wrapper 경계는 [같은 파일 `:340-358`](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/model_executor/models/qwen3_5.py#L340-L358)에 있다.
 
 tied embedding의 출력 역할은 16장에서 LM head와 함께 본다. 여기서는 동일 storage를 기대할 때 실제 module wiring이 그렇게 되었는지 확인한다.
 
@@ -92,7 +97,7 @@ tied embedding의 출력 역할은 16장에서 LM head와 함께 본다. 여기�
 
 pipeline parallel의 중간 rank는 보통 raw IDs가 아니라 이전 stage hidden states를 받는다. 모든 rank가 embedding weight를 갖는다고 가정하면 memory budget과 weight loading 검증이 틀린다. 첫 stage는 IDs 또는 precomputed inputs embeddings에서 hidden state를 만들고, 중간 stage는 intermediate tensor를 이어 받는다. 마지막 stage는 LM head를 소유할 수 있다. tied weight 때문에 first와 last 사이 weight 전달·복제·tie 정책이 별도 문제가 된다.
 
-SGLang Qwen3.5 model은 first pipeline rank에서 `embed_tokens`를 만들고, forward에서 `input_embeds`가 없을 때 lookup하며 그렇지 않으면 외부 embedding을 사용한다. construction은 [SGLang v0.5.18 `qwen3_5.py:1340-1362`](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/models/qwen3_5.py#L1340-L1362), 분기는 [같은 파일 `:1410-1434`](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/models/qwen3_5.py#L1410-L1434)에 있다.
+SGLang Qwen3.5 model은 first pipeline rank에서 `embed_tokens`를 만들고, forward에서 `input_embeds`가 없을 때 lookup하며 그렇지 않으면 외부 embedding을 사용한다. construction은 [SGLang v1.0.1 `qwen3_5.py:1792-1808`](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/models/qwen3_5.py#L1792-L1808), 분기는 [같은 파일 `:1935-1970`](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/models/qwen3_5.py#L1935-L1970)에 있다.
 
 `input_embeds`가 주어졌다는 이유로 그것이 올바른 model revision의 row라는 보장은 없다. lookup 우회는 identity 검증 책임을 caller로 옮긴다.
 
@@ -193,9 +198,14 @@ mask dtype도 주의한다. original 0/1 integer mask를 bool로 바꾸는 것�
 
 ## 9.4 위치 정보는 “몇 번째 token인가”를 여러 방식으로 표현한다
 
-embedding row만으로는 `[A,B]`의 A와 `[B,A]`의 A가 같은 시작 벡터다. 모델이 순서를 구별하려면 위치를 계산에 넣어야 한다. absolute learned embedding은 위치 `p`의 별도 row `P[p]`를 token embedding에 더할 수 있다. sinusoidal absolute encoding은 고정 함수로 좌표를 만든다. relative position bias는 query 위치와 key 위치의 차이를 attention score에 더한다. RoPE는 Q와 K의 channel pair를 위치 각도만큼 회전해 내적이 상대 위치 차이를 반영하게 한다.
+사물함에서 단어 벡터만 꺼내 놓으면 `[고양이가, 쥐를]`에 들어 있는 ‘고양이’와 `[쥐를, 고양이가]`에 들어 있는 ‘고양이’가 완전히 똑같은 시작 벡터를 갖는다. 모델이 단어의 앞뒤 순서를 구별하려면 “이 토큰이 문장에서 몇 번째 자리에 놓여 있는가”라는 위치 정보를 계산에 불어넣어야 한다. 대표적으로 네 가지 방식이 쓰인다.
 
-이 네 방식을 “위치 벡터를 token embedding에 더한다”로 묶으면 RoPE와 relative bias를 잘못 이해한다. 많은 decoder-only 모델에서 `inputs_embeds` 자체에는 positional vector를 더하지 않고, layer 안에서 Q/K에 rotary transform을 적용한다. 그래도 첫 forward 전에 `position_ids` 또는 동등한 좌표를 준비해야 하므로 이 장에서 입구를 다룬다. 회전 수학과 KV cache 결합은 14장의 소유다.
+- **학습된 절대 위치 임베딩(absolute learned embedding)**은 위치 `p`마다 따로 학습된 번호표 벡터 `P[p]`를 단어 벡터에 직접 더한다.
+- **사인·코사인 절대 위치 인코딩(sinusoidal encoding)**은 별도 표를 학습하는 대신 물결 모양의 삼각함수 공식으로 각 자리의 고유 눈금을 만들어 더한다.
+- **상대 위치 편향(relative position bias)**은 단어 벡터 자체를 건드리지 않고, 어텐션 점수를 매길 때 질문 위치와 열쇠 위치가 몇 칸 떨어져 있는지에 따라 가산점이나 감점을 더한다.
+- **회전 위치 인코딩(RoPE, Rotary Position Embedding)**은 시계 바늘을 돌리듯 어텐션의 Q와 K 벡터 숫자 쌍을 글자 위치 각도만큼 회전시켜서, 두 벡터를 곱(내적)했을 때 두 바늘이 이루는 각도 차이, 즉 **상대적 거리 차이**가 자연스럽게 드러나게 만든다.
+
+이 네 방식을 뭉뚱그려 “위치 벡터를 단어 임베딩에 더한다”고 외우면 RoPE와 상대 위치 편향을 완전히 오해하게 된다. 최신 디코더 모델 대부분은 첫 입력 임베딩(`inputs_embeds`)에는 위치 벡터를 전혀 더하지 않고, 각 층의 어텐션 내부에서 Q와 K를 회전시킨다. 그럼에도 첫 forward가 시작되기 전에 각 토큰의 논리적 자리 번호(`position_ids`)를 정확히 준비해 넘겨주어야 하므로 이 장에서 입구 계약을 먼저 다룬다. 회전 수학과 KV 캐시 결합의 자세한 원리는 14장에서 이어받는다.
 
 ### absolute lookup을 손으로 계산한다
 
@@ -342,7 +352,7 @@ input_ids 또는 inputs_embeds
 
 그 다음 각 모델의 config가 어느 module과 state를 선택하는지 채운다. `vocab_size`와 `hidden_size`는 embedding table shape를 만든다. pad/image token ID는 lookup 또는 placeholder mask 분기를 만든다. embedding scale 또는 normalizer가 있으면 raw row에 곱해 첫 hidden magnitude를 바꾼다. multimodal grid와 merge size는 vision feature row 수와 model token 수를 바꾼다.
 
-vLLM Gemma3 text model은 `VocabParallelEmbedding`을 만들고 embedding output에 normalizer를 곱한다. construction과 lookup은 [vLLM v0.27.1 `gemma3.py:303-343`](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/model_executor/models/gemma3.py#L303-L343)에 있다. 이 곱을 누락하면 ID와 row는 맞지만 첫 hidden magnitude가 달라진다. first divergence가 lookup 직후 scaling에서 나타나는 좋은 사례다.
+vLLM Gemma3 text model은 `VocabParallelEmbedding`을 만들고 embedding output에 normalizer를 곱한다. construction과 lookup은 [vLLM v0.36.0 `gemma3.py:288-336`](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/model_executor/models/gemma3.py#L288-L336)에 있다. 이 곱을 누락하면 ID와 row는 맞지만 첫 hidden magnitude가 달라진다. first divergence가 lookup 직후 scaling에서 나타나는 좋은 사례다.
 
 이 설정을 인과로 쓰면 다음과 같다. hidden size field가 embedding second dimension을 바꾸고 checkpoint weight shape와 loader 검증을 바꾼다. image token ID field가 placeholder boolean mask를 바꾸고 feature insertion 위치를 바꾼다. embedding normalizer field 또는 model 상수는 lookup 뒤 multiplication을 만들고 모든 layer input scale에 영향을 준다. 반증 관측은 raw gathered row, scale 값, scaled hidden의 작은 slice다.
 
@@ -400,7 +410,7 @@ position state: logical IDs, cache position, multimodal axes/delta
 first-layer input digest 또는 bounded slice
 ```
 
-표를 채우는 목적은 텐서 정보를 많이 모으는 것이 아니다. 두 구현의 first divergence를 찾는 것이다. raw IDs부터 다르면 6~8장으로 돌아간다. IDs는 같고 gathered row부터 다르면 checkpoint, shard, dtype, weight mapping을 본다. gathered row는 같고 scale 뒤 다르면 model-specific normalizer다. text는 같고 splice 뒤 다르면 multimodal binding이다. first-layer input까지 같으면 embedding 가설을 버리고 10장의 residual forward, 12장의 QKV, 13장의 attention visibility, 14장의 RoPE/cache position으로 이동한다.
+표를 채우는 목적은 텐서 정보를 많이 모으는 것이 아니다. 두 구현의 first divergence를 찾는 것이다. raw IDs부터 다르면 6–8장으로 돌아간다. IDs는 같고 gathered row부터 다르면 checkpoint, shard, dtype, weight mapping을 본다. gathered row는 같고 scale 뒤 다르면 model-specific normalizer다. text는 같고 splice 뒤 다르면 multimodal binding이다. first-layer input까지 같으면 embedding 가설을 버리고 10장의 residual forward, 12장의 QKV, 13장의 attention visibility, 14장의 RoPE/cache position으로 이동한다.
 
 **실패 1 — added ID가 마지막 행을 넘는다.**
 
@@ -470,7 +480,7 @@ E9 사건은 tokenizer를 교체한 뒤 새 special ID가 드물게 들어오는
 
 첫 guard는 정수 범위다. 입력 ID tensor dtype이 int64인지 int32인지보다 먼저 `0 ≤ id < num_embeddings`를 확인한다. Negative ID가 unsigned/native conversion에서 큰 양수로 보일 수 있고, int64 ID를 int32 launcher argument로 줄이면 매우 큰 vocabulary나 sentinel이 overflow할 수 있다. 보통 vocabulary 크기에서는 두 dtype가 같은 값을 표현하지만 custom op schema와 index arithmetic의 dtype 계약은 별도로 확인한다. “PyTorch tensor가 int64”는 kernel 내부 index type까지 증명하지 않는다.
 
-Dense gather 주소는 `base + id × row_stride + d × element_bytes`다. V=128,256, hidden=4096, BF16 2 bytes라면 row 하나는 8,192 bytes다. 마지막 valid ID 128,255는 base에서 1,050,? bytes 규모 offset을 가진다. 정확한 총 byte는 128,256×4,096×2 = 1,050,673,152 bytes다. ID 128,256은 정확히 allocation end를 가리켜 첫 element부터 OOR다. Row padding과 alignment가 있어 물리 allocation이 더 커도 semantic row가 생긴 것은 아니다.
+Dense gather 주소는 `base + id × row_stride + d × element_bytes`다. V=128,256, hidden=4096, BF16 2 bytes라면 row 하나는 8,192 bytes다. 마지막 valid ID 128,255는 base에서 1,050,664,960 bytes offset을 가진다. 정확한 총 byte는 128,256×4,096×2 = 1,050,673,152 bytes다. ID 128,256은 정확히 allocation end를 가리켜 첫 element부터 OOR다. Row padding과 alignment가 있어 물리 allocation이 더 커도 semantic row가 생긴 것은 아니다.
 
 TP vocab shard는 global ID를 local coordinate로 바꾼다. 균등 4-way라면 rank별 nominal range는 32,064 rows다. Rank 0은 [0,32064), rank 1은 [32064,64128), rank 2는 [64128,96192), rank 3은 [96192,128256)이다. Global ID g를 소유한 rank는 `start≤g<end`, local ID는 `g-start`다. 소유하지 않는 rank는 output row를 zero mask하고 collective sum으로 owning rank의 embedding을 복원할 수 있다.
 
@@ -512,7 +522,7 @@ E9에서 global OOR validation을 추가하고 tokenizer/model bundle을 맞춘 
 
 추상적인 `[V,H]` 대신 V=8, H=4인 표를 손으로 만든다. row `r`의 값은 `[10r, 10r+1, 10r+2, 10r+3]`으로 둔다. ID `[0,3,7]`을 gather하면 기대 결과는 `[[0,1,2,3],[30,31,32,33],[70,71,72,73]]`이다. 이 패턴은 한 행 off-by-one, dimension stride 오류, transpose를 서로 다른 모양으로 드러낸다.
 
-BF16 저장이라면 row bytes는 `4×2=8`, 전체 표는 64 byte다. row 7의 시작 offset은 56이고 마지막 element는 byte 62~63이다. ID 8의 시작 offset은 64로 allocation end다. CUDA allocation이 alignment 때문에 256 byte를 확보했더라도 logical ID 8이 유효해지는 것은 아니다. 메모리 접근 가능성과 model vocabulary 의미를 분리하는 가장 작은 예다.
+BF16 저장이라면 row bytes는 `4×2=8`, 전체 표는 64 byte다. row 7의 시작 offset은 56이고 마지막 element는 byte 62–63이다. ID 8의 시작 offset은 64로 allocation end다. CUDA allocation이 alignment 때문에 256 byte를 확보했더라도 logical ID 8이 유효해지는 것은 아니다. 메모리 접근 가능성과 model vocabulary 의미를 분리하는 가장 작은 예다.
 
 TP=2로 row를 나누면 rank 0은 `[0,4)`, rank 1은 `[4,8)`을 소유한다. ID 3에 대해 rank 0 local=3, rank 1은 non-owner다. ID 4는 rank 1 local=0이다. 각 rank가 `(owner_bit, local_id, partial_vector)`를 내고 sum이 reference row와 같은지 확인한다. OOR ID 8은 owner count가 0이어야 하고 collective 전에 공통 오류가 나야 한다. owner count 0인 zero vector를 정상 embedding으로 흘려보내면 silent corruption이다.
 
@@ -594,7 +604,7 @@ prefix cache와 embedding identity도 계산해 보자. cached prefix의 token I
 
 position fixture는 긴 context 경계도 포함한다. maximum-1, maximum, scaling threshold 전후, sliding-window eviction 전후를 선택한다. absolute table OOR는 명시적 error여야 하고, RoPE scaling lane은 config에 따라 연속된 logical position을 사용해야 한다. overflow를 modulo로 감싸거나 physical cache slot을 position으로 재사용하면 주소는 유효해도 의미가 틀린다.
 
-chunked prefill에서는 100-token prompt를 40,40,20으로 나눴다고 하자. 각 chunk local row는 0부터 시작하지만 logical positions는 0~39,40~79,80~99여야 한다. 마지막 chunk 뒤 decode 첫 position은 100이다. cache hit 60이 있으면 계산 chunk는 60~99부터 시작할 수 있다. chunk-local offset, cached length, logical position, slot mapping을 한 식에 섞지 않는다.
+chunked prefill에서는 100-token prompt를 40,40,20으로 나눴다고 하자. 각 chunk local row는 0부터 시작하지만 logical positions는 0–39, 40–79, 80–99여야 한다. 마지막 chunk 뒤 decode 첫 position은 100이다. cache hit 60이 있으면 계산 chunk는 60–99부터 시작할 수 있다. chunk-local offset, cached length, logical position, slot mapping을 한 식에 섞지 않는다.
 
 multimodal position에서는 text token count와 model position increment가 다를 수 있다. image placeholder 하나가 feature 256개로 확장되거나 grid/merge 정책이 별 delta를 만들 수 있다. final text IDs만 보고 decode position을 정하면 어긋난다. processor가 만든 grid, placeholder span, merged feature length, model이 반환하거나 보존한 position delta를 source walk에 넣는다. batch reorder 뒤 request별 delta가 섞이지 않는지도 본다.
 
@@ -640,24 +650,24 @@ Transformers에서는 model class의 `__init__`에서 embedding module이 어떤
 
 vLLM에서는 model-specific class만 읽지 않는다. `VocabParallelEmbedding`의 global/local vocabulary mapping과 forward reduction을 먼저 보고 model class가 이를 어떻게 구성하는지 본다. physical padding, original vocab, added vocabulary가 별도 범위로 취급되는지도 확인한다. engine의 packed input과 position은 model runner 경계에서 들어오므로 logical position과 cache slot을 구별한다.
 
-SGLang에서는 pipeline first rank와 `input_embeds` 우회 분기, vocab-parallel module, multimodal processor/model wrapper를 잇는다. SGLang Qwen source의 embedding accessor와 pipeline ownership은 [SGLang v0.5.18 `qwen3_5.py:1390-1434`](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/models/qwen3_5.py#L1390-L1434)에 고정된다. server option이 module class와 shard state를 실제로 바꿨는지는 loaded module과 rank range로 반증한다.
+SGLang에서는 pipeline first rank와 `input_embeds` 우회 분기, vocab-parallel module, multimodal processor/model wrapper를 잇는다. SGLang Qwen source의 embedding accessor와 pipeline ownership은 [SGLang v1.0.1 `qwen3_5.py:1915-1948`](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/models/qwen3_5.py#L1915-L1948)에 고정된다. server option이 module class와 shard state를 실제로 바꿨는지는 loaded module과 rank range로 반증한다.
 
 llama.cpp에서는 PyTorch `nn.Embedding` 이름을 찾는 대신 graph의 row gather를 본다. input token tensor를 만들고 `ggml_get_rows`로 token embedding weight에서 행을 고르는 경계는 [llama.cpp v0.2.0 `llama-graph.cpp:2285-2325`](https://github.com/ggml-org/llama.cpp/blob/bb4caa7540188872173c44d161602d9271386413/src/llama-graph.cpp#L2285-L2325)에 있다. 위치 tensor와 batch input은 graph builder가 별도로 소유한다. API가 다르더라도 “정수 ID→weight row→first activation”이라는 의미 좌표로 비교할 수 있다.
 
 ### 고정 소스 노트
 
-구현 좌표는 Transformers v5.15.1 commit `550d7b3834670483a4df436541272c055dc364bf`, vLLM v0.27.1 commit `6e448d0ea9bf3d88d898b65449ca6dc2aec170ac`, SGLang v0.5.18 commit `71de97b264b04dcd514cf904003028aefe9775c8`, llama.cpp v0.2.0 commit `bb4caa7540188872173c44d161602d9271386413`에 고정했다. 다음 항목은 이 코드를 정적으로 읽은 좌표이며 모델이나 서버를 실행해 수치를 얻었다는 뜻은 아니다.
+구현 좌표는 Transformers v5.15.1 commit `550d7b3834670483a4df436541272c055dc364bf`, vLLM v0.36.0 commit `770a0d5eab903ce8c34f7fd24334cb190dabae94`, SGLang v1.0.1 commit `48602b700b00aab999a28a1925c8012bec4c604a`, llama.cpp v0.2.0 commit `bb4caa7540188872173c44d161602d9271386413`에 고정했다. 다음 항목은 이 코드를 정적으로 읽은 좌표이며 모델이나 서버를 실행해 수치를 얻었다는 뜻은 아니다.
 
 - Transformers v5.15.1 — [Qwen3.5 embedding construction과 first forward](https://github.com/huggingface/transformers/blob/550d7b3834670483a4df436541272c055dc364bf/src/transformers/models/qwen3_5/modeling_qwen3_5.py#L1130-L1185)
 - Transformers v5.15.1 — [Qwen3.5 multimodal feature 결합](https://github.com/huggingface/transformers/blob/550d7b3834670483a4df436541272c055dc364bf/src/transformers/models/qwen3_5/modeling_qwen3_5.py#L1668-L1745)
 - Transformers v5.15.1 — [Gemma3 text embedding 경계](https://github.com/huggingface/transformers/blob/550d7b3834670483a4df436541272c055dc364bf/src/transformers/models/gemma3/modeling_gemma3.py#L560-L625)
 - Transformers v5.15.1 — [Gemma3 conditional generation의 image feature 결합](https://github.com/huggingface/transformers/blob/550d7b3834670483a4df436541272c055dc364bf/src/transformers/models/gemma3/modeling_gemma3.py#L770-L890)
-- vLLM v0.27.1 — [`VocabParallelEmbedding` 생성](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/model_executor/layers/vocab_parallel_embedding.py#L198-L270)
-- vLLM v0.27.1 — [vocab shard index 계산](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/model_executor/layers/vocab_parallel_embedding.py#L351-L377)
-- vLLM v0.27.1 — [Qwen3.5 embedding과 weight tie](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/model_executor/models/qwen3_5.py#L231-L337)
-- vLLM v0.27.1 — [Gemma3 embedding scale](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/model_executor/models/gemma3.py#L303-L343)
-- SGLang v0.5.18 — [Qwen3.5 pipeline embedding construction](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/models/qwen3_5.py#L1340-L1362)
-- SGLang v0.5.18 — [Qwen3.5 input embedding 분기](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/models/qwen3_5.py#L1410-L1434)
+- vLLM v0.36.0 — [`VocabParallelEmbedding` 생성](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/model_executor/layers/vocab_parallel_embedding.py#L213-L297)
+- vLLM v0.36.0 — [vocab shard index 계산](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/model_executor/layers/vocab_parallel_embedding.py#L410-L436)
+- vLLM v0.36.0 — [Qwen3.5 embedding과 weight tie](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/model_executor/models/qwen3_5.py#L234-L358)
+- vLLM v0.36.0 — [Gemma3 embedding scale](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/model_executor/models/gemma3.py#L288-L336)
+- SGLang v1.0.1 — [Qwen3.5 pipeline embedding construction](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/models/qwen3_5.py#L1792-L1808)
+- SGLang v1.0.1 — [Qwen3.5 input embedding 분기](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/models/qwen3_5.py#L1935-L1970)
 - llama.cpp v0.2.0 — [token embedding row gather](https://github.com/ggml-org/llama.cpp/blob/bb4caa7540188872173c44d161602d9271386413/src/llama-graph.cpp#L2285-L2325)
 - llama.cpp v0.2.0 — [embedding tensor callback과 graph input](https://github.com/ggml-org/llama.cpp/blob/bb4caa7540188872173c44d161602d9271386413/src/llama-graph.cpp#L1520-L1540)
 
@@ -673,6 +683,6 @@ llama.cpp에서는 PyTorch `nn.Embedding` 이름을 찾는 대신 graph의 row g
 
 또한 오류가 나지 않았다는 사실은 계약 충족이 아니다. physical vocab padding row를 읽거나 잘못된 image feature를 같은 shape로 삽입하면 graph는 정상 종료한다. 이 장의 guard가 range뿐 아니라 logical ownership, position identity, modality binding을 확인하는 이유다.
 
-다음에 어디를 파야 하는지도 first divergence가 정한다. ID가 틀리면 6~8장으로 돌아간다. embedding row와 first-layer input이 맞으면 10장의 residual forward로 간다. position이 Q/K에 적용되는 구체 수학은 14장, attention visibility는 13장이다. 모든 layer를 지난 hidden이 맞는데 다음 token 점수가 다르면 16–17장의 LM head와 logits로 간다. 경계를 지키면 embedding이라는 한 단어에 tokenizer, model, attention, output 문제를 모두 뭉개지 않는다.
+다음에 어디를 파야 하는지도 first divergence가 정한다. ID가 틀리면 6–8장으로 돌아간다. embedding row와 first-layer input이 맞으면 10장의 residual forward로 간다. position이 Q/K에 적용되는 구체 수학은 14장, attention visibility는 13장이다. 모든 layer를 지난 hidden이 맞는데 다음 token 점수가 다르면 16–17장의 LM head와 logits로 간다. 경계를 지키면 embedding이라는 한 단어에 tokenizer, model, attention, output 문제를 모두 뭉개지 않는다.
 
 같은 작은 fixture를 유지해야 수정 뒤에도 이 최초 분기점과 ownership 계약을 다시 정확히 검증할 수 있다.

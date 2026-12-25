@@ -1,5 +1,10 @@
 # 6장. 토크나이저는 문자열을 어떻게 경계 짓는가
 
+> **이 장의 킥** — 사람의 눈에는 똑같은 한 줄 문장으로 보여도 유니코드 정규화, 사전 분절(pre-tokenization), 추가 토큰 가로채기, 서브워드 병합 순위 가운데 단 한 곳만 달라지면 전혀 다른 정수 ID 배열이 만들어지고, 그 순간 프리픽스 캐시 재사용과 이후 모든 레이어의 계산이 통째로 갈라진다.
+>
+> - **왜 읽는가:** 모델 가중치를 바꾸지 않았는데도 배포 뒤 갑자기 프리픽스 캐시 적중률이 급락하거나, 한글·이모지 하이라이트 구간이 한 칸씩 밀리거나, 스트리밍 글자가 깨지는 사고의 진짜 발원지를 바이트부터 역추적하게 해 준다.
+> - **읽기 가이드:** **꼭 읽을 때** — 토크나이저 교체·다국어 오프셋 매핑·프리픽스 캐시 불일치·스트리밍 디토크나이제이션 문제를 겪고 있을 때 · **건너뛰어도 될 때** — 이미 BPE·WordPiece·Unigram과 fast/slow 백엔드 차이를 잘 알고 있고 역할(`system`/`user`/도구) 직렬화가 프롬프트를 바꾸는 과정이 궁금하다면 7장으로 바로 가도 된다.
+
 어느 날 한국어 질문 하나가 새 모델 배포 뒤 갑자기 세 토큰 길어졌다고 하자. 답의 품질은 조금 달라졌고, 같은 system prompt를 공유하던 요청의 prefix cache hit도 줄었다. GPU trace에는 이상이 없다. 모델 weight도 바뀌지 않았다. 운영자는 흔히 “토크나이저가 단어를 조금 다르게 잘랐나 보다”라고 말하고 넘어간다. 그러나 이 문장은 원인을 설명하지 못한다. 어느 Unicode 문자열을 어떤 byte로 보았고, 무엇을 정규화했으며, 어느 경계에서 후보 조각을 만들고, 어떤 subword 알고리즘이 어느 vocabulary ID를 골랐는지를 하나도 말하지 않기 때문이다.
 
 이 장의 질문은 단순하다. **사람에게 같은 글처럼 보이는 입력이 왜 다른 token ID 열이 되며, 그 최초 차이를 코드에서 어떻게 찾는가?** 답을 얻고 나면 토크나이저를 모델 앞의 편의 도구가 아니라 실행 identity를 만드는 구성 요소로 보게 된다. token ID가 달라지면 embedding lookup 행이 달라지고, 모든 뒤 layer의 hidden state가 달라진다. token 수가 달라지면 prefill 계산량과 KV cache block 수가 달라진다. 공통 prefix가 달라지면 cache reuse도 달라진다.
@@ -35,16 +40,16 @@
 
 ### “문자 하나”라는 단위는 하나가 아니다
 
-운영 로그에서 `len(text)`만 남기면 어느 단위를 셌는지 모호하다. Python `str` 길이는 대체로 Unicode code point 수를 세지만, 사용자가 한 글자로 느끼는 grapheme cluster 수와 다를 수 있다. UTF-8 byte 수는 또 다르다. token 수는 vocabulary와 알고리즘에 달렸다. 다음 네 길이를 분리해서 생각해야 한다.
+운영 로그에 `len(text)` 숫자 하나만 덜렁 남겨 두면 도대체 무엇을 셌는지 알 길이 없다. 우리 눈에 ‘글자 한 칸’으로 보이는 모양 단위(**grapheme cluster**, 글자소 묶음)와, 유니코드 문자표가 붙인 고유 번호 개수(**Unicode code point**), 컴퓨터 메모리에 실제로 저장되는 1바이트 숫자 조각 개수(**UTF-8 byte**), 그리고 모델이 실제로 읽는 조각 개수(**token ID 수**)가 서로 다를 수 있기 때문이다. Python의 `len(str)`은 대개 유니코드 코드 포인트 개수를 세지만, 이모지나 결합 문자에서는 사람이 느끼는 글자 수와 어긋난다. 그래서 항상 다음 네 가지 길이를 분리해서 생각해야 한다.
 
 ```text
-grapheme cluster 수  — 사람이 대략 글자라고 느끼는 단위
-code point 수        — Unicode scalar sequence
-UTF-8 byte 수        — byte-level tokenizer가 보는 기초 재료
-token ID 수          — 모델이 실제로 보는 sequence 길이
+grapheme cluster 수  — 사람 눈에 글자 한 칸으로 보이는 단위
+code point 수        — 유니코드 문자표의 번호(scalar) 개수
+UTF-8 byte 수        — 바이트 기반 토크나이저가 읽는 실제 메모리 조각 수
+token ID 수          — 모델이 실제로 입력받는 시퀀스 길이
 ```
 
-가령 한글 음절 `가`는 완성형 code point 하나로 쓸 수도 있고, 자모 `ᄀ`과 `ᅡ`의 조합으로 쓸 수도 있다. NFC 정규화는 조합 가능한 sequence를 합성하고, NFD는 분해한다. NFKC/NFKD는 compatibility 문자를 더 적극적으로 접거나 분해한다. 어느 쪽이 “정답”인지는 언어학만으로 정해지지 않는다. 모델이 학습될 때 쓴 tokenizer artifact와 같은 정책을 적용하는 것이 serving correctness의 기준이다.
+가령 한글 한 글자 `가`는 이미 합쳐진 완성형 번호 하나(`U+AC00`)로 저장할 수도 있고, 초성 `ᄀ`과 중성 `ᅡ` 두 번호를 나란히 이어 붙여 저장할 수도 있다. 화면에서는 둘 다 똑같은 `가`로 보이지만 내부 번호 개수는 1개와 2개로 다르다. 이때 흩어진 자모를 완성형으로 합치는 표준 정리 규칙이 **NFC 정규화**이고, 반대로 자모 단위로 풀어 헤치는 규칙이 **NFD 정규화**다. 여기에 원문자(`①`)나 전각 영문자처럼 모양만 다른 호환 문자까지 평범한 글자로 적극 통일하는 규칙이 **NFKC/NFKD**다. 어느 방식이 절대적인 “정답”인지는 언어학만으로 정할 수 없다. 그 모델이 처음 학습될 때 사용했던 토크나이저 파일(artifact)과 똑같은 정규화 규칙을 서빙에서도 그대로 재현하는 것이 유일한 정답 기준이다.
 
 Transformers의 fast backend는 serialized tokenizer 안의 normalizer, pre-tokenizer, model, post-processor, decoder를 함께 사용한다. `TokenizerBackend`가 tokenizer JSON을 다루며 precompiled SentencePiece charsmap을 normalizer 설정에서 읽는 경로는 [Transformers v5.15.1 `tokenization_utils_tokenizers.py:110-178`](https://github.com/huggingface/transformers/blob/550d7b3834670483a4df436541272c055dc364bf/src/transformers/tokenization_utils_tokenizers.py#L110-L178)에서 확인할 수 있다.
 
@@ -105,7 +110,7 @@ Transformers fast backend가 batch encoding에서 각 encoding의 `offsets`를 `
 
 예를 들어 원문 `A가B`의 Python code point index에서 `가`는 `[1,2)`지만 UTF-8 byte에서는 `[1,4)`다. token offset `[1,2)`를 byte slice에 쓰면 중간 byte를 잘라 invalid UTF-8을 만든다.
 
-반대로 byte offset `[1,4)`를 Python string slice에 쓰면 엉뚱한 범위를 잡는다. vLLM scoring utility는 fast tokenizer의 `offset_mapping`을 이용해 원문을 정확한 character 경계에서 자르는 경로를 둔다. [vLLM v0.27.1 `pooling/scoring/utils.py:38-59`](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/entrypoints/pooling/scoring/utils.py#L38-L59)에서 max token 위치의 end offset으로 원문 slice를 정하는 코드를 볼 수 있다. 이 코드는 offset contract가 틀리면 scoring 입력 자체가 바뀌는 소비자 사례다.
+반대로 byte offset `[1,4)`를 Python string slice에 쓰면 엉뚱한 범위를 잡는다. vLLM scoring utility는 fast tokenizer의 `offset_mapping`을 이용해 원문을 정확한 character 경계에서 자르는 경로를 둔다. [vLLM v0.36.0 `pooling/scoring/utils.py:42-63`](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/entrypoints/pooling/scoring/utils.py#L42-L63)에서 max token 위치의 end offset으로 원문 slice를 정하는 코드를 볼 수 있다. 이 코드는 offset contract가 틀리면 scoring 입력 자체가 바뀌는 소비자 사례다.
 
 ### normalizer를 독립적으로 버전 관리해야 하는 이유
 
@@ -142,7 +147,13 @@ llama.cpp의 GGUF conversion 경로도 tokenizer normalizer 정보를 metadata�
 
 ## 6.3 경계 안에서 vocabulary ID를 선택한다
 
-subword 알고리즘을 “자주 나오는 문자열을 token으로 만든다”라고 묶으면 운영에 필요한 차이를 잃는다. BPE는 merge 순서에 따라 조각을 합친다. WordPiece inference는 보통 현재 위치에서 vocabulary에 있는 가장 긴 조각을 탐욕적으로 고르고 continuation 표식을 쓴다. Unigram은 후보 조각에 score를 주고 전체 경로의 비용이 좋은 segmentation을 고른다. SentencePiece는 BPE 또는 Unigram 같은 model과 raw-text 중심 처리·normalization·공백 표식을 묶는 toolkit/model format이라는 점을 구별해야 한다.
+서브워드(subword) 알고리즘을 그저 “자주 나오는 글자 뭉치를 토큰으로 묶는 기술”이라고만 기억하면 실무에서 만나는 미묘한 차이를 놓친다. 세 대표 알고리즘은 블록 상자에서 단어 조각을 고르는 전략 자체가 다르다.
+
+- **BPE(Byte-Pair Encoding)**는 가장 자주 붙어 다니던 이웃 조각 두 개를 학습된 순위표(merge rank) 순서대로 착착 합쳐 나가는 **조립식 규칙**이다.
+- **WordPiece**는 문장 앞쪽에서부터 사전에 등록된 가장 긴 조각을 욕심껏 먼저 집어 들고(**탐욕적 최장 일치**, greedy longest-match), 단어 중간에 이어지는 조각에는 `##` 같은 연결 표식을 붙이는 방식이다.
+- **Unigram**은 한 단어를 쪼갤 수 있는 여러 갈래 길을 모두 펼쳐 놓고 각 조각의 점수를 합산해, 내비게이션이 최적 경로를 찾듯 **전체 경로 점수가 가장 좋은 분할**을 고르는 방식이다.
+
+한편 흔히 나란히 언급되는 **SentencePiece**는 네 번째 쪼개기 공식이 아니라, BPE나 Unigram 모델을 담으면서 원문 텍스트의 정규화와 공백 표식(`▁`, metaspace) 처리까지 한 통으로 묶어 주는 실행 도구이자 모델 파일 규격이라는 점을 구별해야 한다.
 
 ### BPE: merge 순서가 프로그램이다
 
@@ -264,7 +275,7 @@ Transformers `TokenizerBackend.tokenize`는 backend의 `encode_batch`를 호출�
 
 ### AddedToken은 vocabulary 뒤에 한 행을 붙이는 것보다 강하다
 
-added token은 base subword model로 분해되기 전에 특정 문자열을 하나의 token으로 가로챌 수 있다. `lstrip`, `rstrip`, `single_word`, `normalized`, `special` 같은 속성이 매칭 경계를 바꾼다. 예컨대 `<image>`를 added token으로 등록하면 `<`, `image`, `>`로 나뉘던 입력이 하나의 ID가 될 수 있다. 주변 공백을 token이 흡수하는지에 따라 다음 token의 표면도 달라진다.
+추가 토큰(**AddedToken**)은 단순히 단어장 맨 끝에 새 단어 하나를 덧붙이는 수준이 아니다. 일반 서브워드 알고리즘이 글자를 잘게 쪼개기 전에 먼저 끼어들어, 지정된 문자열을 통째로 낚아채 하나의 토큰으로 묶어 버리는 **전용 통행증**처럼 작동한다. 이때 왼쪽·오른쪽 공백을 함께 삼킬지(`lstrip`, `rstrip`), 독립된 단어일 때만 잡을지(`single_word`), 정규화 뒤 문자열에 맞출지(`normalized`), 제어용 특수 토큰인지(`special`) 같은 세부 설정이 매칭 경계를 바꾼다. 예컨대 `<image>`를 추가 토큰으로 등록하면 원래 `<`, `image`, `>` 세 조각으로 찢어지던 입력이 단 하나의 ID가 된다. 앞뒤 공백까지 함께 흡수하도록 설정되어 있으면 바로 다음에 오는 일반 단어의 첫머리 모양까지 연쇄적으로 달라진다.
 
 Transformers fast backend는 special token map을 순회하며 `AddedToken` 속성을 보존하고, plain string special token은 `special=True`인 AddedToken으로 바꾼다. [Transformers v5.15.1 `tokenization_utils_tokenizers.py:431-466`](https://github.com/huggingface/transformers/blob/550d7b3834670483a4df436541272c055dc364bf/src/transformers/tokenization_utils_tokenizers.py#L431-L466)에서 이 처리를 확인할 수 있다.
 
@@ -285,7 +296,7 @@ Transformers fast backend는 special token map을 순회하며 `AddedToken` 속�
 
 각 입력에서 IDs, token strings, decoded text, offset mapping을 비교한다. offset을 제공하지 않는 slow backend에는 “불일치”가 아니라 capability 차이라고 기록한다. IDs가 다르면 normalizer→pre-tokenizer→model→added token 순서로 first divergence를 찾는다. cleanup 옵션이 다르면 decode 차이는 별도 축으로 본다.
 
-vLLM renderer는 tokenizer가 offset을 만들 수 있는지 확인하고, 필요한 경우 `_build_tokens_prompt`에 offset mapping을 넣는다. [vLLM v0.27.1 `renderers/base.py:431-487`](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/renderers/base.py#L431-L487)는 fast tokenizer capability가 serving request representation으로 올라오는 실제 소비 경계다. 이 때문에 tokenizer mode 변경은 CPU 속도 옵션만이 아니라 일부 API 기능의 자료형을 바꾸는 선택일 수 있다.
+vLLM renderer는 tokenizer가 offset을 만들 수 있는지 확인하고, 필요한 경우 `_build_tokens_prompt`에 offset mapping을 넣는다. [vLLM v0.36.0 `renderers/base.py:797-874`](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/renderers/base.py#L797-L874)는 fast tokenizer capability가 serving request representation으로 올라오는 실제 소비 경계다. 이 때문에 tokenizer mode 변경은 CPU 속도 옵션만이 아니라 일부 API 기능의 자료형을 바꾸는 선택일 수 있다.
 
 ### offset 불일치를 실제 사고처럼 재현한다
 
@@ -405,14 +416,14 @@ cache identity를 다음 tuple로 생각하면 안전하다.
 
 실제 엔진이 이 tuple을 문자 그대로 key로 쓰는 것은 아니다. 여기서는 어떤 의미가 달라지면 reuse를 재검토해야 하는지를 보여 준다. tokenizer 업데이트를 weight와 독립적으로 배포하면서 기존 KV cache를 유지하면, 같은 raw prompt가 다른 IDs를 가리키거나 같은 IDs의 의미가 달라질 위험이 있다. cache를 version domain으로 분리하거나 drain/reset하는 정책이 필요하다.
 
-vLLM의 renderer는 single prompt를 token화하고 token prompt를 만든 뒤 engine input으로 넘긴다. 동기/비동기 public 경계는 [vLLM v0.27.1 `renderers/base.py:614-649`](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/renderers/base.py#L614-L649)에 있다. 이 함수 이름만으로 tokenizer CPU가 어느 thread/process에 있는지 단정할 수는 없다. renderer concrete class, executor, API deployment mode를 계속 따라가야 한다. 그러나 token sequence가 engine request 전에 확정되는 ownership 경계는 확인할 수 있다.
+vLLM의 renderer는 single prompt를 token화하고 token prompt를 만든 뒤 engine input으로 넘긴다. 동기/비동기 public 경계는 [vLLM v0.36.0 `renderers/base.py:1052-1087`](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/renderers/base.py#L1052-L1087)에 있다. 이 함수 이름만으로 tokenizer CPU가 어느 thread/process에 있는지 단정할 수는 없다. renderer concrete class, executor, API deployment mode를 계속 따라가야 한다. 그러나 token sequence가 engine request 전에 확정되는 ownership 경계는 확인할 수 있다.
 
 역할별 고정 좌표와 판정 범위는 다음과 같다.
 
 - SGLang은 OpenAI tokenize endpoint에서 text 또는 messages를 token IDs로 만든다.
 - chat request는 template manager를 사용할 수 있고, plain text는 tokenizer encode로 간다.
-- [SGLang v0.5.18 `serving_tokenize.py:20-116`](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/entrypoints/openai/serving_tokenize.py#L20-L116)은 API가 tokenization 결과를 노출하는 경계다.
-- detokenize는 별도 serving class로 [같은 파일 `:118-154`](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/entrypoints/openai/serving_tokenize.py#L118-L154)에 있다.
+- [SGLang v1.0.1 `serving_tokenize.py:23-166`](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/entrypoints/openai/serving_tokenize.py#L23-L166)은 API가 tokenization 결과를 노출하는 경계다.
+- detokenize는 별도 serving class로 [같은 파일 `:169-207`](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/entrypoints/openai/serving_tokenize.py#L169-L207)에 있다.
 - tokenize/detokenize endpoint 결과가 model serving path의 모든 template·special-token 정책과 자동으로 같다고 가정하지 말고 실제 parameter를 비교해야 한다.
 
 ### CPU 병목을 queueing 문제로 다시 본다
@@ -467,15 +478,15 @@ SentencePiece slow/backend 경로에서는 wrapper가 AddedToken과 processor를
 
 ### vLLM: renderer가 engine input identity를 만든다
 
-vLLM `BaseRenderer`는 tokenizer를 소유하고 prompt/messages를 rendering한 뒤 token prompt를 만든다. `_tokenize_prompt`와 `_build_tokens_prompt`는 [vLLM v0.27.1 `renderers/base.py:452-488`](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/renderers/base.py#L452-L488)에 있다. offset이 필요하고 backend가 지원하면 결과 representation에 넣는다. plain prompt, tokens prompt, embeds prompt는 뒤에서 서로 다른 처리 경로를 가지므로 “vLLM이 항상 문자열을 tokenize한다”는 말도 정확하지 않다. caller가 이미 token IDs 또는 embeddings를 제공할 수 있다.
+vLLM `BaseRenderer`는 tokenizer를 소유하고 prompt/messages를 rendering한 뒤 token prompt를 만든다. `_tokenize_prompt`와 `_build_tokens_prompt`는 [vLLM v0.36.0 `renderers/base.py:818-875`](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/renderers/base.py#L818-L875)에 있다. offset이 필요하고 backend가 지원하면 결과 representation에 넣는다. plain prompt, tokens prompt, embeds prompt는 뒤에서 서로 다른 처리 경로를 가지므로 “vLLM이 항상 문자열을 tokenize한다”는 말도 정확하지 않다. caller가 이미 token IDs 또는 embeddings를 제공할 수 있다.
 
-별도의 serving tokenize endpoint는 요청을 renderer 또는 tokenizer 경계로 보내고 결과를 API response로 만든다. [vLLM v0.27.1 `entrypoints/serve/tokenize/serving.py:32-125`](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/entrypoints/serve/tokenize/serving.py#L32-L125)을 읽을 때 text와 messages 입력의 분기, count만 요구하는 경우와 token strings까지 요구하는 경우를 구분한다. endpoint 자체의 latency를 model engine TTFT와 같은 metric으로 부르지 않는다.
+별도의 serving tokenize endpoint는 요청을 renderer 또는 tokenizer 경계로 보내고 결과를 API response로 만든다. [vLLM v0.36.0 `entrypoints/serve/tokenize/serving.py:30-142`](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/entrypoints/serve/tokenize/serving.py#L30-L142)을 읽을 때 text와 messages 입력의 분기, count만 요구하는 경우와 token strings까지 요구하는 경우를 구분한다. endpoint 자체의 latency를 model engine TTFT와 같은 metric으로 부르지 않는다.
 
 ### SGLang: API tokenization과 manager ownership
 
 SGLang `OpenAIServingTokenize`는 plain text와 chat messages를 분기한다. chat은 template manager가 선택한 conversation을 거칠 수 있고, 그 뒤 tokenizer가 IDs를 만든다. 이 경로는 다음 장의 chat template로 이어진다. 여기서 중요한 경계는 renderer 결과가 tokenizer 입력이 되기 때문에 template revision과 tokenizer revision을 분리해 기록해야 한다는 점이다.
 
-HTTP route는 tokenize/detokenize request를 serving object로 위임한다. 고정 source 좌표는 [SGLang v0.5.18 `http_server.py:1758-1796`](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/entrypoints/http_server.py#L1758-L1796)이다. 이 route가 있다는 사실은 main generation request와 동일한 process/thread scheduling을 증명하지 않는다. deployment mode와 manager wiring을 더 따라가야 한다.
+HTTP route는 tokenize/detokenize request를 serving object로 위임한다. 고정 source 좌표는 [SGLang v1.0.1 `http_server.py:2044-2082`](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/entrypoints/http_server.py#L2044-L2082)이다. 이 route가 있다는 사실은 main generation request와 동일한 process/thread scheduling을 증명하지 않는다. deployment mode와 manager wiring을 더 따라가야 한다.
 
 ### llama.cpp: byte buffer와 capacity 계약이 표면에 드러난다
 
@@ -735,16 +746,16 @@ fast tokenizer는 단지 빠른 구현이 아니라 offset/alignment라는 관�
 
 ### 6.9.3 독자 회수 뒤에 여는 고정 소스 좌표
 
-이 장의 구현 관찰점은 Transformers v5.15.1 commit `550d7b3834670483a4df436541272c055dc364bf`, SGLang v0.5.18 commit `71de97b264b04dcd514cf904003028aefe9775c8`, vLLM v0.27.1 commit `6e448d0ea9bf3d88d898b65449ca6dc2aec170ac`, llama.cpp v0.2.0 commit `bb4caa7540188872173c44d161602d9271386413`에 고정했다. 아래 좌표는 이 소스를 정적으로 읽은 근거이며, 서버나 모델을 실행해 성능을 측정했다는 뜻은 아니다.
+이 장의 구현 관찰점은 Transformers v5.15.1 commit `550d7b3834670483a4df436541272c055dc364bf`, SGLang v1.0.1 commit `48602b700b00aab999a28a1925c8012bec4c604a`, vLLM v0.36.0 commit `770a0d5eab903ce8c34f7fd24334cb190dabae94`, llama.cpp v0.2.0 commit `bb4caa7540188872173c44d161602d9271386413`에 고정했다. 아래 좌표는 이 소스를 정적으로 읽은 근거이며, 서버나 모델을 실행해 성능을 측정했다는 뜻은 아니다.
 
 - Transformers v5.15.1 — [`TokenizerBackend`와 tokenizer JSON 구성](https://github.com/huggingface/transformers/blob/550d7b3834670483a4df436541272c055dc364bf/src/transformers/tokenization_utils_tokenizers.py#L101-L178)
 - Transformers v5.15.1 — [`tokenize`](https://github.com/huggingface/transformers/blob/550d7b3834670483a4df436541272c055dc364bf/src/transformers/tokenization_utils_tokenizers.py#L847-L866), [`_encode_plus`](https://github.com/huggingface/transformers/blob/550d7b3834670483a4df436541272c055dc364bf/src/transformers/tokenization_utils_tokenizers.py#L925-L1008), [`_decode`](https://github.com/huggingface/transformers/blob/550d7b3834670483a4df436541272c055dc364bf/src/transformers/tokenization_utils_tokenizers.py#L1086-L1111)
 - Transformers v5.15.1 — [SentencePiece `_tokenize`](https://github.com/huggingface/transformers/blob/550d7b3834670483a4df436541272c055dc364bf/src/transformers/tokenization_utils_sentencepiece.py#L204-L265)
-- vLLM v0.27.1 — [`BaseRenderer` tokenization/offset handoff](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/renderers/base.py#L431-L488)
-- vLLM v0.27.1 — [public prompt tokenization methods](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/renderers/base.py#L614-L649)
-- vLLM v0.27.1 — [tokenize/detokenize serving](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/entrypoints/serve/tokenize/serving.py#L32-L154)
-- SGLang v0.5.18 — [OpenAI tokenize/detokenize serving](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/entrypoints/openai/serving_tokenize.py#L20-L154)
-- SGLang v0.5.18 — [HTTP tokenize/detokenize routes](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/entrypoints/http_server.py#L1758-L1796)
+- vLLM v0.36.0 — [`BaseRenderer` tokenization/offset handoff](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/renderers/base.py#L797-L875)
+- vLLM v0.36.0 — [public prompt tokenization methods](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/renderers/base.py#L1052-L1087)
+- vLLM v0.36.0 — [tokenize/detokenize serving](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/vllm/entrypoints/serve/tokenize/serving.py#L30-L179)
+- SGLang v1.0.1 — [OpenAI tokenize/detokenize serving](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/entrypoints/openai/serving_tokenize.py#L23-L207)
+- SGLang v1.0.1 — [HTTP tokenize/detokenize routes](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/srt/entrypoints/http_server.py#L2044-L2082)
 - llama.cpp v0.2.0 — [`llama_tokenize`/`llama_detokenize` API](https://github.com/ggml-org/llama.cpp/blob/bb4caa7540188872173c44d161602d9271386413/include/llama.h#L1153-L1202)
 - llama.cpp v0.2.0 — [`common_tokenize`/`common_detokenize` buffer lifecycle](https://github.com/ggml-org/llama.cpp/blob/bb4caa7540188872173c44d161602d9271386413/common/common.cpp#L1836-L1907)
 - llama.cpp v0.2.0 — [GGUF tokenizer normalizer metadata parsing](https://github.com/ggml-org/llama.cpp/blob/bb4caa7540188872173c44d161602d9271386413/gguf-py/gguf/vocab.py#L161-L181)
